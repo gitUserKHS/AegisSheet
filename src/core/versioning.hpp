@@ -133,6 +133,13 @@ public:
         const std::string& author,
         std::string& out_error);
 
+    // Scrubs plaintext of a column that just became encrypted from all history & drafts
+    void redact_column(std::string_view sheet, uint32_t col);
+    // Keeps per-cell history reachable after a sheet rename
+    void rename_sheet_refs(std::string_view old_name, const std::string& new_name);
+    // Structural edits invalidate the coordinates of pending AI drafts on that sheet
+    size_t reject_pending_touching_sheet(std::string_view sheet, const std::string& reason);
+
 private:
     std::vector<Commit> commits_;
     std::map<std::string, StagingBranch> branches_;

@@ -59,6 +59,7 @@ add_library(aegis_mcp STATIC
     src/mcp/json.cpp
     src/mcp/mcp_server.cpp
     src/mcp/aegis_file.cpp
+    src/io/xlsx.cpp
 )
 target_link_libraries(aegis_mcp PUBLIC aegis_security)
 if(WIN32)
@@ -73,6 +74,9 @@ target_link_libraries(aegis_tests PRIVATE aegis_mcp)
 
 add_executable(aegis_cli src/cli/cli_main.cpp)
 target_link_libraries(aegis_cli PRIVATE aegis_mcp)
+if(WIN32)
+    target_link_libraries(aegis_cli PRIVATE shell32)
+endif()
 
 add_executable(aegis_mcp_server src/cli/mcp_main.cpp)
 target_link_libraries(aegis_mcp_server PRIVATE aegis_mcp)

@@ -1,46 +1,92 @@
 # AegisSheet
 
-**AegisSheet** is a high-performance, security-hardened, AI-native Windows desktop spreadsheet built with **C++20 + Windows 11 SDK (Direct2D / DirectWrite / CNG AES-256-GCM / Named Pipe Protected DACL)**.
+**AegisSheet**는 엑셀처럼 쓰면서도 엑셀이 못 하는 것(정확한 계산, 단위 검사, 열 단위 암호화, 변경 기록, AI 제안 검토)을 더한 Windows 데스크톱 스프레드시트입니다.
+C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 라이브러리가 필요 없습니다.
 
-## Quick Start (User Guide)
+---
 
-Launch the desktop spreadsheet directly via **`AegisSheet.bat`** (or `.\build\aegis_gui.exe [optional_file.aegis|csv]`).
+## 빠른 시작
 
-### Everyday Spreadsheet Features
-- **Clean Startup & Persistence (`.aegis` / `.csv`)**: Starts with a blank `Sheet1` ready for editing. Open/Save `.aegis` files (`Ctrl+O` / `Ctrl+S`), drag & drop `.aegis` or `.csv` files onto the window, or import/export CSV cleanly.
-- **Native Korean IME & Excel Clipboard**: Formula bar & SQL editor use native Windows `EDIT` controls with full Korean IME composition (`한글`). Copy/Cut/Paste (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`) uses standard TSV clipboard format for direct interoperability with Excel.
-- **Multi-Cell Selection & Live Stats**: Drag or `Shift+Arrow` to select ranges and inspect live `Count / Sum / Avg` in the status bar.
-- **Undo/Redo, Find, Go To, Sort & Rows**: `Ctrl+Z` / `Ctrl+Y`, `Ctrl+F` Find, `Ctrl+G` Go To (supports `E1500000` or row numbers), right-click context menus for row insertion/deletion, and column sorting.
-- **Resizable Columns & Strong Schema**: Drag column header dividers to resize, or double-click any column header to configure **Name**, **Strong Type** (`Any`, `Int64`, `Double`, `Decimal128`, `String`, `ISO-Date`, `Bool`), **Physical/Currency Unit** (`kg`, `g`, `m`, `km`, `s`, `h`, `m/s`, `KRW`, `USD`, `KRW/kg`, `%`, etc.), and **AES-256-GCM Column Encryption**.
-- **5-Tab Collapsible Inspector**:
-  1. **DAG**: Visual dependency graph + bytecode VM step-by-step debugger.
-  2. **History**: Git-style commit log per cell with one-click time-travel rollback.
-  3. **AI Diff**: Review AI-proposed edits + cascaded formula impacts and **Approve & Merge** or **Reject**.
-  4. **SQL**: Run `SELECT / JOIN / WHERE / GROUP BY / ORDER BY / LIMIT` queries and materialize into sheets.
-  5. **Audit**: SHA-256 hash-chained audit log, live Named Pipe MCP toggle (`\\.\pipe\AegisSheet_Live`), and one-click **Copy Antigravity MCP Config**.
-- **Showcase & 2M-Row Benchmark**: Available anytime under the **Samples** menu (`Load Showcase Workbook`, `Generate 2,000,000-Row SIMD Benchmark Sheet`, `Simulate AI Patch Proposal`).
+1. `AegisSheet.bat`을 실행하거나 `build\aegis_gui.exe [파일.aegis | 파일.xlsx | 파일.csv]`를 실행합니다.
+2. **예제(M) → 예제 통합 문서 불러오기**를 눌러 `Functions` 시트에서 VLOOKUP·SUMIFS·TEXT 등 실무 함수 예시를 확인하세요.
+3. **F1**로 단축키를, **도움말 → 함수 목록**으로 사용 가능한 함수 전체를 볼 수 있습니다.
 
-## Building & Running Tests
+### 엑셀처럼 쓰기
+
+| 하고 싶은 일 | 방법 |
+|---|---|
+| 엑셀 파일 열기 | `Ctrl+O` → `.xlsx` 선택, 또는 창으로 끌어다 놓기 |
+| 엑셀로 저장 | **Excel 내보내기** 버튼, 또는 다른 이름으로 저장에서 `.xlsx` 선택 (이후 `Ctrl+S`도 `.xlsx`로 저장) |
+| 엑셀 시트를 현재 문서에 추가 | 파일 → Excel 시트 가져오기 |
+| 셀 복사/붙여넣기 | `Ctrl+C`/`Ctrl+V` — 엑셀과 탭 구분 형식으로 호환, 수식은 상대 참조가 자동으로 이동 |
+| 아래로/오른쪽으로 채우기 | `Ctrl+D` / `Ctrl+R` |
+| 되돌리기 | `Ctrl+Z` / `Ctrl+Y` — **정렬, 행 삽입/삭제, 시트 추가/삭제/이름 변경, 열 설정, 가져오기도 모두 되돌릴 수 있습니다** |
+| 행 삽입/삭제, 정렬 | 셀/열 머리글 오른쪽 클릭 — 이 시트를 가리키는 **모든 수식의 참조가 엑셀처럼 자동 조정**됩니다 |
+| 형식·단위·암호화 지정 | 열 머리글 더블클릭 |
+| 선택 영역 합계 | 범위를 드래그하면 하단 상태 표시줄에 개수/합계/평균 표시 |
+
+### 지원 함수 (90여 개)
+
+- **집계**: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, PRODUCT, MEDIAN, SUMPRODUCT, LARGE, SMALL, STDEV(.S/.P), VAR(.S/.P)
+- **조건부**: SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS, MINIFS — `">=2000"`, `"<>서울"`, `"*과일*"` 같은 조건과 와일드카드 지원
+- **찾기/참조**: VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, ROW(S), COLUMN(S), CHOOSE
+- **논리/정보**: IF, IFS, IFERROR, IFNA, SWITCH, AND, OR, NOT, XOR, ISBLANK, ISNUMBER, ISTEXT, ISERROR, ISNA
+- **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
+- **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI
+- **날짜**: TODAY, DATE, YEAR, MONTH, DAY, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, 날짜 ± 숫자, 날짜 − 날짜
+- **연산자/참조**: `+ - * / ^ & %`, 비교 연산, `A1`, `$A$1`, `A1:C10`, `A:A`(열 전체), `시트!A1`, `'시트 이름'!A1`, `#N/A` 같은 오류 값
+
+### 엑셀보다 나은 점
+
+- **입력 망가뜨리지 않기**: `00123`, `1-2`가 숫자/날짜로 바뀌지 않습니다.
+- **정확한 계산**: Decimal128(소수 9자리 고정) 열, 저장·불러오기·되돌리기에서도 실수 자릿수가 손실되지 않습니다.
+- **단위 검사**: `kg + m` 같은 잘못된 계산을 `#UNIT!`로 막고 `g ↔ kg`, `min ↔ h`는 자동 환산합니다. 엑셀로 내보낼 때 단위는 숫자 서식으로 남습니다.
+- **200만 행 이상**: 희소 열 저장 + AVX2 SIMD 집계 (`SUM(A1:A2000000)` 0.2 ms 수준).
+- **열 단위 AES-256-GCM 암호화**: 잠긴 열은 `****`로 보이며 AI(MCP)에는 항상 가려집니다.
+- **변경 기록·AI 제안 검토**: 셀별 기록과 되돌리기, AI가 제안한 수정은 사람이 승인해야 반영됩니다.
+
+---
+
+## 이번 업그레이드에서 바뀐 점 (호환성 안내)
+
+- **암호화 데이터 보호 방식 개선 (AAD v2)**: 예전에는 시트·열 이름과 행 번호를 암호에 묶어서 이름 변경/행 삽입·삭제/정렬을 하면 암호화된 셀을 다시는 열 수 없었습니다. 이제 열마다 바뀌지 않는 고유 ID를 사용하므로 이런 편집에도 안전합니다.
+  - 이전 버전 파일의 암호화 열은 **키를 한 번 잠금 해제하면 자동으로 새 방식으로 변환**됩니다. 변환 전 잠긴 상태에서는 데이터 손상을 막기 위해 해당 시트의 구조 변경을 거부합니다.
+  - 열 위치 바인딩을 없앤 대신, 파일을 직접 조작해 같은 열 안에서 암호문 행을 맞바꾸는 공격은 막지 않습니다(값 위조·다른 열로의 이동은 여전히 차단).
+- **기존 열을 암호화하면 과거 변경 기록 속 평문도 지웁니다.** 이전 버전으로 저장된 파일도 불러올 때 같은 정리가 적용되고, 다음 저장 때 반영됩니다.
+- **새 키의 PBKDF2 반복 횟수 600,000회** (OWASP 권장). 기존 키는 파일에 저장된 반복 횟수를 그대로 사용합니다.
+- **암호 확인 입력** 추가: 암호를 잊으면 복구할 수 없으므로 두 번 입력받습니다.
+- `.aegis` 파일 형식 version 2 (숫자는 정확한 왕복 표현으로 저장). 새 버전으로 저장한 파일 중 암호화 열은 이전 버전에서 열 수 없습니다.
+- MCP Named Pipe: 원격(SMB) 클라이언트 거부, 파이프 인스턴스를 재사용해 이름 가로채기 방지, 요청 크기 제한. 범위가 제한된 AI 토큰은 범위 밖 시트의 diff를 볼 수 없습니다.
+
+---
+
+## 빌드 & 테스트
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 ```
 
-### Executables in `build/`
-- `build\aegis_gui.exe` — Production Direct2D desktop spreadsheet (`--smoke-test` supported)
-- `build\aegis_tests.exe` — 17-suite automated verification suite
-- `build\aegis_cli.exe --bench` — 2,000,000-row AVX2 SIMD benchmark & feature demo
-- `build\aegis_mcp_server.exe` — Standalone MCP JSON-RPC 2.0 server (`--stdio` or `--pipe <name>`, `--file <path.aegis>`, `--demo`, `--csv <sheet>:<path>`)
+Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 24개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 디코더, xlsx 왕복 포함)입니다.
 
-## Connecting Antigravity to Your Real Workbook
+### 실행 파일 (`build\`)
 
-In `aegis_gui.exe`, open the **Audit** tab (or **AI / MCP -> Copy Antigravity MCP Config JSON**) to copy a ready-to-use config pointing to `aegis_mcp_server.exe --stdio --file <your_workbook.aegis>`. Or configure manually:
+- `aegis_gui.exe` — 데스크톱 스프레드시트 (`--smoke-test` 지원)
+- `aegis_tests.exe` — 자동 테스트
+- `aegis_cli.exe`
+  - `--bench` 200만 행 SIMD 벤치마크
+  - `--xlsx-info 파일.xlsx` 엑셀 파일을 읽어 요약 출력
+  - `--to-xlsx 입력.aegis|--demo 출력.xlsx` / `--from-xlsx 입력.xlsx 출력.aegis` 변환
+- `aegis_mcp_server.exe` — MCP JSON-RPC 2.0 서버 (`--stdio` 또는 `--pipe <name>`, `--file <path.aegis>`, `--demo`, `--csv <sheet>:<path>`)
+
+## AI(MCP) 연결
+
+GUI의 **감사 로그** 탭 또는 **AI / MCP → MCP 설정 JSON 복사**로 현재 통합 문서를 가리키는 설정을 복사할 수 있습니다. 직접 설정할 때:
 
 ```json
 {
   "mcpServers": {
     "aegissheet": {
-      "command": "c:\\프로그래밍_프로젝트\\엑셀_업그레이드\\build\\aegis_mcp_server.exe",
+      "command": "<설치 폴더>\\build\\aegis_mcp_server.exe",
       "args": ["--stdio", "--file", "C:\\path\\to\\your_data.aegis", "--max-cells", "50", "--allow-wasm"]
     }
   }

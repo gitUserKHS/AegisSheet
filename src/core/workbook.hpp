@@ -28,6 +28,19 @@ struct Sheet {
     Sheet& operator=(Sheet&&) noexcept = default;
 
     [[nodiscard]] int find_column_index(std::string_view col_name) const noexcept;
+    [[nodiscard]] Sheet clone() const;
+    [[nodiscard]] uint64_t cell_count() const noexcept;
+};
+
+// Full copy of every sheet, captured before a structural edit so it can be undone
+struct WorkbookSnapshot {
+    std::vector<Sheet> sheets;
+};
+
+struct UndoEntry {
+    std::vector<CellChange> changes;            // cell-level edit (replayed through set_cell)
+    std::shared_ptr<WorkbookSnapshot> snapshot; // structural edit (whole-state swap)
+    std::string label;
 };
 
 struct EditResult {
@@ -37,18 +50,18 @@ struct EditResult {
     uint64_t commit_id = 0;
 };
 
+// The column schema is passed whole so the crypto layer can bind the right AAD:
+// v2 columns (enc_uid set) bind the immutable column ID; legacy columns bind sheet:column:row.
 struct CryptoHooks {
     std::function<bool(std::string_view key_id)> is_key_unlocked;
     std::function<std::optional<std::string>(
-        std::string_view key_id,
+        const ColumnSchema& col,
         std::string_view sheet,
-        std::string_view col_name,
         uint64_t row,
         const EncryptedCellBlob& blob)> decrypt_cell;
     std::function<std::optional<EncryptedCellBlob>(
-        std::string_view key_id,
+        const ColumnSchema& col,
         std::string_view sheet,
-        std::string_view col_name,
         uint64_t row,
         std::string_view plaintext)> encrypt_cell;
 };
@@ -106,10 +119,26 @@ public:
 
     [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }
     [[nodiscard]] bool can_redo() const noexcept { return !redo_stack_.empty(); }
+    [[nodiscard]] std::string undo_label() const { return undo_stack_.empty() ? "" : undo_stack_.back().label; }
+    [[nodiscard]] std::string redo_label() const { return redo_stack_.empty() ? "" : redo_stack_.back().label; }
     bool undo(const std::string& author = "human");
     bool redo(const std::string& author = "human");
     void clear_undo_history();
     void rebuild_dag_and_recalc_all();
+
+    // Structural undo: capture before the edit, push after it succeeds.
+    // capture_snapshot() returns nullptr when the workbook is too large to copy cheaply;
+    // push_structural_undo(nullptr, ...) then clears history (the old behaviour).
+    [[nodiscard]] std::shared_ptr<WorkbookSnapshot> capture_snapshot() const;
+    void push_structural_undo(std::shared_ptr<WorkbookSnapshot> before, std::string label);
+    // Registers already-applied cell edits (e.g. an approved AI merge) as one undo step
+    void push_cell_undo(std::vector<CellChange> changes, std::string label);
+
+    // Re-encrypts legacy (v1 AAD) encrypted columns with a stable column ID so that
+    // renames / row edits / sorting can never orphan ciphertext again. Columns whose
+    // key is locked are left untouched. only_sheet limits the scope (empty = all).
+    bool upgrade_legacy_encryption(std::string& out_error, std::string_view only_sheet = {});
+    [[nodiscard]] bool has_locked_legacy_encryption(std::string_view sheet_name) const;
 
     // Validates a batch of edits without modifying main (used by AI Gatekeeper)
     [[nodiscard]] std::pair<bool, std::string> validate_patch_for_staging(
@@ -154,13 +183,25 @@ private:
     mutable std::unique_ptr<ThreadPool> pool_;
     CryptoHooks crypto_hooks_{};
     WasmHook wasm_hook_{};
-    std::vector<std::vector<CellChange>> undo_stack_;
-    std::vector<std::vector<CellChange>> redo_stack_;
+    std::vector<UndoEntry> undo_stack_;
+    std::vector<UndoEntry> redo_stack_;
 
     [[nodiscard]] EvalContext make_eval_context(
         const std::string& current_sheet,
         const std::map<FullCellKey, RawCellState>* overlay = nullptr,
-        const std::map<FullCellKey, CellValue>* overlay_computed = nullptr) const;
+        const std::map<FullCellKey, CellValue>* overlay_computed = nullptr,
+        std::optional<CellCoord> current_cell = std::nullopt) const;
+
+    // Canonical dependency lists for a compiled formula hosted on host_sheet
+    void collect_deps(const CompiledFormula& cf, const std::string& host_sheet,
+                      std::vector<FullCellKey>& pts, std::vector<RangeSub>& rngs) const;
+    // Applies fn(formula_text, host_sheet) to every formula in the workbook; recompiles changed ones
+    void rewrite_all_formulas(const std::function<std::string(std::string_view, const std::string&)>& fn);
+    // Fails if the sheet holds legacy-encrypted columns that cannot be upgraded (locked key)
+    bool prepare_encrypted_columns(const std::string& sheet_name, std::string& out_error);
+    void ensure_column_uid(Column& col) const;
+    void restore_snapshot(WorkbookSnapshot&& snap);
+    CellValue evaluate_node(const FullCellKey& node) const;
 };
 
 // Creates a clean blank workbook ready for daily spreadsheet authoring

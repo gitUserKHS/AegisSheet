@@ -59,10 +59,14 @@ public:
         std::span<const uint8_t> salt,
         uint32_t iterations = 100'000);
 
+    // OWASP 2023 guidance for PBKDF2-HMAC-SHA256 is >= 600,000 iterations.
+    // Existing files keep the iteration count stored in their key metadata.
+    static constexpr uint32_t kDefaultKdfIterations = 600'000;
+
     bool create_key_with_passphrase(
         const std::string& key_id,
         std::string_view passphrase,
-        uint32_t iterations = 50'000);
+        uint32_t iterations = kDefaultKdfIterations);
     bool unlock_with_passphrase_verified(
         const std::string& key_id,
         std::string_view passphrase);
@@ -102,9 +106,17 @@ public:
         uint32_t col_idx,
         std::string& out_error);
 
+    // Legacy v1 AAD (sheet:column:row) - only used to read/upgrade older files
     [[nodiscard]] static std::string build_aad(
         std::string_view sheet_name,
         std::string_view col_name,
+        uint64_t row);
+
+    // AAD actually used for a cell: v2 binds the column's immutable enc_uid + key id,
+    // so ciphertexts stay valid across renames, row inserts/deletes and sorting.
+    [[nodiscard]] static std::string build_cell_aad(
+        const ColumnSchema& col,
+        std::string_view sheet_name,
         uint64_t row);
 
 private:

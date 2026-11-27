@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -258,6 +259,7 @@ bool VersionControl::approve_and_merge(
     }
 
     br->merged = true;
+    wb.push_cell_undo(changes, "Merge AI draft " + branch_name);
     record_commit(
         "main",
         human_reviewer,
@@ -364,6 +366,10 @@ bool VersionControl::rollback_cell(
         out_error = "Invalid target commit id";
         return false;
     }
+    if (state->exists && state->raw_input == "<ENCRYPTED>") {
+        out_error = "History of encrypted cells is redacted; it cannot be rolled back";
+        return false;
+    }
     auto er = wb.set_cell(
         sheet,
         coord,
@@ -377,6 +383,80 @@ bool VersionControl::rollback_cell(
         return false;
     }
     return true;
+}
+
+namespace {
+bool sheet_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+} // namespace
+
+void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
+    auto redact = [](RawCellState& st, std::vector<std::string>& leaked) {
+        if (!st.exists) return;
+        if (!st.raw_input.empty() && st.raw_input != "<ENCRYPTED>") leaked.push_back(st.raw_input);
+        st.raw_input = "<ENCRYPTED>";
+        st.value = CellValue::from_string("<ENCRYPTED>");
+    };
+    for (auto& c : commits_) {
+        std::vector<std::string> leaked;
+        for (auto& ch : c.changes) {
+            if (ch.coord.col != col || !sheet_iequals(ch.sheet, sheet)) continue;
+            redact(ch.before, leaked);
+            redact(ch.after, leaked);
+        }
+        if (leaked.empty()) continue;
+        // Auto-generated messages ("Set Sheet1!A1 = 5000000") may also carry the plaintext
+        for (const auto& p : leaked) {
+            if (!p.empty() && c.message.find(p) != std::string::npos) {
+                c.message = "[redacted: column encrypted after this edit]";
+                break;
+            }
+        }
+        c.hash = compute_commit_hash(c);
+    }
+    for (auto& [_, b] : branches_) {
+        for (auto& [k, st] : b.overlay) {
+            if (k.coord.col == col && sheet_iequals(k.sheet, sheet)) {
+                std::vector<std::string> ignored;
+                redact(st, ignored);
+            }
+        }
+    }
+}
+
+void VersionControl::rename_sheet_refs(std::string_view old_name, const std::string& new_name) {
+    for (auto& c : commits_) {
+        bool touched = false;
+        for (auto& ch : c.changes) {
+            if (sheet_iequals(ch.sheet, old_name)) {
+                ch.sheet = new_name;
+                touched = true;
+            }
+        }
+        if (touched) c.hash = compute_commit_hash(c);
+    }
+}
+
+size_t VersionControl::reject_pending_touching_sheet(std::string_view sheet, const std::string& reason) {
+    size_t n = 0;
+    for (auto& [_, b] : branches_) {
+        if (b.merged || b.rejected) continue;
+        bool touches = false;
+        for (const auto& [k, st] : b.overlay) {
+            if (sheet_iequals(k.sheet, sheet)) { touches = true; break; }
+            if (st.is_formula && ascii_upper(st.raw_input).find(ascii_upper(sheet)) != std::string::npos) { touches = true; break; }
+        }
+        if (!touches) continue;
+        b.rejected = true;
+        b.description += " [Auto-rejected: " + reason + "]";
+        ++n;
+    }
+    return n;
 }
 
 } // namespace aegis

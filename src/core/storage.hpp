@@ -39,7 +39,14 @@ struct ColumnSchema {
     bool encrypted = false;
     std::string key_id;
     uint32_t width_px = 132;
+    // Immutable random ID bound into each cell's AES-GCM AAD. Unlike the legacy
+    // "sheet:column:row" AAD it survives renames, row inserts/deletes and sorting.
+    // Empty on an encrypted column = legacy v1 AAD (migrated on first unlock).
+    std::string enc_uid;
 };
+
+// Generates a random 128-bit hex identifier (not secret; uniqueness only)
+[[nodiscard]] std::string generate_column_uid();
 
 struct ColumnStats {
     uint64_t non_empty_count = 0;
@@ -102,6 +109,11 @@ public:
     Column(Column&&) noexcept = default;
     Column& operator=(Column&&) noexcept = default;
     ~Column() = default;
+
+    // Deep copy (used for undo snapshots of structural edits)
+    [[nodiscard]] Column clone() const;
+    // Number of stored cells (values + formulas + encrypted blobs) without materialising row lists
+    [[nodiscard]] uint64_t cell_count() const noexcept;
 
     // Value access (raw values stored in SoA chunks; computed formulas live in computed_cache)
     [[nodiscard]] bool has_formula(uint64_t row) const noexcept;

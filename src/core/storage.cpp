@@ -4,8 +4,42 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <random>
 
 namespace aegis {
+
+std::string generate_column_uid() {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string out;
+    out.reserve(32);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t w = rd();
+        for (int k = 0; k < 8; ++k) {
+            out.push_back(kHex[w & 0xF]);
+            w >>= 4;
+        }
+    }
+    return out;
+}
+
+Column Column::clone() const {
+    Column c(schema);
+    for (const auto& [cid, ch] : chunks_) {
+        c.chunks_.emplace(cid, std::make_unique<ColumnChunk>(*ch));
+    }
+    c.formulas_ = formulas_;
+    c.compiled_formulas_ = compiled_formulas_;
+    c.computed_cache_ = computed_cache_;
+    c.encrypted_blobs_ = encrypted_blobs_;
+    return c;
+}
+
+uint64_t Column::cell_count() const noexcept {
+    uint64_t n = formulas_.size() + encrypted_blobs_.size();
+    for (const auto& [_, ch] : chunks_) n += ch->non_empty_count;
+    return n;
+}
 
 ColumnChunk::ColumnChunk(StrongType type) {
     switch (type) {

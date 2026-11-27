@@ -315,7 +315,8 @@ std::string export_csv_safe(
     for (uint64_t r = 0; r < sh->max_row; ++r) {
         for (uint32_t c = 0; c < sh->columns.size(); ++c) {
             if (c > 0) oss << ',';
-            write_escaped(wb.get_display_value(sh->name, CellCoord{r, c}, for_agent));
+            // Lossless value (exact doubles) so CSV round-trips do not silently truncate digits
+            write_escaped(wb.get_cell_value(sh->name, CellCoord{r, c}, for_agent).to_storage_string(true));
         }
         oss << '\n';
     }

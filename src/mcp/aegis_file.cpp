@@ -35,7 +35,7 @@ bool save_aegis_file(
     std::string& out_error) {
     JsonValue root = JsonValue::object();
     root["format"] = "AegisSheet-v1";
-    root["version"] = 1;
+    root["version"] = 2; // v2: lossless numbers + per-column encryption IDs (AAD v2)
 
     // 1. Key metadata (salts, PBKDF2 iterations, GCM verifiers)
     JsonArray kmeta_arr;
@@ -70,6 +70,7 @@ bool save_aegis_file(
             co["unit"] = col.schema.unit.to_string();
             co["encrypted"] = col.schema.encrypted;
             co["key_id"] = col.schema.key_id;
+            if (!col.schema.enc_uid.empty()) co["enc_uid"] = col.schema.enc_uid;
             co["width_px"] = static_cast<int64_t>(col.schema.width_px);
 
             JsonArray vals_arr;
@@ -94,7 +95,7 @@ bool save_aegis_file(
                     if (!v.is_empty()) {
                         JsonArray entry;
                         entry.emplace_back(static_cast<int64_t>(r));
-                        entry.emplace_back(v.to_display_string(true));
+                        entry.emplace_back(v.to_storage_string(true));
                         vals_arr.push_back(std::move(entry));
                     }
                 }
@@ -273,15 +274,22 @@ bool load_aegis_file(
             }
             if (const auto* e = cv.get("encrypted"); e && e->as_bool()) cs.encrypted = *e->as_bool();
             if (const auto* k = cv.get("key_id"); k && k->as_string()) cs.key_id = *k->as_string();
+            if (const auto* u2 = cv.get("enc_uid"); u2 && u2->as_string()) cs.enc_uid = *u2->as_string();
             if (const auto* w = cv.get("width_px"); w && w->as_int()) {
                 cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 48, 800));
             }
             schemas.push_back(std::move(cs));
         }
 
-        wb.create_sheet(*sname_v->as_string(), std::move(schemas));
+        std::vector<std::string> file_uids;
+        for (const auto& cs : schemas) file_uids.push_back(cs.enc_uid);
+        if (!wb.create_sheet(*sname_v->as_string(), std::move(schemas))) continue;
         Sheet* sh = wb.get_sheet(*sname_v->as_string());
         if (!sh) continue;
+        // Keep the stored encryption identity exactly (empty = legacy v1 AAD, upgraded on unlock)
+        for (size_t ci = 0; ci < sh->columns.size() && ci < file_uids.size(); ++ci) {
+            if (sh->columns[ci].schema.encrypted) sh->columns[ci].schema.enc_uid = file_uids[ci];
+        }
         if (const auto* mr = sh_v.get("max_row"); mr && mr->as_int()) {
             sh->max_row = static_cast<uint64_t>(std::max<int64_t>(0, *mr->as_int()));
         }
@@ -295,6 +303,7 @@ bool load_aegis_file(
                 for (const auto& entry : *vals->as_array()) {
                     const auto* ea = entry.as_array();
                     if (!ea || ea->size() < 2 || !(*ea)[0].as_int() || !(*ea)[1].as_string()) continue;
+                    if (*(*ea)[0].as_int() < 0 || *(*ea)[0].as_int() > static_cast<int64_t>(kWholeColumnLastRow)) continue;
                     uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
                     auto pr = parse_strict_value(*(*ea)[1].as_string(), col.schema.type, col.schema.unit);
                     col.set_value(r, pr.ok ? pr.value : CellValue::from_string(*(*ea)[1].as_string()));
@@ -306,6 +315,7 @@ bool load_aegis_file(
                 for (const auto& entry : *forms->as_array()) {
                     const auto* ea = entry.as_array();
                     if (!ea || ea->size() < 2 || !(*ea)[0].as_int() || !(*ea)[1].as_string()) continue;
+                    if (*(*ea)[0].as_int() < 0 || *(*ea)[0].as_int() > static_cast<int64_t>(kWholeColumnLastRow)) continue;
                     uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
                     auto cf = FormulaCompiler::compile(*(*ea)[1].as_string());
                     col.set_formula(r, *(*ea)[1].as_string(), std::move(cf));
@@ -318,6 +328,7 @@ bool load_aegis_file(
                     const auto* ea = entry.as_array();
                     if (!ea || ea->size() < 4 || !(*ea)[0].as_int() ||
                         !(*ea)[1].as_string() || !(*ea)[2].as_string() || !(*ea)[3].as_string()) continue;
+                    if (*(*ea)[0].as_int() < 0 || *(*ea)[0].as_int() > static_cast<int64_t>(kWholeColumnLastRow)) continue;
                     uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
                     auto nb = security::from_hex(*(*ea)[1].as_string());
                     auto cb = security::from_hex(*(*ea)[2].as_string());
@@ -364,6 +375,14 @@ bool load_aegis_file(
             commits.push_back(std::move(c));
         }
         wb.versioning().restore_commits(std::move(commits));
+    }
+
+    // Files written by older versions could hold plaintext of later-encrypted columns in their history
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        for (uint32_t ci = 0; sh && ci < sh->columns.size(); ++ci) {
+            if (sh->columns[ci].schema.encrypted) wb.versioning().redact_column(sh->name, ci);
+        }
     }
 
     out_keystore.attach_to_workbook(wb);

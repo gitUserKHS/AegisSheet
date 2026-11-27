@@ -442,8 +442,27 @@ std::string_view to_string(ErrorCode e) noexcept {
         case ErrorCode::NameError: return "#NAME!";
         case ErrorCode::WasmTrap: return "#WASM!";
         case ErrorCode::SecurityBlocked: return "#SEC!";
+        case ErrorCode::NA: return "#N/A";
+        case ErrorCode::Num: return "#NUM!";
     }
     return "#VALUE!";
+}
+
+std::optional<ErrorCode> parse_error_literal(std::string_view s) noexcept {
+    std::string u = ascii_upper(trim_sv(s));
+    if (u == "#REF!") return ErrorCode::Ref;
+    if (u == "#DIV/0!") return ErrorCode::DivZero;
+    if (u == "#UNIT!") return ErrorCode::UnitMismatch;
+    if (u == "#CYCLE!") return ErrorCode::Cycle;
+    if (u == "#TYPE!") return ErrorCode::TypeError;
+    if (u == "#VALUE!") return ErrorCode::ValueError;
+    if (u == "#NAME!" || u == "#NAME?") return ErrorCode::NameError;
+    if (u == "#WASM!") return ErrorCode::WasmTrap;
+    if (u == "#SEC!") return ErrorCode::SecurityBlocked;
+    if (u == "#N/A") return ErrorCode::NA;
+    if (u == "#NUM!") return ErrorCode::Num;
+    if (u == "#NULL!") return ErrorCode::Ref;
+    return std::nullopt;
 }
 
 std::string_view to_string(CurrencyCode c) noexcept {
@@ -750,6 +769,62 @@ std::string IsoDate::to_string() const {
     return std::string(buf);
 }
 
+// Howard Hinnant's days-from-civil / civil-from-days algorithms (exact for all Gregorian dates)
+int64_t IsoDate::to_days() const noexcept {
+    int64_t y = year;
+    const int64_t m = month;
+    const int64_t d = day;
+    y -= (m <= 2) ? 1 : 0;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+IsoDate IsoDate::from_days(int64_t z) noexcept {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    const int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    const int64_t m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2) ? 1 : 0;
+    return IsoDate{static_cast<int32_t>(y), static_cast<uint8_t>(m), static_cast<uint8_t>(d)};
+}
+
+std::optional<IsoDate> IsoDate::from_ymd(int64_t y, int64_t m, int64_t d) noexcept {
+    int64_t m0 = m - 1;
+    int64_t carry = m0 >= 0 ? m0 / 12 : -((11 - m0) / 12);
+    y += carry;
+    m0 -= carry * 12;
+    if (y < 1 || y > 9999) return std::nullopt;
+    IsoDate first{static_cast<int32_t>(y), static_cast<uint8_t>(m0 + 1), 1};
+    IsoDate out = from_days(first.to_days() + (d - 1));
+    if (out.year < 1 || out.year > 9999) return std::nullopt;
+    return out;
+}
+
+double IsoDate::to_excel_serial() const noexcept {
+    // Serial 0 = 1899-12-30 for dates after 1900-02-28; Excel's phantom 1900-02-29 occupies serial 60
+    static const int64_t base = IsoDate{1899, 12, 30}.to_days();
+    int64_t serial = to_days() - base;
+    if (serial <= 60) serial -= 1;
+    return static_cast<double>(serial);
+}
+
+std::optional<IsoDate> IsoDate::from_excel_serial(double serial) noexcept {
+    if (!std::isfinite(serial) || serial < 1.0 || serial > 2958465.0) return std::nullopt;
+    int64_t s = static_cast<int64_t>(std::floor(serial));
+    static const int64_t base = IsoDate{1899, 12, 30}.to_days();
+    if (s == 60) return IsoDate{1900, 2, 28}; // phantom 1900-02-29 maps to the nearest real day
+    if (s < 60) s += 1;
+    return from_days(base + s);
+}
+
 // ============================================================================
 // CellCoord Implementation
 // ============================================================================
@@ -842,6 +917,99 @@ std::string CellValue::to_raw_string() const {
     if (is_bool()) return std::get<bool>(data) ? "TRUE" : "FALSE";
     if (is_error()) return std::string(aegis::to_string(std::get<ErrorCode>(data)));
     return "";
+}
+
+std::string format_double_roundtrip(double v) {
+    if (!std::isfinite(v)) return std::isnan(v) ? "NaN" : (v > 0 ? "Infinity" : "-Infinity");
+    if (v == 0.0) return "0";
+    // Shortest digits that parse back to the identical double. Fixed notation keeps the result
+    // readable by the strict value parser, which intentionally rejects exponents ("1E5" stays text).
+    std::array<char, 1100> buf{};
+    auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed);
+    if (ec != std::errc{}) {
+        char tmp[64]{};
+        std::snprintf(tmp, sizeof(tmp), "%.17g", v);
+        return std::string(tmp);
+    }
+    return std::string(buf.data(), ptr);
+}
+
+std::string CellValue::to_storage_string(bool include_unit) const {
+    if (!is_double()) return include_unit ? to_display_string(true) : to_raw_string();
+    std::string base = format_double_roundtrip(std::get<double>(data));
+    if (include_unit) {
+        std::string u = unit.to_string();
+        if (!u.empty()) base += " " + u;
+    }
+    return base;
+}
+
+std::string CellValue::to_text_value() const {
+    if (is_double()) {
+        double v = std::get<double>(data);
+        if (std::floor(v) == v && std::abs(v) < 1e15) return std::to_string(static_cast<int64_t>(v));
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%.15g", v);
+        return std::string(buf);
+    }
+    return to_raw_string();
+}
+
+std::u32string utf8_to_u32(std::string_view s) {
+    std::u32string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        char32_t cp = 0;
+        size_t extra = 0;
+        if (c < 0x80) { cp = c; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
+        else { out.push_back(0xFFFD); ++i; continue; }
+        bool bad = (i + extra >= s.size());
+        for (size_t k = 1; !bad && k <= extra; ++k) {
+            const auto cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) bad = true;
+            else cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (bad) { out.push_back(0xFFFD); ++i; continue; }
+        out.push_back(cp);
+        i += extra + 1;
+    }
+    return out;
+}
+
+std::string u32_to_utf8(std::u32string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char32_t cp : s) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+size_t utf8_length(std::string_view s) noexcept {
+    size_t n = 0;
+    for (char ch : s) {
+        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) ++n;
+    }
+    return n;
 }
 
 std::string CellValue::to_display_string(bool include_unit) const {

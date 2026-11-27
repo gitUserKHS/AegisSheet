@@ -736,29 +736,27 @@ void NamedPipeMcpServer::serve_loop() {
     sa.lpSecurityDescriptor = p_sd;
     sa.bInheritHandle = FALSE;
 
-    bool first_instance = true;
+    // One instance, created once with FIRST_PIPE_INSTANCE and reused for every client via
+    // DisconnectNamedPipe: there is never a moment where the name is free for another process
+    // to squat. Remote (SMB) clients are rejected outright.
+    HANDLE h_pipe = CreateNamedPipeW(
+        pipe_w.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        65536,
+        65536,
+        0,
+        &sa);
+    if (h_pipe == INVALID_HANDLE_VALUE) {
+        // Name already taken (possibly by an impostor): fail closed instead of sharing it
+        running_.store(false);
+        LocalFree(p_sd);
+        return;
+    }
+    constexpr size_t kMaxPendingRequestBytes = 8 * 1024 * 1024;
+
     while (running_.load()) {
-        DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        if (first_instance) {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-            first_instance = false;
-        }
-
-        HANDLE h_pipe = CreateNamedPipeW(
-            pipe_w.c_str(),
-            open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
-            65536,
-            65536,
-            0,
-            &sa);
-
-        if (h_pipe == INVALID_HANDLE_VALUE) {
-            Sleep(25);
-            continue;
-        }
-
         HANDLE conn_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         OVERLAPPED ov{};
         ov.hEvent = conn_ev;
@@ -772,7 +770,6 @@ void NamedPipeMcpServer::serve_loop() {
                 if (wres == WAIT_OBJECT_0 + 1 || !running_.load()) {
                     CancelIo(h_pipe);
                     CloseHandle(conn_ev);
-                    CloseHandle(h_pipe);
                     break;
                 }
                 DWORD dummy = 0;
@@ -810,6 +807,7 @@ void NamedPipeMcpServer::serve_loop() {
                 if (!ok || nread == 0) break;
 
                 acc.append(buf, nread);
+                if (acc.size() > kMaxPendingRequestBytes) break; // unbounded line: drop client
                 size_t nl = std::string::npos;
                 while ((nl = acc.find('\n')) != std::string::npos) {
                     std::string req_line = acc.substr(0, nl);
@@ -833,12 +831,11 @@ void NamedPipeMcpServer::serve_loop() {
                 }
             }
             FlushFileBuffers(h_pipe);
-            DisconnectNamedPipe(h_pipe);
         }
-
-        CloseHandle(h_pipe);
+        DisconnectNamedPipe(h_pipe); // ready the same instance for the next client
     }
 
+    CloseHandle(h_pipe);
     LocalFree(p_sd);
 }
 

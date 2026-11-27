@@ -6,11 +6,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace aegis {
+
+// Rows used for whole-column references such as A:A or $B:$D
+constexpr uint64_t kWholeColumnLastRow = (1ULL << 40) - 1;
 
 struct CellRefSpec {
     std::string sheet; // empty means current sheet
@@ -47,11 +51,14 @@ enum class Opcode : uint8_t {
     Jmp,
     CallFunc,
     CallWasm,
-    Halt
+    Halt,
+    Concat,    // Excel '&' text concatenation
+    CallFuncEx // Range-aware built-in function call (see CompiledFormula::call_sites)
 };
 
 [[nodiscard]] std::string_view to_string(Opcode op) noexcept;
 
+// Legacy fixed-arity built-ins (kept for bytecode compatibility; new code uses CallFuncEx)
 enum class BuiltinFunc : uint8_t {
     Sum = 0,
     Avg,
@@ -69,8 +76,15 @@ enum class BuiltinFunc : uint8_t {
 
 struct Instruction {
     Opcode op = Opcode::Halt;
-    uint32_t arg0 = 0; // constant index, cell_ref index, range_ref index, jump target, or func id
+    uint32_t arg0 = 0; // constant index, cell_ref index, range_ref index, jump target, func id or call-site index
     uint32_t arg1 = 0; // arg count or AggOp
+};
+
+// One call of a range-aware function: each argument is either popped from the value
+// stack (-1) or passed by reference as range_refs[index] so the function can scan it.
+struct FuncCallSite {
+    uint32_t func_id = 0;
+    std::vector<int32_t> arg_sources;
 };
 
 struct CompiledFormula {
@@ -79,7 +93,9 @@ struct CompiledFormula {
     std::vector<CellValue> constants;
     std::vector<CellRefSpec> cell_refs;
     std::vector<RangeRefSpec> range_refs;
+    std::vector<FuncCallSite> call_sites;
     bool compile_ok = false;
+    bool volatile_fn = false; // uses TODAY() etc.
     std::string error_msg;
 };
 
@@ -92,9 +108,11 @@ struct TraceStep {
 
 struct EvalContext {
     std::string current_sheet;
+    std::optional<CellCoord> current_cell; // cell being evaluated (for ROW()/COLUMN())
     std::function<CellValue(std::string_view sheet, CellCoord coord)> resolve_cell;
     std::function<RangeAggResult(std::string_view sheet, uint32_t col, uint64_t r0, uint64_t r1, AggOp op)> agg_range;
     std::function<CellValue(std::string_view module, std::string_view func, const std::vector<double>& args)> call_wasm;
+    std::function<uint64_t(std::string_view sheet)> sheet_rows; // used rows, for whole-column refs
 };
 
 struct DebugEvalResult {
@@ -112,5 +130,52 @@ public:
     [[nodiscard]] static CellValue evaluate(const CompiledFormula& formula, const EvalContext& ctx);
     [[nodiscard]] static DebugEvalResult evaluate_with_trace(const CompiledFormula& formula, const EvalContext& ctx);
 };
+
+// Names of every built-in function the engine understands (for help / autocomplete)
+[[nodiscard]] std::vector<std::string> builtin_function_names();
+
+// ============================================================================
+// Reference maintenance with Excel-compatible structural-edit semantics
+// ============================================================================
+struct RefPart {
+    uint64_t row = 0;
+    uint32_t col = 0;
+    bool row_abs = false;
+    bool col_abs = false;
+
+    bool operator==(const RefPart&) const noexcept = default;
+};
+
+struct ParsedRef {
+    std::optional<std::string> sheet; // explicit sheet prefix (unquoted form)
+    RefPart a{};
+    RefPart b{};
+    bool is_range = false;
+    bool whole_column = false; // A:C style (row fields unused)
+
+    bool operator==(const ParsedRef&) const noexcept = default;
+};
+
+// Visitor returns the replacement reference, or std::nullopt to turn it into #REF!
+using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)>;
+
+// Rewrites every cell/range reference in a formula (string literals are left untouched).
+[[nodiscard]] std::string rewrite_formula_refs(std::string_view formula, const RefRewriter& fn);
+
+[[nodiscard]] std::string formula_after_row_insert(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint64_t at_row, uint64_t count = 1);
+[[nodiscard]] std::string formula_after_row_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint64_t at_row, uint64_t count = 1);
+[[nodiscard]] std::string formula_after_sheet_rename(
+    std::string_view formula, std::string_view old_name, std::string_view new_name);
+[[nodiscard]] std::string formula_after_sheet_delete(std::string_view formula, std::string_view deleted_sheet);
+
+// Copy/fill semantics: shifts relative row/column parts, keeps $-absolute parts.
+// References pushed before row 1 / column A become #REF!.
+[[nodiscard]] std::string offset_formula(std::string_view formula, int64_t drow, int64_t dcol);
+
+[[nodiscard]] std::string quote_sheet_name_if_needed(std::string_view name);
 
 } // namespace aegis

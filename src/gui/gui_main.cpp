@@ -20,9 +20,11 @@
 #include <d2d1.h>
 #include <dwrite.h>
 
+#include "core/formula.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
 #include "gui/dialogs.hpp"
+#include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
 #include "mcp/mcp_server.hpp"
@@ -69,6 +71,8 @@ enum MenuCmd {
     CMD_FILE_EXPORT_CSV,
     CMD_FILE_LOAD_WASM,
     CMD_FILE_EXIT,
+    CMD_FILE_IMPORT_XLSX,
+    CMD_FILE_EXPORT_XLSX,
 
     CMD_EDIT_UNDO = 1101,
     CMD_EDIT_REDO,
@@ -78,6 +82,9 @@ enum MenuCmd {
     CMD_EDIT_CLEAR,
     CMD_EDIT_FIND,
     CMD_EDIT_GOTO,
+    CMD_EDIT_FILL_DOWN,
+    CMD_EDIT_FILL_RIGHT,
+    CMD_EDIT_SELECT_ALL,
 
     CMD_SHEET_ADD = 1201,
     CMD_SHEET_RENAME,
@@ -107,7 +114,11 @@ enum MenuCmd {
 
     CMD_SAMPLE_SHOWCASE = 1601,
     CMD_SAMPLE_2M_ROWS,
-    CMD_SAMPLE_AI_PATCH
+    CMD_SAMPLE_AI_PATCH,
+
+    CMD_HELP_FUNCTIONS = 1701,
+    CMD_HELP_SHORTCUTS,
+    CMD_HELP_ABOUT
 };
 
 enum HitId {
@@ -124,6 +135,7 @@ enum HitId {
     HIT_BTN_FIND,
     HIT_BTN_PIPE,
     HIT_BTN_INSP_TOGGLE,
+    HIT_BTN_XLSX,
 
     HIT_TAB_DAG = 20,
     HIT_TAB_HIST,
@@ -188,6 +200,7 @@ public:
         safe_release(txt_small_);
         safe_release(txt_mono_);
         safe_release(txt_bold_);
+        safe_release(txt_small_right_);
         safe_release(dw_factory_);
         safe_release(d2d_factory_);
     }
@@ -214,7 +227,7 @@ public:
 
         auto mk_fmt = [&](const wchar_t* font, float sz, DWRITE_FONT_WEIGHT wt, IDWriteTextFormat** out) -> bool {
             HRESULT hr = dw_factory_->CreateTextFormat(
-                font, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", out);
+                font, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, L"ko-kr", out);
             if (SUCCEEDED(hr) && *out) {
                 (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -227,16 +240,18 @@ public:
         if (!mk_fmt(L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_ui_) ||
             !mk_fmt(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_) ||
             !mk_fmt(L"Consolas", 13.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_mono_) ||
-            !mk_fmt(L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_)) {
+            !mk_fmt(L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_) ||
+            !mk_fmt(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_right_)) {
             return false;
         }
+        txt_small_right_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); // numbers align right like Excel
+        dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
+        if (dpi_ <= 0.0f) dpi_ = 96.0f;
 
         // Create native Win32 dark-themed EDIT controls (gives native Korean IME + caret + copy/paste!)
         HINSTANCE hinst = GetModuleHandleW(nullptr);
         edit_bg_brush_ = CreateSolidBrush(RGB(11, 18, 32));
-        edit_font_ = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_MODERN, L"Consolas");
+        recreate_edit_font();
 
         formula_edit_ = CreateWindowExW(
             0, L"EDIT", L"",
@@ -282,6 +297,7 @@ public:
             D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h)),
             &rt_);
         if (FAILED(hr) || !rt_) return false;
+        rt_->SetDpi(dpi_, dpi_); // draw in DIPs: crisp and correctly sized on 125%/150%/200% displays
 
         auto mk = [&](UINT32 rgb, float a = 1.0f) {
             ID2D1SolidColorBrush* b = nullptr;
@@ -328,19 +344,45 @@ public:
         layout_child_controls();
     }
 
+    // ---- DPI helpers: layout constants are in 96-DPI units (DIPs) ----
+    [[nodiscard]] float scale() const noexcept { return dpi_ / 96.0f; }
+    [[nodiscard]] int px(float dip) const noexcept { return static_cast<int>(std::lround(dip * scale())); }
+    [[nodiscard]] float to_dip(int pixels) const noexcept { return static_cast<float>(pixels) / scale(); }
+
+    void recreate_edit_font() {
+        if (edit_font_) DeleteObject(edit_font_);
+        edit_font_ = CreateFontW(-px(15.0f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Malgun Gothic");
+        if (formula_edit_) SendMessageW(formula_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+        if (sql_edit_) SendMessageW(sql_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+    }
+
+    void on_dpi_changed(UINT new_dpi, const RECT* suggested) {
+        dpi_ = static_cast<float>(new_dpi);
+        if (suggested) {
+            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (rt_) rt_->SetDpi(dpi_, dpi_);
+        recreate_edit_font();
+        layout_child_controls();
+    }
+
     void layout_child_controls() {
         if (!hwnd_) return;
         RECT rc{};
         GetClientRect(hwnd_, &rc);
-        int W = std::max<int>(640, rc.right - rc.left);
-        int split_x = inspector_open_ ? std::max(460, static_cast<int>(W * 0.62)) : W;
+        const float W = std::max(640.0f, to_dip(rc.right - rc.left));
+        const float split_x = inspector_open_ ? std::max(460.0f, W * 0.62f) : W;
 
         if (formula_edit_) {
-            MoveWindow(formula_edit_, 146, 48, std::max(120, split_x - 160), 22, TRUE);
+            MoveWindow(formula_edit_, px(146), px(48), std::max(px(120), px(split_x - 160)), px(22), TRUE);
         }
         if (sql_edit_) {
             if (inspector_open_ && tab_ == InspectorTab::Sql) {
-                MoveWindow(sql_edit_, split_x + 14, 108, std::max(120, W - split_x - 28), 24, TRUE);
+                MoveWindow(sql_edit_, px(split_x + 14), px(108), std::max(px(120), px(W - split_x - 28)), px(24), TRUE);
                 ShowWindow(sql_edit_, SW_SHOW);
             } else {
                 ShowWindow(sql_edit_, SW_HIDE);
@@ -350,19 +392,19 @@ public:
 
     void update_title() {
         if (!hwnd_) return;
-        std::string fname = "Untitled";
+        std::string fname = "제목 없음";
         if (!current_file_path_.empty()) {
             std::filesystem::path p(utf8_to_wide(current_file_path_));
             fname = wide_to_utf8(p.filename().wstring());
         }
-        std::string title = "AegisSheet — [" + fname + (dirty_ ? " *" : "") + "]";
+        std::string title = (dirty_ ? "* " : "") + fname + " - AegisSheet";
         SetWindowTextW(hwnd_, utf8_to_wide(title).c_str());
     }
 
     bool maybe_prompt_save() {
         if (!dirty_ || smoke_test_) return true;
         int res = aegis::gui::confirm_yes_no_cancel(
-            hwnd_, L"Unsaved Changes", L"Save changes to the current workbook before continuing?");
+            hwnd_, L"저장하지 않은 변경 사항", L"현재 통합 문서의 변경 내용을 저장할까요?");
         if (res == IDCANCEL) return false;
         if (res == IDYES) return save_current();
         return true;
@@ -376,10 +418,10 @@ public:
             const auto& col = sh->columns[active_.col];
             if (col.schema.encrypted && !wb_.is_key_unlocked(col.schema.key_id)) {
                 text = "****";
-            } else if (auto f = col.get_formula(active_.row)) {
-                text = *f;
             } else {
-                text = wb_.get_display_value(active_sheet_, active_, false);
+                // Raw lossless input (never the rounded display string) so editing cannot drop digits
+                auto st = wb_.capture_raw_state(active_sheet_, active_);
+                text = st.exists ? st.raw_input : "";
             }
         }
         if (formula_edit_) {
@@ -405,10 +447,65 @@ public:
             scroll_col_ = 0;
             current_file_path_.clear();
             dirty_ = false;
-            status_msg_ = "Created blank workbook (Sheet1)";
+            status_msg_ = "새 통합 문서를 만들었습니다";
         }
         sync_formula_bar();
         update_title();
+    }
+
+    void reset_view_to_first_sheet() {
+        auto names = wb_.sheet_names();
+        active_sheet_ = names.empty() ? "Sheet1" : names.front();
+        anchor_ = active_ = {0, 0};
+        scroll_row_ = 0;
+        scroll_col_ = 0;
+    }
+
+    static bool has_ext(const std::string& path, const char* ext) {
+        std::string low = aegis::ascii_lower(path);
+        std::string e(ext);
+        return low.size() >= e.size() && low.compare(low.size() - e.size(), e.size(), e) == 0;
+    }
+
+    bool open_xlsx_path(const std::string& path) {
+        aegis::Workbook loaded;
+        auto rep = aegis::io::import_xlsx_file(loaded, path);
+        if (!rep.ok) {
+            status_msg_ = "Excel 파일을 열지 못했습니다: " + rep.error;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"Excel 열기 오류", MB_ICONERROR);
+            return false;
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            keystore_.lock_all();
+            keystore_.clear_all_metadata();
+            wb_ = std::move(loaded);
+            keystore_.attach_to_workbook(wb_);
+            wasm_.attach_to_workbook(wb_);
+            reset_view_to_first_sheet();
+            current_file_path_ = path;
+            dirty_ = false;
+            status_msg_ = "Excel 파일을 열었습니다: 셀 " + std::to_string(rep.cells) + "개, 수식 " +
+                          std::to_string(rep.formulas) + "개" +
+                          (rep.formulas_as_values ? (" (지원하지 않는 수식 " + std::to_string(rep.formulas_as_values) + "개는 값으로 가져옴)") : "");
+        }
+        if (!rep.warnings.empty() && !smoke_test_ && rep.formulas_as_values > 0) {
+            std::string all;
+            for (const auto& w : rep.warnings) all += "• " + w + "\n";
+            MessageBoxW(hwnd_, utf8_to_wide(all).c_str(), L"Excel 가져오기 참고", MB_ICONINFORMATION);
+        }
+        sync_formula_bar();
+        update_title();
+        return true;
+    }
+
+    bool open_any_path(const std::string& path) {
+        if (has_ext(path, ".xlsx") || has_ext(path, ".xlsm")) return open_xlsx_path(path);
+        if (has_ext(path, ".csv")) {
+            import_csv_path(path);
+            return true;
+        }
+        return open_aegis_path(path);
     }
 
     bool open_aegis_path(const std::string& path) {
@@ -417,8 +514,8 @@ public:
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
             if (!aegis::mcp::load_aegis_file(loaded, keystore_, path, err)) {
-                status_msg_ = "Open failed: " + err;
-                if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Open Error", MB_ICONERROR);
+                status_msg_ = "열기 실패: " + err;
+                if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열기 오류", MB_ICONERROR);
                 return false;
             }
             wb_ = std::move(loaded);
@@ -431,7 +528,7 @@ public:
             scroll_col_ = 0;
             current_file_path_ = path;
             dirty_ = false;
-            status_msg_ = "Opened " + path + " (encrypted columns remain locked until unlocked)";
+            status_msg_ = "열었습니다: " + path + " (암호화된 열은 잠금 해제 전까지 ****로 표시됩니다)";
         }
         sync_formula_bar();
         update_title();
@@ -441,12 +538,15 @@ public:
     void open_aegis_interactive() {
         if (!maybe_prompt_save()) return;
         auto p = aegis::gui::open_file_dialog(
-            hwnd_, L"Open AegisSheet Workbook",
-            L"AegisSheet Workbooks (*.aegis)\0*.aegis\0All Files (*.*)\0*.*\0");
-        if (p) open_aegis_path(*p);
+            hwnd_, L"통합 문서 열기",
+            L"지원되는 모든 파일 (*.aegis;*.xlsx;*.csv)\0*.aegis;*.xlsx;*.xlsm;*.csv\0"
+            L"AegisSheet 통합 문서 (*.aegis)\0*.aegis\0Excel 통합 문서 (*.xlsx)\0*.xlsx;*.xlsm\0"
+            L"CSV (*.csv)\0*.csv\0모든 파일 (*.*)\0*.*\0");
+        if (p) open_any_path(*p);
     }
 
     bool save_to_path(const std::string& path) {
+        if (has_ext(path, ".xlsx")) return export_xlsx_to(path, true);
         std::string err;
         bool ok = false;
         {
@@ -454,15 +554,92 @@ public:
             ok = aegis::mcp::save_aegis_file(wb_, keystore_, path, err);
         }
         if (!ok) {
-            status_msg_ = "Save failed: " + err;
-            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Save Error", MB_ICONERROR);
+            status_msg_ = "저장 실패: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"저장 오류", MB_ICONERROR);
             return false;
         }
         current_file_path_ = path;
         dirty_ = false;
-        status_msg_ = "Saved cleanly to " + path;
+        status_msg_ = "저장했습니다: " + path;
         update_title();
         return true;
+    }
+
+    // Writes .xlsx. When it becomes the document's file, later Ctrl+S keeps saving as Excel.
+    bool export_xlsx_to(const std::string& path, bool becomes_current) {
+        aegis::io::XlsxExportOptions opts;
+        bool has_unlocked_enc = false;
+        bool has_enc = false;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            for (const auto& n : wb_.sheet_names()) {
+                for (const auto& c : wb_.get_sheet(n)->columns) {
+                    if (!c.schema.encrypted) continue;
+                    has_enc = true;
+                    if (wb_.is_key_unlocked(c.schema.key_id)) has_unlocked_enc = true;
+                }
+            }
+        }
+        if (has_unlocked_enc && !smoke_test_) {
+            int r = MessageBoxW(hwnd_,
+                L"잠금 해제된 암호화 열이 있습니다.\n\nExcel 파일에 실제 값(평문)을 포함할까요?\n"
+                L"[아니요]를 누르면 해당 셀은 [ENCRYPTED]로 저장됩니다.",
+                L"Excel로 내보내기", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (r == IDCANCEL) return false;
+            opts.include_decrypted = (r == IDYES);
+        }
+        aegis::io::XlsxExportReport rep;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            rep = aegis::io::export_xlsx_file(wb_, path, opts);
+        }
+        if (!rep.ok) {
+            status_msg_ = "Excel 저장 실패: " + rep.error;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"Excel 저장 오류", MB_ICONERROR);
+            return false;
+        }
+        if (becomes_current) {
+            current_file_path_ = path;
+            dirty_ = false;
+            update_title();
+        }
+        status_msg_ = "Excel 파일로 저장했습니다: " + path +
+                      (has_enc && !opts.include_decrypted ? " (암호화 열은 [ENCRYPTED]로 기록)" : "") +
+                      " - 형식/단위/암호화/기록 등 AegisSheet 전용 정보는 .aegis에만 보존됩니다";
+        return true;
+    }
+
+    void export_xlsx_interactive() {
+        auto p = aegis::gui::save_file_dialog(
+            hwnd_, L"Excel 통합 문서로 내보내기",
+            L"Excel 통합 문서 (*.xlsx)\0*.xlsx\0모든 파일 (*.*)\0*.*\0", L"xlsx");
+        if (p) export_xlsx_to(*p, false);
+    }
+
+    void import_xlsx_sheets_interactive() {
+        auto p = aegis::gui::open_file_dialog(
+            hwnd_, L"Excel 시트 가져오기 (현재 통합 문서에 추가)",
+            L"Excel 통합 문서 (*.xlsx)\0*.xlsx;*.xlsm\0모든 파일 (*.*)\0*.*\0");
+        if (!p) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto snap = wb_.capture_snapshot();
+        auto rep = aegis::io::import_xlsx_file(wb_, *p);
+        if (!rep.ok) {
+            status_msg_ = "Excel 가져오기 실패: " + rep.error;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"Excel 가져오기 오류", MB_ICONERROR);
+            return;
+        }
+        wb_.push_structural_undo(std::move(snap), "Excel 시트 가져오기");
+        if (!rep.sheets.empty()) {
+            active_sheet_ = rep.sheets.front();
+            anchor_ = active_ = {0, 0};
+            scroll_row_ = 0;
+            scroll_col_ = 0;
+        }
+        dirty_ = true;
+        status_msg_ = "시트 " + std::to_string(rep.sheets.size()) + "개를 가져왔습니다 (셀 " + std::to_string(rep.cells) + "개)";
+        sync_formula_bar();
+        update_title();
     }
 
     bool save_current() {
@@ -472,8 +649,8 @@ public:
 
     bool save_as_interactive() {
         auto p = aegis::gui::save_file_dialog(
-            hwnd_, L"Save AegisSheet Workbook",
-            L"AegisSheet Workbooks (*.aegis)\0*.aegis\0All Files (*.*)\0*.*\0", L"aegis");
+            hwnd_, L"다른 이름으로 저장",
+            L"AegisSheet 통합 문서 - 형식/암호화/기록 보존 (*.aegis)\0*.aegis\0Excel 통합 문서 (*.xlsx)\0*.xlsx\0모든 파일 (*.*)\0*.*\0", L"aegis");
         if (!p) return false;
         return save_to_path(*p);
     }
@@ -484,26 +661,28 @@ public:
         if (sheet.empty()) sheet = "Imported";
         if (!smoke_test_) {
             auto chosen = aegis::gui::prompt_text_dialog(
-                hwnd_, L"Import CSV Into Sheet", L"Target sheet name:", sheet, false);
+                hwnd_, L"CSV 가져오기", L"가져올 시트 이름:", sheet, false);
             if (!chosen || aegis::trim_sv(*chosen).empty()) return;
             sheet = std::string(aegis::trim_sv(*chosen));
         }
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto snap = wb_.capture_snapshot();
         auto rep = aegis::security::import_csv_file_safe(wb_, sheet, path);
         if (!rep.ok) {
-            status_msg_ = "CSV import error: " + rep.error;
-            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"CSV Error", MB_ICONERROR);
+            status_msg_ = "CSV 가져오기 오류: " + rep.error;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"CSV 오류", MB_ICONERROR);
             return;
         }
+        wb_.push_structural_undo(std::move(snap), "CSV 가져오기");
         active_sheet_ = sheet;
         anchor_ = active_ = {0, 0};
         scroll_row_ = 0;
         scroll_col_ = 0;
         dirty_ = true;
-        status_msg_ = "Imported " + std::to_string(rep.rows_loaded) + " rows x " +
-                      std::to_string(rep.cols_loaded) + " cols into '" + sheet + "'" +
+        status_msg_ = "'" + sheet + "' 시트로 " + std::to_string(rep.rows_loaded) + "행 x " +
+                      std::to_string(rep.cols_loaded) + "열을 가져왔습니다" +
                       (rep.neutralized_injections > 0
-                           ? (" (neutralized " + std::to_string(rep.neutralized_injections) + " formula injections)")
+                           ? (" (수식 주입 " + std::to_string(rep.neutralized_injections) + "건 무력화)")
                            : "");
         sync_formula_bar();
         update_title();
@@ -511,15 +690,15 @@ public:
 
     void import_csv_interactive() {
         auto p = aegis::gui::open_file_dialog(
-            hwnd_, L"Import CSV File (Safe Parser)",
-            L"CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0");
+            hwnd_, L"CSV 파일 가져오기 (안전 파서)",
+            L"CSV 파일 (*.csv)\0*.csv\0모든 파일 (*.*)\0*.*\0");
         if (p) import_csv_path(*p);
     }
 
     void export_csv_interactive() {
         auto p = aegis::gui::save_file_dialog(
-            hwnd_, L"Export Active Sheet to CSV",
-            L"CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0", L"csv");
+            hwnd_, L"현재 시트를 CSV로 내보내기",
+            L"CSV 파일 (*.csv)\0*.csv\0모든 파일 (*.*)\0*.*\0", L"csv");
         if (!p) return;
         std::string csv;
         {
@@ -528,11 +707,11 @@ public:
         }
         std::ofstream ofs(std::filesystem::path(utf8_to_wide(*p)), std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            status_msg_ = "Failed to export CSV";
+            status_msg_ = "CSV 내보내기 실패";
             return;
         }
         ofs.write(csv.data(), static_cast<std::streamsize>(csv.size()));
-        status_msg_ = "Exported '" + active_sheet_ + "' to " + *p;
+        status_msg_ = "'" + active_sheet_ + "' 시트를 CSV로 내보냈습니다: " + *p;
     }
 
     void load_wasm_interactive() {
@@ -584,14 +763,13 @@ public:
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
             auto er = wb_.set_cell(active_sheet_, active_, input, "human", "human");
             if (!er.ok) {
-                status_msg_ = "Rejected (" + std::string(aegis::to_string(er.value.error())) + "): " + er.error;
+                status_msg_ = "입력 거부 (" + std::string(aegis::to_string(er.value.error())) + "): " + er.error;
                 if (!smoke_test_) MessageBeep(MB_ICONWARNING);
                 sync_formula_bar();
                 return;
             }
             dirty_ = true;
-            status_msg_ = "Updated " + active_sheet_ + "!" + active_.to_a1() +
-                          " -> " + er.value.to_display_string(true);
+            status_msg_ = active_sheet_ + "!" + active_.to_a1() + " = " + er.value.to_display_string(true);
         }
         move_selection(move_row, move_col, false);
         update_title();
@@ -623,10 +801,10 @@ public:
         sync_formula_bar();
     }
 
-    void copy_selection() {
+    void copy_selection(bool is_cut = false) {
         auto [s, e] = selection_bounds();
-        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 10'000) {
-            status_msg_ = "Selection too large to copy (>10,000 cells)";
+        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
+            status_msg_ = "복사 범위가 너무 큽니다 (최대 200,000셀)";
             return;
         }
         std::ostringstream oss;
@@ -641,23 +819,25 @@ public:
                         const auto& col = sh->columns[c];
                         if (col.schema.encrypted && !wb_.is_key_unlocked(col.schema.key_id)) {
                             oss << "****";
-                        } else if (auto f = col.get_formula(r)) {
-                            oss << *f;
                         } else {
-                            oss << wb_.get_display_value(active_sheet_, {r, c}, false);
+                            auto st = wb_.capture_raw_state(active_sheet_, {r, c});
+                            if (st.exists) oss << st.raw_input; // formulas & exact values, not rounded display
                         }
                     }
                 }
             }
         }
-        aegis::gui::clipboard_set_text(hwnd_, oss.str());
-        status_msg_ = "Copied " + s.to_a1() + ":" + e.to_a1() + " to clipboard";
+        clip_text_ = oss.str();
+        clip_origin_ = s;
+        clip_is_cut_ = is_cut;
+        aegis::gui::clipboard_set_text(hwnd_, clip_text_);
+        status_msg_ = s.to_a1() + ":" + e.to_a1() + (is_cut ? " 잘라내기" : " 복사") + " 완료";
     }
 
     void clear_selection() {
         auto [s, e] = selection_bounds();
-        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 5'000) {
-            status_msg_ = "Clear selection guarded above 5,000 cells";
+        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
+            status_msg_ = "한 번에 지울 수 있는 범위는 최대 200,000셀입니다";
             return;
         }
         std::vector<std::pair<aegis::CellCoord, std::string>> edits;
@@ -669,18 +849,70 @@ public:
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         auto er = wb_.set_cells_batch(active_sheet_, edits, "human", "Clear " + s.to_a1() + ":" + e.to_a1());
         if (!er.ok) {
-            status_msg_ = "Clear failed: " + er.error;
+            status_msg_ = "지우기 실패: " + er.error;
             return;
         }
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "Cleared " + s.to_a1() + ":" + e.to_a1();
+        status_msg_ = s.to_a1() + ":" + e.to_a1() + " 내용을 지웠습니다";
     }
 
     void cut_selection() {
-        copy_selection();
+        copy_selection(true);
         clear_selection();
+    }
+
+    // Ctrl+D / Ctrl+R: copy the first row/column of the selection across it (relative refs shift)
+    void fill_selection(bool down) {
+        auto [s, e] = selection_bounds();
+        if (down ? (e.row == s.row) : (e.col == s.col)) {
+            status_msg_ = down ? "채울 범위를 아래로 2행 이상 선택하세요 (Ctrl+D)" : "채울 범위를 오른쪽으로 2열 이상 선택하세요 (Ctrl+R)";
+            return;
+        }
+        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
+            status_msg_ = "채우기 범위가 너무 큽니다 (최대 200,000셀)";
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::vector<std::pair<aegis::CellCoord, std::string>> edits;
+        if (down) {
+            for (uint32_t c = s.col; c <= e.col; ++c) {
+                auto src = wb_.capture_raw_state(active_sheet_, {s.row, c});
+                for (uint64_t r = s.row + 1; r <= e.row; ++r) {
+                    std::string v = !src.exists ? "" : (src.is_formula ? aegis::offset_formula(src.raw_input, static_cast<int64_t>(r - s.row), 0) : src.raw_input);
+                    edits.emplace_back(aegis::CellCoord{r, c}, std::move(v));
+                }
+            }
+        } else {
+            for (uint64_t r = s.row; r <= e.row; ++r) {
+                auto src = wb_.capture_raw_state(active_sheet_, {r, s.col});
+                for (uint32_t c = s.col + 1; c <= e.col; ++c) {
+                    std::string v = !src.exists ? "" : (src.is_formula ? aegis::offset_formula(src.raw_input, 0, static_cast<int64_t>(c - s.col)) : src.raw_input);
+                    edits.emplace_back(aegis::CellCoord{r, c}, std::move(v));
+                }
+            }
+        }
+        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", down ? "아래로 채우기" : "오른쪽으로 채우기");
+        if (!er.ok) {
+            status_msg_ = "채우기 실패: " + er.error;
+            return;
+        }
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = std::string(down ? "아래로" : "오른쪽으로") + " 채웠습니다 (" + std::to_string(edits.size()) + "셀)";
+    }
+
+    void select_all() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        uint64_t rows = sh ? std::max<uint64_t>(sh->max_row, 1) : 1;
+        uint32_t cols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 1)) : 1;
+        anchor_ = {0, 0};
+        active_ = {rows - 1, cols - 1};
+        sync_formula_bar();
+        status_msg_ = "전체 선택 (" + std::to_string(rows) + "행 x " + std::to_string(cols) + "열)";
     }
 
     void paste_clipboard() {
@@ -707,51 +939,71 @@ public:
         }
         if (edits.empty()) return;
 
+        // Copied inside AegisSheet: formulas behave like Excel copy/paste (relative refs shift).
+        // Cut + paste moves formulas unchanged.
+        const bool internal = (*txt == clip_text_) && !clip_text_.empty();
+        if (internal && !clip_is_cut_) {
+            const int64_t dr = static_cast<int64_t>(active_.row) - static_cast<int64_t>(clip_origin_.row);
+            const int64_t dc = static_cast<int64_t>(active_.col) - static_cast<int64_t>(clip_origin_.col);
+            for (auto& [coord, val] : edits) {
+                if (!val.empty() && val.front() == '=') val = aegis::offset_formula(val, dr, dc);
+            }
+        }
+
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", "Paste TSV at " + active_.to_a1());
+        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", "붙여넣기 " + active_.to_a1());
         if (!er.ok) {
-            status_msg_ = "Paste rejected: " + er.error;
-            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(er.error).c_str(), L"Paste Validation Error", MB_ICONWARNING);
+            status_msg_ = "붙여넣기 거부: " + er.error;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(er.error).c_str(), L"붙여넣기 검증 오류", MB_ICONWARNING);
             return;
         }
+        if (internal && clip_is_cut_) clip_text_.clear(); // a cut pastes once
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "Pasted " + std::to_string(edits.size()) + " cell(s) at " + active_.to_a1();
+        status_msg_ = active_.to_a1() + "에 " + std::to_string(edits.size()) + "셀을 붙여넣었습니다";
+    }
+
+    void ensure_active_sheet_valid() {
+        if (!wb_.get_sheet(active_sheet_)) reset_view_to_first_sheet();
     }
 
     void do_undo() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::string label = wb_.undo_label();
         if (wb_.undo("human")) {
+            ensure_active_sheet_valid();
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "Undo applied";
+            status_msg_ = "실행 취소: " + label;
         } else {
-            status_msg_ = "Nothing to undo";
+            status_msg_ = "실행 취소할 작업이 없습니다";
         }
     }
 
     void do_redo() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::string label = wb_.redo_label();
         if (wb_.redo("human")) {
+            ensure_active_sheet_valid();
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "Redo applied";
+            status_msg_ = "다시 실행: " + label;
         } else {
-            status_msg_ = "Nothing to redo";
+            status_msg_ = "다시 실행할 작업이 없습니다";
         }
     }
 
     void find_dialog() {
-        auto q = aegis::gui::prompt_text_dialog(hwnd_, L"Find in Sheet", L"Search text or number:", last_find_, false);
+        auto q = aegis::gui::prompt_text_dialog(hwnd_, L"찾기", L"찾을 텍스트 또는 숫자:", last_find_, false);
         if (!q || q->empty()) return;
         last_find_ = *q;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         auto hits = wb_.find_cells(active_sheet_, *q, false, 200);
         if (hits.empty()) {
-            status_msg_ = "No matches found for '" + *q + "'";
+            status_msg_ = "'" + *q + "'을(를) 찾을 수 없습니다";
             return;
         }
         // Pick first match strictly after active_, wrapping around
@@ -761,17 +1013,17 @@ public:
         }
         anchor_ = active_ = target;
         move_selection(0, 0, false);
-        status_msg_ = "Found '" + *q + "' at " + target.to_a1() + " (" + std::to_string(hits.size()) + " match(es))";
+        status_msg_ = "'" + *q + "' 찾음: " + target.to_a1() + " (총 " + std::to_string(hits.size()) + "개)";
     }
 
     void goto_dialog() {
-        auto dest = aegis::gui::prompt_text_dialog(hwnd_, L"Go To Cell or Row", L"Enter A1 coordinate (e.g. E500000) or row number:", active_.to_a1(), false);
+        auto dest = aegis::gui::prompt_text_dialog(hwnd_, L"이동", L"셀 주소(예: E500000) 또는 행 번호:", active_.to_a1(), false);
         if (!dest || aegis::trim_sv(*dest).empty()) return;
         std::string_view sv = aegis::trim_sv(*dest);
         if (auto coord = aegis::CellCoord::from_a1(sv)) {
             anchor_ = active_ = *coord;
             move_selection(0, 0, false);
-            status_msg_ = "Jumped to " + coord->to_a1();
+            status_msg_ = coord->to_a1() + "(으)로 이동";
             return;
         }
         try {
@@ -779,10 +1031,10 @@ public:
             if (r1 >= 1) {
                 anchor_ = active_ = {r1 - 1, active_.col};
                 move_selection(0, 0, false);
-                status_msg_ = "Jumped to row " + std::to_string(r1);
+                status_msg_ = std::to_string(r1) + "행으로 이동";
             }
         } catch (...) {
-            status_msg_ = "Invalid Go To target";
+            status_msg_ = "올바른 셀 주소가 아닙니다";
         }
     }
 
@@ -790,20 +1042,23 @@ public:
     // Sheet, Column Schema, Row & Security Operations
     // ------------------------------------------------------------------------
     void add_sheet_dialog() {
-        auto name = aegis::gui::prompt_text_dialog(hwnd_, L"Add Sheet", L"New sheet name:", "", false);
+        std::string suggestion = "Sheet" + std::to_string(wb_.sheet_names().size() + 1);
+        auto name = aegis::gui::prompt_text_dialog(hwnd_, L"시트 추가", L"새 시트 이름:", suggestion, false);
         if (!name || aegis::trim_sv(*name).empty()) return;
         std::string sname(aegis::trim_sv(*name));
         std::vector<aegis::ColumnSchema> cols;
-        for (uint32_t c = 0; c < 8; ++c) {
+        for (uint32_t c = 0; c < 26; ++c) {
             std::string lbl = aegis::CellCoord{0, c}.to_a1();
             lbl.pop_back();
-            cols.push_back(aegis::ColumnSchema{lbl, aegis::StrongType::Any, {}, false, "", 132});
+            cols.push_back(aegis::ColumnSchema{lbl, aegis::StrongType::Any, {}, false, "", 110});
         }
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto snap = wb_.capture_snapshot();
         if (!wb_.create_sheet(sname, std::move(cols))) {
-            MessageBoxW(hwnd_, L"Sheet name already exists or is invalid.", L"Add Sheet", MB_ICONWARNING);
+            MessageBoxW(hwnd_, L"같은 이름의 시트가 이미 있거나 사용할 수 없는 이름입니다.", L"시트 추가", MB_ICONWARNING);
             return;
         }
+        wb_.push_structural_undo(std::move(snap), "시트 추가 '" + sname + "'");
         active_sheet_ = sname;
         anchor_ = active_ = {0, 0};
         scroll_row_ = 0;
@@ -814,12 +1069,12 @@ public:
     }
 
     void rename_sheet_dialog() {
-        auto name = aegis::gui::prompt_text_dialog(hwnd_, L"Rename Sheet", L"New name for '" + utf8_to_wide(active_sheet_) + L"':", active_sheet_, false);
+        auto name = aegis::gui::prompt_text_dialog(hwnd_, L"시트 이름 바꾸기", L"'" + utf8_to_wide(active_sheet_) + L"'의 새 이름 (수식 참조도 자동 변경됩니다):", active_sheet_, false);
         if (!name || aegis::trim_sv(*name).empty()) return;
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.rename_sheet(active_sheet_, std::string(aegis::trim_sv(*name)), err)) {
-            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Rename Sheet", MB_ICONWARNING);
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"시트 이름 바꾸기", MB_ICONWARNING);
             return;
         }
         active_sheet_ = std::string(aegis::trim_sv(*name));
@@ -828,10 +1083,14 @@ public:
     }
 
     void delete_current_sheet() {
+        if (!smoke_test_) {
+            std::wstring q = L"'" + utf8_to_wide(active_sheet_) + L"' 시트를 삭제할까요?\n이 시트를 참조하는 수식은 #REF!가 됩니다. (Ctrl+Z로 되돌릴 수 있습니다)";
+            if (MessageBoxW(hwnd_, q.c_str(), L"시트 삭제", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        }
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.delete_sheet(active_sheet_, err)) {
-            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Delete Sheet", MB_ICONWARNING);
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"시트 삭제", MB_ICONWARNING);
             return;
         }
         active_sheet_ = wb_.sheet_names().front();
@@ -844,7 +1103,7 @@ public:
     }
 
     void add_column_dialog() {
-        aegis::ColumnSchema def{"NewCol", aegis::StrongType::Any, {}, false, "", 132};
+        aegis::ColumnSchema def{"새 열", aegis::StrongType::Any, {}, false, "", 120};
         auto dlg = aegis::gui::column_schema_dialog(hwnd_, def, true);
         if (!dlg.accepted) return;
 
@@ -858,12 +1117,12 @@ public:
         add_schema.encrypted = false;
         add_schema.key_id.clear();
         if (!wb_.add_column(active_sheet_, std::move(add_schema), err)) {
-            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Add Column", MB_ICONERROR);
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 추가", MB_ICONERROR);
             return;
         }
         if (dlg.schema.encrypted) {
             if (!keystore_.encrypt_existing_column(wb_, active_sheet_, new_idx, dlg.schema.key_id, dlg.passphrase, err)) {
-                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Column Encryption", MB_ICONWARNING);
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 암호화", MB_ICONWARNING);
             }
         }
         dirty_ = true;
@@ -890,18 +1149,18 @@ public:
         next.key_id = cur.key_id;
 
         if (!wb_.update_column_schema(active_sheet_, col_idx, next, err)) {
-            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Schema Validation Failed", MB_ICONWARNING);
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 설정을 적용할 수 없습니다", MB_ICONWARNING);
             return;
         }
         if (dlg.encryption_changed) {
             if (dlg.schema.encrypted) {
                 if (!keystore_.encrypt_existing_column(wb_, active_sheet_, col_idx, dlg.schema.key_id, dlg.passphrase, err)) {
-                    MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Encryption Failed", MB_ICONWARNING);
+                    MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"암호화 실패", MB_ICONWARNING);
                     return;
                 }
             } else {
                 if (!keystore_.decrypt_column_to_plaintext(wb_, active_sheet_, col_idx, err)) {
-                    MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Decryption Failed", MB_ICONWARNING);
+                    MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"복호화 실패", MB_ICONWARNING);
                     return;
                 }
             }
@@ -909,7 +1168,7 @@ public:
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "Updated column schema '" + next.name + "'";
+        status_msg_ = "열 설정을 변경했습니다: '" + next.name + "'";
     }
 
     void unlock_key_dialog() {
@@ -925,14 +1184,14 @@ public:
             }
         }
         if (target_key.empty()) {
-            status_msg_ = "No encrypted columns/keys present in this workbook";
+            status_msg_ = "이 통합 문서에는 암호화된 열이 없습니다";
             return;
         }
 
         auto pass = aegis::gui::prompt_text_dialog(
             hwnd_,
-            L"Unlock Encrypted Column Key",
-            L"Passphrase for key '" + utf8_to_wide(target_key) + L"':",
+            L"암호화 열 잠금 해제",
+            L"키 '" + utf8_to_wide(target_key) + L"'의 암호:",
             "",
             true);
         if (!pass) return;
@@ -945,12 +1204,15 @@ public:
             ok = keystore_.unlock_with_passphrase("hr-key", *pass, kDemoSalt, 10000);
         }
         if (!ok) {
-            status_msg_ = "Incorrect passphrase for '" + target_key + "'";
-            MessageBoxW(hwnd_, L"Incorrect passphrase (AES-GCM tag verification failed).", L"Unlock Failed", MB_ICONERROR);
+            status_msg_ = "'" + target_key + "' 키의 암호가 올바르지 않습니다";
+            MessageBoxW(hwnd_, L"암호가 올바르지 않습니다 (AES-GCM 인증 태그 검증 실패).", L"잠금 해제 실패", MB_ICONERROR);
             return;
         }
+        // Older files used row-bound AAD: upgrade them now so edits can never orphan ciphertext
+        std::string up_err;
+        wb_.upgrade_legacy_encryption(up_err);
         sync_formula_bar();
-        status_msg_ = "Unlocked key '" + target_key + "' (Human view decrypted; AI MCP remains redacted)";
+        status_msg_ = "'" + target_key + "' 키 잠금 해제 (사람 화면만 복호화, AI(MCP)에는 계속 가려짐)";
     }
 
     void lock_all_keys() {
@@ -958,47 +1220,49 @@ public:
         keystore_.lock_all();
         wb_.clear_undo_history();
         sync_formula_bar();
-        status_msg_ = "Locked all AES-256-GCM keys and scrubbed key memory";
+        status_msg_ = "모든 암호화 키를 잠그고 메모리에서 지웠습니다";
     }
 
     void insert_row_above() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.insert_row(active_sheet_, active_.row, err)) {
-            status_msg_ = "Insert row failed: " + err;
+            status_msg_ = "행 삽입 실패: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"행 삽입", MB_ICONWARNING);
             return;
         }
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "Inserted row at " + std::to_string(active_.row + 1);
+        status_msg_ = std::to_string(active_.row + 1) + "행에 새 행을 삽입했습니다 (수식 참조 자동 조정)";
     }
 
     void delete_current_row() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.delete_row(active_sheet_, active_.row, err)) {
-            status_msg_ = "Delete row failed: " + err;
+            status_msg_ = "행 삭제 실패: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"행 삭제", MB_ICONWARNING);
             return;
         }
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "Deleted row " + std::to_string(active_.row + 1);
+        status_msg_ = std::to_string(active_.row + 1) + "행을 삭제했습니다 (Ctrl+Z로 되돌리기)";
     }
 
     void sort_current_col(bool asc) {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.sort_sheet_by_column(active_sheet_, active_.col, asc, err)) {
-            status_msg_ = "Sort blocked: " + err;
-            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"Sort", MB_ICONWARNING);
+            status_msg_ = "정렬할 수 없습니다: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"정렬", MB_ICONWARNING);
             return;
         }
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = std::string("Sorted sheet ") + (asc ? "ascending" : "descending");
+        status_msg_ = std::string(asc ? "오름차순" : "내림차순") + "으로 정렬했습니다 (Ctrl+Z로 되돌리기)";
     }
 
     // ------------------------------------------------------------------------
@@ -1025,7 +1289,10 @@ public:
         run_sql_query_locked();
         sync_formula_bar();
         update_title();
-        status_msg_ = "Loaded Showcase (Employees!Salary locked with passphrase '" + std::string(kDemoPass) + "')";
+        active_sheet_ = "Functions";
+        anchor_ = active_ = {0, 5};
+        sync_formula_bar();
+        status_msg_ = "예제 통합 문서를 불러왔습니다 (Employees!Salary 암호: '" + std::string(kDemoPass) + "')";
     }
 
     void load_2m_rows() {
@@ -1058,14 +1325,14 @@ public:
         }
         double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
         char msg[128]{};
-        std::snprintf(msg, sizeof(msg), "Generated 2,000,000 rows + AVX2 aggregations in %.1f ms", ms);
+        std::snprintf(msg, sizeof(msg), "2,000,000행 생성 + AVX2 집계: %.1f ms", ms);
         status_msg_ = msg;
     }
 
     void simulate_ai_patch() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.get_sheet("Sales")) {
-            status_msg_ = "Load Showcase Workbook first (or connect an external AI via MCP)";
+            status_msg_ = "먼저 예제 통합 문서를 불러오세요 (또는 MCP로 AI를 연결)";
             return;
         }
         auto prop = gk_.propose_batch_patch(
@@ -1075,10 +1342,10 @@ public:
             inspector_open_ = true;
             tab_ = InspectorTab::AiDiff;
             layout_child_controls();
-            status_msg_ = "Staged '" + prop.branch_name + "' (" +
-                          std::to_string(prop.diff.cascaded_changes.size()) + " cascaded formula impacts)";
+            status_msg_ = "AI 제안 '" + prop.branch_name + "' 대기 중 (연쇄 수식 영향 " +
+                          std::to_string(prop.diff.cascaded_changes.size()) + "건)";
         } else {
-            status_msg_ = "AI patch blocked: " + prop.error;
+            status_msg_ = "AI 제안 차단: " + prop.error;
         }
     }
 
@@ -1097,8 +1364,8 @@ public:
     void run_sql_query_locked() {
         sql_result_ = aegis::SqlEngine::execute(wb_, sql_query_);
         status_msg_ = sql_result_.ok
-            ? ("SQL returned " + std::to_string(sql_result_.rows.size()) + " row(s)")
-            : ("SQL error: " + sql_result_.error);
+            ? ("SQL 결과 " + std::to_string(sql_result_.rows.size()) + "행")
+            : ("SQL 오류: " + sql_result_.error);
     }
 
     void materialize_sql() {
@@ -1113,20 +1380,20 @@ public:
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "Materialized SQL result into sheet 'SqlView'";
+            status_msg_ = "SQL 결과를 'SqlView' 시트로 만들었습니다";
         }
     }
 
     void toggle_pipe_server() {
         if (pipe_server_.is_running()) {
             pipe_server_.stop();
-            status_msg_ = "Stopped Named Pipe MCP server";
+            status_msg_ = "MCP 파이프 서버를 중지했습니다";
         } else {
             std::string err;
             if (pipe_server_.start("AegisSheet_Live", err)) {
-                status_msg_ = "MCP Pipe active: " + pipe_server_.full_pipe_path() + " (Current-User DACL)";
+                status_msg_ = "MCP 파이프 실행 중: " + pipe_server_.full_pipe_path() + " (현재 사용자만 접근 가능)";
             } else {
-                status_msg_ = "Pipe error: " + err;
+                status_msg_ = "파이프 오류: " + err;
             }
         }
     }
@@ -1156,7 +1423,7 @@ public:
         servers["aegissheet"] = std::move(entry);
         root["mcpServers"] = std::move(servers);
         aegis::gui::clipboard_set_text(hwnd_, root.dump(2));
-        status_msg_ = "Copied Antigravity MCP server JSON configuration to clipboard";
+        status_msg_ = "MCP 서버 설정 JSON을 클립보드에 복사했습니다";
     }
 
     void set_inspector(bool open, InspectorTab t) {
@@ -1217,22 +1484,23 @@ public:
                 bx += bw + 6.0f;
             }
         };
-        add_tb(HIT_BTN_NEW, 48, L"New", br_btn_);
-        add_tb(HIT_BTN_OPEN, 54, L"Open", br_btn_);
-        add_tb(HIT_BTN_SAVE, 52, L"Save", dirty_ ? br_accent_ : br_btn_);
-        add_tb(HIT_BTN_CSV, 82, L"Import CSV", br_btn_);
-        add_tb(HIT_BTN_ADD_COL, 56, L"+ Col", br_btn_);
-        add_tb(HIT_BTN_SCHEMA, 66, L"Schema", br_btn_);
+        add_tb(HIT_BTN_NEW, 52, L"새 문서", br_btn_);
+        add_tb(HIT_BTN_OPEN, 44, L"열기", br_btn_);
+        add_tb(HIT_BTN_SAVE, 44, L"저장", dirty_ ? br_accent_ : br_btn_);
+        add_tb(HIT_BTN_XLSX, 92, L"Excel 내보내기", br_btn_);
+        add_tb(HIT_BTN_CSV, 88, L"CSV 가져오기", br_btn_);
+        add_tb(HIT_BTN_ADD_COL, 52, L"+ 열", br_btn_);
+        add_tb(HIT_BTN_SCHEMA, 62, L"열 설정", br_btn_);
         bool any_unlocked = !keystore_.all_key_metadata().empty() &&
                             keystore_.is_unlocked(keystore_.all_key_metadata().begin()->first);
-        add_tb(HIT_BTN_LOCK_TOGGLE, 92, any_unlocked ? L"Lock Keys" : L"Unlock Key",
+        add_tb(HIT_BTN_LOCK_TOGGLE, 76, any_unlocked ? L"키 잠그기" : L"잠금 해제",
                any_unlocked ? br_amber_ : br_btn_);
-        add_tb(HIT_BTN_UNDO, 52, L"Undo", wb_.can_undo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_REDO, 52, L"Redo", wb_.can_redo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_FIND, 48, L"Find", br_btn_);
-        add_tb(HIT_BTN_PIPE, 84, pipe_server_.is_running() ? L"MCP: ON" : L"MCP Pipe",
+        add_tb(HIT_BTN_UNDO, 62, L"실행 취소", wb_.can_undo() ? br_btn_ : br_input_);
+        add_tb(HIT_BTN_REDO, 62, L"다시 실행", wb_.can_redo() ? br_btn_ : br_input_);
+        add_tb(HIT_BTN_FIND, 44, L"찾기", br_btn_);
+        add_tb(HIT_BTN_PIPE, 78, pipe_server_.is_running() ? L"MCP: 켜짐" : L"MCP 파이프",
                pipe_server_.is_running() ? br_green_ : br_btn_);
-        add_tb(HIT_BTN_INSP_TOGGLE, 78, inspector_open_ ? L"Hide Insp" : L"Inspector", br_btn_);
+        add_tb(HIT_BTN_INSP_TOGGLE, 84, inspector_open_ ? L"검사기 숨기기" : L"검사기", br_btn_);
 
         // 2. Formula Bar Background (native EDIT sits at x=146..split_x-14)
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
@@ -1266,15 +1534,19 @@ public:
             col_headers_.push_back({c, D2D1::RectF(cx, grid_top, x1 - 4.0f, grid_top + COL_HDR_H)});
             col_borders_.push_back({c, x1});
 
-            std::string hdr = aegis::CellCoord{0, c}.to_a1();
-            hdr.pop_back();
+            std::string letter = aegis::CellCoord{0, c}.to_a1();
+            while (!letter.empty() && letter.back() >= '0' && letter.back() <= '9') letter.pop_back();
+            std::string hdr = letter;
             if (sh && c < sh->columns.size()) {
+                // Excel-like: plain letters for ordinary columns; name/type/unit/lock only when customised
                 const auto& sc = sh->columns[c].schema;
-                hdr = sc.name + " [" + std::string(aegis::to_string(sc.type));
+                if (sc.name != letter) hdr += "  " + sc.name;
+                std::string extra;
+                if (sc.type != aegis::StrongType::Any) extra += std::string(aegis::to_string(sc.type));
                 std::string u = sc.unit.to_string();
-                if (!u.empty()) hdr += "|" + u;
-                if (sc.encrypted) hdr += "|ENC";
-                hdr += "]";
+                if (!u.empty()) extra += (extra.empty() ? "" : "·") + u;
+                if (sc.encrypted) extra += (extra.empty() ? "" : "·") + std::string("🔒");
+                if (!extra.empty()) hdr += " [" + extra + "]";
             }
             bool col_sel = (c >= sel_s.col && c <= sel_e.col);
             if (col_sel) rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_sel_);
@@ -1308,10 +1580,15 @@ public:
                     rt_->DrawRectangle(D2D1::RectF(x0 + 1, y0 + 1, x1 - 1, y1 - 1), br_sel_border_, 1.8f);
                 }
                 if (sh && c < sh->columns.size()) {
-                    std::string disp = wb_.get_display_value(active_sheet_, {r, c}, false);
+                    aegis::CellValue cv = wb_.get_cell_value(active_sheet_, {r, c}, false);
+                    std::string disp = cv.to_display_string(true);
                     if (!disp.empty()) {
-                        ID2D1SolidColorBrush* tbr = (!disp.empty() && disp[0] == '#') ? br_red_ : br_text_;
-                        draw_txt(utf8_to_wide(disp), D2D1::RectF(x0 + 6, y0 + 4, x1 - 5, y1 - 2), tbr, txt_small_);
+                        ID2D1SolidColorBrush* tbr = cv.is_error() ? br_red_ : br_text_;
+                        // Numbers and dates align right, text left - same reading rhythm as Excel
+                        IDWriteTextFormat* fmt = (cv.is_numeric() || cv.is_date()) ? txt_small_right_ : txt_small_;
+                        // Right-align against the visible edge so a partly scrolled-in column still shows its numbers
+                        const float text_right = std::min(x1, grid_right) - 6.0f;
+                        draw_txt(utf8_to_wide(disp), D2D1::RectF(x0 + 6, y0 + 4, std::max(x0 + 8.0f, text_right), y1 - 2), tbr, fmt);
                     }
                 }
             }
@@ -1344,7 +1621,7 @@ public:
         float sx = 8.0f;
         int s_idx = 0;
         for (const auto& sname : wb_.sheet_names()) {
-            float tw = std::max(68.0f, static_cast<float>(sname.size()) * 8.5f + 22.0f);
+            float tw = std::max(68.0f, static_cast<float>(aegis::utf8_length(sname)) * 12.0f + 24.0f);
             bool active = (sname == active_sheet_);
             draw_btn(HIT_SHEET_BASE + s_idx, sx, tab_top + 3, tw, SHEET_TAB_H - 6,
                      utf8_to_wide(sname), active ? br_accent_ : br_btn_);
@@ -1361,10 +1638,10 @@ public:
             float ty = TOOLBAR_H + 4.0f;
             float tw = (W - split_x - 30.0f) / 5.0f;
             draw_btn(HIT_TAB_DAG, split_x + 6, ty, tw, 25, L"DAG", tab_ == InspectorTab::DagAndDebug ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_HIST, split_x + 10 + tw, ty, tw, 25, L"History", tab_ == InspectorTab::GitHistory ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_DIFF, split_x + 14 + tw * 2, ty, tw, 25, L"AI Diff", tab_ == InspectorTab::AiDiff ? br_accent_ : br_btn_);
+            draw_btn(HIT_TAB_HIST, split_x + 10 + tw, ty, tw, 25, L"변경 기록", tab_ == InspectorTab::GitHistory ? br_accent_ : br_btn_);
+            draw_btn(HIT_TAB_DIFF, split_x + 14 + tw * 2, ty, tw, 25, L"AI 제안", tab_ == InspectorTab::AiDiff ? br_accent_ : br_btn_);
             draw_btn(HIT_TAB_SQL, split_x + 18 + tw * 3, ty, tw, 25, L"SQL", tab_ == InspectorTab::Sql ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_AUDIT, split_x + 22 + tw * 4, ty, tw, 25, L"Audit", tab_ == InspectorTab::AuditAndMcp ? br_accent_ : br_btn_);
+            draw_btn(HIT_TAB_AUDIT, split_x + 22 + tw * 4, ty, tw, 25, L"감사 로그", tab_ == InspectorTab::AuditAndMcp ? br_accent_ : br_btn_);
 
             D2D1_RECT_F insp_body = D2D1::RectF(split_x + 8, ty + 32, W - 8, H - STATUS_H - 6);
             rt_->PushAxisAlignedClip(insp_body, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1376,14 +1653,15 @@ public:
         rt_->FillRectangle(D2D1::RectF(0, H - STATUS_H, W, H), br_header_);
         std::string agg_hud;
         uint64_t sel_cells = (sel_e.row - sel_s.row + 1) * (sel_e.col - sel_s.col + 1);
-        if (sel_cells > 1 && sel_cells <= 2000 && sh) {
+        if (sel_cells > 1 && sel_cells <= 200'000 && sh) {
             double sum = 0.0;
             uint64_t ncount = 0;
             for (uint64_t r = sel_s.row; r <= sel_e.row; ++r) {
                 for (uint32_t c = sel_s.col; c <= sel_e.col; ++c) {
                     if (c < sh->columns.size() && !sh->columns[c].schema.encrypted) {
-                        if (auto d = wb_.get_cell_value(active_sheet_, {r, c}, false).as_double()) {
-                            sum += *d;
+                        aegis::CellValue v = wb_.get_cell_value(active_sheet_, {r, c}, false);
+                        if (v.is_numeric()) {
+                            sum += *v.as_double();
                             ++ncount;
                         }
                     }
@@ -1391,10 +1669,10 @@ public:
             }
             char buf[128]{};
             if (ncount > 0) {
-                std::snprintf(buf, sizeof(buf), " | Count:%llu Sum:%.4g Avg:%.4g",
+                std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g",
                               static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount));
             } else {
-                std::snprintf(buf, sizeof(buf), " | Selected:%llu", static_cast<unsigned long long>(sel_cells));
+                std::snprintf(buf, sizeof(buf), "   |   선택: %llu셀", static_cast<unsigned long long>(sel_cells));
             }
             agg_hud = buf;
         }
@@ -1402,7 +1680,7 @@ public:
         draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 5, W - 200, H - 2), br_text_, txt_small_);
 
         char right_hud[96]{};
-        std::snprintf(right_hud, sizeof(right_hud), "Rows:%llu | %.1f ms | %s",
+        std::snprintf(right_hud, sizeof(right_hud), "%llu행 | %.1f ms | %s",
                       static_cast<unsigned long long>(sh ? sh->max_row : 0),
                       last_frame_ms_,
                       aegis::simd::cpu_supports_avx2() ? "AVX2" : "Scalar");
@@ -1560,9 +1838,9 @@ public:
             if (h.id >= HIT_SHEET_BASE && mx >= h.rect.left && mx <= h.rect.right && my >= h.rect.top && my <= h.rect.bottom) {
                 dispatch_hit(h.id);
                 HMENU m = CreatePopupMenu();
-                AppendMenuW(m, MF_STRING, CMD_SHEET_ADD, L"Add Sheet...");
-                AppendMenuW(m, MF_STRING, CMD_SHEET_RENAME, L"Rename Sheet...");
-                AppendMenuW(m, MF_STRING, CMD_SHEET_DELETE, L"Delete Sheet");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_ADD, L"시트 추가...");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_RENAME, L"이름 바꾸기...");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_DELETE, L"삭제");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
                 DestroyMenu(m);
                 return;
@@ -1575,11 +1853,11 @@ public:
                 active_.col = ch.first;
                 anchor_.col = ch.first;
                 HMENU m = CreatePopupMenu();
-                AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"Column Schema & Encryption...");
-                AppendMenuW(m, MF_STRING, CMD_COL_ADD, L"Add New Column...");
+                AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
+                AppendMenuW(m, MF_STRING, CMD_COL_ADD, L"열 추가...");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, CMD_SORT_ASC, L"Sort Ascending (A->Z / 0->9)");
-                AppendMenuW(m, MF_STRING, CMD_SORT_DESC, L"Sort Descending");
+                AppendMenuW(m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬 (가→하, 0→9)");
+                AppendMenuW(m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
                 DestroyMenu(m);
                 return;
@@ -1594,16 +1872,19 @@ public:
                 sync_formula_bar();
             }
             HMENU m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, CMD_EDIT_CUT, L"Cut\tCtrl+X");
-            AppendMenuW(m, MF_STRING, CMD_EDIT_COPY, L"Copy\tCtrl+C");
-            AppendMenuW(m, MF_STRING, CMD_EDIT_PASTE, L"Paste\tCtrl+V");
-            AppendMenuW(m, MF_STRING, CMD_EDIT_CLEAR, L"Clear\tDel");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_CUT, L"잘라내기\tCtrl+X");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_COPY, L"복사\tCtrl+C");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_PASTE, L"붙여넣기\tCtrl+V");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_CLEAR, L"내용 지우기\tDel");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, L"Insert Row Above");
-            AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, L"Delete Row");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_FILL_DOWN, L"아래로 채우기\tCtrl+D");
+            AppendMenuW(m, MF_STRING, CMD_EDIT_FILL_RIGHT, L"오른쪽으로 채우기\tCtrl+R");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"Column Schema & Encryption...");
-            AppendMenuW(m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"View Cell Git History");
+            AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, L"위에 행 삽입");
+            AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, L"행 삭제");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
+            AppendMenuW(m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록 보기");
             TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
             DestroyMenu(m);
         }
@@ -1640,7 +1921,18 @@ public:
             if (vk == 'V') { paste_clipboard(); return; }
             if (vk == 'F') { find_dialog(); return; }
             if (vk == 'G') { goto_dialog(); return; }
+            if (vk == 'D') { fill_selection(true); return; }
+            if (vk == 'R') { fill_selection(false); return; }
+            if (vk == 'A') { select_all(); return; }
+            if (vk == VK_HOME) {
+                anchor_ = active_ = {0, 0};
+                scroll_row_ = 0;
+                scroll_col_ = 0;
+                sync_formula_bar();
+                return;
+            }
         }
+        if (vk == VK_F1) { show_shortcuts(); return; }
 
         if (vk == VK_DELETE) { clear_selection(); return; }
         if (vk == VK_UP) { move_selection(-1, 0, shift); return; }
@@ -1651,8 +1943,8 @@ public:
         if (vk == VK_PRIOR) { move_selection(-20, 0, shift); return; }
         if (vk == VK_NEXT) { move_selection(20, 0, shift); return; }
         if (vk == VK_HOME) {
-            anchor_ = active_ = {0, 0};
-            scroll_row_ = 0;
+            active_ = {active_.row, 0};
+            if (!shift) anchor_ = active_;
             scroll_col_ = 0;
             sync_formula_bar();
             return;
@@ -1690,6 +1982,8 @@ public:
         switch (id) {
             case CMD_FILE_NEW: new_blank_workbook(); break;
             case CMD_FILE_OPEN: open_aegis_interactive(); break;
+            case CMD_FILE_IMPORT_XLSX: import_xlsx_sheets_interactive(); break;
+            case CMD_FILE_EXPORT_XLSX: export_xlsx_interactive(); break;
             case CMD_FILE_SAVE: save_current(); break;
             case CMD_FILE_SAVE_AS: save_as_interactive(); break;
             case CMD_FILE_IMPORT_CSV: import_csv_interactive(); break;
@@ -1705,6 +1999,12 @@ public:
             case CMD_EDIT_CLEAR: clear_selection(); break;
             case CMD_EDIT_FIND: find_dialog(); break;
             case CMD_EDIT_GOTO: goto_dialog(); break;
+            case CMD_EDIT_FILL_DOWN: fill_selection(true); break;
+            case CMD_EDIT_FILL_RIGHT: fill_selection(false); break;
+            case CMD_EDIT_SELECT_ALL: select_all(); break;
+            case CMD_HELP_FUNCTIONS: show_function_list(); break;
+            case CMD_HELP_SHORTCUTS: show_shortcuts(); break;
+            case CMD_HELP_ABOUT: show_about(); break;
 
             case CMD_SHEET_ADD: add_sheet_dialog(); break;
             case CMD_SHEET_RENAME: rename_sheet_dialog(); break;
@@ -1720,8 +2020,8 @@ public:
             case CMD_SEC_LOCK_ALL: lock_all_keys(); break;
             case CMD_SEC_VERIFY_AUDIT:
                 status_msg_ = gk_.verify_audit_integrity()
-                    ? "Audit SHA-256 chain VERIFIED"
-                    : "WARNING: Audit chain tamper detected!";
+                    ? "감사 로그 SHA-256 체인 검증 완료"
+                    : "경고: 감사 로그 변조가 감지되었습니다!";
                 break;
 
             case CMD_AI_TOGGLE_PIPE: toggle_pipe_server(); break;
@@ -1745,6 +2045,42 @@ public:
 
     HBRUSH edit_bg_brush() const noexcept { return edit_bg_brush_; }
 
+    void show_function_list() {
+        auto names = aegis::builtin_function_names();
+        std::wstring msg = L"사용 가능한 함수 " + std::to_wstring(names.size()) + L"개:\n\n";
+        for (size_t i = 0; i < names.size(); ++i) {
+            msg += utf8_to_wide(names[i]);
+            msg += ((i + 1) % 8 == 0) ? L"\n" : L",  ";
+        }
+        msg += L"\n\n연산자: + - * / ^ & % = <> < <= > >=\n"
+               L"참조: A1, $A$1, A1:C10, A:A(열 전체), 시트!A1, '시트 이름'!A1\n"
+               L"예: =VLOOKUP(\"치즈\",A2:C6,3,FALSE)   =SUMIFS(C:C,B:B,\"과일\")   =TEXT(TODAY(),\"yyyy-mm-dd\")";
+        MessageBoxW(hwnd_, msg.c_str(), L"함수 목록", MB_ICONINFORMATION);
+    }
+
+    void show_shortcuts() {
+        MessageBoxW(hwnd_,
+            L"Ctrl+N 새 문서   Ctrl+O 열기(.aegis/.xlsx/.csv)   Ctrl+S 저장   Ctrl+Shift+S 다른 이름으로 저장\n"
+            L"Ctrl+Z 실행 취소   Ctrl+Y 다시 실행   (정렬·행 삽입/삭제·시트 작업도 되돌릴 수 있습니다)\n"
+            L"Ctrl+C / X / V 복사·잘라내기·붙여넣기 (Excel과 호환, 수식 참조 자동 이동)\n"
+            L"Ctrl+D 아래로 채우기   Ctrl+R 오른쪽으로 채우기   Ctrl+A 전체 선택\n"
+            L"Ctrl+F 찾기   Ctrl+G 이동   Ctrl+Home 맨 처음   End 마지막 행\n"
+            L"F2 / Enter 셀 편집   Esc 편집 취소   Tab 오른쪽 셀   Shift+화살표 범위 선택   Del 지우기\n"
+            L"열 머리글 더블클릭: 이름·형식·단위·AES-256 암호화 설정\n"
+            L"열 머리글 오른쪽 클릭: 정렬   셀 오른쪽 클릭: 행 삽입/삭제·채우기",
+            L"단축키", MB_ICONINFORMATION);
+    }
+
+    void show_about() {
+        MessageBoxW(hwnd_,
+            L"AegisSheet - 보안·AI 시대를 위한 스프레드시트\n\n"
+            L"• Excel(.xlsx) 열기/저장, CSV 가져오기/내보내기\n"
+            L"• 90여 개 Excel 호환 함수 (VLOOKUP, XLOOKUP, SUMIFS, TEXT, DATE ...)\n"
+            L"• 엄격한 형식·단위 계산, Decimal128 정확 계산, 200만 행 이상 처리\n"
+            L"• 열 단위 AES-256-GCM 암호화, 변경 기록, AI 제안 검토(사람 승인)",
+            L"AegisSheet 정보", MB_ICONINFORMATION);
+    }
+
 private:
     HWND hwnd_ = nullptr;
     HWND formula_edit_ = nullptr;
@@ -1762,6 +2098,11 @@ private:
     IDWriteTextFormat* txt_small_ = nullptr;
     IDWriteTextFormat* txt_mono_ = nullptr;
     IDWriteTextFormat* txt_bold_ = nullptr;
+    IDWriteTextFormat* txt_small_right_ = nullptr;
+    float dpi_ = 96.0f;
+    std::string clip_text_;
+    aegis::CellCoord clip_origin_{0, 0};
+    bool clip_is_cut_ = false;
 
     ID2D1SolidColorBrush* br_bg_ = nullptr;
     ID2D1SolidColorBrush* br_panel_ = nullptr;
@@ -1800,7 +2141,7 @@ private:
     std::string last_find_;
     std::string sql_query_ = "SELECT * FROM Sheet1 LIMIT 25";
     aegis::SqlResult sql_result_;
-    std::string status_msg_ = "Ready | Double-click column header for Strong Types/Units/AES-256-GCM";
+    std::string status_msg_ = "준비 | F1: 단축키, 도움말 > 함수 목록, 열 머리글 더블클릭: 형식·단위·암호화";
     double last_frame_ms_ = 0.0;
 
     D2D1_RECT_F grid_rect_{};
@@ -1885,6 +2226,7 @@ private:
             case HIT_BTN_OPEN: open_aegis_interactive(); break;
             case HIT_BTN_SAVE: save_current(); break;
             case HIT_BTN_CSV: import_csv_interactive(); break;
+            case HIT_BTN_XLSX: export_xlsx_interactive(); break;
             case HIT_BTN_ADD_COL: add_column_dialog(); break;
             case HIT_BTN_SCHEMA: edit_column_schema_dialog(active_.col); break;
             case HIT_BTN_LOCK_TOGGLE: {
@@ -1914,9 +2256,9 @@ private:
                         dirty_ = true;
                         sync_formula_bar();
                         update_title();
-                        status_msg_ = "Approved & merged " + pending.front().name;
+                        status_msg_ = "AI 제안을 승인하고 반영했습니다: " + pending.front().name + " (Ctrl+Z로 되돌리기)";
                     } else {
-                        status_msg_ = "Approve failed: " + err;
+                        status_msg_ = "승인 실패: " + err;
                     }
                 }
                 break;
@@ -1926,7 +2268,7 @@ private:
                 if (!pending.empty()) {
                     std::string err;
                     gk_.reject_staging_branch("HumanGUI", pending.front().name, "Rejected in GUI", err);
-                    status_msg_ = "Rejected " + pending.front().name;
+                    status_msg_ = "AI 제안을 거절했습니다: " + pending.front().name;
                 }
                 break;
             }
@@ -1945,9 +2287,9 @@ private:
                         dirty_ = true;
                         sync_formula_bar();
                         update_title();
-                        status_msg_ = "Rolled back " + active_sheet_ + "!" + active_.to_a1() + " to commit #" + std::to_string(cid);
+                        status_msg_ = active_sheet_ + "!" + active_.to_a1() + " 셀을 커밋 #" + std::to_string(cid) + " 시점으로 되돌렸습니다";
                     } else {
-                        status_msg_ = "Rollback failed: " + err;
+                        status_msg_ = "되돌리기 실패: " + err;
                     }
                 }
                 break;
@@ -1978,7 +2320,7 @@ private:
 
         if (tab_ == InspectorTab::DagAndDebug) {
             auto insp = wb_.inspect_dag(active_sheet_, active_, 2);
-            draw_txt(L"DAG & Bytecode Trace: " + utf8_to_wide(insp.center.label()),
+            draw_txt(L"수식 의존성 & 바이트코드 추적: " + utf8_to_wide(insp.center.label()),
                      D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 24.0f;
 
@@ -2026,11 +2368,11 @@ private:
 
             y += g_h + 10.0f;
             auto dbg = wb_.debug_formula_cell(active_sheet_, active_);
-            draw_txt(L"Evaluated Value: " + utf8_to_wide(dbg.value.to_display_string(true)),
+            draw_txt(L"계산 결과: " + utf8_to_wide(dbg.value.to_display_string(true)),
                      D2D1::RectF(x0, y, x1, y + 20), br_green_, txt_mono_);
             y += 22.0f;
             if (dbg.trace.empty()) {
-                draw_txt(L"(Select a cell containing a '=' formula to step-debug its bytecode VM)",
+                draw_txt(L"('='로 시작하는 수식 셀을 선택하면 계산 과정을 단계별로 볼 수 있습니다)",
                          D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
             } else {
                 for (const auto& st : dbg.trace) {
@@ -2045,15 +2387,15 @@ private:
         }
 
         if (tab_ == InspectorTab::GitHistory) {
-            draw_txt(L"Git Cell History & Time-Travel Rollback: " + utf8_to_wide(active_sheet_ + "!" + active_.to_a1()),
+            draw_txt(L"셀 변경 기록 & 되돌리기: " + utf8_to_wide(active_sheet_ + "!" + active_.to_a1()),
                      D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 26.0f;
             auto hist = wb_.versioning().history_for_cell(active_sheet_, active_);
             if (!hist.empty()) {
                 if (hist_cursor_ >= hist.size()) hist_cursor_ = hist.size() - 1;
-                draw_btn(HIT_HIST_PREV, x0, y, 76, 26, L"< Older", br_btn_);
-                draw_btn(HIT_HIST_NEXT, x0 + 82, y, 76, 26, L"Newer >", br_btn_);
-                draw_btn(HIT_HIST_ROLLBACK, x0 + 166, y, 165, 26, L"Rollback Cell to Selected", br_amber_);
+                draw_btn(HIT_HIST_PREV, x0, y, 76, 26, L"< 이전", br_btn_);
+                draw_btn(HIT_HIST_NEXT, x0 + 82, y, 76, 26, L"다음 >", br_btn_);
+                draw_btn(HIT_HIST_ROLLBACK, x0 + 166, y, 165, 26, L"선택한 시점으로 되돌리기", br_amber_);
                 y += 34.0f;
 
                 size_t sel_idx = hist.size() - 1 - hist_cursor_;
@@ -2076,10 +2418,10 @@ private:
                     y += 20.0f;
                 }
             } else {
-                draw_txt(L"No commit history for this cell yet. Edit cells to build Git history.",
+                draw_txt(L"이 셀의 변경 기록이 아직 없습니다.",
                          D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
                 y += 28.0f;
-                draw_txt(L"Recent Workbook Commits:", D2D1::RectF(x0, y, x1, y + 20), br_amber_, txt_bold_);
+                draw_txt(L"최근 통합 문서 변경:", D2D1::RectF(x0, y, x1, y + 20), br_amber_, txt_bold_);
                 y += 22.0f;
                 const auto& commits = wb_.versioning().commits();
                 for (size_t i = commits.size(); i > 0; --i) {
@@ -2095,28 +2437,28 @@ private:
         }
 
         if (tab_ == InspectorTab::AiDiff) {
-            draw_txt(L"Human-in-the-Loop AI Staging Branches", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
+            draw_txt(L"AI 제안 검토 (사람 승인 후 반영)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 26.0f;
             auto pending = gk_.list_pending_branches();
             if (pending.empty()) {
-                draw_txt(L"No pending AI staging branches.", D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
+                draw_txt(L"대기 중인 AI 제안이 없습니다.", D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
                 y += 22.0f;
-                draw_txt(L"Connect an AI agent via MCP (Audit tab) or use Samples -> Simulate AI Proposal.",
+                draw_txt(L"감사 로그 탭에서 MCP로 AI를 연결하거나 예제 > AI 제안 시뮬레이션을 사용하세요.",
                          D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
                 return;
             }
             const auto& br = pending.front();
             auto diff = wb_.versioning().diff_branch(wb_, br.name);
-            draw_txt(utf8_to_wide("Branch: " + br.name + " (" + br.author + ")"), D2D1::RectF(x0, y, x1, y + 20), br_text_, txt_bold_);
+            draw_txt(utf8_to_wide("제안: " + br.name + " (" + br.author + ")"), D2D1::RectF(x0, y, x1, y + 20), br_text_, txt_bold_);
             y += 20.0f;
-            draw_txt(utf8_to_wide("Desc: " + br.description), D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
+            draw_txt(utf8_to_wide("설명: " + br.description), D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
             y += 26.0f;
 
-            draw_btn(HIT_APPROVE_DIFF, x0, y, 134, 27, L"Approve & Merge", br_green_);
-            draw_btn(HIT_REJECT_DIFF, x0 + 142, y, 90, 27, L"Reject", br_red_);
+            draw_btn(HIT_APPROVE_DIFF, x0, y, 134, 27, L"승인 후 반영", br_green_);
+            draw_btn(HIT_REJECT_DIFF, x0 + 142, y, 90, 27, L"거절", br_red_);
             y += 36.0f;
 
-            draw_txt(L"Direct Cell Edits:", D2D1::RectF(x0, y, x1, y + 18), br_amber_, txt_bold_);
+            draw_txt(L"직접 변경되는 셀:", D2D1::RectF(x0, y, x1, y + 18), br_amber_, txt_bold_);
             y += 20.0f;
             for (const auto& d : diff.direct_changes) {
                 if (y + 18 > rc.bottom) break;
@@ -2125,7 +2467,7 @@ private:
                 y += 19.0f;
             }
             y += 6.0f;
-            draw_txt(L"Cascaded Formula Impacts:", D2D1::RectF(x0, y, x1, y + 18), br_sel_border_, txt_bold_);
+            draw_txt(L"연쇄적으로 바뀌는 수식:", D2D1::RectF(x0, y, x1, y + 18), br_sel_border_, txt_bold_);
             y += 20.0f;
             for (const auto& d : diff.cascaded_changes) {
                 if (y + 18 > rc.bottom) break;
@@ -2138,7 +2480,7 @@ private:
         }
 
         if (tab_ == InspectorTab::Sql) {
-            draw_txt(L"Native Sheet SQL Engine (Press Enter or click Run SQL)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
+            draw_txt(L"시트 SQL (Enter 또는 실행 클릭)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 24.0f;
             // Native sql_edit_ sits at y=108..132
             D2D1_RECT_F sbox = D2D1::RectF(x0, y, x1, y + 28);
@@ -2146,16 +2488,16 @@ private:
             rt_->DrawRoundedRectangle(D2D1::RoundedRect(sbox, 3, 3), br_grid_line_, 1.0f);
             y += 34.0f;
 
-            draw_btn(HIT_RUN_SQL, x0, y, 86, 26, L"Run SQL", br_accent_);
-            draw_btn(HIT_MAT_SQL, x0 + 94, y, 134, 26, L"Materialize Sheet", br_btn_);
+            draw_btn(HIT_RUN_SQL, x0, y, 86, 26, L"실행", br_accent_);
+            draw_btn(HIT_MAT_SQL, x0 + 94, y, 134, 26, L"결과를 시트로", br_btn_);
             y += 34.0f;
 
             if (!sql_result_.ok) {
-                draw_txt(utf8_to_wide("Error: " + sql_result_.error), D2D1::RectF(x0, y, x1, y + 22), br_red_, txt_small_);
+                draw_txt(utf8_to_wide("오류: " + sql_result_.error), D2D1::RectF(x0, y, x1, y + 22), br_red_, txt_small_);
                 return;
             }
             if (sql_result_.columns.empty()) {
-                draw_txt(L"Example: SELECT * FROM Sheet1 LIMIT 25", D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
+                draw_txt(L"예: SELECT * FROM Sheet1 LIMIT 25", D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
                 return;
             }
             std::string hdr;
@@ -2180,16 +2522,16 @@ private:
 
         // Audit & MCP Tab
         bool ok_chain = gk_.verify_audit_integrity();
-        draw_txt(ok_chain ? L"Audit Log SHA-256 Chain: VERIFIED" : L"Audit Log: TAMPER DETECTED!",
+        draw_txt(ok_chain ? L"감사 로그 SHA-256 체인: 검증됨" : L"감사 로그: 변조 감지!",
                  D2D1::RectF(x0, y, x1, y + 20), ok_chain ? br_green_ : br_red_, txt_bold_);
         y += 24.0f;
 
         std::string pipe_line = pipe_server_.is_running()
             ? ("Pipe: " + pipe_server_.full_pipe_path() + " [" + pipe_server_.applied_sddl() + "]")
-            : "Named Pipe MCP: Stopped (use 'MCP Pipe' button or copy stdio config below)";
+            : "MCP 파이프: 중지됨 (도구 모음의 'MCP 파이프' 또는 아래 설정 복사 사용)";
         draw_txt(utf8_to_wide(pipe_line), D2D1::RectF(x0, y, x1, y + 18), br_muted_, txt_small_);
         y += 24.0f;
-        draw_btn(HIT_COPY_MCP_CFG, x0, y, 190, 26, L"Copy Antigravity MCP Config", br_accent_);
+        draw_btn(HIT_COPY_MCP_CFG, x0, y, 190, 26, L"MCP 설정 복사", br_accent_);
         y += 34.0f;
 
         auto entries = gk_.audit_entries();
@@ -2210,75 +2552,89 @@ HMENU build_main_menu() {
     HMENU bar = CreateMenu();
 
     HMENU file_m = CreatePopupMenu();
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_NEW, L"&New Blank Workbook\tCtrl+N");
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_OPEN, L"&Open (.aegis)...\tCtrl+O");
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_SAVE, L"&Save\tCtrl+S");
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_SAVE_AS, L"Save &As...\tCtrl+Shift+S");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_NEW, L"새 통합 문서(&N)\tCtrl+N");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_OPEN, L"열기(&O) - .aegis / .xlsx / .csv...\tCtrl+O");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_SAVE, L"저장(&S)\tCtrl+S");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_SAVE_AS, L"다른 이름으로 저장(&A)...\tCtrl+Shift+S");
     AppendMenuW(file_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_CSV, L"&Import CSV...");
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_EXPORT_CSV, L"&Export Active Sheet CSV...");
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_LOAD_WASM, L"Load &WASM UDF (.wasm)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_XLSX, L"Excel 시트 가져오기 (현재 문서에 추가)(&X)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_EXPORT_XLSX, L"Excel로 내보내기 (.xlsx)(&E)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_CSV, L"CSV 가져오기(&I)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_EXPORT_CSV, L"현재 시트를 CSV로 내보내기(&C)...");
     AppendMenuW(file_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(file_m, MF_STRING, CMD_FILE_EXIT, L"E&xit");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(file_m), L"&File");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_LOAD_WASM, L"WASM 사용자 함수 불러오기 (.wasm)(&W)...");
+    AppendMenuW(file_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_EXIT, L"끝내기(&X)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(file_m), L"파일(&F)");
 
     HMENU edit_m = CreatePopupMenu();
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_UNDO, L"&Undo\tCtrl+Z");
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_REDO, L"&Redo\tCtrl+Y");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_UNDO, L"실행 취소(&U)\tCtrl+Z");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_REDO, L"다시 실행(&R)\tCtrl+Y");
     AppendMenuW(edit_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CUT, L"Cu&t\tCtrl+X");
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_COPY, L"&Copy\tCtrl+C");
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_PASTE, L"&Paste\tCtrl+V");
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CLEAR, L"C&lear\tDel");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CUT, L"잘라내기(&T)\tCtrl+X");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_COPY, L"복사(&C)\tCtrl+C");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_PASTE, L"붙여넣기(&P)\tCtrl+V");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CLEAR, L"내용 지우기(&L)\tDel");
     AppendMenuW(edit_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FIND, L"&Find...\tCtrl+F");
-    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_GOTO, L"&Go To...\tCtrl+G");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(edit_m), L"&Edit");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FILL_DOWN, L"아래로 채우기(&D)\tCtrl+D");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FILL_RIGHT, L"오른쪽으로 채우기\tCtrl+R");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_SELECT_ALL, L"전체 선택\tCtrl+A");
+    AppendMenuW(edit_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FIND, L"찾기(&F)...\tCtrl+F");
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_GOTO, L"이동(&G)...\tCtrl+G");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(edit_m), L"편집(&E)");
 
     HMENU sheet_m = CreatePopupMenu();
-    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_ADD, L"&Add Sheet...");
-    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_RENAME, L"&Rename Current Sheet...");
-    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_DELETE, L"&Delete Current Sheet");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_ADD, L"시트 추가(&A)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_RENAME, L"현재 시트 이름 바꾸기(&R)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SHEET_DELETE, L"현재 시트 삭제(&D)");
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sheet_m, MF_STRING, CMD_COL_ADD, L"Add &Typed Column...");
-    AppendMenuW(sheet_m, MF_STRING, CMD_COL_SCHEMA, L"Column &Schema & AES-256 Encryption...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_COL_ADD, L"열 추가 (형식 지정)(&T)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·AES-256 암호화)(&S)...");
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_INSERT, L"&Insert Row Above");
-    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_DELETE, L"De&lete Current Row");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_INSERT, L"위에 행 삽입(&I)");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_DELETE, L"현재 행 삭제(&L)");
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sheet_m, MF_STRING, CMD_SORT_ASC, L"Sort Column &Ascending");
-    AppendMenuW(sheet_m, MF_STRING, CMD_SORT_DESC, L"Sort Column &Descending");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sheet_m), L"&Sheet");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SORT_ASC, L"현재 열 기준 오름차순 정렬");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SORT_DESC, L"현재 열 기준 내림차순 정렬");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sheet_m), L"시트(&S)");
 
     HMENU sec_m = CreatePopupMenu();
-    AppendMenuW(sec_m, MF_STRING, CMD_SEC_UNLOCK, L"&Unlock Encrypted Key...");
-    AppendMenuW(sec_m, MF_STRING, CMD_SEC_LOCK_ALL, L"&Lock All Keys");
-    AppendMenuW(sec_m, MF_STRING, CMD_SEC_VERIFY_AUDIT, L"&Verify SHA-256 Audit Chain");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sec_m), L"Se&curity");
+    AppendMenuW(sec_m, MF_STRING, CMD_SEC_UNLOCK, L"암호화 열 잠금 해제(&U)...");
+    AppendMenuW(sec_m, MF_STRING, CMD_SEC_LOCK_ALL, L"모든 키 잠그기(&L)");
+    AppendMenuW(sec_m, MF_STRING, CMD_SEC_VERIFY_AUDIT, L"감사 로그 무결성 검사(&V)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sec_m), L"보안(&C)");
 
     HMENU ai_m = CreatePopupMenu();
-    AppendMenuW(ai_m, MF_STRING, CMD_AI_TOGGLE_PIPE, L"Start/Stop &Named Pipe MCP Server");
-    AppendMenuW(ai_m, MF_STRING, CMD_AI_COPY_MCP_CFG, L"&Copy Antigravity MCP Config JSON");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_TOGGLE_PIPE, L"MCP 파이프 서버 시작/중지(&N)");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_COPY_MCP_CFG, L"MCP 설정 JSON 복사(&C)");
     AppendMenuW(ai_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(ai_m, MF_STRING, CMD_AI_APPROVE, L"&Approve Pending AI Branch");
-    AppendMenuW(ai_m, MF_STRING, CMD_AI_REJECT, L"&Reject Pending AI Branch");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(ai_m), L"&AI / MCP");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_APPROVE, L"대기 중인 AI 제안 승인(&A)");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_REJECT, L"대기 중인 AI 제안 거절(&R)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(ai_m), L"AI / MCP(&A)");
 
     HMENU view_m = CreatePopupMenu();
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"&Toggle Inspector Panel");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"검사기 패널 표시/숨기기(&T)");
     AppendMenuW(view_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DAG, L"&DAG & Bytecode Debugger");
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"&Git History & Rollback");
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DIFF, L"AI &Diff (HITL)");
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_SQL, L"&SQL Workbench");
-    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_AUDIT, L"&Audit & MCP");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view_m), L"&View");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DAG, L"수식 의존성 & 디버거(&D)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록(&H)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DIFF, L"AI 제안 검토(&I)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_SQL, L"SQL 작업대(&S)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_AUDIT, L"감사 로그 & MCP(&A)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view_m), L"보기(&V)");
 
     HMENU samp_m = CreatePopupMenu();
-    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_SHOWCASE, L"Load &Showcase Workbook (Sales / Logistics / HR)");
-    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_2M_ROWS, L"Generate &2,000,000-Row SIMD Benchmark Sheet");
-    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_AI_PATCH, L"Simulate &AI Patch Proposal");
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(samp_m), L"S&amples");
+    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_SHOWCASE, L"예제 통합 문서 불러오기 (함수·매출·물류·인사)(&S)");
+    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_2M_ROWS, L"200만 행 SIMD 벤치마크 시트 만들기(&2)");
+    AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_AI_PATCH, L"AI 제안 시뮬레이션(&A)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(samp_m), L"예제(&M)");
+
+    HMENU help_m = CreatePopupMenu();
+    AppendMenuW(help_m, MF_STRING, CMD_HELP_FUNCTIONS, L"함수 목록(&F)");
+    AppendMenuW(help_m, MF_STRING, CMD_HELP_SHORTCUTS, L"단축키(&K)\tF1");
+    AppendMenuW(help_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(help_m, MF_STRING, CMD_HELP_ABOUT, L"AegisSheet 정보(&A)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(help_m), L"도움말(&H)");
 
     return bar;
 }
@@ -2318,19 +2674,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case WM_LBUTTONDOWN:
             if (app) {
-                app->on_lbutton_down(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
+                app->on_lbutton_down(app->to_dip(GET_X_LPARAM(lParam)), app->to_dip(GET_Y_LPARAM(lParam)));
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONDBLCLK:
             if (app) {
-                app->on_lbutton_dblclk(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
+                app->on_lbutton_dblclk(app->to_dip(GET_X_LPARAM(lParam)), app->to_dip(GET_Y_LPARAM(lParam)));
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_MOUSEMOVE:
             if (app) {
-                app->on_mouse_move(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
+                app->on_mouse_move(app->to_dip(GET_X_LPARAM(lParam)), app->to_dip(GET_Y_LPARAM(lParam)));
                 if (wParam & MK_LBUTTON) InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2344,8 +2700,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app) {
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ClientToScreen(hwnd, &pt);
-                app->on_rbutton_down(static_cast<float>(GET_X_LPARAM(lParam)),
-                                     static_cast<float>(GET_Y_LPARAM(lParam)), pt.x, pt.y);
+                app->on_rbutton_down(app->to_dip(GET_X_LPARAM(lParam)),
+                                     app->to_dip(GET_Y_LPARAM(lParam)), pt.x, pt.y);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2375,8 +2731,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::filesystem::path p(fpath);
                     std::string ext = aegis::ascii_lower(wide_to_utf8(p.extension().wstring()));
                     std::string u8 = wide_to_utf8(fpath);
-                    if (ext == ".aegis") {
-                        if (app->maybe_prompt_save()) app->open_aegis_path(u8);
+                    if (ext == ".aegis" || ext == ".xlsx" || ext == ".xlsm") {
+                        if (app->maybe_prompt_save()) app->open_any_path(u8);
                     } else if (ext == ".csv") {
                         app->import_csv_path(u8);
                     }
@@ -2387,6 +2743,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_APP_REFRESH:
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_DPICHANGED:
+            if (app) {
+                app->on_dpi_changed(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         case WM_CLOSE:
             if (app && !app->maybe_prompt_save()) return 0;
@@ -2403,6 +2765,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     bool smoke_test = (lpCmdLine && std::wcsstr(lpCmdLine, L"--smoke-test") != nullptr);
+    // Per-monitor DPI awareness: Direct2D renders in DIPs, so text stays sharp at 125-200% scaling
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -2415,12 +2779,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     HMENU menu = build_main_menu();
     AegisApp app;
+    const UINT sys_dpi = GetDpiForSystem();
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
         L"AegisSheet",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1400, 860,
+        CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(1400, static_cast<int>(sys_dpi), 96), MulDiv(860, static_cast<int>(sys_dpi), 96),
         nullptr, menu, hInstance, &app);
     if (!hwnd) return 2;
 
@@ -2448,6 +2813,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         std::filesystem::remove(tmp_path, ec);
 
         app.load_showcase_workbook();
+        std::filesystem::path xlsx_path = std::filesystem::temp_directory_path() / L"aegis_gui_smoke.xlsx";
+        std::string xlsx_u8 = wide_to_utf8(xlsx_path.wstring());
+        if (!app.export_xlsx_to(xlsx_u8, false) || !app.open_any_path(xlsx_u8)) {
+            std::filesystem::remove(xlsx_path, ec);
+            DestroyWindow(hwnd);
+            return 7;
+        }
+        std::filesystem::remove(xlsx_path, ec);
+        app.load_showcase_workbook();
         app.simulate_ai_patch();
         app.load_2m_rows();
         for (int t = 0; t < 5; ++t) {
@@ -2468,8 +2842,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         if (argc >= 2 && argv[1][0] != L'-') {
             std::filesystem::path fp(argv[1]);
             std::string ext = aegis::ascii_lower(wide_to_utf8(fp.extension().wstring()));
-            if (ext == ".aegis") app.open_aegis_path(wide_to_utf8(argv[1]));
-            else if (ext == ".csv") app.import_csv_path(wide_to_utf8(argv[1]));
+            if (ext == ".aegis" || ext == ".xlsx" || ext == ".xlsm" || ext == ".csv") app.open_any_path(wide_to_utf8(argv[1]));
         }
         LocalFree(argv);
     }

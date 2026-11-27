@@ -1,11 +1,19 @@
 #include "core/simd_kernels.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
+#include "io/xlsx.hpp"
+#include "mcp/aegis_file.hpp"
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -154,14 +162,124 @@ int run_benchmark_and_showcase() {
     return 0;
 }
 
+std::vector<std::string> utf8_args(int argc, char** argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int n = 0;
+    LPWSTR* wargs = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (wargs) {
+        for (int i = 0; i < n; ++i) {
+            int len = WideCharToMultiByte(CP_UTF8, 0, wargs[i], -1, nullptr, 0, nullptr, nullptr);
+            std::string s(static_cast<size_t>(std::max(0, len - 1)), '\0');
+            if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargs[i], -1, s.data(), len, nullptr, nullptr);
+            out.push_back(std::move(s));
+        }
+        LocalFree(wargs);
+        return out;
+    }
+#endif
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
+    return out;
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() && aegis::ascii_lower(s.substr(s.size() - suffix.size())) == suffix;
+}
+
+void print_usage() {
+    std::cout << "AegisSheet CLI\n"
+                 "  aegis_cli --bench                       2,000,000-row SIMD benchmark & showcase\n"
+                 "  aegis_cli --xlsx-info <file.xlsx>       import an Excel file and print a summary\n"
+                 "  aegis_cli --to-xlsx <in.aegis|--demo> <out.xlsx>   export to Excel\n"
+                 "  aegis_cli --from-xlsx <in.xlsx> <out.aegis>        convert Excel to .aegis\n";
+}
+
+int cmd_xlsx_info(const std::string& path) {
+    aegis::Workbook wb;
+    auto rep = aegis::io::import_xlsx_file(wb, path);
+    if (!rep.ok) {
+        std::cout << "Import failed: " << rep.error << "\n";
+        return 1;
+    }
+    std::cout << "Imported " << rep.sheets.size() << " sheet(s), " << rep.cells << " cells, " << rep.formulas
+              << " live formulas, " << rep.formulas_as_values << " formulas kept as values\n";
+    for (const auto& w : rep.warnings) std::cout << "  warning: " << w << "\n";
+    for (const auto& name : rep.sheets) {
+        const aegis::Sheet* sh = wb.get_sheet(name);
+        std::cout << "\n[" << name << "] rows=" << sh->max_row << " cols=" << sh->columns.size() << "\n";
+        for (uint64_t r = 0; r < std::min<uint64_t>(sh->max_row, 8); ++r) {
+            std::cout << "  " << r + 1 << ":";
+            for (uint32_t c = 0; c < std::min<uint32_t>(static_cast<uint32_t>(sh->columns.size()), 8); ++c) {
+                auto st = wb.capture_raw_state(name, {r, c});
+                std::string shown = wb.get_display_value(name, {r, c});
+                if (st.is_formula) shown += " {" + st.raw_input + "}";
+                std::cout << " | " << shown;
+            }
+            std::cout << "\n";
+        }
+    }
+    return 0;
+}
+
+int cmd_to_xlsx(const std::string& in, const std::string& out) {
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    if (in == "--demo") {
+        wb = aegis::create_demo_workbook();
+    } else {
+        std::string err;
+        if (!aegis::mcp::load_aegis_file(wb, ks, in, err)) {
+            std::cout << "Load failed: " << err << "\n";
+            return 1;
+        }
+    }
+    auto rep = aegis::io::export_xlsx_file(wb, out);
+    if (!rep.ok) {
+        std::cout << "Export failed: " << rep.error << "\n";
+        return 1;
+    }
+    std::cout << "Wrote " << out << " (" << rep.cells << " cells)\n";
+    for (const auto& w : rep.warnings) std::cout << "  warning: " << w << "\n";
+    return 0;
+}
+
+int cmd_from_xlsx(const std::string& in, const std::string& out) {
+    aegis::Workbook wb;
+    auto rep = aegis::io::import_xlsx_file(wb, in);
+    if (!rep.ok) {
+        std::cout << "Import failed: " << rep.error << "\n";
+        return 1;
+    }
+    aegis::security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    if (!aegis::mcp::save_aegis_file(wb, ks, out, err)) {
+        std::cout << "Save failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "Converted " << rep.cells << " cells into " << out << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--bench" || a == "--demo") {
-            return run_benchmark_and_showcase();
-        }
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    const auto args = utf8_args(argc, argv);
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--bench" || a == "--demo") return run_benchmark_and_showcase();
+        if (a == "--xlsx-info" && i + 1 < args.size()) return cmd_xlsx_info(args[i + 1]);
+        if (a == "--to-xlsx" && i + 2 < args.size()) return cmd_to_xlsx(args[i + 1], args[i + 2]);
+        if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
+        if (a == "--help" || a == "-h") { print_usage(); return 0; }
+        if (ends_with_ci(a, ".xlsx")) return cmd_xlsx_info(a);
+    }
+    if (args.size() > 1) {
+        print_usage();
+        return 1;
     }
     return run_benchmark_and_showcase();
 }

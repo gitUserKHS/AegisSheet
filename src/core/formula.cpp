@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
+#include <ctime>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -32,11 +34,70 @@ std::string_view to_string(Opcode op) noexcept {
         case Opcode::CallFunc: return "CALL_FUNC";
         case Opcode::CallWasm: return "CALL_WASM";
         case Opcode::Halt: return "HALT";
+        case Opcode::Concat: return "CONCAT";
+        case Opcode::CallFuncEx: return "CALL_FN";
     }
     return "HALT";
 }
 
 namespace {
+
+bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+
+bool is_ident_start(unsigned char c) {
+    return std::isalpha(c) || c == '_' || c == '$' || c >= 0x80;
+}
+
+bool is_ident_char(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '$' || c == '.' || c >= 0x80;
+}
+
+// [$]LETTERS (1..3) only -> column index
+std::optional<std::pair<uint32_t, bool>> parse_col_letters(std::string_view w) {
+    size_t i = 0;
+    bool abs = false;
+    if (i < w.size() && w[i] == '$') { abs = true; ++i; }
+    if (i >= w.size()) return std::nullopt;
+    uint32_t col = 0;
+    size_t letters = 0;
+    for (; i < w.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(w[i]);
+        if (!std::isalpha(c) || c >= 0x80) return std::nullopt;
+        if (++letters > 3) return std::nullopt;
+        col = col * 26U + static_cast<uint32_t>(std::toupper(c) - 'A' + 1);
+    }
+    if (letters == 0) return std::nullopt;
+    return std::make_pair(col - 1, abs);
+}
+
+// [$]LETTERS[$]DIGITS (same acceptance rule as CellCoord::from_a1)
+std::optional<RefPart> parse_ref_part(std::string_view w) {
+    auto coord = CellCoord::from_a1(w);
+    if (!coord) return std::nullopt;
+    for (char ch : w) {
+        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '$')) return std::nullopt;
+    }
+    RefPart p;
+    p.row = coord->row;
+    p.col = coord->col;
+    p.col_abs = !w.empty() && w[0] == '$';
+    size_t i = p.col_abs ? 1 : 0;
+    while (i < w.size() && std::isalpha(static_cast<unsigned char>(w[i]))) ++i;
+    p.row_abs = (i < w.size() && w[i] == '$');
+    return p;
+}
+
+std::string col_letters(uint32_t col) {
+    std::string s = CellCoord{0, col}.to_a1();
+    while (!s.empty() && std::isdigit(static_cast<unsigned char>(s.back()))) s.pop_back();
+    return s;
+}
 
 // ============================================================================
 // Lexer & AST
@@ -47,11 +108,14 @@ enum class TokKind {
     String,
     Ident,
     CellRef,
+    ErrorLit,
     Plus,
     Minus,
     Star,
     Slash,
     Caret,
+    Amp,
+    Percent,
     LParen,
     RParen,
     Comma,
@@ -70,6 +134,30 @@ struct Token {
     TokKind kind = TokKind::End;
     std::string text;
 };
+
+size_t scan_number(std::string_view src, size_t i) {
+    bool seen_dot = false;
+    while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) || (src[i] == '.' && !seen_dot))) {
+        if (src[i] == '.') seen_dot = true;
+        ++i;
+    }
+    if (i < src.size() && (src[i] == 'e' || src[i] == 'E')) {
+        size_t j = i + 1;
+        if (j < src.size() && (src[j] == '+' || src[j] == '-')) ++j;
+        if (j < src.size() && std::isdigit(static_cast<unsigned char>(src[j]))) {
+            while (j < src.size() && std::isdigit(static_cast<unsigned char>(src[j]))) ++j;
+            i = j;
+        }
+    }
+    return i;
+}
+
+size_t scan_error_literal(std::string_view src, size_t i) {
+    size_t j = i + 1;
+    while (j < src.size() && (std::isalnum(static_cast<unsigned char>(src[j])) || src[j] == '/')) ++j;
+    if (j < src.size() && (src[j] == '!' || src[j] == '?')) ++j;
+    return j;
+}
 
 std::vector<Token> tokenize(std::string_view src) {
     std::vector<Token> toks;
@@ -104,12 +192,17 @@ std::vector<Token> tokenize(std::string_view src) {
             continue;
         }
         if (c == '\'') {
-            // Quoted sheet name: 'My Sheet'!A1
+            // Quoted sheet name: 'My Sheet'!A1 ('' escapes a quote)
             ++i;
             std::string s;
             bool closed = false;
             while (i < src.size()) {
                 if (src[i] == '\'') {
+                    if (i + 1 < src.size() && src[i + 1] == '\'') {
+                        s.push_back('\'');
+                        i += 2;
+                        continue;
+                    }
                     closed = true;
                     ++i;
                     break;
@@ -123,25 +216,31 @@ std::vector<Token> tokenize(std::string_view src) {
             toks.push_back({TokKind::Ident, std::move(s)});
             continue;
         }
+        if (c == '#') {
+            size_t j = scan_error_literal(src, i);
+            std::string lit(src.substr(i, j - i));
+            if (!parse_error_literal(lit)) {
+                toks.push_back({TokKind::Invalid, "Unknown error literal: " + lit});
+                return toks;
+            }
+            toks.push_back({TokKind::ErrorLit, std::move(lit)});
+            i = j;
+            continue;
+        }
         if (std::isdigit(static_cast<unsigned char>(c)) || (c == '.' && i + 1 < src.size() && std::isdigit(static_cast<unsigned char>(src[i + 1])))) {
             size_t start = i;
-            bool seen_dot = false;
-            while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) || (src[i] == '.' && !seen_dot))) {
-                if (src[i] == '.') seen_dot = true;
-                ++i;
-            }
+            i = scan_number(src, i);
             toks.push_back({TokKind::Number, std::string(src.substr(start, i - start))});
             continue;
         }
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$') {
+        if (is_ident_start(static_cast<unsigned char>(c))) {
             size_t start = i;
-            while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_' || src[i] == '$')) {
+            while (i < src.size() && is_ident_char(static_cast<unsigned char>(src[i]))) {
                 ++i;
             }
             std::string word(src.substr(start, i - start));
-            // Check if followed by '(' (function) or '!' (sheet)
             bool followed_by_paren_or_bang = (i < src.size() && (src[i] == '(' || src[i] == '!'));
-            if (!followed_by_paren_or_bang && CellCoord::from_a1(word).has_value()) {
+            if (!followed_by_paren_or_bang && parse_ref_part(word).has_value()) {
                 toks.push_back({TokKind::CellRef, std::move(word)});
             } else {
                 toks.push_back({TokKind::Ident, std::move(word)});
@@ -170,6 +269,8 @@ std::vector<Token> tokenize(std::string_view src) {
         if (c == '*') { toks.push_back({TokKind::Star, "*"}); ++i; continue; }
         if (c == '/') { toks.push_back({TokKind::Slash, "/"}); ++i; continue; }
         if (c == '^') { toks.push_back({TokKind::Caret, "^"}); ++i; continue; }
+        if (c == '&') { toks.push_back({TokKind::Amp, "&"}); ++i; continue; }
+        if (c == '%') { toks.push_back({TokKind::Percent, "%"}); ++i; continue; }
         if (c == '(') { toks.push_back({TokKind::LParen, "("}); ++i; continue; }
         if (c == ')') { toks.push_back({TokKind::RParen, ")"}); ++i; continue; }
         if (c == ',') { toks.push_back({TokKind::Comma, ","}); ++i; continue; }
@@ -207,6 +308,7 @@ public:
 private:
     std::vector<Token> toks_;
     size_t pos_ = 0;
+    int depth_ = 0;
 
     const Token& peek(size_t offset = 0) const {
         if (pos_ + offset >= toks_.size()) return toks_.back();
@@ -219,21 +321,42 @@ private:
         return t;
     }
 
+    static std::unique_ptr<AstNode> make_binary(std::string op, std::unique_ptr<AstNode> lhs, std::unique_ptr<AstNode> rhs) {
+        auto n = std::make_unique<AstNode>();
+        n->kind = AstNode::Kind::Binary;
+        n->op = std::move(op);
+        n->children.push_back(std::move(lhs));
+        n->children.push_back(std::move(rhs));
+        return n;
+    }
+
     std::unique_ptr<AstNode> parse_comparison() {
-        auto lhs = parse_additive();
+        if (++depth_ > 200) {
+            error = "Formula nesting too deep";
+            return nullptr;
+        }
+        auto lhs = parse_concat();
         if (!lhs) return nullptr;
         while (peek().kind == TokKind::Eq || peek().kind == TokKind::Ne ||
                peek().kind == TokKind::Lt || peek().kind == TokKind::Le ||
                peek().kind == TokKind::Gt || peek().kind == TokKind::Ge) {
             std::string op = advance().text;
+            auto rhs = parse_concat();
+            if (!rhs) return nullptr;
+            lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
+        }
+        --depth_;
+        return lhs;
+    }
+
+    std::unique_ptr<AstNode> parse_concat() {
+        auto lhs = parse_additive();
+        if (!lhs) return nullptr;
+        while (peek().kind == TokKind::Amp) {
+            advance();
             auto rhs = parse_additive();
             if (!rhs) return nullptr;
-            auto n = std::make_unique<AstNode>();
-            n->kind = AstNode::Kind::Binary;
-            n->op = std::move(op);
-            n->children.push_back(std::move(lhs));
-            n->children.push_back(std::move(rhs));
-            lhs = std::move(n);
+            lhs = make_binary("&", std::move(lhs), std::move(rhs));
         }
         return lhs;
     }
@@ -245,12 +368,7 @@ private:
             std::string op = advance().text;
             auto rhs = parse_multiplicative();
             if (!rhs) return nullptr;
-            auto n = std::make_unique<AstNode>();
-            n->kind = AstNode::Kind::Binary;
-            n->op = std::move(op);
-            n->children.push_back(std::move(lhs));
-            n->children.push_back(std::move(rhs));
-            lhs = std::move(n);
+            lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
         }
         return lhs;
     }
@@ -262,12 +380,7 @@ private:
             std::string op = advance().text;
             auto rhs = parse_power();
             if (!rhs) return nullptr;
-            auto n = std::make_unique<AstNode>();
-            n->kind = AstNode::Kind::Binary;
-            n->op = std::move(op);
-            n->children.push_back(std::move(lhs));
-            n->children.push_back(std::move(rhs));
-            lhs = std::move(n);
+            lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
         }
         return lhs;
     }
@@ -279,12 +392,7 @@ private:
             advance();
             auto rhs = parse_power();
             if (!rhs) return nullptr;
-            auto n = std::make_unique<AstNode>();
-            n->kind = AstNode::Kind::Binary;
-            n->op = "^";
-            n->children.push_back(std::move(lhs));
-            n->children.push_back(std::move(rhs));
-            lhs = std::move(n);
+            lhs = make_binary("^", std::move(lhs), std::move(rhs));
         }
         return lhs;
     }
@@ -301,7 +409,20 @@ private:
             n->children.push_back(std::move(inner));
             return n;
         }
-        return parse_primary();
+        return parse_postfix();
+    }
+
+    std::unique_ptr<AstNode> parse_postfix() {
+        auto node = parse_primary();
+        if (!node) return nullptr;
+        while (peek().kind == TokKind::Percent) {
+            advance();
+            auto hundred = std::make_unique<AstNode>();
+            hundred->kind = AstNode::Kind::Literal;
+            hundred->lit = CellValue::from_int(100);
+            node = make_binary("/", std::move(node), std::move(hundred));
+        }
+        return node;
     }
 
     std::unique_ptr<AstNode> parse_primary() {
@@ -314,23 +435,34 @@ private:
             std::string num_str = advance().text;
             auto n = std::make_unique<AstNode>();
             n->kind = AstNode::Kind::Literal;
-            if (num_str.find('.') == std::string::npos) {
-                try {
-                    long long iv = std::stoll(num_str);
-                    n->lit = CellValue::from_int(static_cast<int64_t>(iv));
-                } catch (...) {
-                    n->lit = CellValue::from_double(std::stod(num_str));
+            const bool has_frac = num_str.find_first_of(".eE") != std::string::npos;
+            if (!has_frac) {
+                int64_t iv = 0;
+                auto [p, ec] = std::from_chars(num_str.data(), num_str.data() + num_str.size(), iv);
+                if (ec == std::errc{} && p == num_str.data() + num_str.size()) {
+                    n->lit = CellValue::from_int(iv);
+                    return n;
                 }
-            } else {
-                // Keep exact Decimal128 literal if representable; arithmetic promotes cleanly
-                n->lit = CellValue::from_double(std::stod(num_str));
             }
+            double dv = 0.0;
+            auto [p, ec] = std::from_chars(num_str.data(), num_str.data() + num_str.size(), dv);
+            if (ec != std::errc{} || !std::isfinite(dv)) {
+                error = "Invalid number: " + num_str;
+                return nullptr;
+            }
+            n->lit = CellValue::from_double(dv);
             return n;
         }
         if (t.kind == TokKind::String) {
             auto n = std::make_unique<AstNode>();
             n->kind = AstNode::Kind::Literal;
             n->lit = CellValue::from_string(advance().text);
+            return n;
+        }
+        if (t.kind == TokKind::ErrorLit) {
+            auto n = std::make_unique<AstNode>();
+            n->kind = AstNode::Kind::Literal;
+            n->lit = CellValue::from_error(parse_error_literal(advance().text).value_or(ErrorCode::ValueError));
             return n;
         }
         if (t.kind == TokKind::LParen) {
@@ -354,18 +486,30 @@ private:
                 advance(); // '!'
                 return parse_cell_or_range(std::move(sheet));
             }
+            // Whole-column range A:A
+            if (peek(1).kind == TokKind::Colon && parse_col_letters(t.text)) {
+                return parse_cell_or_range("");
+            }
             // Function call
             if (peek(1).kind == TokKind::LParen) {
                 std::string fname = ascii_upper(advance().text);
+                if (fname.rfind("_XLFN.", 0) == 0) fname = fname.substr(6); // Excel future-function prefix
                 advance(); // '('
                 auto n = std::make_unique<AstNode>();
                 n->kind = AstNode::Kind::Call;
                 n->op = std::move(fname);
                 if (peek().kind != TokKind::RParen) {
                     while (true) {
-                        auto arg = parse_expr();
-                        if (!arg) return nullptr;
-                        n->children.push_back(std::move(arg));
+                        if (peek().kind == TokKind::Comma || peek().kind == TokKind::RParen) {
+                            // Omitted argument, e.g. VLOOKUP(x, A:B, 2, ) -> empty
+                            auto empty_arg = std::make_unique<AstNode>();
+                            empty_arg->kind = AstNode::Kind::Literal;
+                            n->children.push_back(std::move(empty_arg));
+                        } else {
+                            auto arg = parse_expr();
+                            if (!arg) return nullptr;
+                            n->children.push_back(std::move(arg));
+                        }
                         if (peek().kind == TokKind::Comma) {
                             advance();
                             continue;
@@ -402,6 +546,24 @@ private:
             return nullptr;
         }
         std::string a1_start = advance().text;
+
+        // Whole-column range: A:C
+        if (auto col_a = parse_col_letters(a1_start); col_a && peek().kind == TokKind::Colon) {
+            advance();
+            std::string a1_end = advance().text;
+            auto col_b = parse_col_letters(a1_end);
+            if (!col_b) {
+                error = "Invalid column range end: " + a1_end;
+                return nullptr;
+            }
+            auto n = std::make_unique<AstNode>();
+            n->kind = AstNode::Kind::Range;
+            uint32_t c0 = std::min(col_a->first, col_b->first);
+            uint32_t c1 = std::max(col_a->first, col_b->first);
+            n->range = RangeRefSpec{std::move(sheet), CellCoord{0, c0}, CellCoord{kWholeColumnLastRow, c1}};
+            return n;
+        }
+
         auto c1 = CellCoord::from_a1(a1_start);
         if (!c1) {
             error = "Invalid cell coordinate: " + a1_start;
@@ -428,6 +590,188 @@ private:
         return n;
     }
 };
+
+// ============================================================================
+// Built-in function registry
+// ============================================================================
+enum class RangeMode : uint8_t {
+    None,          // every argument is a value
+    All,           // every argument may be a range (aggregates)
+    First,         // arg 0
+    FirstAndThird, // SUMIF / AVERAGEIF
+    FirstAndOdd,   // SUMIFS(sum_range, crit_range1, crit1, ...)
+    Even,          // COUNTIFS(crit_range1, crit1, ...)
+    Second,        // VLOOKUP / MATCH
+    SecondAndThird,// XLOOKUP
+    FromThird      // TEXTJOIN
+};
+
+bool accepts_range(RangeMode m, size_t i) {
+    switch (m) {
+        case RangeMode::None: return false;
+        case RangeMode::All: return true;
+        case RangeMode::First: return i == 0;
+        case RangeMode::FirstAndThird: return i == 0 || i == 2;
+        case RangeMode::FirstAndOdd: return i == 0 || (i % 2) == 1;
+        case RangeMode::Even: return (i % 2) == 0;
+        case RangeMode::Second: return i == 1;
+        case RangeMode::SecondAndThird: return i == 1 || i == 2;
+        case RangeMode::FromThird: return i >= 2;
+    }
+    return false;
+}
+
+enum class Fn : uint32_t {
+    Sum, Average, Min, Max, Count, CountA, CountBlank, Product, Median, SumProduct, Large, Small,
+    StdevS, StdevP, VarS, VarP,
+    Abs, Round, RoundUp, RoundDown, Int, Trunc, Mod, Power, Sqrt, Exp, Ln, Log, Log10, Pi, Sign, Ceiling, Floor,
+    And, Or, Not, Xor, IfError, IfNa, Ifs, Switch, Choose, True, False,
+    IsBlank, IsNumber, IsText, IsError, IsNa, IsLogical, Na,
+    Len, Left, Right, Mid, Upper, Lower, Proper, Trim, Concat, TextJoin, Substitute, Replace, Find, Search,
+    Rept, Exact, Value, Text,
+    SumIf, CountIf, AverageIf, SumIfs, CountIfs, AverageIfs, MaxIfs, MinIfs,
+    VLookup, HLookup, XLookup, Match, Index, Row, Column, Rows, Columns,
+    Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days
+};
+
+constexpr uint8_t kVar = 255;
+
+struct FnSpec {
+    const char* name;
+    Fn id;
+    uint8_t min_args;
+    uint8_t max_args;
+    RangeMode ranges;
+    bool auto_errors; // propagate the first error among value arguments automatically
+};
+
+const FnSpec kFunctions[] = {
+    {"SUM", Fn::Sum, 1, kVar, RangeMode::All, true},
+    {"AVERAGE", Fn::Average, 1, kVar, RangeMode::All, true},
+    {"AVG", Fn::Average, 1, kVar, RangeMode::All, true},
+    {"MIN", Fn::Min, 1, kVar, RangeMode::All, true},
+    {"MAX", Fn::Max, 1, kVar, RangeMode::All, true},
+    {"COUNT", Fn::Count, 1, kVar, RangeMode::All, false},
+    {"COUNTA", Fn::CountA, 1, kVar, RangeMode::All, false},
+    {"COUNTBLANK", Fn::CountBlank, 1, 1, RangeMode::All, false},
+    {"PRODUCT", Fn::Product, 1, kVar, RangeMode::All, true},
+    {"MEDIAN", Fn::Median, 1, kVar, RangeMode::All, true},
+    {"SUMPRODUCT", Fn::SumProduct, 1, kVar, RangeMode::All, true},
+    {"LARGE", Fn::Large, 2, 2, RangeMode::First, true},
+    {"SMALL", Fn::Small, 2, 2, RangeMode::First, true},
+    {"STDEV", Fn::StdevS, 1, kVar, RangeMode::All, true},
+    {"STDEV.S", Fn::StdevS, 1, kVar, RangeMode::All, true},
+    {"STDEVP", Fn::StdevP, 1, kVar, RangeMode::All, true},
+    {"STDEV.P", Fn::StdevP, 1, kVar, RangeMode::All, true},
+    {"VAR", Fn::VarS, 1, kVar, RangeMode::All, true},
+    {"VAR.S", Fn::VarS, 1, kVar, RangeMode::All, true},
+    {"VARP", Fn::VarP, 1, kVar, RangeMode::All, true},
+    {"VAR.P", Fn::VarP, 1, kVar, RangeMode::All, true},
+
+    {"ABS", Fn::Abs, 1, 1, RangeMode::None, true},
+    {"ROUND", Fn::Round, 1, 2, RangeMode::None, true},
+    {"ROUNDUP", Fn::RoundUp, 1, 2, RangeMode::None, true},
+    {"ROUNDDOWN", Fn::RoundDown, 1, 2, RangeMode::None, true},
+    {"INT", Fn::Int, 1, 1, RangeMode::None, true},
+    {"TRUNC", Fn::Trunc, 1, 2, RangeMode::None, true},
+    {"MOD", Fn::Mod, 2, 2, RangeMode::None, true},
+    {"POWER", Fn::Power, 2, 2, RangeMode::None, true},
+    {"SQRT", Fn::Sqrt, 1, 1, RangeMode::None, true},
+    {"EXP", Fn::Exp, 1, 1, RangeMode::None, true},
+    {"LN", Fn::Ln, 1, 1, RangeMode::None, true},
+    {"LOG", Fn::Log, 1, 2, RangeMode::None, true},
+    {"LOG10", Fn::Log10, 1, 1, RangeMode::None, true},
+    {"PI", Fn::Pi, 0, 0, RangeMode::None, true},
+    {"SIGN", Fn::Sign, 1, 1, RangeMode::None, true},
+    {"CEILING", Fn::Ceiling, 1, 2, RangeMode::None, true},
+    {"CEILING.MATH", Fn::Ceiling, 1, 2, RangeMode::None, true},
+    {"FLOOR", Fn::Floor, 1, 2, RangeMode::None, true},
+    {"FLOOR.MATH", Fn::Floor, 1, 2, RangeMode::None, true},
+
+    {"AND", Fn::And, 1, kVar, RangeMode::All, true},
+    {"OR", Fn::Or, 1, kVar, RangeMode::All, true},
+    {"NOT", Fn::Not, 1, 1, RangeMode::None, true},
+    {"XOR", Fn::Xor, 1, kVar, RangeMode::All, true},
+    {"IFERROR", Fn::IfError, 2, 2, RangeMode::None, false},
+    {"IFNA", Fn::IfNa, 2, 2, RangeMode::None, false},
+    {"IFS", Fn::Ifs, 2, kVar, RangeMode::None, false},
+    {"SWITCH", Fn::Switch, 3, kVar, RangeMode::None, false},
+    {"CHOOSE", Fn::Choose, 2, kVar, RangeMode::None, false},
+    {"TRUE", Fn::True, 0, 0, RangeMode::None, false},
+    {"FALSE", Fn::False, 0, 0, RangeMode::None, false},
+
+    {"ISBLANK", Fn::IsBlank, 1, 1, RangeMode::None, false},
+    {"ISNUMBER", Fn::IsNumber, 1, 1, RangeMode::None, false},
+    {"ISTEXT", Fn::IsText, 1, 1, RangeMode::None, false},
+    {"ISERROR", Fn::IsError, 1, 1, RangeMode::None, false},
+    {"ISNA", Fn::IsNa, 1, 1, RangeMode::None, false},
+    {"ISLOGICAL", Fn::IsLogical, 1, 1, RangeMode::None, false},
+    {"NA", Fn::Na, 0, 0, RangeMode::None, false},
+
+    {"LEN", Fn::Len, 1, 1, RangeMode::None, true},
+    {"LEFT", Fn::Left, 1, 2, RangeMode::None, true},
+    {"RIGHT", Fn::Right, 1, 2, RangeMode::None, true},
+    {"MID", Fn::Mid, 3, 3, RangeMode::None, true},
+    {"UPPER", Fn::Upper, 1, 1, RangeMode::None, true},
+    {"LOWER", Fn::Lower, 1, 1, RangeMode::None, true},
+    {"PROPER", Fn::Proper, 1, 1, RangeMode::None, true},
+    {"TRIM", Fn::Trim, 1, 1, RangeMode::None, true},
+    {"CONCAT", Fn::Concat, 1, kVar, RangeMode::All, true},
+    {"CONCATENATE", Fn::Concat, 1, kVar, RangeMode::None, true},
+    {"TEXTJOIN", Fn::TextJoin, 3, kVar, RangeMode::FromThird, true},
+    {"SUBSTITUTE", Fn::Substitute, 3, 4, RangeMode::None, true},
+    {"REPLACE", Fn::Replace, 4, 4, RangeMode::None, true},
+    {"FIND", Fn::Find, 2, 3, RangeMode::None, true},
+    {"SEARCH", Fn::Search, 2, 3, RangeMode::None, true},
+    {"REPT", Fn::Rept, 2, 2, RangeMode::None, true},
+    {"EXACT", Fn::Exact, 2, 2, RangeMode::None, true},
+    {"VALUE", Fn::Value, 1, 1, RangeMode::None, true},
+    {"TEXT", Fn::Text, 2, 2, RangeMode::None, true},
+
+    {"SUMIF", Fn::SumIf, 2, 3, RangeMode::FirstAndThird, true},
+    {"COUNTIF", Fn::CountIf, 2, 2, RangeMode::First, true},
+    {"AVERAGEIF", Fn::AverageIf, 2, 3, RangeMode::FirstAndThird, true},
+    {"SUMIFS", Fn::SumIfs, 3, kVar, RangeMode::FirstAndOdd, true},
+    {"COUNTIFS", Fn::CountIfs, 2, kVar, RangeMode::Even, true},
+    {"AVERAGEIFS", Fn::AverageIfs, 3, kVar, RangeMode::FirstAndOdd, true},
+    {"MAXIFS", Fn::MaxIfs, 3, kVar, RangeMode::FirstAndOdd, true},
+    {"MINIFS", Fn::MinIfs, 3, kVar, RangeMode::FirstAndOdd, true},
+
+    {"VLOOKUP", Fn::VLookup, 3, 4, RangeMode::Second, true},
+    {"HLOOKUP", Fn::HLookup, 3, 4, RangeMode::Second, true},
+    {"XLOOKUP", Fn::XLookup, 3, 6, RangeMode::SecondAndThird, false},
+    {"MATCH", Fn::Match, 2, 3, RangeMode::Second, true},
+    {"INDEX", Fn::Index, 2, 3, RangeMode::First, true},
+    {"ROW", Fn::Row, 0, 1, RangeMode::First, false},
+    {"COLUMN", Fn::Column, 0, 1, RangeMode::First, false},
+    {"ROWS", Fn::Rows, 1, 1, RangeMode::First, false},
+    {"COLUMNS", Fn::Columns, 1, 1, RangeMode::First, false},
+
+    {"TODAY", Fn::Today, 0, 0, RangeMode::None, false},
+    {"DATE", Fn::Date, 3, 3, RangeMode::None, true},
+    {"YEAR", Fn::Year, 1, 1, RangeMode::None, true},
+    {"MONTH", Fn::Month, 1, 1, RangeMode::None, true},
+    {"DAY", Fn::Day, 1, 1, RangeMode::None, true},
+    {"WEEKDAY", Fn::Weekday, 1, 2, RangeMode::None, true},
+    {"EDATE", Fn::EDate, 2, 2, RangeMode::None, true},
+    {"EOMONTH", Fn::EoMonth, 2, 2, RangeMode::None, true},
+    {"DATEDIF", Fn::DateDif, 3, 3, RangeMode::None, true},
+    {"DAYS", Fn::Days, 2, 2, RangeMode::None, true},
+};
+
+const FnSpec* find_function(std::string_view upper_name) {
+    for (const auto& f : kFunctions) {
+        if (upper_name == f.name) return &f;
+    }
+    return nullptr;
+}
+
+const FnSpec& spec_of(Fn id) {
+    for (const auto& f : kFunctions) {
+        if (f.id == id) return f;
+    }
+    return kFunctions[0];
+}
 
 // ============================================================================
 // Bytecode Compiler Helper
@@ -468,6 +812,7 @@ public:
                 else if (node.op == "*") op = Opcode::Mul;
                 else if (node.op == "/") op = Opcode::Div;
                 else if (node.op == "^") op = Opcode::Pow;
+                else if (node.op == "&") op = Opcode::Concat;
                 else if (node.op == "=") op = Opcode::Eq;
                 else if (node.op == "!=" || node.op == "<>") op = Opcode::Ne;
                 else if (node.op == "<") op = Opcode::Lt;
@@ -512,42 +857,49 @@ public:
                     return true;
                 }
 
-                // Range aggregation pushdown for SUM/AVERAGE/MIN/MAX/COUNT
+                // Columnar SIMD pushdown for the hot single-range aggregate case
                 std::optional<AggOp> agg_op;
                 if (node.op == "SUM") agg_op = AggOp::Sum;
                 else if (node.op == "AVERAGE" || node.op == "AVG") agg_op = AggOp::Avg;
                 else if (node.op == "MIN") agg_op = AggOp::Min;
                 else if (node.op == "MAX") agg_op = AggOp::Max;
                 else if (node.op == "COUNT") agg_op = AggOp::Count;
-
                 if (agg_op.has_value() && node.children.size() == 1 && node.children[0]->kind == AstNode::Kind::Range) {
                     uint32_t ridx = add_range_ref(node.children[0]->range);
                     out.code.push_back({Opcode::LoadRangeAgg, ridx, static_cast<uint32_t>(*agg_op)});
                     return true;
                 }
 
-                BuiltinFunc bf = BuiltinFunc::Sum;
-                if (node.op == "SUM") bf = BuiltinFunc::Sum;
-                else if (node.op == "AVERAGE" || node.op == "AVG") bf = BuiltinFunc::Avg;
-                else if (node.op == "MIN") bf = BuiltinFunc::Min;
-                else if (node.op == "MAX") bf = BuiltinFunc::Max;
-                else if (node.op == "COUNT") bf = BuiltinFunc::Count;
-                else if (node.op == "ABS") bf = BuiltinFunc::Abs;
-                else if (node.op == "ROUND") bf = BuiltinFunc::Round;
-                else if (node.op == "SQRT") bf = BuiltinFunc::Sqrt;
-                else if (node.op == "LEN") bf = BuiltinFunc::Len;
-                else if (node.op == "CONCAT") bf = BuiltinFunc::Concat;
-                else if (node.op == "UPPER") bf = BuiltinFunc::Upper;
-                else if (node.op == "LOWER") bf = BuiltinFunc::Lower;
-                else {
+                const FnSpec* spec = find_function(node.op);
+                if (!spec) {
                     out.error_msg = "Unknown function: " + node.op;
                     return false;
                 }
-
-                for (const auto& ch : node.children) {
-                    if (!emit_node(*ch)) return false;
+                const size_t argc = node.children.size();
+                if (argc < spec->min_args || (spec->max_args != kVar && argc > spec->max_args)) {
+                    out.error_msg = node.op + " expects " + std::to_string(spec->min_args) +
+                                    (spec->max_args == kVar ? "+" : (spec->max_args == spec->min_args ? "" : ".." + std::to_string(spec->max_args))) +
+                                    " argument(s), got " + std::to_string(argc);
+                    return false;
                 }
-                out.code.push_back({Opcode::CallFunc, static_cast<uint32_t>(bf), static_cast<uint32_t>(node.children.size())});
+                if (spec->id == Fn::Today) out.volatile_fn = true;
+
+                FuncCallSite site;
+                site.func_id = static_cast<uint32_t>(spec->id);
+                for (size_t i = 0; i < argc; ++i) {
+                    const AstNode& ch = *node.children[i];
+                    if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Range) {
+                        site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(ch.range)));
+                    } else if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Cell) {
+                        RangeRefSpec one{ch.cell.sheet, ch.cell.coord, ch.cell.coord};
+                        site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(one)));
+                    } else {
+                        if (!emit_node(ch)) return false;
+                        site.arg_sources.push_back(-1);
+                    }
+                }
+                out.call_sites.push_back(std::move(site));
+                out.code.push_back({Opcode::CallFuncEx, static_cast<uint32_t>(out.call_sites.size() - 1), static_cast<uint32_t>(argc)});
                 return true;
             }
         }
@@ -578,18 +930,41 @@ private:
 };
 
 // ============================================================================
-// VM Arithmetic Helpers with Exact Decimal128 & Unit Algebra
+// VM Arithmetic Helpers with Exact Decimal128, Unit Algebra & Date Math
 // ============================================================================
+bool is_plain_number(const CellValue& v) {
+    return v.is_numeric() && v.unit.is_dimensionless() && v.unit.symbol.empty();
+}
+
 CellValue eval_add_sub(const CellValue& a, const CellValue& b, bool is_sub) {
     if (a.is_error()) return a;
     if (b.is_error()) return b;
 
+    // Date arithmetic: date +/- days, date - date = days
+    if (a.is_date() || b.is_date()) {
+        if (a.is_date() && b.is_date()) {
+            if (!is_sub) return CellValue::from_error(ErrorCode::TypeError);
+            return CellValue::from_int(std::get<IsoDate>(a.data).to_days() - std::get<IsoDate>(b.data).to_days());
+        }
+        const CellValue& dv = a.is_date() ? a : b;
+        const CellValue& nv = a.is_date() ? b : a;
+        if (is_sub && !a.is_date()) return CellValue::from_error(ErrorCode::TypeError);
+        if (!nv.is_empty() && !is_plain_number(nv)) return CellValue::from_error(ErrorCode::TypeError);
+        double days = nv.is_empty() ? 0.0 : *nv.as_double();
+        int64_t delta = static_cast<int64_t>(std::floor(days));
+        IsoDate out = IsoDate::from_days(std::get<IsoDate>(dv.data).to_days() + (is_sub ? -delta : delta));
+        if (out.year < 1 || out.year > 9999) return CellValue::from_error(ErrorCode::Num);
+        return CellValue::from_date(out);
+    }
+
     CellValue lhs = a.is_empty() ? CellValue::from_int(0, b.unit) : a;
     CellValue rhs = b.is_empty() ? CellValue::from_int(0, a.unit) : b;
     if (a.is_empty() && b.is_empty()) return CellValue::from_int(0);
+    if (lhs.is_bool()) lhs = CellValue::from_int(std::get<bool>(lhs.data) ? 1 : 0);
+    if (rhs.is_bool()) rhs = CellValue::from_int(std::get<bool>(rhs.data) ? 1 : 0);
 
     if (!lhs.is_numeric() || !rhs.is_numeric()) {
-        return CellValue::from_error(ErrorCode::TypeError);
+        return CellValue::from_error(ErrorCode::ValueError);
     }
 
     if (!lhs.unit.is_compatible_for_add(rhs.unit)) {
@@ -617,7 +992,13 @@ CellValue eval_add_sub(const CellValue& a, const CellValue& b, bool is_sub) {
     if (lhs.is_int() && rhs.is_int() && std::abs(conv - 1.0) < 1e-12) {
         int64_t va = std::get<int64_t>(lhs.data);
         int64_t vb = std::get<int64_t>(rhs.data);
-        return CellValue::from_int(is_sub ? (va - vb) : (va + vb), lhs.unit);
+        int64_t r = 0;
+        bool overflow = is_sub ? ((vb < 0 && va > INT64_MAX + vb) || (vb > 0 && va < INT64_MIN + vb))
+                               : ((vb > 0 && va > INT64_MAX - vb) || (vb < 0 && va < INT64_MIN - vb));
+        if (!overflow) {
+            r = is_sub ? (va - vb) : (va + vb);
+            return CellValue::from_int(r, lhs.unit);
+        }
     }
 
     double va = *lhs.as_double();
@@ -631,9 +1012,11 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
 
     CellValue lhs = a.is_empty() ? CellValue::from_int(0) : a;
     CellValue rhs = b.is_empty() ? CellValue::from_int(0) : b;
+    if (lhs.is_bool()) lhs = CellValue::from_int(std::get<bool>(lhs.data) ? 1 : 0);
+    if (rhs.is_bool()) rhs = CellValue::from_int(std::get<bool>(rhs.data) ? 1 : 0);
 
     if (!lhs.is_numeric() || !rhs.is_numeric()) {
-        return CellValue::from_error(ErrorCode::TypeError);
+        return CellValue::from_error(ErrorCode::ValueError);
     }
 
     double unit_factor = 1.0;
@@ -654,7 +1037,14 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
         auto db = rhs.as_decimal();
         if (!da || !db) return CellValue::from_error(ErrorCode::ValueError);
         try {
-            Decimal128 raw = is_div ? *da->checked_div(*db) : (*da * *db);
+            Decimal128 raw;
+            if (is_div) {
+                auto q = da->checked_div(*db);
+                if (!q) return CellValue::from_error(ErrorCode::DivZero);
+                raw = *q;
+            } else {
+                raw = *da * *db;
+            }
             if (std::abs(unit_factor - 1.0) > 1e-12) {
                 auto uf = Decimal128::from_double(unit_factor);
                 if (!uf) return CellValue::from_error(ErrorCode::ValueError);
@@ -667,7 +1057,12 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
     }
 
     if (!is_div && lhs.is_int() && rhs.is_int() && std::abs(unit_factor - 1.0) < 1e-12) {
-        return CellValue::from_int(std::get<int64_t>(lhs.data) * std::get<int64_t>(rhs.data), *res_unit);
+        int64_t va = std::get<int64_t>(lhs.data);
+        int64_t vb = std::get<int64_t>(rhs.data);
+        if (va == 0 || vb == 0) return CellValue::from_int(0, *res_unit);
+        if (std::abs(static_cast<double>(va) * static_cast<double>(vb)) < 9.0e18) {
+            return CellValue::from_int(va * vb, *res_unit);
+        }
     }
 
     double va = *lhs.as_double();
@@ -677,9 +1072,58 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
     return CellValue::from_double(res, *res_unit);
 }
 
-CellValue eval_cmp(const CellValue& a, const CellValue& b, Opcode op) {
-    if (a.is_error()) return a;
-    if (b.is_error()) return b;
+int compare_strings_ci(const std::string& a, const std::string& b) {
+    std::string la = ascii_lower(a);
+    std::string lb = ascii_lower(b);
+    if (la < lb) return -1;
+    if (la > lb) return 1;
+    return 0;
+}
+
+// Excel ordering across types: numbers (and dates) < text < logical
+int type_rank(const CellValue& v) {
+    if (v.is_numeric() || v.is_date()) return 0;
+    if (v.is_string()) return 1;
+    if (v.is_bool()) return 2;
+    if (v.is_empty()) return 3;
+    return 4;
+}
+
+double number_or_serial(const CellValue& v) {
+    if (v.is_date()) return std::get<IsoDate>(v.data).to_excel_serial();
+    return v.as_double().value_or(0.0);
+}
+
+CellValue eval_cmp(const CellValue& a_in, const CellValue& b_in, Opcode op) {
+    if (a_in.is_error()) return a_in;
+    if (b_in.is_error()) return b_in;
+
+    // Empty cells compare as 0 against numbers, "" against text and FALSE against logicals
+    CellValue a = a_in;
+    CellValue b = b_in;
+    auto fill_empty = [](CellValue& e, const CellValue& other) {
+        if (!e.is_empty()) return;
+        if (other.is_string()) e = CellValue::from_string("");
+        else if (other.is_bool()) e = CellValue::from_bool(false);
+        else if (other.is_date()) e = CellValue::from_int(0);
+        else e = CellValue::from_int(0, other.unit);
+    };
+    fill_empty(a, b);
+    fill_empty(b, a);
+
+    auto finish = [op](int c) {
+        bool r = false;
+        switch (op) {
+            case Opcode::Eq: r = (c == 0); break;
+            case Opcode::Ne: r = (c != 0); break;
+            case Opcode::Lt: r = (c < 0); break;
+            case Opcode::Le: r = (c <= 0); break;
+            case Opcode::GT: r = (c > 0); break;
+            case Opcode::Ge: r = (c >= 0); break;
+            default: break;
+        }
+        return CellValue::from_bool(r);
+    };
 
     if (a.is_numeric() && b.is_numeric()) {
         if (!a.unit.is_compatible_for_add(b.unit)) {
@@ -693,69 +1137,1531 @@ CellValue eval_cmp(const CellValue& a, const CellValue& b, Opcode op) {
                 if (std::abs(conv - 1.0) > 1e-12) {
                     if (auto f = Decimal128::from_double(conv)) *db = *db * *f;
                 }
-                bool r = false;
-                switch (op) {
-                    case Opcode::Eq: r = (*da == *db); break;
-                    case Opcode::Ne: r = (*da != *db); break;
-                    case Opcode::Lt: r = (*da < *db); break;
-                    case Opcode::Le: r = (*da <= *db); break;
-                    case Opcode::GT: r = (*da > *db); break;
-                    case Opcode::Ge: r = (*da >= *db); break;
-                    default: break;
-                }
-                return CellValue::from_bool(r);
+                return finish(*da < *db ? -1 : (*da == *db ? 0 : 1));
             }
         }
         double va = *a.as_double();
         double vb = *b.as_double() * conv;
-        bool r = false;
-        switch (op) {
-            case Opcode::Eq: r = (va == vb); break;
-            case Opcode::Ne: r = (va != vb); break;
-            case Opcode::Lt: r = (va < vb); break;
-            case Opcode::Le: r = (va <= vb); break;
-            case Opcode::GT: r = (va > vb); break;
-            case Opcode::Ge: r = (va >= vb); break;
-            default: break;
-        }
-        return CellValue::from_bool(r);
+        return finish(va < vb ? -1 : (va == vb ? 0 : 1));
+    }
+
+    if ((a.is_date() || a.is_numeric()) && (b.is_date() || b.is_numeric())) {
+        double va = number_or_serial(a);
+        double vb = number_or_serial(b);
+        return finish(va < vb ? -1 : (va == vb ? 0 : 1));
     }
 
     if (a.is_string() && b.is_string()) {
-        const auto& sa = std::get<std::string>(a.data);
-        const auto& sb = std::get<std::string>(b.data);
-        bool r = false;
-        switch (op) {
-            case Opcode::Eq: r = (sa == sb); break;
-            case Opcode::Ne: r = (sa != sb); break;
-            case Opcode::Lt: r = (sa < sb); break;
-            case Opcode::Le: r = (sa <= sb); break;
-            case Opcode::GT: r = (sa > sb); break;
-            case Opcode::Ge: r = (sa >= sb); break;
-            default: break;
-        }
-        return CellValue::from_bool(r);
+        return finish(compare_strings_ci(std::get<std::string>(a.data), std::get<std::string>(b.data)));
     }
 
-    if (a.is_date() && b.is_date()) {
-        const auto& da = std::get<IsoDate>(a.data);
-        const auto& db = std::get<IsoDate>(b.data);
-        bool r = false;
-        switch (op) {
-            case Opcode::Eq: r = (da == db); break;
-            case Opcode::Ne: r = (da != db); break;
-            case Opcode::Lt: r = (da < db); break;
-            case Opcode::Le: r = (da <= db); break;
-            case Opcode::GT: r = (da > db); break;
-            case Opcode::Ge: r = (da >= db); break;
-            default: break;
-        }
-        return CellValue::from_bool(r);
+    if (a.is_bool() && b.is_bool()) {
+        int va = std::get<bool>(a.data) ? 1 : 0;
+        int vb = std::get<bool>(b.data) ? 1 : 0;
+        return finish(va - vb);
     }
 
-    if (op == Opcode::Eq) return CellValue::from_bool(a.data == b.data);
-    if (op == Opcode::Ne) return CellValue::from_bool(a.data != b.data);
-    return CellValue::from_error(ErrorCode::TypeError);
+    return finish(type_rank(a) - type_rank(b));
+}
+
+// ============================================================================
+// Function-call support: argument views, coercions, criteria & lookups
+// ============================================================================
+struct FnArg {
+    bool is_range = false;
+    CellValue value{};
+    std::string sheet;
+    uint64_t r0 = 0;
+    uint64_t r1 = 0;
+    uint32_t c0 = 0;
+    uint32_t c1 = 0;
+    uint64_t scan_r1 = 0;   // r1 clamped to the sheet's used rows (trailing rows are all empty)
+    bool scan_none = false; // the whole range lies below the used area
+};
+
+class Args {
+public:
+    Args(std::vector<FnArg>& a, const EvalContext& ctx) : a_(a), ctx_(ctx) {}
+
+    [[nodiscard]] size_t size() const { return a_.size(); }
+    [[nodiscard]] bool is_range(size_t i) const { return a_[i].is_range; }
+
+    [[nodiscard]] uint64_t rows(size_t i) const { return a_[i].is_range ? (a_[i].r1 - a_[i].r0 + 1) : 1; }
+    [[nodiscard]] uint32_t cols(size_t i) const { return a_[i].is_range ? (a_[i].c1 - a_[i].c0 + 1) : 1; }
+    // Rows that can contain data (beyond these every cell is empty)
+    [[nodiscard]] uint64_t scan_rows(size_t i) const {
+        if (!a_[i].is_range) return 1;
+        if (a_[i].scan_none || a_[i].scan_r1 < a_[i].r0) return 0;
+        return a_[i].scan_r1 - a_[i].r0 + 1;
+    }
+
+    [[nodiscard]] CellValue cell(size_t i, uint64_t r, uint32_t c) const {
+        const FnArg& f = a_[i];
+        if (!f.is_range) return (r == 0 && c == 0) ? f.value : CellValue::empty();
+        if (!ctx_.resolve_cell) return CellValue::from_error(ErrorCode::Ref);
+        return ctx_.resolve_cell(f.sheet, CellCoord{f.r0 + r, f.c0 + c});
+    }
+
+    // Scalar view: a range collapses to its top-left cell
+    [[nodiscard]] CellValue v(size_t i) const {
+        return a_[i].is_range ? cell(i, 0, 0) : a_[i].value;
+    }
+
+    [[nodiscard]] const FnArg& raw(size_t i) const { return a_[i]; }
+
+    // Visits each cell (row-major) of a range argument or the single value of a scalar one.
+    // Callback returns false to stop early.
+    template <class F>
+    bool each(size_t i, F&& f) const {
+        if (!a_[i].is_range) return f(a_[i].value, false);
+        const uint64_t nr = scan_rows(i);
+        const uint32_t nc = cols(i);
+        for (uint64_t r = 0; r < nr; ++r) {
+            for (uint32_t c = 0; c < nc; ++c) {
+                if (!f(cell(i, r, c), true)) return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    std::vector<FnArg>& a_;
+    const EvalContext& ctx_;
+};
+
+std::optional<double> parse_number_text(std::string_view raw) {
+    std::string s(trim_sv(raw));
+    if (s.empty()) return std::nullopt;
+    bool percent = false;
+    if (s.back() == '%') {
+        percent = true;
+        s.pop_back();
+    }
+    std::string clean;
+    clean.reserve(s.size());
+    for (char ch : s) {
+        if (ch == ',') continue;
+        clean.push_back(ch);
+    }
+    if (!clean.empty() && clean.front() == '+') clean.erase(clean.begin());
+    if (clean.empty()) return std::nullopt;
+    double d = 0.0;
+    auto [p, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), d);
+    if (ec != std::errc{} || p != clean.data() + clean.size() || !std::isfinite(d)) return std::nullopt;
+    return percent ? d / 100.0 : d;
+}
+
+// Excel-style numeric coercion of a scalar value
+std::optional<double> to_num(const CellValue& v) {
+    if (v.is_empty()) return 0.0;
+    if (v.is_numeric()) return v.as_double();
+    if (v.is_bool()) return std::get<bool>(v.data) ? 1.0 : 0.0;
+    if (v.is_date()) return std::get<IsoDate>(v.data).to_excel_serial();
+    if (v.is_string()) {
+        if (auto d = parse_number_text(std::get<std::string>(v.data))) return d;
+        if (auto dt = IsoDate::parse(std::get<std::string>(v.data))) return dt->to_excel_serial();
+    }
+    return std::nullopt;
+}
+
+std::optional<IsoDate> to_date(const CellValue& v) {
+    if (v.is_date()) return std::get<IsoDate>(v.data);
+    if (v.is_string()) {
+        if (auto d = IsoDate::parse(std::get<std::string>(v.data))) return d;
+        if (auto n = parse_number_text(std::get<std::string>(v.data))) return IsoDate::from_excel_serial(*n);
+        return std::nullopt;
+    }
+    if (v.is_numeric()) return IsoDate::from_excel_serial(*v.as_double());
+    return std::nullopt;
+}
+
+std::optional<bool> to_bool(const CellValue& v) {
+    if (v.is_bool()) return std::get<bool>(v.data);
+    if (v.is_empty()) return false;
+    if (v.is_numeric()) return *v.as_double() != 0.0;
+    if (v.is_string()) {
+        std::string u = ascii_upper(trim_sv(std::get<std::string>(v.data)));
+        if (u == "TRUE") return true;
+        if (u == "FALSE") return false;
+    }
+    return std::nullopt;
+}
+
+std::string to_text(const CellValue& v) {
+    return v.to_text_value();
+}
+
+CellValue err(ErrorCode e) { return CellValue::from_error(e); }
+
+// Excel ROUND family on the decimal representation (ROUND(2.675, 2) = 2.68, not 2.67)
+// mode 0 = half away from zero, 1 = away from zero (ROUNDUP), 2 = toward zero (ROUNDDOWN)
+double excel_round(double v, int digits, int mode) {
+    if (!std::isfinite(v) || v == 0.0) return v;
+    digits = std::clamp(digits, -300, 300);
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%.14e", std::abs(v));
+    std::string mant;
+    const char* p = buf;
+    mant.push_back(*p++);
+    if (*p == '.') ++p;
+    while (*p && *p != 'e') mant.push_back(*p++);
+    int exp10 = (*p == 'e') ? std::atoi(p + 1) : 0;
+    const bool neg = v < 0;
+    const int keep = exp10 + 1 + digits;
+    auto nonzero_from = [&](size_t from) {
+        for (size_t k = from; k < mant.size(); ++k) if (mant[k] != '0') return true;
+        return false;
+    };
+    auto build = [&](const std::string& digits_str, int scale) {
+        std::string s = digits_str + "e" + std::to_string(scale);
+        double out = 0.0;
+        std::from_chars(s.data(), s.data() + s.size(), out);
+        return neg ? -out : out;
+    };
+    if (keep <= 0) {
+        bool up = false;
+        if (mode == 0) up = (keep == 0 && mant[0] >= '5');
+        else if (mode == 1) up = nonzero_from(0);
+        if (!up) return 0.0;
+        return build("1", -digits);
+    }
+    if (keep >= static_cast<int>(mant.size())) return v;
+    std::string kept = mant.substr(0, static_cast<size_t>(keep));
+    bool up = false;
+    if (mode == 0) up = mant[static_cast<size_t>(keep)] >= '5';
+    else if (mode == 1) up = nonzero_from(static_cast<size_t>(keep));
+    if (up) {
+        int i = keep - 1;
+        while (i >= 0) {
+            if (kept[static_cast<size_t>(i)] == '9') {
+                kept[static_cast<size_t>(i)] = '0';
+                --i;
+            } else {
+                ++kept[static_cast<size_t>(i)];
+                break;
+            }
+        }
+        if (i < 0) kept.insert(kept.begin(), '1');
+    }
+    return build(kept, exp10 + 1 - keep);
+}
+
+CellValue rounded_like(const CellValue& src, double r) {
+    if (src.is_decimal()) {
+        if (auto d = Decimal128::from_double(r)) return CellValue::from_decimal(*d, src.unit);
+    }
+    if (src.is_int() && std::floor(r) == r && std::abs(r) < 9e18) return CellValue::from_int(static_cast<int64_t>(r), src.unit);
+    return CellValue::from_double(r, src.unit);
+}
+
+// ---- Wildcards & criteria -------------------------------------------------
+char32_t lower32(char32_t c) {
+    return (c >= U'A' && c <= U'Z') ? c + 32 : c;
+}
+
+std::u32string lower_u32(std::string_view s) {
+    std::u32string u = utf8_to_u32(s);
+    for (auto& c : u) c = lower32(c);
+    return u;
+}
+
+// Excel wildcard match: * any run, ? any single char, ~ escapes the next char
+bool wildcard_match(const std::u32string& pat, const std::u32string& txt) {
+    size_t p = 0, t = 0, star_p = std::u32string::npos, star_t = 0;
+    while (t < txt.size()) {
+        if (p < pat.size() && pat[p] == U'~' && p + 1 < pat.size()) {
+            if (pat[p + 1] == txt[t]) { p += 2; ++t; continue; }
+        } else if (p < pat.size() && pat[p] == U'?') {
+            ++p; ++t; continue;
+        } else if (p < pat.size() && pat[p] == U'*') {
+            star_p = p++;
+            star_t = t;
+            continue;
+        } else if (p < pat.size() && pat[p] == txt[t]) {
+            ++p; ++t; continue;
+        }
+        if (star_p != std::u32string::npos) {
+            p = star_p + 1;
+            t = ++star_t;
+            continue;
+        }
+        return false;
+    }
+    while (p < pat.size() && pat[p] == U'*') ++p;
+    return p == pat.size();
+}
+
+bool has_wildcards(std::string_view s) {
+    return s.find_first_of("*?~") != std::string_view::npos;
+}
+
+struct Criterion {
+    enum class Op { Eq, Ne, Lt, Le, Gt, Ge } op = Op::Eq;
+    enum class Kind { Number, Text, Bool, Empty } kind = Kind::Text;
+    double num = 0.0;
+    bool bval = false;
+    std::u32string text; // lowercased
+    std::string text_raw;
+};
+
+Criterion build_criterion(const CellValue& c) {
+    Criterion cr;
+    if (c.is_numeric() || c.is_date()) {
+        cr.kind = Criterion::Kind::Number;
+        cr.num = number_or_serial(c);
+        return cr;
+    }
+    if (c.is_bool()) {
+        cr.kind = Criterion::Kind::Bool;
+        cr.bval = std::get<bool>(c.data);
+        return cr;
+    }
+    if (c.is_empty()) {
+        cr.kind = Criterion::Kind::Empty;
+        return cr;
+    }
+    std::string s = c.to_raw_string();
+    std::string_view sv = s;
+    if (sv.rfind("<=", 0) == 0) { cr.op = Criterion::Op::Le; sv.remove_prefix(2); }
+    else if (sv.rfind(">=", 0) == 0) { cr.op = Criterion::Op::Ge; sv.remove_prefix(2); }
+    else if (sv.rfind("<>", 0) == 0) { cr.op = Criterion::Op::Ne; sv.remove_prefix(2); }
+    else if (sv.rfind("<", 0) == 0) { cr.op = Criterion::Op::Lt; sv.remove_prefix(1); }
+    else if (sv.rfind(">", 0) == 0) { cr.op = Criterion::Op::Gt; sv.remove_prefix(1); }
+    else if (sv.rfind("=", 0) == 0) { cr.op = Criterion::Op::Eq; sv.remove_prefix(1); }
+    if (sv.empty()) {
+        cr.kind = Criterion::Kind::Empty;
+        return cr;
+    }
+    if (auto d = parse_number_text(sv)) {
+        cr.kind = Criterion::Kind::Number;
+        cr.num = *d;
+        return cr;
+    }
+    if (auto dt = IsoDate::parse(sv)) {
+        cr.kind = Criterion::Kind::Number;
+        cr.num = dt->to_excel_serial();
+        return cr;
+    }
+    std::string up = ascii_upper(sv);
+    if (up == "TRUE" || up == "FALSE") {
+        cr.kind = Criterion::Kind::Bool;
+        cr.bval = (up == "TRUE");
+        return cr;
+    }
+    cr.kind = Criterion::Kind::Text;
+    cr.text_raw = std::string(sv);
+    cr.text = lower_u32(sv);
+    return cr;
+}
+
+bool criterion_matches(const Criterion& cr, const CellValue& v) {
+    using Op = Criterion::Op;
+    auto cmp_result = [&](int c) {
+        switch (cr.op) {
+            case Op::Eq: return c == 0;
+            case Op::Ne: return c != 0;
+            case Op::Lt: return c < 0;
+            case Op::Le: return c <= 0;
+            case Op::Gt: return c > 0;
+            case Op::Ge: return c >= 0;
+        }
+        return false;
+    };
+    const bool empty = v.is_empty() || (v.is_string() && std::get<std::string>(v.data).empty());
+    switch (cr.kind) {
+        case Criterion::Kind::Empty:
+            return (cr.op == Op::Ne) ? !empty : empty;
+        case Criterion::Kind::Number: {
+            if (!(v.is_numeric() || v.is_date())) return cr.op == Op::Ne;
+            double x = number_or_serial(v);
+            return cmp_result(x < cr.num ? -1 : (x == cr.num ? 0 : 1));
+        }
+        case Criterion::Kind::Bool: {
+            if (!v.is_bool()) return cr.op == Op::Ne;
+            return cmp_result(static_cast<int>(std::get<bool>(v.data)) - static_cast<int>(cr.bval));
+        }
+        case Criterion::Kind::Text: {
+            if (!v.is_string()) return cr.op == Op::Ne;
+            std::u32string t = lower_u32(std::get<std::string>(v.data));
+            if (cr.op == Op::Eq || cr.op == Op::Ne) {
+                bool m = wildcard_match(cr.text, t);
+                return (cr.op == Op::Eq) ? m : !m;
+            }
+            int c = (t < cr.text) ? -1 : (t == cr.text ? 0 : 1);
+            return cmp_result(c);
+        }
+    }
+    return false;
+}
+
+// ---- Lookup comparison ------------------------------------------------------
+// Returns <0, 0, >0 when both values are of the same Excel type class; nullopt otherwise.
+std::optional<int> lookup_cmp(const CellValue& key, const CellValue& target) {
+    int rk = type_rank(key);
+    int rt = type_rank(target);
+    if (rk != rt || rk >= 3) return std::nullopt;
+    if (rk == 0) {
+        double a = number_or_serial(key);
+        double b = number_or_serial(target);
+        return a < b ? -1 : (a == b ? 0 : 1);
+    }
+    if (rk == 1) return compare_strings_ci(std::get<std::string>(key.data), std::get<std::string>(target.data));
+    return static_cast<int>(std::get<bool>(key.data)) - static_cast<int>(std::get<bool>(target.data));
+}
+
+bool lookup_equal(const CellValue& key, const CellValue& target, bool allow_wild) {
+    if (allow_wild && target.is_string() && key.is_string() && has_wildcards(std::get<std::string>(target.data))) {
+        return wildcard_match(lower_u32(std::get<std::string>(target.data)), lower_u32(std::get<std::string>(key.data)));
+    }
+    auto c = lookup_cmp(key, target);
+    return c && *c == 0;
+}
+
+// ---- TEXT() formatting ------------------------------------------------------
+std::string group_thousands(const std::string& int_part) {
+    std::string out;
+    int cnt = 0;
+    for (auto it = int_part.rbegin(); it != int_part.rend(); ++it) {
+        if (cnt == 3) {
+            out.push_back(',');
+            cnt = 0;
+        }
+        out.push_back(*it);
+        ++cnt;
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+bool looks_like_date_format(std::string_view fmt) {
+    bool in_quote = false;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        char c = fmt[i];
+        if (c == '"') { in_quote = !in_quote; continue; }
+        if (in_quote) continue;
+        if (c == '\\') { ++i; continue; }
+        char l = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (l == 'y' || l == 'd' || l == 'a') return true;
+    }
+    return false;
+}
+
+std::string format_date_pattern(const IsoDate& d, std::string_view fmt) {
+    static const char* kDayShortEn[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char* kDayLongEn[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char* kDayKo[] = {"일", "월", "화", "수", "목", "금", "토"};
+    static const char* kMonShortEn[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const char* kMonLongEn[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+    const int64_t wd = ((d.to_days() + 4) % 7 + 7) % 7; // 0 = Sunday
+    std::string out;
+    size_t i = 0;
+    auto run = [&](char ch) {
+        size_t n = 0;
+        while (i + n < fmt.size() && std::tolower(static_cast<unsigned char>(fmt[i + n])) == ch) ++n;
+        return n;
+    };
+    while (i < fmt.size()) {
+        char c = fmt[i];
+        char l = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c == '"') {
+            size_t j = fmt.find('"', i + 1);
+            if (j == std::string_view::npos) j = fmt.size();
+            out.append(fmt.substr(i + 1, j - i - 1));
+            i = (j < fmt.size()) ? j + 1 : j;
+            continue;
+        }
+        if (c == '\\' && i + 1 < fmt.size()) {
+            out.push_back(fmt[i + 1]);
+            i += 2;
+            continue;
+        }
+        char buf[16]{};
+        if (l == 'y') {
+            size_t n = run('y');
+            if (n <= 2) std::snprintf(buf, sizeof(buf), "%02d", d.year % 100);
+            else std::snprintf(buf, sizeof(buf), "%04d", d.year);
+            out += buf;
+            i += n;
+        } else if (l == 'm') {
+            size_t n = run('m');
+            if (n == 1) std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(d.month));
+            else if (n == 2) std::snprintf(buf, sizeof(buf), "%02u", static_cast<unsigned>(d.month));
+            if (n <= 2) out += buf;
+            else if (n == 3) out += kMonShortEn[d.month - 1];
+            else out += kMonLongEn[d.month - 1];
+            i += n;
+        } else if (l == 'd') {
+            size_t n = run('d');
+            if (n == 1) { std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(d.day)); out += buf; }
+            else if (n == 2) { std::snprintf(buf, sizeof(buf), "%02u", static_cast<unsigned>(d.day)); out += buf; }
+            else if (n == 3) out += kDayShortEn[wd];
+            else out += kDayLongEn[wd];
+            i += n;
+        } else if (l == 'a') {
+            size_t n = run('a');
+            if (n >= 3) {
+                out += kDayKo[wd];
+                if (n >= 4) out += "요일";
+            } else {
+                out.append(n, c);
+            }
+            i += n;
+        } else {
+            out.push_back(c);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string format_number_pattern(double v, std::string_view full_fmt) {
+    // Choose section: positive;negative;zero
+    std::vector<std::string_view> sections;
+    {
+        bool in_quote = false;
+        size_t start = 0;
+        for (size_t i = 0; i < full_fmt.size(); ++i) {
+            if (full_fmt[i] == '"') in_quote = !in_quote;
+            else if (!in_quote && full_fmt[i] == ';') {
+                sections.push_back(full_fmt.substr(start, i - start));
+                start = i + 1;
+            }
+        }
+        sections.push_back(full_fmt.substr(start));
+    }
+    std::string_view fmt = sections[0];
+    bool explicit_neg = false;
+    if (v < 0 && sections.size() >= 2) {
+        fmt = sections[1];
+        explicit_neg = true;
+    } else if (v == 0 && sections.size() >= 3) {
+        fmt = sections[2];
+    }
+
+    std::string prefix, suffix, pattern;
+    bool percent = false;
+    bool seen_digits = false;
+    bool after_digits = false;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        char c = fmt[i];
+        std::string lit;
+        if (c == '"') {
+            size_t j = fmt.find('"', i + 1);
+            if (j == std::string_view::npos) j = fmt.size();
+            lit = std::string(fmt.substr(i + 1, j - i - 1));
+            i = j;
+        } else if (c == '\\' && i + 1 < fmt.size()) {
+            lit = std::string(1, fmt[++i]);
+        } else if (c == '0' || c == '#' || c == '?' || ((c == ',' || c == '.') && !after_digits)) {
+            if (c == ',' || c == '.' || seen_digits || c == '0' || c == '#' || c == '?') {
+                pattern.push_back(c);
+                if (c == '0' || c == '#' || c == '?') seen_digits = true;
+                continue;
+            }
+        } else if (c == '%') {
+            percent = true;
+            lit = "%";
+        } else if (c == '_' && i + 1 < fmt.size()) {
+            ++i;
+            lit = " ";
+        } else if (c == '*' && i + 1 < fmt.size()) {
+            ++i;
+            continue;
+        } else {
+            lit = std::string(1, c);
+        }
+        if (seen_digits) {
+            after_digits = true;
+            suffix += lit;
+        } else {
+            prefix += lit;
+        }
+    }
+    if (!seen_digits) {
+        // Pure literal section (e.g. "-" for zero)
+        return prefix + suffix;
+    }
+
+    size_t dot = pattern.find('.');
+    std::string int_pat = pattern.substr(0, dot);
+    std::string frac_pat = (dot == std::string::npos) ? "" : pattern.substr(dot + 1);
+    const bool thousands = int_pat.find(',') != std::string::npos;
+    int min_int = 0;
+    for (char c : int_pat) if (c == '0') ++min_int;
+    int decimals = 0, min_frac = 0;
+    for (char c : frac_pat) {
+        if (c == '0' || c == '#' || c == '?') ++decimals;
+        if (c == '0') ++min_frac;
+    }
+
+    double x = std::abs(v) * (percent ? 100.0 : 1.0);
+    x = excel_round(x, decimals, 0);
+    char buf[512]{};
+    std::snprintf(buf, sizeof(buf), "%.*f", decimals, x);
+    std::string num(buf);
+    std::string ip = num, fp;
+    if (size_t d = num.find('.'); d != std::string::npos) {
+        ip = num.substr(0, d);
+        fp = num.substr(d + 1);
+    }
+    while (static_cast<int>(fp.size()) > min_frac && !fp.empty() && fp.back() == '0') fp.pop_back();
+    if (ip == "0" && min_int == 0) ip.clear();
+    while (static_cast<int>(ip.size()) < min_int) ip.insert(ip.begin(), '0');
+    if (thousands) ip = group_thousands(ip);
+    std::string out = prefix + ip;
+    if (!fp.empty() || min_frac > 0) out += "." + fp;
+    out += suffix;
+    if (v < 0 && !explicit_neg && x != 0.0) out = "-" + out;
+    return out;
+}
+
+CellValue fn_text(const CellValue& val, const std::string& fmt) {
+    std::string up = ascii_upper(fmt);
+    if (up.empty() || up == "GENERAL" || up == "@") return CellValue::from_string(to_text(val));
+    if (looks_like_date_format(fmt)) {
+        auto d = to_date(val);
+        if (!d) return val.is_string() ? CellValue::from_string(std::get<std::string>(val.data)) : err(ErrorCode::ValueError);
+        return CellValue::from_string(format_date_pattern(*d, fmt));
+    }
+    if (val.is_string()) {
+        auto n = parse_number_text(std::get<std::string>(val.data));
+        if (!n) return CellValue::from_string(std::get<std::string>(val.data));
+        return CellValue::from_string(format_number_pattern(*n, fmt));
+    }
+    auto n = to_num(val);
+    if (!n) return err(ErrorCode::ValueError);
+    return CellValue::from_string(format_number_pattern(*n, fmt));
+}
+
+// ---- Numeric collection helpers --------------------------------------------
+// Collects numbers Excel-style: range cells contribute numbers only (text/bool ignored),
+// direct scalar arguments are coerced ("5" -> 5, TRUE -> 1). Returns an error if met.
+std::optional<CellValue> collect_numbers(const Args& a, size_t from, std::vector<double>& out) {
+    std::optional<CellValue> error;
+    for (size_t i = from; i < a.size() && !error; ++i) {
+        a.each(i, [&](const CellValue& v, bool from_range) {
+            if (v.is_error()) { error = v; return false; }
+            if (from_range) {
+                if (v.is_numeric()) out.push_back(*v.as_double());
+                return true;
+            }
+            if (v.is_empty()) return true;
+            auto n = to_num(v);
+            if (!n) { error = err(ErrorCode::ValueError); return false; }
+            out.push_back(*n);
+            return true;
+        });
+    }
+    return error;
+}
+
+CellValue aggregate_sum(const Args& a, bool want_average) {
+    CellValue acc = CellValue::from_int(0);
+    bool first = true;
+    uint64_t count = 0;
+    std::optional<CellValue> error;
+    for (size_t i = 0; i < a.size() && !error; ++i) {
+        a.each(i, [&](const CellValue& v, bool from_range) {
+            if (v.is_error()) { error = v; return false; }
+            CellValue x;
+            if (v.is_numeric()) {
+                x = v;
+            } else if (from_range || v.is_empty()) {
+                return true;
+            } else {
+                auto n = to_num(v);
+                if (!n) { error = err(ErrorCode::ValueError); return false; }
+                x = CellValue::from_double(*n);
+            }
+            acc = first ? x : eval_add_sub(acc, x, false);
+            first = false;
+            ++count;
+            if (acc.is_error()) { error = acc; return false; }
+            return true;
+        });
+    }
+    if (error) return *error;
+    if (!want_average) return acc;
+    if (count == 0) return err(ErrorCode::DivZero);
+    return eval_mul_div(acc, CellValue::from_int(static_cast<int64_t>(count)), true);
+}
+
+CellValue aggregate_minmax(const Args& a, bool want_max) {
+    std::optional<CellValue> best;
+    std::optional<CellValue> error;
+    for (size_t i = 0; i < a.size() && !error; ++i) {
+        a.each(i, [&](const CellValue& v, bool from_range) {
+            if (v.is_error()) { error = v; return false; }
+            CellValue x;
+            if (v.is_numeric() || v.is_date()) {
+                x = v;
+            } else if (from_range || v.is_empty()) {
+                return true;
+            } else {
+                auto n = to_num(v);
+                if (!n) { error = err(ErrorCode::ValueError); return false; }
+                x = CellValue::from_double(*n);
+            }
+            if (!best) {
+                best = x;
+                return true;
+            }
+            CellValue c = eval_cmp(x, *best, want_max ? Opcode::GT : Opcode::Lt);
+            if (c.is_error()) { error = c; return false; }
+            if (std::get<bool>(c.data)) best = x;
+            return true;
+        });
+    }
+    if (error) return *error;
+    return best.value_or(CellValue::from_int(0));
+}
+
+// Iterates aligned cells of criteria ranges; calls on_match(row, col) for rows meeting all criteria.
+// pairs: list of (range_arg_index, criterion). Returns false on shape mismatch.
+template <class F>
+bool for_each_match(const Args& a, const std::vector<std::pair<size_t, Criterion>>& pairs, uint64_t rows, uint32_t cols, F&& on_match) {
+    for (const auto& [idx, _] : pairs) {
+        if (a.rows(idx) != rows || a.cols(idx) != cols) return false;
+    }
+    // Scan only the area that can hold data, but count empty trailing cells when criteria accept empties
+    uint64_t scan = 0;
+    for (const auto& [idx, _] : pairs) scan = std::max(scan, a.scan_rows(idx));
+    scan = std::min(scan, rows);
+    for (uint64_t r = 0; r < scan; ++r) {
+        for (uint32_t c = 0; c < cols; ++c) {
+            bool ok = true;
+            for (const auto& [idx, cr] : pairs) {
+                if (!criterion_matches(cr, a.cell(idx, r, c))) { ok = false; break; }
+            }
+            if (ok) on_match(r, c);
+        }
+    }
+    if (scan < rows) {
+        bool empty_ok = true;
+        for (const auto& [idx, cr] : pairs) {
+            if (!criterion_matches(cr, CellValue::empty())) { empty_ok = false; break; }
+        }
+        if (empty_ok) {
+            for (uint64_t r = scan; r < rows; ++r) {
+                for (uint32_t c = 0; c < cols; ++c) on_match(r, c);
+                if (r - scan > 2'000'000) break; // whole-column safety cap
+            }
+        }
+    }
+    return true;
+}
+
+int64_t days_in_month(int32_t y, int32_t m) {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+    return kDays[m - 1];
+}
+
+std::optional<IsoDate> add_months(const IsoDate& d, int64_t months) {
+    int64_t total = static_cast<int64_t>(d.year) * 12 + (d.month - 1) + months;
+    int64_t y = total >= 0 ? total / 12 : -((11 - total) / 12);
+    int64_t m = total - y * 12 + 1;
+    if (y < 1 || y > 9999) return std::nullopt;
+    int64_t day = std::min<int64_t>(d.day, days_in_month(static_cast<int32_t>(y), static_cast<int32_t>(m)));
+    return IsoDate{static_cast<int32_t>(y), static_cast<uint8_t>(m), static_cast<uint8_t>(day)};
+}
+
+IsoDate today_local() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return IsoDate{tm.tm_year + 1900, static_cast<uint8_t>(tm.tm_mon + 1), static_cast<uint8_t>(tm.tm_mday)};
+}
+
+CellValue int_arg(const Args& a, size_t i, int64_t& out) {
+    auto n = to_num(a.v(i));
+    if (!n) return err(ErrorCode::ValueError);
+    out = static_cast<int64_t>(std::trunc(*n));
+    return CellValue::empty();
+}
+
+// Generic 1-D lookup over a range argument: returns 0-based index or nullopt
+std::optional<uint64_t> lookup_index(const Args& a, size_t idx, const CellValue& target, int match_mode, bool reverse, bool allow_wild) {
+    const bool vertical = a.cols(idx) == 1;
+    const uint64_t len = vertical ? a.rows(idx) : a.cols(idx);
+    const uint64_t scan_len = vertical ? std::min(len, a.scan_rows(idx)) : len;
+    auto at = [&](uint64_t k) { return vertical ? a.cell(idx, k, 0) : a.cell(idx, 0, static_cast<uint32_t>(k)); };
+    std::optional<uint64_t> best;
+    CellValue best_v;
+    for (uint64_t step = 0; step < scan_len; ++step) {
+        uint64_t k = reverse ? (scan_len - 1 - step) : step;
+        CellValue key = at(k);
+        if (match_mode == 0 || match_mode == 2) {
+            if (lookup_equal(key, target, allow_wild || match_mode == 2)) return k;
+            continue;
+        }
+        auto c = lookup_cmp(key, target);
+        if (!c) continue;
+        if (*c == 0) return k;
+        if (match_mode == -1 && *c < 0) {
+            if (!best || lookup_cmp(key, best_v).value_or(0) > 0) { best = k; best_v = key; }
+        } else if (match_mode == 1 && *c > 0) {
+            if (!best || lookup_cmp(key, best_v).value_or(0) < 0) { best = k; best_v = key; }
+        }
+    }
+    return best;
+}
+
+std::optional<uint64_t> sorted_lookup(const Args& a, size_t idx, const CellValue& target, bool vertical, uint32_t fixed, bool descending) {
+    const uint64_t len = vertical ? a.rows(idx) : a.cols(idx);
+    const uint64_t scan_len = vertical ? std::min(len, a.scan_rows(idx)) : len;
+    std::optional<uint64_t> best;
+    for (uint64_t k = 0; k < scan_len; ++k) {
+        CellValue key = vertical ? a.cell(idx, k, fixed) : a.cell(idx, fixed, static_cast<uint32_t>(k));
+        auto c = lookup_cmp(key, target);
+        if (!c) continue;
+        if (!descending) {
+            if (*c <= 0) best = k;
+            else break;
+        } else {
+            if (*c >= 0) best = k;
+            else break;
+        }
+    }
+    return best;
+}
+
+CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
+    const size_t n = a.size();
+    switch (id) {
+        // ---------------- Aggregates ----------------
+        case Fn::Sum: return aggregate_sum(a, false);
+        case Fn::Average: return aggregate_sum(a, true);
+        case Fn::Min: return aggregate_minmax(a, false);
+        case Fn::Max: return aggregate_minmax(a, true);
+        case Fn::Count: {
+            int64_t cnt = 0;
+            for (size_t i = 0; i < n; ++i) {
+                a.each(i, [&](const CellValue& v, bool from_range) {
+                    if (v.is_numeric() || v.is_date()) ++cnt;
+                    else if (!from_range && (v.is_bool() || (v.is_string() && parse_number_text(std::get<std::string>(v.data))))) ++cnt;
+                    return true;
+                });
+            }
+            return CellValue::from_int(cnt);
+        }
+        case Fn::CountA: {
+            int64_t cnt = 0;
+            for (size_t i = 0; i < n; ++i) {
+                a.each(i, [&](const CellValue& v, bool) {
+                    if (!v.is_empty()) ++cnt;
+                    return true;
+                });
+            }
+            return CellValue::from_int(cnt);
+        }
+        case Fn::CountBlank: {
+            uint64_t total = a.rows(0) * a.cols(0);
+            uint64_t filled = 0;
+            a.each(0, [&](const CellValue& v, bool) {
+                if (!(v.is_empty() || (v.is_string() && std::get<std::string>(v.data).empty()))) ++filled;
+                return true;
+            });
+            return CellValue::from_int(static_cast<int64_t>(total - filled));
+        }
+        case Fn::Product: {
+            CellValue acc = CellValue::from_int(1);
+            std::optional<CellValue> error;
+            for (size_t i = 0; i < n && !error; ++i) {
+                a.each(i, [&](const CellValue& v, bool from_range) {
+                    if (v.is_error()) { error = v; return false; }
+                    CellValue x;
+                    if (v.is_numeric()) x = v;
+                    else if (from_range || v.is_empty()) return true;
+                    else {
+                        auto num = to_num(v);
+                        if (!num) { error = err(ErrorCode::ValueError); return false; }
+                        x = CellValue::from_double(*num);
+                    }
+                    acc = eval_mul_div(acc, x, false);
+                    if (acc.is_error()) { error = acc; return false; }
+                    return true;
+                });
+            }
+            return error ? *error : acc;
+        }
+        case Fn::Median:
+        case Fn::StdevS:
+        case Fn::StdevP:
+        case Fn::VarS:
+        case Fn::VarP: {
+            std::vector<double> xs;
+            if (auto e = collect_numbers(a, 0, xs)) return *e;
+            if (id == Fn::Median) {
+                if (xs.empty()) return err(ErrorCode::Num);
+                std::sort(xs.begin(), xs.end());
+                size_t m = xs.size() / 2;
+                return CellValue::from_double((xs.size() % 2) ? xs[m] : (xs[m - 1] + xs[m]) / 2.0);
+            }
+            const bool sample = (id == Fn::StdevS || id == Fn::VarS);
+            if (xs.size() < (sample ? 2u : 1u)) return err(ErrorCode::DivZero);
+            double mean = 0.0;
+            for (double x : xs) mean += x;
+            mean /= static_cast<double>(xs.size());
+            double ss = 0.0;
+            for (double x : xs) ss += (x - mean) * (x - mean);
+            double var = ss / static_cast<double>(xs.size() - (sample ? 1 : 0));
+            return CellValue::from_double((id == Fn::StdevS || id == Fn::StdevP) ? std::sqrt(var) : var);
+        }
+        case Fn::Large:
+        case Fn::Small: {
+            std::vector<double> xs;
+            a.each(0, [&](const CellValue& v, bool) {
+                if (v.is_numeric()) xs.push_back(*v.as_double());
+                return true;
+            });
+            auto k = to_num(a.v(1));
+            if (!k) return err(ErrorCode::ValueError);
+            int64_t ki = static_cast<int64_t>(std::ceil(*k));
+            if (ki < 1 || ki > static_cast<int64_t>(xs.size())) return err(ErrorCode::Num);
+            std::sort(xs.begin(), xs.end());
+            size_t pos = (id == Fn::Small) ? static_cast<size_t>(ki - 1) : xs.size() - static_cast<size_t>(ki);
+            return CellValue::from_double(xs[pos]);
+        }
+        case Fn::SumProduct: {
+            const uint64_t rows = a.rows(0);
+            const uint32_t cols = a.cols(0);
+            for (size_t i = 1; i < n; ++i) {
+                if (a.rows(i) != rows || a.cols(i) != cols) return err(ErrorCode::ValueError);
+            }
+            uint64_t scan = 0;
+            for (size_t i = 0; i < n; ++i) scan = std::max(scan, a.scan_rows(i));
+            scan = std::min(scan, rows);
+            double total = 0.0;
+            for (uint64_t r = 0; r < scan; ++r) {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    double prod = 1.0;
+                    for (size_t i = 0; i < n; ++i) {
+                        CellValue v = a.cell(i, r, c);
+                        if (v.is_error()) return v;
+                        prod *= v.is_numeric() ? *v.as_double() : 0.0;
+                    }
+                    total += prod;
+                }
+            }
+            return CellValue::from_double(total);
+        }
+
+        // ---------------- Math ----------------
+        case Fn::Abs: {
+            CellValue x = a.v(0);
+            if (x.is_decimal()) return CellValue::from_decimal(std::get<Decimal128>(x.data).abs(), x.unit);
+            if (x.is_int()) return CellValue::from_int(std::abs(std::get<int64_t>(x.data)), x.unit);
+            auto d = to_num(x);
+            if (!d) return err(ErrorCode::ValueError);
+            return CellValue::from_double(std::abs(*d), x.unit);
+        }
+        case Fn::Round:
+        case Fn::RoundUp:
+        case Fn::RoundDown:
+        case Fn::Trunc: {
+            CellValue x = a.v(0);
+            auto d = to_num(x);
+            if (!d) return err(ErrorCode::ValueError);
+            int64_t digits = 0;
+            if (n >= 2) {
+                if (auto e = int_arg(a, 1, digits); e.is_error()) return e;
+            }
+            int mode = (id == Fn::Round) ? 0 : (id == Fn::RoundUp ? 1 : 2);
+            double r = excel_round(*d, static_cast<int>(digits), mode);
+            return rounded_like(x.is_numeric() ? x : CellValue::from_double(*d), r);
+        }
+        case Fn::Int: {
+            CellValue x = a.v(0);
+            auto d = to_num(x);
+            if (!d) return err(ErrorCode::ValueError);
+            double r = std::floor(*d);
+            if (std::abs(r) < 9e18) return CellValue::from_int(static_cast<int64_t>(r), x.unit);
+            return CellValue::from_double(r, x.unit);
+        }
+        case Fn::Mod: {
+            auto x = to_num(a.v(0));
+            auto y = to_num(a.v(1));
+            if (!x || !y) return err(ErrorCode::ValueError);
+            if (*y == 0.0) return err(ErrorCode::DivZero);
+            double r = *x - *y * std::floor(*x / *y);
+            CellValue base = a.v(0);
+            if (base.is_int() && a.v(1).is_int()) return CellValue::from_int(static_cast<int64_t>(r), base.unit);
+            return CellValue::from_double(r, base.unit);
+        }
+        case Fn::Power: {
+            auto x = to_num(a.v(0));
+            auto y = to_num(a.v(1));
+            if (!x || !y) return err(ErrorCode::ValueError);
+            double r = std::pow(*x, *y);
+            if (!std::isfinite(r)) return err(ErrorCode::Num);
+            return CellValue::from_double(r);
+        }
+        case Fn::Sqrt: {
+            auto x = to_num(a.v(0));
+            if (!x) return err(ErrorCode::ValueError);
+            if (*x < 0.0) return err(ErrorCode::Num);
+            return CellValue::from_double(std::sqrt(*x));
+        }
+        case Fn::Exp: {
+            auto x = to_num(a.v(0));
+            if (!x) return err(ErrorCode::ValueError);
+            return CellValue::from_double(std::exp(*x));
+        }
+        case Fn::Ln:
+        case Fn::Log10:
+        case Fn::Log: {
+            auto x = to_num(a.v(0));
+            if (!x) return err(ErrorCode::ValueError);
+            if (*x <= 0.0) return err(ErrorCode::Num);
+            if (id == Fn::Ln) return CellValue::from_double(std::log(*x));
+            double base = 10.0;
+            if (id == Fn::Log && n >= 2) {
+                auto b = to_num(a.v(1));
+                if (!b) return err(ErrorCode::ValueError);
+                if (*b <= 0.0 || *b == 1.0) return err(ErrorCode::Num);
+                base = *b;
+            }
+            return CellValue::from_double(std::log(*x) / std::log(base));
+        }
+        case Fn::Pi: return CellValue::from_double(3.14159265358979323846);
+        case Fn::Sign: {
+            auto x = to_num(a.v(0));
+            if (!x) return err(ErrorCode::ValueError);
+            return CellValue::from_int(*x > 0 ? 1 : (*x < 0 ? -1 : 0));
+        }
+        case Fn::Ceiling:
+        case Fn::Floor: {
+            CellValue base = a.v(0);
+            auto x = to_num(base);
+            if (!x) return err(ErrorCode::ValueError);
+            double sig = 1.0;
+            if (n >= 2) {
+                auto s = to_num(a.v(1));
+                if (!s) return err(ErrorCode::ValueError);
+                sig = std::abs(*s);
+            }
+            if (sig == 0.0) return CellValue::from_int(0);
+            double q = *x / sig;
+            double qr = excel_round(q, 9, 0); // absorb binary noise (0.1*3 etc.)
+            double r = ((id == Fn::Ceiling) ? std::ceil(qr) : std::floor(qr)) * sig;
+            return rounded_like(base.is_numeric() ? base : CellValue::from_double(*x), excel_round(r, 12, 0));
+        }
+
+        // ---------------- Logical ----------------
+        case Fn::And:
+        case Fn::Or:
+        case Fn::Xor: {
+            int trues = 0, total = 0;
+            std::optional<CellValue> error;
+            for (size_t i = 0; i < n && !error; ++i) {
+                a.each(i, [&](const CellValue& v, bool from_range) {
+                    if (v.is_error()) { error = v; return false; }
+                    if (v.is_empty()) return true;
+                    if (from_range && v.is_string()) return true;
+                    auto b = to_bool(v);
+                    if (!b) { error = err(ErrorCode::ValueError); return false; }
+                    ++total;
+                    if (*b) ++trues;
+                    return true;
+                });
+            }
+            if (error) return *error;
+            if (total == 0) return err(ErrorCode::ValueError);
+            if (id == Fn::And) return CellValue::from_bool(trues == total);
+            if (id == Fn::Or) return CellValue::from_bool(trues > 0);
+            return CellValue::from_bool((trues % 2) == 1);
+        }
+        case Fn::Not: {
+            auto b = to_bool(a.v(0));
+            if (!b) return err(ErrorCode::ValueError);
+            return CellValue::from_bool(!*b);
+        }
+        case Fn::IfError: {
+            CellValue x = a.v(0);
+            return x.is_error() ? a.v(1) : x;
+        }
+        case Fn::IfNa: {
+            CellValue x = a.v(0);
+            return (x.is_error() && x.error() == ErrorCode::NA) ? a.v(1) : x;
+        }
+        case Fn::Ifs: {
+            if (n % 2 != 0) return err(ErrorCode::ValueError);
+            for (size_t i = 0; i + 1 < n; i += 2) {
+                CellValue c = a.v(i);
+                if (c.is_error()) return c;
+                auto b = to_bool(c);
+                if (!b) return err(ErrorCode::ValueError);
+                if (*b) return a.v(i + 1);
+            }
+            return err(ErrorCode::NA);
+        }
+        case Fn::Switch: {
+            CellValue x = a.v(0);
+            if (x.is_error()) return x;
+            size_t i = 1;
+            for (; i + 1 < n; i += 2) {
+                CellValue cand = a.v(i);
+                if (cand.is_error()) return cand;
+                CellValue eq = eval_cmp(x, cand, Opcode::Eq);
+                if (eq.is_bool() && std::get<bool>(eq.data)) return a.v(i + 1);
+            }
+            if (i < n) return a.v(i); // default
+            return err(ErrorCode::NA);
+        }
+        case Fn::Choose: {
+            CellValue idx = a.v(0);
+            if (idx.is_error()) return idx;
+            auto k = to_num(idx);
+            if (!k) return err(ErrorCode::ValueError);
+            int64_t ki = static_cast<int64_t>(std::trunc(*k));
+            if (ki < 1 || ki >= static_cast<int64_t>(n)) return err(ErrorCode::ValueError);
+            return a.v(static_cast<size_t>(ki));
+        }
+        case Fn::True: return CellValue::from_bool(true);
+        case Fn::False: return CellValue::from_bool(false);
+
+        // ---------------- Information ----------------
+        case Fn::IsBlank: return CellValue::from_bool(a.v(0).is_empty());
+        case Fn::IsNumber: { CellValue x = a.v(0); return CellValue::from_bool(x.is_numeric() || x.is_date()); }
+        case Fn::IsText: return CellValue::from_bool(a.v(0).is_string());
+        case Fn::IsError: return CellValue::from_bool(a.v(0).is_error());
+        case Fn::IsNa: { CellValue x = a.v(0); return CellValue::from_bool(x.is_error() && x.error() == ErrorCode::NA); }
+        case Fn::IsLogical: return CellValue::from_bool(a.v(0).is_bool());
+        case Fn::Na: return err(ErrorCode::NA);
+
+        // ---------------- Text ----------------
+        case Fn::Len: return CellValue::from_int(static_cast<int64_t>(utf8_length(to_text(a.v(0)))));
+        case Fn::Left:
+        case Fn::Right: {
+            std::u32string s = utf8_to_u32(to_text(a.v(0)));
+            int64_t k = 1;
+            if (n >= 2) {
+                if (auto e = int_arg(a, 1, k); e.is_error()) return e;
+            }
+            if (k < 0) return err(ErrorCode::ValueError);
+            size_t kk = std::min<size_t>(static_cast<size_t>(k), s.size());
+            std::u32string part = (id == Fn::Left) ? s.substr(0, kk) : s.substr(s.size() - kk);
+            return CellValue::from_string(u32_to_utf8(part));
+        }
+        case Fn::Mid: {
+            std::u32string s = utf8_to_u32(to_text(a.v(0)));
+            int64_t start = 0, len = 0;
+            if (auto e = int_arg(a, 1, start); e.is_error()) return e;
+            if (auto e = int_arg(a, 2, len); e.is_error()) return e;
+            if (start < 1 || len < 0) return err(ErrorCode::ValueError);
+            if (static_cast<size_t>(start - 1) >= s.size()) return CellValue::from_string("");
+            return CellValue::from_string(u32_to_utf8(s.substr(static_cast<size_t>(start - 1), static_cast<size_t>(len))));
+        }
+        case Fn::Upper: return CellValue::from_string(ascii_upper(to_text(a.v(0))));
+        case Fn::Lower: return CellValue::from_string(ascii_lower(to_text(a.v(0))));
+        case Fn::Proper: {
+            std::string s = to_text(a.v(0));
+            bool start = true;
+            for (char& ch : s) {
+                unsigned char u = static_cast<unsigned char>(ch);
+                if (std::isalpha(u) && u < 0x80) {
+                    ch = static_cast<char>(start ? std::toupper(u) : std::tolower(u));
+                    start = false;
+                } else {
+                    start = !(u >= 0x80 || std::isdigit(u) || ch == '\'');
+                }
+            }
+            return CellValue::from_string(s);
+        }
+        case Fn::Trim: {
+            std::string s = to_text(a.v(0));
+            std::string out;
+            bool space = false;
+            for (char ch : s) {
+                if (ch == ' ') {
+                    space = true;
+                    continue;
+                }
+                if (space && !out.empty()) out.push_back(' ');
+                space = false;
+                out.push_back(ch);
+            }
+            return CellValue::from_string(out);
+        }
+        case Fn::Concat: {
+            std::string out;
+            std::optional<CellValue> error;
+            for (size_t i = 0; i < n && !error; ++i) {
+                a.each(i, [&](const CellValue& v, bool) {
+                    if (v.is_error()) { error = v; return false; }
+                    out += to_text(v);
+                    return true;
+                });
+            }
+            return error ? *error : CellValue::from_string(out);
+        }
+        case Fn::TextJoin: {
+            std::string delim = to_text(a.v(0));
+            auto ignore = to_bool(a.v(1));
+            if (!ignore) return err(ErrorCode::ValueError);
+            std::string out;
+            bool first = true;
+            std::optional<CellValue> error;
+            for (size_t i = 2; i < n && !error; ++i) {
+                a.each(i, [&](const CellValue& v, bool) {
+                    if (v.is_error()) { error = v; return false; }
+                    std::string t = to_text(v);
+                    if (*ignore && t.empty()) return true;
+                    if (!first) out += delim;
+                    out += t;
+                    first = false;
+                    return true;
+                });
+            }
+            return error ? *error : CellValue::from_string(out);
+        }
+        case Fn::Substitute: {
+            std::string s = to_text(a.v(0));
+            std::string from = to_text(a.v(1));
+            std::string to = to_text(a.v(2));
+            if (from.empty()) return CellValue::from_string(s);
+            int64_t instance = 0;
+            if (n >= 4) {
+                if (auto e = int_arg(a, 3, instance); e.is_error()) return e;
+                if (instance < 1) return err(ErrorCode::ValueError);
+            }
+            std::string out;
+            size_t pos = 0;
+            int64_t seen = 0;
+            while (true) {
+                size_t hit = s.find(from, pos);
+                if (hit == std::string::npos) break;
+                ++seen;
+                out.append(s, pos, hit - pos);
+                if (instance == 0 || seen == instance) out += to;
+                else out += from;
+                pos = hit + from.size();
+            }
+            out.append(s, pos, std::string::npos);
+            return CellValue::from_string(out);
+        }
+        case Fn::Replace: {
+            std::u32string s = utf8_to_u32(to_text(a.v(0)));
+            int64_t start = 0, len = 0;
+            if (auto e = int_arg(a, 1, start); e.is_error()) return e;
+            if (auto e = int_arg(a, 2, len); e.is_error()) return e;
+            if (start < 1 || len < 0) return err(ErrorCode::ValueError);
+            std::u32string repl = utf8_to_u32(to_text(a.v(3)));
+            size_t st = std::min<size_t>(static_cast<size_t>(start - 1), s.size());
+            size_t ln = std::min<size_t>(static_cast<size_t>(len), s.size() - st);
+            s.replace(st, ln, repl);
+            return CellValue::from_string(u32_to_utf8(s));
+        }
+        case Fn::Find:
+        case Fn::Search: {
+            std::u32string needle = utf8_to_u32(to_text(a.v(0)));
+            std::u32string hay = utf8_to_u32(to_text(a.v(1)));
+            int64_t start = 1;
+            if (n >= 3) {
+                if (auto e = int_arg(a, 2, start); e.is_error()) return e;
+            }
+            if (start < 1 || static_cast<size_t>(start - 1) > hay.size()) return err(ErrorCode::ValueError);
+            if (id == Fn::Search) {
+                for (auto& c : needle) c = lower32(c);
+                for (auto& c : hay) c = lower32(c);
+                if (has_wildcards(u32_to_utf8(needle))) {
+                    for (size_t p = static_cast<size_t>(start - 1); p <= hay.size(); ++p) {
+                        for (size_t q = p; q <= hay.size(); ++q) {
+                            if (wildcard_match(needle, hay.substr(p, q - p))) return CellValue::from_int(static_cast<int64_t>(p + 1));
+                        }
+                    }
+                    return err(ErrorCode::ValueError);
+                }
+            }
+            size_t hit = hay.find(needle, static_cast<size_t>(start - 1));
+            if (hit == std::u32string::npos) return err(ErrorCode::ValueError);
+            return CellValue::from_int(static_cast<int64_t>(hit + 1));
+        }
+        case Fn::Rept: {
+            std::string s = to_text(a.v(0));
+            int64_t k = 0;
+            if (auto e = int_arg(a, 1, k); e.is_error()) return e;
+            if (k < 0 || static_cast<double>(k) * static_cast<double>(s.size()) > 32767.0 * 4) return err(ErrorCode::ValueError);
+            std::string out;
+            for (int64_t i = 0; i < k; ++i) out += s;
+            return CellValue::from_string(out);
+        }
+        case Fn::Exact: return CellValue::from_bool(to_text(a.v(0)) == to_text(a.v(1)));
+        case Fn::Value: {
+            CellValue x = a.v(0);
+            if (x.is_numeric()) return x;
+            if (x.is_date()) return CellValue::from_double(std::get<IsoDate>(x.data).to_excel_serial());
+            auto d = to_num(x);
+            if (!d || x.is_bool()) return err(ErrorCode::ValueError);
+            if (std::floor(*d) == *d && std::abs(*d) < 9e15) return CellValue::from_int(static_cast<int64_t>(*d));
+            return CellValue::from_double(*d);
+        }
+        case Fn::Text: return fn_text(a.v(0), to_text(a.v(1)));
+
+        // ---------------- Conditional aggregates ----------------
+        case Fn::SumIf:
+        case Fn::AverageIf:
+        case Fn::CountIf: {
+            Criterion cr = build_criterion(a.v(1));
+            const uint64_t rows = a.rows(0);
+            const uint32_t cols = a.cols(0);
+            if (id == Fn::CountIf) {
+                int64_t cnt = 0;
+                for_each_match(a, {{0, cr}}, rows, cols, [&](uint64_t, uint32_t) { ++cnt; });
+                return CellValue::from_int(cnt);
+            }
+            const size_t sum_idx = (n >= 3) ? 2 : 0;
+            CellValue acc = CellValue::from_int(0);
+            bool first = true;
+            int64_t cnt = 0;
+            std::optional<CellValue> error;
+            for_each_match(a, {{0, cr}}, rows, cols, [&](uint64_t r, uint32_t c) {
+                if (error) return;
+                CellValue v = a.cell(sum_idx, r, c);
+                if (v.is_error()) { error = v; return; }
+                if (!v.is_numeric()) return;
+                acc = first ? v : eval_add_sub(acc, v, false);
+                first = false;
+                ++cnt;
+            });
+            if (error) return *error;
+            if (id == Fn::SumIf) return acc;
+            if (cnt == 0) return err(ErrorCode::DivZero);
+            return eval_mul_div(acc, CellValue::from_int(cnt), true);
+        }
+        case Fn::SumIfs:
+        case Fn::AverageIfs:
+        case Fn::MaxIfs:
+        case Fn::MinIfs:
+        case Fn::CountIfs: {
+            const bool count_only = (id == Fn::CountIfs);
+            const size_t first_pair = count_only ? 0 : 1;
+            if ((n - first_pair) % 2 != 0) return err(ErrorCode::ValueError);
+            std::vector<std::pair<size_t, Criterion>> pairs;
+            for (size_t i = first_pair; i + 1 < n; i += 2) {
+                pairs.emplace_back(i, build_criterion(a.v(i + 1)));
+            }
+            const size_t shape_idx = count_only ? 0 : 0;
+            const uint64_t rows = a.rows(shape_idx);
+            const uint32_t cols = a.cols(shape_idx);
+            int64_t cnt = 0;
+            CellValue acc = CellValue::from_int(0);
+            std::optional<CellValue> best;
+            bool first = true;
+            std::optional<CellValue> error;
+            bool ok = for_each_match(a, pairs, rows, cols, [&](uint64_t r, uint32_t c) {
+                if (error) return;
+                if (count_only) { ++cnt; return; }
+                CellValue v = a.cell(0, r, c);
+                if (v.is_error()) { error = v; return; }
+                if (!v.is_numeric()) return;
+                ++cnt;
+                if (id == Fn::MaxIfs || id == Fn::MinIfs) {
+                    if (!best) best = v;
+                    else {
+                        CellValue cmp = eval_cmp(v, *best, id == Fn::MaxIfs ? Opcode::GT : Opcode::Lt);
+                        if (cmp.is_bool() && std::get<bool>(cmp.data)) best = v;
+                    }
+                    return;
+                }
+                acc = first ? v : eval_add_sub(acc, v, false);
+                first = false;
+            });
+            if (!ok) return err(ErrorCode::ValueError);
+            if (error) return *error;
+            if (count_only) return CellValue::from_int(cnt);
+            if (id == Fn::MaxIfs || id == Fn::MinIfs) return best.value_or(CellValue::from_int(0));
+            if (id == Fn::SumIfs) return acc;
+            if (cnt == 0) return err(ErrorCode::DivZero);
+            return eval_mul_div(acc, CellValue::from_int(cnt), true);
+        }
+
+        // ---------------- Lookup & reference ----------------
+        case Fn::VLookup:
+        case Fn::HLookup: {
+            const bool vertical = (id == Fn::VLookup);
+            CellValue target = a.v(0);
+            if (target.is_error()) return target;
+            int64_t index = 0;
+            if (auto e = int_arg(a, 2, index); e.is_error()) return e;
+            bool approx = true;
+            if (n >= 4) {
+                CellValue m = a.v(3);
+                if (!m.is_empty()) {
+                    auto b = to_bool(m);
+                    if (!b) return err(ErrorCode::ValueError);
+                    approx = *b;
+                }
+            }
+            const uint64_t span = vertical ? a.cols(1) : a.rows(1);
+            if (index < 1) return err(ErrorCode::ValueError);
+            if (static_cast<uint64_t>(index) > span) return err(ErrorCode::Ref);
+            std::optional<uint64_t> hit;
+            if (approx) {
+                hit = sorted_lookup(a, 1, target, vertical, 0, false);
+            } else {
+                const uint64_t len = vertical ? std::min(a.rows(1), a.scan_rows(1)) : a.cols(1);
+                for (uint64_t k = 0; k < len && !hit; ++k) {
+                    CellValue key = vertical ? a.cell(1, k, 0) : a.cell(1, 0, static_cast<uint32_t>(k));
+                    if (lookup_equal(key, target, true)) hit = k;
+                }
+            }
+            if (!hit) return err(ErrorCode::NA);
+            return vertical ? a.cell(1, *hit, static_cast<uint32_t>(index - 1))
+                            : a.cell(1, static_cast<uint64_t>(index - 1), static_cast<uint32_t>(*hit));
+        }
+        case Fn::Match: {
+            CellValue target = a.v(0);
+            if (target.is_error()) return target;
+            if (a.rows(1) != 1 && a.cols(1) != 1) return err(ErrorCode::NA);
+            int64_t type = 1;
+            if (n >= 3) {
+                if (auto e = int_arg(a, 2, type); e.is_error()) return e;
+            }
+            std::optional<uint64_t> hit;
+            const bool vertical = a.cols(1) == 1;
+            if (type == 0) hit = lookup_index(a, 1, target, 0, false, true);
+            else hit = sorted_lookup(a, 1, target, vertical, 0, type < 0);
+            if (!hit) return err(ErrorCode::NA);
+            return CellValue::from_int(static_cast<int64_t>(*hit + 1));
+        }
+        case Fn::XLookup: {
+            CellValue target = a.v(0);
+            if (target.is_error()) return target;
+            const bool vertical = a.cols(1) == 1;
+            if (a.rows(1) != 1 && a.cols(1) != 1) return err(ErrorCode::ValueError);
+            const uint64_t len = vertical ? a.rows(1) : a.cols(1);
+            const uint64_t ret_len = vertical ? a.rows(2) : a.cols(2);
+            if (ret_len != len) return err(ErrorCode::ValueError);
+            int64_t match_mode = 0, search_mode = 1;
+            if (n >= 5 && !a.v(4).is_empty()) {
+                if (auto e = int_arg(a, 4, match_mode); e.is_error()) return e;
+            }
+            if (n >= 6 && !a.v(5).is_empty()) {
+                if (auto e = int_arg(a, 5, search_mode); e.is_error()) return e;
+            }
+            if (match_mode < -1 || match_mode > 2) return err(ErrorCode::ValueError);
+            auto hit = lookup_index(a, 1, target, static_cast<int>(match_mode), search_mode < 0, false);
+            if (!hit) {
+                if (n >= 4 && !a.raw(3).is_range && !a.v(3).is_empty()) return a.v(3);
+                return err(ErrorCode::NA);
+            }
+            return vertical ? a.cell(2, *hit, 0) : a.cell(2, 0, static_cast<uint32_t>(*hit));
+        }
+        case Fn::Index: {
+            int64_t r = 0, c = 0;
+            if (auto e = int_arg(a, 1, r); e.is_error()) return e;
+            if (n >= 3) {
+                if (auto e = int_arg(a, 2, c); e.is_error()) return e;
+            }
+            const uint64_t rows = a.rows(0);
+            const uint32_t cols = a.cols(0);
+            if (n < 3) {
+                if (rows == 1 && cols > 1) { c = r; r = 1; }
+                else c = 1;
+            }
+            if (r == 0 && rows == 1) r = 1;
+            if (c == 0 && cols == 1) c = 1;
+            if (r < 1 || c < 1) return err(ErrorCode::ValueError);
+            if (static_cast<uint64_t>(r) > rows || static_cast<uint64_t>(c) > cols) return err(ErrorCode::Ref);
+            return a.cell(0, static_cast<uint64_t>(r - 1), static_cast<uint32_t>(c - 1));
+        }
+        case Fn::Row:
+        case Fn::Column: {
+            if (n == 0) {
+                if (!ctx.current_cell) return err(ErrorCode::ValueError);
+                return CellValue::from_int(static_cast<int64_t>(id == Fn::Row ? ctx.current_cell->row + 1 : ctx.current_cell->col + 1));
+            }
+            if (!a.is_range(0)) return err(ErrorCode::ValueError);
+            return CellValue::from_int(static_cast<int64_t>(id == Fn::Row ? a.raw(0).r0 + 1 : a.raw(0).c0 + 1));
+        }
+        case Fn::Rows: return CellValue::from_int(static_cast<int64_t>(a.rows(0)));
+        case Fn::Columns: return CellValue::from_int(static_cast<int64_t>(a.cols(0)));
+
+        // ---------------- Dates ----------------
+        case Fn::Today: return CellValue::from_date(today_local());
+        case Fn::Date: {
+            int64_t y = 0, m = 0, d = 0;
+            if (auto e = int_arg(a, 0, y); e.is_error()) return e;
+            if (auto e = int_arg(a, 1, m); e.is_error()) return e;
+            if (auto e = int_arg(a, 2, d); e.is_error()) return e;
+            if (y >= 0 && y < 1900) y += 1900;
+            auto dt = IsoDate::from_ymd(y, m, d);
+            if (!dt) return err(ErrorCode::Num);
+            return CellValue::from_date(*dt);
+        }
+        case Fn::Year:
+        case Fn::Month:
+        case Fn::Day: {
+            auto d = to_date(a.v(0));
+            if (!d) return err(ErrorCode::ValueError);
+            int64_t v = (id == Fn::Year) ? d->year : (id == Fn::Month ? d->month : d->day);
+            return CellValue::from_int(v);
+        }
+        case Fn::Weekday: {
+            auto d = to_date(a.v(0));
+            if (!d) return err(ErrorCode::ValueError);
+            int64_t type = 1;
+            if (n >= 2) {
+                if (auto e = int_arg(a, 1, type); e.is_error()) return e;
+            }
+            const int64_t wd = ((d->to_days() + 4) % 7 + 7) % 7; // 0 = Sunday
+            if (type == 1) return CellValue::from_int(wd + 1);
+            if (type == 2) return CellValue::from_int(wd == 0 ? 7 : wd);
+            if (type == 3) return CellValue::from_int(wd == 0 ? 6 : wd - 1);
+            return err(ErrorCode::Num);
+        }
+        case Fn::EDate:
+        case Fn::EoMonth: {
+            auto d = to_date(a.v(0));
+            if (!d) return err(ErrorCode::ValueError);
+            int64_t months = 0;
+            if (auto e = int_arg(a, 1, months); e.is_error()) return e;
+            auto r = add_months(*d, months);
+            if (!r) return err(ErrorCode::Num);
+            if (id == Fn::EoMonth) r->day = static_cast<uint8_t>(days_in_month(r->year, r->month));
+            return CellValue::from_date(*r);
+        }
+        case Fn::DateDif: {
+            auto s = to_date(a.v(0));
+            auto e = to_date(a.v(1));
+            if (!s || !e) return err(ErrorCode::ValueError);
+            if (s->to_days() > e->to_days()) return err(ErrorCode::Num);
+            std::string unit = ascii_upper(to_text(a.v(2)));
+            int64_t months = (e->year - s->year) * 12 + (e->month - s->month) - (e->day < s->day ? 1 : 0);
+            if (unit == "D") return CellValue::from_int(e->to_days() - s->to_days());
+            if (unit == "M") return CellValue::from_int(months);
+            if (unit == "Y") return CellValue::from_int(months / 12);
+            if (unit == "YM") return CellValue::from_int(months % 12);
+            if (unit == "MD") {
+                int64_t md = static_cast<int64_t>(e->day) - s->day;
+                if (md < 0) {
+                    int32_t py = e->month == 1 ? e->year - 1 : e->year;
+                    int32_t pm = e->month == 1 ? 12 : e->month - 1;
+                    md += days_in_month(py, pm);
+                }
+                return CellValue::from_int(md);
+            }
+            if (unit == "YD") {
+                auto anchor = add_months(*s, (months / 12) * 12);
+                if (!anchor) return err(ErrorCode::Num);
+                return CellValue::from_int(e->to_days() - anchor->to_days());
+            }
+            return err(ErrorCode::Num);
+        }
+        case Fn::Days: {
+            auto e = to_date(a.v(0));
+            auto s = to_date(a.v(1));
+            if (!s || !e) return err(ErrorCode::ValueError);
+            return CellValue::from_int(e->to_days() - s->to_days());
+        }
+    }
+    return err(ErrorCode::NameError);
 }
 
 DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, bool record_trace) {
@@ -819,12 +2725,12 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 bool use_dec = false;
                 Unit unit{};
                 bool unit_init = false;
-                ErrorCode err = ErrorCode::None;
+                ErrorCode err_code = ErrorCode::None;
 
                 for (uint32_t c = rng.start.col; c <= rng.end.col; ++c) {
                     RangeAggResult part = ctx.agg_range(sh, c, rng.start.row, rng.end.row, agg_op);
                     if (part.error != ErrorCode::None) {
-                        err = part.error;
+                        err_code = part.error;
                         break;
                     }
                     if (part.count == 0) continue;
@@ -832,7 +2738,7 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                         unit = part.unit;
                         unit_init = true;
                     } else if (!unit.is_compatible_for_add(part.unit)) {
-                        err = ErrorCode::UnitMismatch;
+                        err_code = ErrorCode::UnitMismatch;
                         break;
                     }
                     double conv = unit_init ? part.unit.conversion_factor_to(unit) : 1.0;
@@ -847,21 +2753,21 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 }
 
                 CellValue out_val;
-                if (err != ErrorCode::None) {
-                    out_val = CellValue::from_error(err);
+                if (err_code != ErrorCode::None) {
+                    out_val = CellValue::from_error(err_code);
                 } else if (agg_op == AggOp::Count) {
                     out_val = CellValue::from_int(static_cast<int64_t>(count));
                 } else if (agg_op == AggOp::Sum) {
-                    out_val = use_dec
-                        ? CellValue::from_decimal(dec_sum, unit)
-                        : CellValue::from_double(total_sum, unit);
+                    if (use_dec) out_val = CellValue::from_decimal(dec_sum, unit);
+                    else if (std::floor(total_sum) == total_sum && std::abs(total_sum) < 9e15) out_val = CellValue::from_int(static_cast<int64_t>(total_sum), unit);
+                    else out_val = CellValue::from_double(total_sum, unit);
                 } else if (agg_op == AggOp::Avg) {
                     if (count == 0) out_val = CellValue::from_error(ErrorCode::DivZero);
                     else out_val = CellValue::from_double(total_sum / static_cast<double>(count), unit);
                 } else if (agg_op == AggOp::Min) {
-                    out_val = (count == 0) ? CellValue::from_double(0.0, unit) : CellValue::from_double(mn, unit);
+                    out_val = (count == 0) ? CellValue::from_int(0, unit) : CellValue::from_double(mn, unit);
                 } else {
-                    out_val = (count == 0) ? CellValue::from_double(0.0, unit) : CellValue::from_double(mx, unit);
+                    out_val = (count == 0) ? CellValue::from_int(0, unit) : CellValue::from_double(mx, unit);
                 }
                 stack.push_back(out_val);
                 if (record_trace) {
@@ -874,6 +2780,9 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
+                // Text that looks like a number participates in arithmetic like in Excel
+                if (a.is_string()) { if (auto d = parse_number_text(std::get<std::string>(a.data))) a = CellValue::from_double(*d); }
+                if (b.is_string()) { if (auto d = parse_number_text(std::get<std::string>(b.data))) b = CellValue::from_double(*d); }
                 stack.push_back(eval_add_sub(a, b, ins.op == Opcode::Sub));
                 if (record_trace) detail = a.to_display_string() + (ins.op == Opcode::Sub ? " - " : " + ") + b.to_display_string();
                 break;
@@ -883,6 +2792,8 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
+                if (a.is_string()) { if (auto d = parse_number_text(std::get<std::string>(a.data))) a = CellValue::from_double(*d); }
+                if (b.is_string()) { if (auto d = parse_number_text(std::get<std::string>(b.data))) b = CellValue::from_double(*d); }
                 stack.push_back(eval_mul_div(a, b, ins.op == Opcode::Div));
                 if (record_trace) detail = a.to_display_string() + (ins.op == Opcode::Div ? " / " : " * ") + b.to_display_string();
                 break;
@@ -893,10 +2804,14 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 CellValue a = std::move(stack.back()); stack.pop_back();
                 if (a.is_error()) { stack.push_back(a); break; }
                 if (b.is_error()) { stack.push_back(b); break; }
-                auto da = a.as_double();
-                auto db = b.as_double();
-                if (!da || !db) stack.push_back(CellValue::from_error(ErrorCode::TypeError));
-                else stack.push_back(CellValue::from_double(std::pow(*da, *db), a.unit));
+                auto da = to_num(a);
+                auto db = to_num(b);
+                if (!da || !db) stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                else {
+                    double r = std::pow(*da, *db);
+                    if (!std::isfinite(r)) stack.push_back(CellValue::from_error(ErrorCode::Num));
+                    else stack.push_back(CellValue::from_double(r, a.unit));
+                }
                 break;
             }
             case Opcode::Neg: {
@@ -905,8 +2820,19 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (a.is_error()) stack.push_back(a);
                 else if (a.is_decimal()) stack.push_back(CellValue::from_decimal(-std::get<Decimal128>(a.data), a.unit));
                 else if (a.is_int()) stack.push_back(CellValue::from_int(-std::get<int64_t>(a.data), a.unit));
-                else if (auto da = a.as_double()) stack.push_back(CellValue::from_double(-*da, a.unit));
-                else stack.push_back(CellValue::from_error(ErrorCode::TypeError));
+                else if (a.is_empty()) stack.push_back(CellValue::from_int(0));
+                else if (auto da = to_num(a)) stack.push_back(CellValue::from_double(-*da, a.unit));
+                else stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                break;
+            }
+            case Opcode::Concat: {
+                if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
+                CellValue b = std::move(stack.back()); stack.pop_back();
+                CellValue a = std::move(stack.back()); stack.pop_back();
+                if (a.is_error()) { stack.push_back(a); break; }
+                if (b.is_error()) { stack.push_back(b); break; }
+                stack.push_back(CellValue::from_string(a.to_text_value() + b.to_text_value()));
+                if (record_trace) detail = "\"" + a.to_text_value() + "\" & \"" + b.to_text_value() + "\"";
                 break;
             }
             case Opcode::Eq:
@@ -930,9 +2856,13 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                     res.value = cond;
                     return res;
                 }
-                bool truthy = false;
-                if (cond.is_bool()) truthy = std::get<bool>(cond.data);
-                else if (auto d = cond.as_double()) truthy = (*d != 0.0);
+                auto b = to_bool(cond);
+                if (!b) {
+                    res.value = CellValue::from_error(ErrorCode::ValueError);
+                    push_trace(cur_pc, ins.op, "Condition is not logical");
+                    return res;
+                }
+                bool truthy = *b;
                 if (!truthy) {
                     pc = ins.arg0;
                 }
@@ -944,101 +2874,70 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 break;
             }
             case Opcode::CallFunc: {
-                uint32_t argc = ins.arg1;
-                if (stack.size() < argc) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                std::vector<CellValue> args(argc);
-                for (int i = static_cast<int>(argc) - 1; i >= 0; --i) {
-                    args[static_cast<size_t>(i)] = std::move(stack.back());
+                // Legacy opcode (no longer emitted by the compiler); evaluate via the registry
+                stack.push_back(CellValue::from_error(ErrorCode::NameError));
+                break;
+            }
+            case Opcode::CallFuncEx: {
+                const FuncCallSite& site = formula.call_sites[ins.arg0];
+                size_t stack_args = 0;
+                for (int32_t src : site.arg_sources) if (src < 0) ++stack_args;
+                if (stack.size() < stack_args) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
+                std::vector<CellValue> popped(stack_args);
+                for (size_t i = stack_args; i > 0; --i) {
+                    popped[i - 1] = std::move(stack.back());
                     stack.pop_back();
                 }
-                CellValue err_arg;
-                bool has_err = false;
-                for (const auto& a : args) {
-                    if (a.is_error()) { err_arg = a; has_err = true; break; }
+                std::vector<FnArg> args(site.arg_sources.size());
+                size_t next_stack = 0;
+                for (size_t i = 0; i < site.arg_sources.size(); ++i) {
+                    int32_t src = site.arg_sources[i];
+                    if (src < 0) {
+                        args[i].value = std::move(popped[next_stack++]);
+                        continue;
+                    }
+                    const RangeRefSpec& rr = formula.range_refs[static_cast<size_t>(src)];
+                    FnArg& fa = args[i];
+                    fa.is_range = true;
+                    fa.sheet = rr.sheet.empty() ? ctx.current_sheet : rr.sheet;
+                    fa.r0 = rr.start.row;
+                    fa.r1 = rr.end.row;
+                    fa.c0 = rr.start.col;
+                    fa.c1 = rr.end.col;
+                    const uint64_t used = ctx.sheet_rows ? ctx.sheet_rows(fa.sheet) : (fa.r1 + 1);
+                    if (fa.r1 >= kWholeColumnLastRow) {
+                        fa.r1 = std::max<uint64_t>(fa.r0, used == 0 ? 0 : used - 1);
+                    }
+                    if (used == 0 || used - 1 < fa.r0) {
+                        fa.scan_none = true;
+                        fa.scan_r1 = fa.r0;
+                    } else {
+                        fa.scan_r1 = std::min(fa.r1, used - 1);
+                    }
                 }
-                if (has_err) { stack.push_back(err_arg); break; }
-
-                BuiltinFunc bf = static_cast<BuiltinFunc>(ins.arg0);
-                switch (bf) {
-                    case BuiltinFunc::Sum:
-                    case BuiltinFunc::Avg:
-                    case BuiltinFunc::Min:
-                    case BuiltinFunc::Max:
-                    case BuiltinFunc::Count: {
-                        if (bf == BuiltinFunc::Count) {
-                            int64_t cnt = 0;
-                            for (const auto& a : args) if (!a.is_empty() && a.is_numeric()) ++cnt;
-                            stack.push_back(CellValue::from_int(cnt));
+                const Fn fid = static_cast<Fn>(site.func_id);
+                const FnSpec& spec = spec_of(fid);
+                CellValue result;
+                bool propagated = false;
+                if (spec.auto_errors) {
+                    for (const auto& fa : args) {
+                        if (!fa.is_range && fa.value.is_error()) {
+                            result = fa.value;
+                            propagated = true;
                             break;
                         }
-                        if (args.empty()) { stack.push_back(CellValue::from_int(0)); break; }
-                        CellValue acc = args[0];
-                        for (size_t i = 1; i < args.size(); ++i) {
-                            if (bf == BuiltinFunc::Sum || bf == BuiltinFunc::Avg) {
-                                acc = eval_add_sub(acc, args[i], false);
-                            } else {
-                                if (!acc.unit.is_compatible_for_add(args[i].unit)) {
-                                    acc = CellValue::from_error(ErrorCode::UnitMismatch);
-                                    break;
-                                }
-                                double conv = args[i].unit.conversion_factor_to(acc.unit);
-                                double va = acc.as_double().value_or(0.0);
-                                double vb = args[i].as_double().value_or(0.0) * conv;
-                                bool take_b = (bf == BuiltinFunc::Min) ? (vb < va) : (vb > va);
-                                if (take_b) acc = CellValue::from_double(vb, acc.unit);
-                            }
-                            if (acc.is_error()) break;
-                        }
-                        if (!acc.is_error() && bf == BuiltinFunc::Avg) {
-                            acc = eval_mul_div(acc, CellValue::from_int(static_cast<int64_t>(args.size())), true);
-                        }
-                        stack.push_back(acc);
-                        break;
-                    }
-                    case BuiltinFunc::Abs: {
-                        if (args.size() != 1 || !args[0].is_numeric()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        if (args[0].is_decimal()) stack.push_back(CellValue::from_decimal(std::get<Decimal128>(args[0].data).abs(), args[0].unit));
-                        else if (args[0].is_int()) stack.push_back(CellValue::from_int(std::abs(std::get<int64_t>(args[0].data)), args[0].unit));
-                        else stack.push_back(CellValue::from_double(std::abs(*args[0].as_double()), args[0].unit));
-                        break;
-                    }
-                    case BuiltinFunc::Round: {
-                        if (args.empty() || args.size() > 2 || !args[0].is_numeric()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        int digits = (args.size() == 2 && args[1].as_double()) ? static_cast<int>(*args[1].as_double()) : 0;
-                        double scale = std::pow(10.0, digits);
-                        double v = std::round(*args[0].as_double() * scale) / scale;
-                        stack.push_back(CellValue::from_double(v, args[0].unit));
-                        break;
-                    }
-                    case BuiltinFunc::Sqrt: {
-                        if (args.size() != 1 || !args[0].is_numeric()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        double v = *args[0].as_double();
-                        if (v < 0.0) stack.push_back(CellValue::from_error(ErrorCode::ValueError));
-                        else stack.push_back(CellValue::from_double(std::sqrt(v)));
-                        break;
-                    }
-                    case BuiltinFunc::Len: {
-                        if (args.size() != 1) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        stack.push_back(CellValue::from_int(static_cast<int64_t>(args[0].to_raw_string().size())));
-                        break;
-                    }
-                    case BuiltinFunc::Concat: {
-                        std::string s;
-                        for (const auto& a : args) s += a.to_raw_string();
-                        stack.push_back(CellValue::from_string(std::move(s)));
-                        break;
-                    }
-                    case BuiltinFunc::Upper: {
-                        if (args.size() != 1) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        stack.push_back(CellValue::from_string(ascii_upper(args[0].to_raw_string())));
-                        break;
-                    }
-                    case BuiltinFunc::Lower: {
-                        if (args.size() != 1) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
-                        stack.push_back(CellValue::from_string(ascii_lower(args[0].to_raw_string())));
-                        break;
                     }
                 }
+                if (!propagated) {
+                    Args view(args, ctx);
+                    try {
+                        result = invoke_builtin(fid, view, ctx);
+                    } catch (...) {
+                        result = CellValue::from_error(ErrorCode::ValueError);
+                    }
+                }
+                stack.push_back(result);
+                if (record_trace) detail = std::string(spec.name) + "(" + std::to_string(args.size()) + " args) -> " + result.to_display_string(true);
                 break;
             }
             case Opcode::CallWasm: {
@@ -1089,7 +2988,275 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
     return res;
 }
 
+// ============================================================================
+// Reference rewriting (text level, mirrors the tokenizer's reference rules)
+// ============================================================================
+std::string format_ref_part(const RefPart& p) {
+    std::string s;
+    if (p.col_abs) s.push_back('$');
+    s += col_letters(p.col);
+    if (p.row_abs) s.push_back('$');
+    s += std::to_string(p.row + 1);
+    return s;
+}
+
+std::string format_col_part(const RefPart& p) {
+    std::string s;
+    if (p.col_abs) s.push_back('$');
+    s += col_letters(p.col);
+    return s;
+}
+
+std::string format_parsed_ref(const ParsedRef& r) {
+    std::string s;
+    if (r.sheet) s = quote_sheet_name_if_needed(*r.sheet) + "!";
+    if (r.whole_column) {
+        s += format_col_part(r.a) + ":" + format_col_part(r.b);
+    } else {
+        s += format_ref_part(r.a);
+        if (r.is_range) s += ":" + format_ref_part(r.b);
+    }
+    return s;
+}
+
+size_t ident_word_end(std::string_view f, size_t pos) {
+    size_t j = pos;
+    while (j < f.size() && is_ident_char(static_cast<unsigned char>(f[j]))) ++j;
+    return j;
+}
+
 } // namespace
+
+std::string quote_sheet_name_if_needed(std::string_view name) {
+    bool needs = name.empty() || std::isdigit(static_cast<unsigned char>(name[0])) || CellCoord::from_a1(name).has_value();
+    for (char ch : name) {
+        unsigned char u = static_cast<unsigned char>(ch);
+        if (!(std::isalnum(u) || ch == '_' || u >= 0x80)) needs = true;
+    }
+    if (!needs) {
+        std::string up = ascii_upper(name);
+        if (up == "TRUE" || up == "FALSE") needs = true;
+    }
+    if (!needs) return std::string(name);
+    std::string out = "'";
+    for (char ch : name) {
+        if (ch == '\'') out += "''";
+        else out.push_back(ch);
+    }
+    out += "'";
+    return out;
+}
+
+std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn) {
+    std::string out;
+    out.reserve(f.size() + 8);
+    size_t i = 0;
+    const size_t n = f.size();
+
+    // Attempts to parse a reference whose cell part starts at `pos`; `start` is where the
+    // whole token (including any sheet prefix) begins. On success emits and advances i.
+    auto emit_ref = [&](size_t start, std::optional<std::string> sheet, size_t pos) -> bool {
+        size_t w1_end = ident_word_end(f, pos);
+        if (w1_end == pos) return false;
+        if (w1_end < n && f[w1_end] == '(') return false;
+        std::string_view w1 = f.substr(pos, w1_end - pos);
+        ParsedRef ref;
+        ref.sheet = std::move(sheet);
+        size_t end = w1_end;
+        if (auto p1 = parse_ref_part(w1)) {
+            ref.a = *p1;
+            if (w1_end < n && f[w1_end] == ':') {
+                size_t w2_end = ident_word_end(f, w1_end + 1);
+                if (auto p2 = parse_ref_part(f.substr(w1_end + 1, w2_end - w1_end - 1))) {
+                    ref.b = *p2;
+                    ref.is_range = true;
+                    end = w2_end;
+                }
+            }
+        } else if (auto c1 = parse_col_letters(w1); c1 && w1_end < n && f[w1_end] == ':') {
+            size_t w2_end = ident_word_end(f, w1_end + 1);
+            auto c2 = parse_col_letters(f.substr(w1_end + 1, w2_end - w1_end - 1));
+            if (!c2) return false;
+            ref.whole_column = true;
+            ref.is_range = true;
+            ref.a.col = c1->first;
+            ref.a.col_abs = c1->second;
+            ref.b.col = c2->first;
+            ref.b.col_abs = c2->second;
+            end = w2_end;
+        } else {
+            return false;
+        }
+        auto replaced = fn(ref);
+        if (!replaced) out += "#REF!";
+        else if (*replaced == ref) out.append(f.substr(start, end - start));
+        else out += format_parsed_ref(*replaced);
+        i = end;
+        return true;
+    };
+
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(f[i]);
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (f[j] == '"' && j + 1 < n && f[j + 1] == '"') { j += 2; continue; }
+                if (f[j] == '"') { ++j; break; }
+                ++j;
+            }
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (c == '\'') {
+            size_t j = i + 1;
+            std::string name;
+            bool closed = false;
+            while (j < n) {
+                if (f[j] == '\'') {
+                    if (j + 1 < n && f[j + 1] == '\'') { name.push_back('\''); j += 2; continue; }
+                    closed = true;
+                    ++j;
+                    break;
+                }
+                name.push_back(f[j++]);
+            }
+            if (closed && j < n && f[j] == '!') {
+                if (emit_ref(i, name, j + 1)) continue;
+            }
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (c == '#') {
+            size_t j = scan_error_literal(f, i);
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (std::isdigit(c) || (c == '.' && i + 1 < n && std::isdigit(static_cast<unsigned char>(f[i + 1])))) {
+            size_t j = scan_number(f, i);
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (is_ident_start(c)) {
+            size_t j = ident_word_end(f, i);
+            std::string_view word = f.substr(i, j - i);
+            if (j < n && f[j] == '(') {
+                out.append(word);
+                i = j;
+                continue;
+            }
+            if (j < n && f[j] == '!') {
+                if (emit_ref(i, std::string(word), j + 1)) continue;
+                out.append(word);
+                i = j;
+                continue;
+            }
+            if (emit_ref(i, std::nullopt, i)) continue;
+            out.append(word);
+            i = j;
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+        ++i;
+    }
+    return out;
+}
+
+std::string formula_after_row_insert(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint64_t at_row, uint64_t count) {
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        std::string_view eff = r.sheet ? std::string_view(*r.sheet) : host_sheet;
+        if (r.whole_column || !iequals(eff, target_sheet)) return r;
+        ParsedRef o = r;
+        if (o.a.row >= at_row) o.a.row += count;
+        if (o.is_range && o.b.row >= at_row) o.b.row += count;
+        return o;
+    });
+}
+
+std::string formula_after_row_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint64_t at_row, uint64_t count) {
+    const uint64_t d = at_row;
+    const uint64_t e = at_row + count;
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        std::string_view eff = r.sheet ? std::string_view(*r.sheet) : host_sheet;
+        if (r.whole_column || !iequals(eff, target_sheet)) return r;
+        ParsedRef o = r;
+        if (!o.is_range) {
+            if (o.a.row >= d && o.a.row < e) return std::nullopt;
+            if (o.a.row >= e) o.a.row -= count;
+            return o;
+        }
+        RefPart lo = o.a, hi = o.b;
+        if (lo.row > hi.row) std::swap(lo.row, hi.row), std::swap(lo.row_abs, hi.row_abs);
+        const bool lo_in = lo.row >= d && lo.row < e;
+        const bool hi_in = hi.row >= d && hi.row < e;
+        if (lo_in && hi_in) return std::nullopt;
+        uint64_t new_lo = lo.row < d ? lo.row : (lo.row >= e ? lo.row - count : d);
+        uint64_t new_hi = 0;
+        if (hi.row < d) new_hi = hi.row;
+        else if (hi.row >= e) new_hi = hi.row - count;
+        else new_hi = d - 1; // d > lo.row here, so d >= 1
+        if (new_hi < new_lo) return std::nullopt;
+        lo.row = new_lo;
+        hi.row = new_hi;
+        o.a = lo;
+        o.b = hi;
+        return o;
+    });
+}
+
+std::string formula_after_sheet_rename(std::string_view formula, std::string_view old_name, std::string_view new_name) {
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        if (!r.sheet || !iequals(*r.sheet, old_name)) return r;
+        ParsedRef o = r;
+        o.sheet = std::string(new_name);
+        return o;
+    });
+}
+
+std::string formula_after_sheet_delete(std::string_view formula, std::string_view deleted_sheet) {
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        if (r.sheet && iequals(*r.sheet, deleted_sheet)) return std::nullopt;
+        return r;
+    });
+}
+
+std::string offset_formula(std::string_view formula, int64_t drow, int64_t dcol) {
+    if (drow == 0 && dcol == 0) return std::string(formula);
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        ParsedRef o = r;
+        auto shift = [&](RefPart& p) -> bool {
+            if (!o.whole_column && !p.row_abs) {
+                int64_t nr = static_cast<int64_t>(p.row) + drow;
+                if (nr < 0) return false;
+                p.row = static_cast<uint64_t>(nr);
+            }
+            if (!p.col_abs) {
+                int64_t nc = static_cast<int64_t>(p.col) + dcol;
+                if (nc < 0 || nc > 16383) return false;
+                p.col = static_cast<uint32_t>(nc);
+            }
+            return true;
+        };
+        if (!shift(o.a)) return std::nullopt;
+        if (o.is_range && !shift(o.b)) return std::nullopt;
+        return o;
+    });
+}
+
+std::vector<std::string> builtin_function_names() {
+    std::vector<std::string> names = {"IF", "WASM"};
+    for (const auto& f : kFunctions) names.emplace_back(f.name);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
 
 std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view raw_formula) {
     auto res = std::make_shared<CompiledFormula>();

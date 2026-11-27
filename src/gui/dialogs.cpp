@@ -105,11 +105,26 @@ std::optional<std::string> clipboard_get_text(HWND owner) {
 
 namespace {
 
+int g_dlg_dpi = 96;
+
+int S(int v) { return MulDiv(v, g_dlg_dpi, 96); }
+
+void set_dialog_dpi(HWND owner) {
+    UINT d = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
+    g_dlg_dpi = d ? static_cast<int>(d) : 96;
+}
+
 HFONT get_ui_font() {
-    static HFONT font = CreateFontW(
-        -15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    static HFONT font = nullptr;
+    static int font_dpi = 0;
+    if (!font || font_dpi != g_dlg_dpi) {
+        if (font) DeleteObject(font);
+        font = CreateFontW(
+            -S(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Malgun Gothic");
+        font_dpi = g_dlg_dpi;
+    }
     return font;
 }
 
@@ -180,6 +195,7 @@ struct ColDlgState {
     HWND chk_enc = nullptr;
     HWND edit_key = nullptr;
     HWND edit_pass = nullptr;
+    HWND edit_pass2 = nullptr;
     ColumnDialogResult result{};
 };
 
@@ -187,6 +203,7 @@ void sync_enc_controls(ColDlgState* st) {
     BOOL enc = (SendMessageW(st->chk_enc, BM_GETCHECK, 0, 0) == BST_CHECKED) ? TRUE : FALSE;
     EnableWindow(st->edit_key, enc);
     EnableWindow(st->edit_pass, enc && !st->orig_encrypted);
+    EnableWindow(st->edit_pass2, enc && !st->orig_encrypted);
 }
 
 LRESULT CALLBACK col_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -214,7 +231,7 @@ LRESULT CALLBACK col_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
                 std::string cname = read_win_str(st->edit_name);
                 if (trim_sv(cname).empty()) {
-                    MessageBoxW(hwnd, L"Column name cannot be empty.", L"Column Settings", MB_ICONWARNING);
+                    MessageBoxW(hwnd, L"열 이름을 입력하세요.", L"열 설정", MB_ICONWARNING);
                     return 0;
                 }
 
@@ -226,14 +243,14 @@ LRESULT CALLBACK col_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 StrongType chosen_type = (tidx >= 0 && tidx < 7) ? kTypes[tidx] : StrongType::Any;
 
                 std::string unit_str = read_win_str(st->combo_unit);
-                if (unit_str == "(none)") unit_str.clear();
+                if (unit_str == "(none)" || unit_str == "(없음)") unit_str.clear();
                 Unit parsed_unit{};
                 if (!trim_sv(unit_str).empty()) {
                     auto u = Unit::parse(unit_str);
                     if (!u) {
                         MessageBoxW(hwnd,
-                            L"Unsupported unit syntax. Examples: kg, g, m, km, s, min, h, m/s, KRW, USD, EUR, KRW/kg, %",
-                            L"Invalid Unit", MB_ICONWARNING);
+                            L"지원하지 않는 단위입니다. 예: kg, g, m, km, s, min, h, m/s, KRW, USD, EUR, KRW/kg, %",
+                            L"단위 오류", MB_ICONWARNING);
                         return 0;
                     }
                     parsed_unit = *u;
@@ -242,12 +259,25 @@ LRESULT CALLBACK col_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 bool want_enc = (SendMessageW(st->chk_enc, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 std::string kid = std::string(trim_sv(read_win_str(st->edit_key)));
                 std::string pass = read_win_str(st->edit_pass);
+                std::string pass2 = read_win_str(st->edit_pass2);
 
                 if (want_enc && kid.empty()) kid = "col-key";
-                if (want_enc && !st->orig_encrypted && pass.empty()) {
-                    MessageBoxW(hwnd, L"Enter a passphrase to encrypt this column with AES-256-GCM.",
-                                L"Passphrase Required", MB_ICONWARNING);
-                    return 0;
+                if (want_enc && !st->orig_encrypted) {
+                    if (pass.empty()) {
+                        MessageBoxW(hwnd, L"AES-256-GCM 암호화에 사용할 암호를 입력하세요.",
+                                    L"암호 필요", MB_ICONWARNING);
+                        return 0;
+                    }
+                    if (pass != pass2) {
+                        MessageBoxW(hwnd, L"암호와 암호 확인이 일치하지 않습니다.",
+                                    L"암호 확인", MB_ICONWARNING);
+                        return 0;
+                    }
+                    if (pass.size() < 8 &&
+                        MessageBoxW(hwnd, L"암호가 8자보다 짧습니다. 그래도 사용할까요?",
+                                    L"약한 암호", MB_YESNO | MB_ICONWARNING) != IDYES) {
+                        return 0;
+                    }
                 }
 
                 st->result.accepted = true;
@@ -322,34 +352,35 @@ std::optional<std::string> prompt_text_dialog(
         registered = true;
     }
 
+    set_dialog_dpi(owner);
     PromptState st;
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         L"AegisPromptModalClass",
         title.c_str(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 420, 155,
+        0, 0, S(460), S(165),
         owner, nullptr, hinst, &st);
     if (!dlg) return std::nullopt;
 
     HFONT font = get_ui_font();
     HWND lbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE,
-                               16, 14, 376, 20, dlg, nullptr, hinst, nullptr);
+                               S(16), S(14), S(416), S(20), dlg, nullptr, hinst, nullptr);
     DWORD edit_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
     if (password_mode) edit_style |= ES_PASSWORD;
     st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(initial).c_str(),
-                              edit_style, 16, 40, 376, 26, dlg, nullptr, hinst, nullptr);
-    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                  216, 82, 84, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
-    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                      308, 82, 84, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+                              edit_style, S(16), S(40), S(416), S(26), dlg, nullptr, hinst, nullptr);
+    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"확인", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  S(256), S(82), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                      S(348), S(82), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
 
     SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(ok_btn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(cancel_btn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
-    center_over_owner(dlg, owner, 420, 160);
+    center_over_owner(dlg, owner, S(460), S(165));
     SetFocus(st.edit);
     SendMessageW(st.edit, EM_SETSEL, 0, -1);
 
@@ -376,77 +407,88 @@ ColumnDialogResult column_schema_dialog(
         registered = true;
     }
 
+    set_dialog_dpi(owner);
     ColDlgState st;
     st.orig_encrypted = current.encrypted;
     st.result.schema = current;
 
+    const int DW = 470, DH = 400;
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         L"AegisColSchemaModalClass",
-        is_new_column ? L"Add Typed Column" : L"Column Schema & Security",
+        is_new_column ? L"열 추가" : L"열 설정 (이름·형식·단위·보안)",
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 440, 310,
+        0, 0, S(DW), S(DH),
         owner, nullptr, hinst, &st);
     if (!dlg) return {};
 
     HFONT font = get_ui_font();
-    auto mk_lbl = [&](const wchar_t* text, int y) {
-        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, 16, y + 4, 120, 20, dlg, nullptr, hinst, nullptr);
+    auto mk_lbl = [&](const wchar_t* text, int y, int w = 120) {
+        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, S(16), S(y + 4), S(w), S(20), dlg, nullptr, hinst, nullptr);
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return h;
     };
 
-    mk_lbl(L"Column Name:", 18);
+    mk_lbl(L"열 이름:", 18);
     st.edit_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.name).c_str(),
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                   140, 18, 270, 24, dlg, nullptr, hinst, nullptr);
+                                   S(150), S(18), S(290), S(24), dlg, nullptr, hinst, nullptr);
 
-    mk_lbl(L"Strong Type:", 54);
+    mk_lbl(L"데이터 형식:", 54);
     st.combo_type = CreateWindowExW(0, L"COMBOBOX", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                    140, 54, 270, 200, dlg, nullptr, hinst, nullptr);
-    const wchar_t* kTypeNames[] = {L"Any", L"Int64", L"Double", L"Decimal128", L"String", L"ISO-Date", L"Bool"};
+                                    S(150), S(54), S(290), S(200), dlg, nullptr, hinst, nullptr);
+    const wchar_t* kTypeNames[] = {L"자동 (Any)", L"정수 (Int64)", L"실수 (Double)", L"정확한 소수 (Decimal128)",
+                                   L"텍스트 (String)", L"날짜 (YYYY-MM-DD)", L"논리 (TRUE/FALSE)"};
     for (const wchar_t* tn : kTypeNames) SendMessageW(st.combo_type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tn));
     SendMessageW(st.combo_type, CB_SETCURSEL, static_cast<WPARAM>(current.type), 0);
 
-    mk_lbl(L"Unit:", 90);
+    mk_lbl(L"단위:", 90);
     st.combo_unit = CreateWindowExW(0, L"COMBOBOX", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
-                                    140, 90, 270, 220, dlg, nullptr, hinst, nullptr);
+                                    S(150), S(90), S(290), S(220), dlg, nullptr, hinst, nullptr);
     const wchar_t* kUnits[] = {
-        L"(none)", L"kg", L"g", L"m", L"km", L"cm", L"s", L"ms", L"min", L"h",
+        L"(없음)", L"kg", L"g", L"m", L"km", L"cm", L"s", L"ms", L"min", L"h",
         L"m/s", L"N", L"KRW", L"USD", L"EUR", L"JPY", L"KRW/kg", L"USD/h", L"%"
     };
     for (const wchar_t* un : kUnits) SendMessageW(st.combo_unit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(un));
     std::string cur_u = current.unit.to_string();
-    SetWindowTextW(st.combo_unit, utf8_to_wide(cur_u.empty() ? "(none)" : cur_u).c_str());
+    SetWindowTextW(st.combo_unit, cur_u.empty() ? L"(없음)" : utf8_to_wide(cur_u).c_str());
 
-    st.chk_enc = CreateWindowExW(0, L"BUTTON", L"Encrypt Column with AES-256-GCM",
+    st.chk_enc = CreateWindowExW(0, L"BUTTON", L"이 열을 AES-256-GCM으로 암호화",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                 16, 130, 394, 24, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(2004)), hinst, nullptr);
+                                 S(16), S(130), S(424), S(24), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(2004)), hinst, nullptr);
     SendMessageW(st.chk_enc, BM_SETCHECK, current.encrypted ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    mk_lbl(L"Key ID:", 164);
+    mk_lbl(L"키 ID:", 164);
     st.edit_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
                                   utf8_to_wide(current.key_id.empty() ? "hr-key" : current.key_id).c_str(),
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                  140, 164, 270, 24, dlg, nullptr, hinst, nullptr);
+                                  S(150), S(164), S(290), S(24), dlg, nullptr, hinst, nullptr);
 
-    mk_lbl(L"Passphrase:", 200);
+    mk_lbl(L"암호:", 200);
     st.edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
-                                   140, 200, 270, 24, dlg, nullptr, hinst, nullptr);
+                                   S(150), S(200), S(290), S(24), dlg, nullptr, hinst, nullptr);
+    mk_lbl(L"암호 확인:", 236);
+    st.edit_pass2 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                                    S(150), S(236), S(290), S(24), dlg, nullptr, hinst, nullptr);
+    HWND warn = CreateWindowExW(0, L"STATIC",
+                                L"⚠ 암호를 잊으면 암호화된 데이터는 누구도 복구할 수 없습니다.\n   이미 있는 키 ID를 입력하면 그 키의 암호로 확인합니다.",
+                                WS_CHILD | WS_VISIBLE, S(16), S(270), S(430), S(40), dlg, nullptr, hinst, nullptr);
 
-    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                  234, 244, 84, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
-    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                      326, 244, 84, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"적용", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  S(264), S(318), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                      S(356), S(318), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
 
-    for (HWND h : {st.edit_name, st.combo_type, st.combo_unit, st.chk_enc, st.edit_key, st.edit_pass, ok_btn, cancel_btn}) {
+    for (HWND h : {st.edit_name, st.combo_type, st.combo_unit, st.chk_enc, st.edit_key, st.edit_pass, st.edit_pass2, warn, ok_btn, cancel_btn}) {
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
     sync_enc_controls(&st);
 
-    center_over_owner(dlg, owner, 440, 320);
+    center_over_owner(dlg, owner, S(DW), S(DH));
     SetFocus(st.edit_name);
     SendMessageW(st.edit_name, EM_SETSEL, 0, -1);
 

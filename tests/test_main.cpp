@@ -6,6 +6,7 @@
 #include "core/types.hpp"
 #include "core/versioning.hpp"
 #include "core/workbook.hpp"
+#include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
 #include "mcp/mcp_server.hpp"
@@ -16,7 +17,9 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -696,6 +699,378 @@ bool test_mcp_file_backed_redaction() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Upgrade regression suite (bugs found in review + new Excel-parity features)
+// ---------------------------------------------------------------------------
+std::string disp(const aegis::Workbook& wb, const char* sh, uint64_t r, uint32_t c) {
+    return wb.get_display_value(sh, aegis::CellCoord{r, c}, false);
+}
+
+std::string temp_path_u8(const wchar_t* name) {
+    std::filesystem::path tmp = std::filesystem::temp_directory_path() / name;
+    auto u8 = tmp.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+// 18. Encrypted cells survive every structural edit (rename, rows, sort, schema) - even while locked
+bool test_encryption_survives_structural_edits() {
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    aegis::security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    wb.set_cell("Sheet1", {0, 0}, "3");
+    wb.set_cell("Sheet1", {0, 1}, "300");
+    wb.set_cell("Sheet1", {1, 0}, "1");
+    wb.set_cell("Sheet1", {1, 1}, "100");
+    EXPECT_TRUE(ks.encrypt_existing_column(wb, "Sheet1", 1, "k", "pw", err));
+
+    EXPECT_TRUE(wb.rename_sheet("Sheet1", "급여", err));
+    EXPECT_EQ(disp(wb, "급여", 0, 1), "300");
+
+    aegis::ColumnSchema s = wb.get_sheet("급여")->columns[1].schema;
+    s.name = "Salary";
+    EXPECT_TRUE(wb.update_column_schema("급여", 1, s, err));
+    EXPECT_EQ(disp(wb, "급여", 0, 1), "300");
+
+    EXPECT_TRUE(wb.insert_row("급여", 0, err));
+    EXPECT_EQ(disp(wb, "급여", 1, 1), "300");
+    EXPECT_EQ(disp(wb, "급여", 2, 1), "100");
+    EXPECT_TRUE(wb.delete_row("급여", 0, err));
+
+    ks.lock_all(); // sorting by a plain column while the encrypted one is locked
+    EXPECT_TRUE(wb.sort_sheet_by_column("급여", 0, true, err));
+    EXPECT_TRUE(ks.unlock_with_passphrase_verified("k", "pw"));
+    EXPECT_EQ(disp(wb, "급여", 0, 0), "1");
+    EXPECT_EQ(disp(wb, "급여", 0, 1), "100");
+    EXPECT_EQ(disp(wb, "급여", 1, 1), "300");
+
+    // Plaintext must not linger in the history after encrypting an existing column
+    std::string path = temp_path_u8(L"aegis_enc_history_test.aegis");
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, path, err));
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    EXPECT_TRUE(bytes.find("\"300\"") == std::string::npos);
+    EXPECT_TRUE(bytes.find("= 300") == std::string::npos);
+
+    aegis::Workbook wb2;
+    aegis::security::CryptoKeyStore ks2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(wb2, ks2, path, err));
+    EXPECT_EQ(disp(wb2, "급여", 0, 1), "****");
+    EXPECT_TRUE(ks2.unlock_with_passphrase_verified("k", "pw"));
+    EXPECT_EQ(disp(wb2, "급여", 1, 1), "300");
+    std::filesystem::remove(std::filesystem::u8path(path));
+
+    // Legacy (v1 AAD) columns are upgraded transparently once their key is unlocked
+    aegis::Workbook legacy = aegis::create_blank_workbook();
+    aegis::security::CryptoKeyStore lk;
+    lk.attach_to_workbook(legacy);
+    EXPECT_TRUE(lk.create_key_with_passphrase("old", "pw", 1000));
+    auto& col = legacy.get_sheet("Sheet1")->columns[0];
+    col.schema.encrypted = true;
+    col.schema.key_id = "old";
+    col.schema.enc_uid.clear();
+    std::string aad = aegis::security::CryptoKeyStore::build_aad("Sheet1", col.schema.name, 0);
+    auto key = lk.get_key("old");
+    std::string plain = "42";
+    auto blob = aegis::security::aes256_gcm_encrypt(
+        std::span<const uint8_t, 32>(*key),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plain.data()), plain.size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+    col.set_encrypted_blob(0, *blob);
+    legacy.get_sheet("Sheet1")->max_row = 1;
+    lk.lock_all();
+    EXPECT_TRUE(legacy.has_locked_legacy_encryption("Sheet1"));
+    EXPECT_TRUE(!legacy.insert_row("Sheet1", 0, err)); // refuses instead of corrupting
+    EXPECT_TRUE(lk.unlock_with_passphrase_verified("old", "pw"));
+    EXPECT_TRUE(legacy.insert_row("Sheet1", 0, err));  // upgrades, then shifts
+    EXPECT_EQ(disp(legacy, "Sheet1", 1, 0), "42");
+    EXPECT_TRUE(!legacy.get_sheet("Sheet1")->columns[0].schema.enc_uid.empty());
+    return true;
+}
+
+// 19. Formula references follow inserts, deletes, sorts, sheet renames/deletes and copies
+bool test_formula_reference_maintenance() {
+    using aegis::formula_after_row_delete;
+    using aegis::formula_after_row_insert;
+    using aegis::offset_formula;
+    EXPECT_EQ(formula_after_row_insert("=SUM(A2:A5)+$B$3+'My Sheet'!C9", "S", "S", 2, 1), "=SUM(A2:A6)+$B$4+'My Sheet'!C9");
+    EXPECT_EQ(formula_after_row_insert("=Data!A1+A1", "S", "Data", 0, 1), "=Data!A2+A1");
+    EXPECT_EQ(formula_after_row_delete("=A3+SUM(A2:A5)", "S", "S", 2, 1), "=#REF!+SUM(A2:A4)");
+    EXPECT_EQ(formula_after_row_delete("=SUM(A2:A3)", "S", "S", 1, 2), "=SUM(#REF!)");
+    EXPECT_EQ(formula_after_row_delete("=\"A3 stays\"&B9", "S", "S", 0, 1), "=\"A3 stays\"&B8");
+    EXPECT_EQ(offset_formula("=A1*$B$1+C$2+$D3", 2, 1), "=B3*$B$1+D$2+$D5");
+    EXPECT_EQ(offset_formula("=A1", -1, 0), "=#REF!");
+    EXPECT_EQ(offset_formula("=SUM(A:A)+LOG10(B1)", 1, 0), "=SUM(A:A)+LOG10(B2)");
+    EXPECT_EQ(aegis::formula_after_sheet_rename("=Old!A1+'old'!B2", "Old", "새 시트"), "='새 시트'!A1+'새 시트'!B2");
+
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    std::string err;
+    wb.create_sheet("Data", {});
+    wb.set_cell("Data", {0, 0}, "42");
+    wb.set_cell("Sheet1", {0, 0}, "10");
+    wb.set_cell("Sheet1", {0, 1}, "=A1*2");
+    wb.set_cell("Sheet1", {1, 1}, "=Data!A1");
+    wb.set_cell("Sheet1", {2, 1}, "=data!A1+1"); // case-insensitive sheet refs recalc too
+    EXPECT_TRUE(wb.insert_row("Sheet1", 0, err));
+    EXPECT_EQ(*wb.get_sheet("Sheet1")->columns[1].get_formula(1), "=A2*2");
+    EXPECT_EQ(disp(wb, "Sheet1", 1, 1), "20");
+    EXPECT_TRUE(wb.rename_sheet("Data", "Src", err));
+    EXPECT_EQ(disp(wb, "Sheet1", 2, 1), "42");
+    wb.set_cell("Src", {0, 0}, "50");
+    EXPECT_EQ(disp(wb, "Sheet1", 3, 1), "51");
+    EXPECT_TRUE(wb.delete_sheet("Src", err));
+    EXPECT_EQ(disp(wb, "Sheet1", 2, 1), "#REF!");
+
+    // Sort moves formulas like Excel (relative references follow their row)
+    aegis::Workbook s = aegis::create_blank_workbook();
+    s.set_cell("Sheet1", {0, 0}, "3");
+    s.set_cell("Sheet1", {0, 1}, "=A1*10");
+    s.set_cell("Sheet1", {1, 0}, "1");
+    s.set_cell("Sheet1", {1, 1}, "=A2*10");
+    s.set_cell("Sheet1", {2, 0}, "Text");
+    s.set_cell("Sheet1", {3, 0}, "2");
+    EXPECT_TRUE(s.sort_sheet_by_column("Sheet1", 0, true, err));
+    EXPECT_EQ(disp(s, "Sheet1", 0, 0), "1");
+    EXPECT_EQ(disp(s, "Sheet1", 0, 1), "10");
+    EXPECT_EQ(disp(s, "Sheet1", 1, 0), "2");
+    EXPECT_EQ(disp(s, "Sheet1", 2, 1), "30");
+    EXPECT_EQ(disp(s, "Sheet1", 3, 0), "Text"); // numbers before text
+    return true;
+}
+
+// 20. Structural edits are undoable / redoable
+bool test_structural_undo_redo() {
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    std::string err;
+    wb.set_cell("Sheet1", {0, 0}, "b");
+    wb.set_cell("Sheet1", {1, 0}, "a");
+    wb.set_cell("Sheet1", {0, 1}, "=COUNTA(A:A)");
+    EXPECT_TRUE(wb.sort_sheet_by_column("Sheet1", 0, true, err));
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 0), "a");
+    EXPECT_TRUE(wb.can_undo());
+    EXPECT_TRUE(wb.undo_label().find("Sort") != std::string::npos);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 0), "b");
+    EXPECT_TRUE(wb.redo());
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 0), "a");
+
+    EXPECT_TRUE(wb.delete_row("Sheet1", 0, err));
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 0), "a");
+
+    EXPECT_TRUE(wb.create_sheet("Tmp", {}));
+    EXPECT_TRUE(wb.delete_sheet("Tmp", err));
+    EXPECT_TRUE(wb.get_sheet("Tmp") == nullptr);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(wb.get_sheet("Tmp") != nullptr);
+
+    // Cell edits interleave correctly with structural steps
+    wb.set_cell("Sheet1", {5, 0}, "x");
+    EXPECT_TRUE(wb.insert_row("Sheet1", 0, err));
+    EXPECT_EQ(disp(wb, "Sheet1", 6, 0), "x");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, "Sheet1", 5, 0), "x");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, "Sheet1", 5, 0), "");
+    return true;
+}
+
+// 21. Excel function library parity
+bool test_excel_function_library() {
+    aegis::Workbook wb = aegis::create_demo_workbook();
+    auto f = [&](uint64_t r) { return disp(wb, "Functions", r, 5); };
+    EXPECT_EQ(f(0), "4300");            // VLOOKUP
+    EXPECT_EQ(f(1), "유제품");          // XLOOKUP
+    EXPECT_EQ(f(2), "900");             // INDEX/MATCH
+    EXPECT_EQ(f(3), "3700");            // SUMIFS
+    EXPECT_EQ(f(4), "2");               // COUNTIF
+    EXPECT_EQ(f(5), "6800");            // SUMIF >=2000
+    EXPECT_EQ(f(6), "2140");            // ROUND(AVERAGE)
+    EXPECT_EQ(f(7), "사과 / 1,200원");  // & + TEXT
+    EXPECT_EQ(f(8), "5");               // LEN counts Korean characters, not bytes
+    EXPECT_EQ(f(9), "364");             // date - date
+    EXPECT_EQ(f(10), "0으로 나눔");     // IFERROR
+
+    aegis::Workbook b = aegis::create_blank_workbook();
+    auto eval = [&](const std::string& formula) {
+        auto r = b.set_cell("Sheet1", {9, 9}, formula);
+        return r.ok ? b.get_display_value("Sheet1", {9, 9}) : ("ERR:" + r.error);
+    };
+    b.set_cell("Sheet1", {0, 0}, "Apple");
+    b.set_cell("Sheet1", {1, 0}, "Banana");
+    b.set_cell("Sheet1", {2, 0}, "Cherry");
+    b.set_cell("Sheet1", {0, 1}, "10");
+    b.set_cell("Sheet1", {1, 1}, "20");
+    b.set_cell("Sheet1", {2, 1}, "30");
+    EXPECT_EQ(eval("=ROUND(2.675,2)"), "2.68");
+    EXPECT_EQ(eval("=ROUNDDOWN(-2.5,0)"), "-2");
+    EXPECT_EQ(eval("=ROUNDUP(2.01,0)"), "3");
+    EXPECT_EQ(eval("=MOD(-7,3)"), "2");
+    EXPECT_EQ(eval("=SUM(B1:B3,5)"), "65");
+    EXPECT_EQ(eval("=AVERAGE(B1:B3,60)"), "30");
+    EXPECT_EQ(eval("=MAX(B1:B3,25)"), "30");
+    EXPECT_EQ(eval("=SUM(B:B)"), "60");
+    EXPECT_EQ(eval("=COUNTIF(A1:A3,\"*an*\")"), "1");
+    EXPECT_EQ(eval("=COUNTIFS(A1:A3,\"<>Apple\",B1:B3,\">15\")"), "2");
+    EXPECT_EQ(eval("=AVERAGEIF(B1:B3,\">10\")"), "25");
+    EXPECT_EQ(eval("=VLOOKUP(\"banana\",A1:B3,2,FALSE)"), "20");
+    EXPECT_EQ(eval("=VLOOKUP(\"Kiwi\",A1:B3,2,FALSE)"), "#N/A");
+    EXPECT_EQ(eval("=VLOOKUP(25,B1:B3,1)"), "20");
+    EXPECT_EQ(eval("=XLOOKUP(\"Kiwi\",A1:A3,B1:B3,\"none\")"), "none");
+    EXPECT_EQ(eval("=XLOOKUP(25,B1:B3,A1:A3,,1)"), "Cherry");
+    EXPECT_EQ(eval("=MATCH(\"Cherry\",A1:A3,0)"), "3");
+    EXPECT_EQ(eval("=INDEX(A1:B3,2,2)"), "20");
+    EXPECT_EQ(eval("=IF(AND(B1>5,OR(B2<0,B3=30)),\"yes\",\"no\")"), "yes");
+    EXPECT_EQ(eval("=IFS(B1>50,\"big\",B1>5,\"mid\")"), "mid");
+    EXPECT_EQ(eval("=SWITCH(B2,10,\"ten\",20,\"twenty\",\"other\")"), "twenty");
+    EXPECT_EQ(eval("=TEXTJOIN(\", \",TRUE,A1:A3)"), "Apple, Banana, Cherry");
+    EXPECT_EQ(eval("=LEFT(\"대한민국\",2)&MID(\"abcdef\",2,3)&RIGHT(\"xyz\")"), "대한bcdz");
+    EXPECT_EQ(eval("=SUBSTITUTE(\"a-b-c\",\"-\",\"/\",2)"), "a-b/c");
+    EXPECT_EQ(eval("=TRIM(\"  a   b  \")"), "a b");
+    EXPECT_EQ(eval("=PROPER(\"hello world\")"), "Hello World");
+    EXPECT_EQ(eval("=FIND(\"c\",\"abcabc\",4)"), "6");
+    EXPECT_EQ(eval("=TEXT(1234567.891,\"#,##0.00\")"), "1,234,567.89");
+    EXPECT_EQ(eval("=TEXT(0.256,\"0.0%\")"), "25.6%");
+    EXPECT_EQ(eval("=TEXT(DATE(2026,11,28),\"yyyy년 m월 d일 (aaa)\")"), "2026년 11월 28일 (토)");
+    EXPECT_EQ(eval("=DATE(2026,13,1)"), "2027-01-01");
+    EXPECT_EQ(eval("=EOMONTH(DATE(2024,1,31),1)"), "2024-02-29");
+    EXPECT_EQ(eval("=EDATE(DATE(2024,3,31),-1)"), "2024-02-29");
+    EXPECT_EQ(eval("=DATEDIF(DATE(2000,5,10),DATE(2026,5,9),\"Y\")"), "25");
+    EXPECT_EQ(eval("=WEEKDAY(DATE(2026,11,28))"), "7");
+    EXPECT_EQ(eval("=DATE(2026,1,31)+1"), "2026-02-01");
+    EXPECT_EQ(eval("=YEAR(\"2025-03-04\")*100+MONTH(\"2025-03-04\")"), "202503");
+    EXPECT_EQ(eval("=50%*B2"), "10");
+    EXPECT_EQ(eval("=\"Total: \"&SUM(B1:B3)"), "Total: 60");
+    EXPECT_EQ(eval("=ISBLANK(Z99)"), "TRUE");
+    EXPECT_EQ(eval("=ISNUMBER(B1)+ISTEXT(A1)"), "2");
+    EXPECT_EQ(eval("=SUMPRODUCT(B1:B3,B1:B3)"), "1400");
+    EXPECT_EQ(eval("=MEDIAN(1,5,3,9)"), "4");
+    EXPECT_EQ(eval("=LARGE(B1:B3,2)+SMALL(B1:B3,1)"), "30");
+    EXPECT_EQ(eval("=ROWS(A1:B3)*10+COLUMNS(A1:B3)"), "32");
+    EXPECT_EQ(eval("=ROW()"), "10");
+    EXPECT_EQ(eval("=1E3+0.5"), "1000.5");
+    EXPECT_EQ(eval("=\"a\"=\"A\""), "TRUE");
+    EXPECT_EQ(eval("=A1<B1"), "FALSE"); // text sorts after numbers
+    EXPECT_EQ(eval("=#N/A"), "#N/A");
+    EXPECT_EQ(eval("=IFNA(VLOOKUP(\"x\",A1:B3,2,0),0)"), "0");
+    EXPECT_TRUE(eval("=NOSUCHFN(1)").rfind("ERR:", 0) == 0);
+    return true;
+}
+
+// 22. Lossless numbers: save/load, undo and schema changes keep every digit
+bool test_lossless_numbers() {
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    aegis::security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    wb.set_cell("Sheet1", {0, 0}, "3.14159265358979");
+    wb.set_cell("Sheet1", {1, 0}, "0.1");
+    wb.set_cell("Sheet1", {2, 0}, "=A1*1000000");
+    EXPECT_EQ(wb.capture_raw_state("Sheet1", {0, 0}).raw_input, "3.14159265358979");
+    EXPECT_EQ(aegis::format_double_roundtrip(0.1 + 0.2), "0.30000000000000004");
+    EXPECT_EQ(aegis::format_double_roundtrip(1e-7), "0.0000001");
+
+    std::string path = temp_path_u8(L"aegis_precision_test.aegis");
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, path, err));
+    aegis::Workbook wb2;
+    aegis::security::CryptoKeyStore ks2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(wb2, ks2, path, err));
+    std::filesystem::remove(std::filesystem::u8path(path));
+    auto v = wb2.get_cell_value("Sheet1", {0, 0});
+    EXPECT_TRUE(v.is_double() && std::get<double>(v.data) == 3.14159265358979);
+
+    wb.set_cell("Sheet1", {0, 0}, "1");
+    EXPECT_TRUE(wb.undo());
+    v = wb.get_cell_value("Sheet1", {0, 0});
+    EXPECT_TRUE(v.is_double() && std::get<double>(v.data) == 3.14159265358979);
+
+    aegis::ColumnSchema s = wb.get_sheet("Sheet1")->columns[0].schema;
+    s.type = aegis::StrongType::Double;
+    EXPECT_TRUE(wb.update_column_schema("Sheet1", 0, s, err));
+    v = wb.get_cell_value("Sheet1", {0, 0});
+    EXPECT_TRUE(v.is_double() && std::get<double>(v.data) == 3.14159265358979);
+    return true;
+}
+
+// 23. DEFLATE decoder (stored / fixed / dynamic blocks) + bomb guard
+bool test_deflate_decoder() {
+    auto bytes = [](const char* s, size_t n) {
+        return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + n);
+    };
+    const std::string hello = "Hello, AegisSheet! Hello, AegisSheet!";
+    auto fixed_in = bytes("\xf3\x48\xcd\xc9\xc9\xd7\x51\x70\x4c\x4d\xcf\x2c\x0e\xce\x48\x4d\x2d\x51\x54\xf0\xc0\x10\x02\x00", 24);
+    auto out = aegis::io::inflate_raw(fixed_in, 1 << 20);
+    EXPECT_TRUE(out.has_value());
+    EXPECT_EQ(std::string(out->begin(), out->end()), hello);
+
+    std::vector<uint8_t> stored = {0x01, 0x25, 0x00, 0xda, 0xff};
+    stored.insert(stored.end(), hello.begin(), hello.end());
+    out = aegis::io::inflate_raw(stored, 1 << 20);
+    EXPECT_TRUE(out.has_value());
+    EXPECT_EQ(std::string(out->begin(), out->end()), hello);
+
+    const std::string dyn_plain =
+        "<c r=\"A1\"><v>37</v></c><c r=\"A2\"><v>74</v></c><c r=\"A3\"><v>111</v></c><c r=\"A4\"><v>148</v></c>"
+        "<c r=\"A5\"><v>185</v></c><c r=\"A6\"><v>222</v></c><c r=\"A7\"><v>259</v></c>";
+    auto dyn_in = bytes(
+        "\x5d\xc8\xc1\x09\xc0\x30\x08\x05\xd0\x55\x4a\x16\x08\x1a\xad\x29\x58\xa1\xb3\x64\x83\x1e\x32\x7f\x41\xe9\xe5"
+        "\xbf\xe3\xf3\x75\xbc\x77\x7b\xa8\x85\xef\x18\xe6\x7d\x87\xf7\x15\x5e\xcd\xd9\x26\xd0\x23\x9b\x88\xe0\xa5\x5e"
+        "\x26\xbc\xd6\x4f\x85\x3f\xf3\x99\x19\xde\xea\xf5\xfa\xff\x03", 69);
+    out = aegis::io::inflate_raw(dyn_in, 1 << 20);
+    EXPECT_TRUE(out.has_value());
+    EXPECT_EQ(std::string(out->begin(), out->end()), dyn_plain);
+    EXPECT_EQ(aegis::io::crc32(*out), 0xa460ebf3U);
+
+    std::string why;
+    EXPECT_TRUE(!aegis::io::inflate_raw(dyn_in, 50, &why).has_value()); // output cap enforced
+    EXPECT_TRUE(why.find("limit") != std::string::npos);
+    std::vector<uint8_t> garbage = {0xff, 0xff, 0xff};
+    EXPECT_TRUE(!aegis::io::inflate_raw(garbage, 1 << 20).has_value());
+    return true;
+}
+
+// 24. .xlsx export -> import round trip (values, types, formulas, units, headers, encryption)
+bool test_xlsx_roundtrip() {
+    aegis::Workbook wb = aegis::create_demo_workbook();
+    aegis::security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    EXPECT_TRUE(ks.create_key_with_passphrase("hr-key", "pw", 1000));
+    EXPECT_TRUE(ks.encrypt_cell(wb, "Employees", 3, 0, "58000000"));
+    wb.set_cell("Functions", {20, 0}, "<&\"special\">");
+    wb.set_cell("Functions", {21, 0}, "00123");
+
+    std::vector<uint8_t> bytes;
+    auto ex = aegis::io::export_xlsx(wb, bytes);
+    EXPECT_TRUE(ex.ok);
+    EXPECT_TRUE(bytes.size() > 1000);
+    std::string all(bytes.begin(), bytes.end());
+    EXPECT_TRUE(all.find("58000000") == std::string::npos); // locked-by-policy export redacts
+    EXPECT_TRUE(all.find("_xlfn.XLOOKUP") != std::string::npos);
+
+    aegis::Workbook back;
+    auto im = aegis::io::import_xlsx(back, bytes);
+    EXPECT_TRUE(im.ok);
+    EXPECT_EQ(im.sheets.size(), size_t(4));
+    EXPECT_EQ(im.formulas_as_values, uint64_t(0));
+    // Sales has named columns -> header row was added, data shifted by one, formulas adjusted
+    EXPECT_EQ(disp(back, "Sales", 0, 0), "OrderCode");
+    EXPECT_EQ(disp(back, "Sales", 1, 0), "00101");
+    EXPECT_EQ(disp(back, "Sales", 5, 0), "1-2");
+    EXPECT_EQ(*back.get_sheet("Sales")->columns[4].get_formula(1), "=C2*D2");
+    EXPECT_EQ(disp(back, "Sales", 1, 6), "2026-11-01");
+    EXPECT_EQ(disp(back, "Functions", 1, 5), "유제품");
+    EXPECT_EQ(*back.get_sheet("Functions")->columns[5].get_formula(1), "=XLOOKUP(\"우유\",A2:A6,B2:B6,\"없음\")");
+    EXPECT_EQ(disp(back, "Sales", 1, 2), "120 kg"); // units survive via number formats
+    EXPECT_EQ(disp(back, "Functions", 21, 0), "00123"); // default column names -> no header row
+    EXPECT_EQ(disp(back, "Functions", 20, 0), "<&\"special\">");
+    EXPECT_EQ(disp(back, "Employees", 1, 3), "[ENCRYPTED]");
+
+    aegis::io::XlsxImportReport bad = aegis::io::import_xlsx(back, std::vector<uint8_t>{'P', 'K', 3, 4, 0, 0});
+    EXPECT_TRUE(!bad.ok);
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << "\n";
     if (fn()) {
@@ -709,7 +1084,7 @@ void run_test(const char* name, bool (*fn)()) {
 } // namespace
 
 int main() {
-    std::cout << "=== AegisSheet Comprehensive Test Suite (17 Pillars) ===\n";
+    std::cout << "=== AegisSheet Comprehensive Test Suite (24 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
     run_test("02. Decimal128 Exact Fixed-Scale Math", test_decimal128_exact_math);
     run_test("03. Physical & Currency Unit Algebra", test_unit_dimensional_analysis);
@@ -727,6 +1102,13 @@ int main() {
     run_test("15. Production Authoring (Undo/Sort/Rows/Schema)", test_production_authoring);
     run_test("16. In-Place Column Encryption & Unlocked Write", test_inplace_column_encryption);
     run_test("17. MCP File-Backed Workbook Redaction", test_mcp_file_backed_redaction);
+    run_test("18. Encryption Survives Rename/Rows/Sort/Schema", test_encryption_survives_structural_edits);
+    run_test("19. Formula References Follow Structural Edits", test_formula_reference_maintenance);
+    run_test("20. Undo/Redo of Structural Edits", test_structural_undo_redo);
+    run_test("21. Excel Function Library Parity", test_excel_function_library);
+    run_test("22. Lossless Numbers (Save/Undo/Schema)", test_lossless_numbers);
+    run_test("23. DEFLATE Decoder & Bomb Guard", test_deflate_decoder);
+    run_test("24. XLSX Export/Import Round-Trip", test_xlsx_roundtrip);
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

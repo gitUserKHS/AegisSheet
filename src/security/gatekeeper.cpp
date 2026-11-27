@@ -1,5 +1,6 @@
 #include "security/gatekeeper.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 
@@ -332,6 +333,17 @@ BatchPatchResponse SecurityGatekeeper::propose_batch_patch(
 DiffReport SecurityGatekeeper::get_staging_diff(const CapabilityToken& tok, const std::string& branch_name) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     auto rep = wb_.versioning().diff_branch(wb_, branch_name);
+    // Least privilege: a scoped token must not learn values of sheets outside its scope,
+    // neither through the draft's own edits nor through cascaded formula results.
+    if (rep.ok && !tok.allowed_sheets.empty()) {
+        auto outside = [&](const DiffEntry& d) { return !is_sheet_allowed(tok, d.sheet); };
+        const size_t before = rep.direct_changes.size() + rep.cascaded_changes.size();
+        rep.direct_changes.erase(std::remove_if(rep.direct_changes.begin(), rep.direct_changes.end(), outside), rep.direct_changes.end());
+        rep.cascaded_changes.erase(std::remove_if(rep.cascaded_changes.begin(), rep.cascaded_changes.end(), outside), rep.cascaded_changes.end());
+        if (rep.direct_changes.size() + rep.cascaded_changes.size() != before) {
+            audit_.append("agent:" + tok.session_id, "get_staging_diff", branch_name, "Redacted out-of-scope diff entries", true);
+        }
+    }
     audit_.append("agent:" + tok.session_id, "get_staging_diff", branch_name, rep.ok ? "Computed diff" : rep.error, rep.ok);
     return rep;
 }

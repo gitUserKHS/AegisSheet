@@ -85,8 +85,12 @@ enum class ErrorCode : uint8_t {
     ValueError,
     NameError,
     WasmTrap,
-    SecurityBlocked
+    SecurityBlocked,
+    NA,
+    Num
 };
+
+[[nodiscard]] std::optional<ErrorCode> parse_error_literal(std::string_view s) noexcept;
 
 [[nodiscard]] std::string_view to_string(ErrorCode e) noexcept;
 
@@ -153,6 +157,16 @@ struct IsoDate {
 
     static std::optional<IsoDate> parse(std::string_view s) noexcept;
     [[nodiscard]] std::string to_string() const;
+
+    // Days since 1970-01-01 (proleptic Gregorian) for exact date arithmetic
+    [[nodiscard]] int64_t to_days() const noexcept;
+    static IsoDate from_days(int64_t days) noexcept;
+    // Excel DATE() semantics: month/day overflow rolls into the next unit
+    static std::optional<IsoDate> from_ymd(int64_t y, int64_t m, int64_t d) noexcept;
+
+    // Excel 1900 date-system serial numbers (serial 1 = 1900-01-01, honours the 1900 leap-year quirk)
+    [[nodiscard]] double to_excel_serial() const noexcept;
+    static std::optional<IsoDate> from_excel_serial(double serial) noexcept;
 
     auto operator<=>(const IsoDate&) const noexcept = default;
     bool operator==(const IsoDate&) const noexcept = default;
@@ -258,6 +272,10 @@ struct CellValue {
     [[nodiscard]] std::optional<Decimal128> as_decimal() const noexcept;
     [[nodiscard]] std::string to_display_string(bool include_unit = true) const;
     [[nodiscard]] std::string to_raw_string() const;
+    // Lossless text form used for persistence, undo and re-parsing (doubles round-trip exactly)
+    [[nodiscard]] std::string to_storage_string(bool include_unit = true) const;
+    // Excel-style text coercion used by & / CONCAT / TEXT (15 significant digits, no unit)
+    [[nodiscard]] std::string to_text_value() const;
 
     bool operator==(const CellValue& rhs) const noexcept {
         return data == rhs.data && unit == rhs.unit;
@@ -280,5 +298,13 @@ struct ParseResult {
 [[nodiscard]] std::string ascii_upper(std::string_view s);
 [[nodiscard]] std::string ascii_lower(std::string_view s);
 [[nodiscard]] std::string_view trim_sv(std::string_view s) noexcept;
+
+// Exact shortest round-trip formatting of a double in fixed notation (never uses exponents)
+[[nodiscard]] std::string format_double_roundtrip(double v);
+
+// UTF-8 helpers (Korean text must be counted / sliced by code point, not by byte)
+[[nodiscard]] std::u32string utf8_to_u32(std::string_view s);
+[[nodiscard]] std::string u32_to_utf8(std::u32string_view s);
+[[nodiscard]] size_t utf8_length(std::string_view s) noexcept;
 
 } // namespace aegis

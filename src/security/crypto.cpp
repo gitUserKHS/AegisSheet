@@ -308,40 +308,48 @@ std::string CryptoKeyStore::build_aad(std::string_view sheet_name, std::string_v
     return std::string(sheet_name) + ":" + std::string(col_name) + ":" + std::to_string(row);
 }
 
+std::string CryptoKeyStore::build_cell_aad(const ColumnSchema& col, std::string_view sheet_name, uint64_t row) {
+    if (col.enc_uid.empty()) return build_aad(sheet_name, col.name, row);
+    return "AEGIS-AAD-v2|" + col.enc_uid + "|" + col.key_id;
+}
+
+namespace {
+std::span<const uint8_t> as_bytes_sv(std::string_view s) {
+    return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+} // namespace
+
 void CryptoKeyStore::attach_to_workbook(Workbook& wb) const {
     CryptoHooks hooks;
     hooks.is_key_unlocked = [this](std::string_view key_id) {
         return this->is_unlocked(key_id);
     };
     hooks.decrypt_cell = [this](
-                             std::string_view key_id,
+                             const ColumnSchema& col,
                              std::string_view sheet,
-                             std::string_view col_name,
                              uint64_t row,
                              const EncryptedCellBlob& blob) -> std::optional<std::string> {
-        auto key = this->get_key(key_id);
+        auto key = this->get_key(col.key_id);
         if (!key) return std::nullopt;
-        std::string aad = build_aad(sheet, col_name, row);
-        auto plain = aes256_gcm_decrypt(
-            std::span<const uint8_t, 32>(*key),
-            blob,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+        std::string aad = build_cell_aad(col, sheet, row);
+        auto plain = aes256_gcm_decrypt(std::span<const uint8_t, 32>(*key), blob, as_bytes_sv(aad));
+        SecureZeroMemory(key->data(), key->size());
         if (!plain) return std::nullopt;
-        return std::string(plain->begin(), plain->end());
+        std::string out(plain->begin(), plain->end());
+        SecureZeroMemory(plain->data(), plain->size());
+        return out;
     };
     hooks.encrypt_cell = [this](
-                             std::string_view key_id,
+                             const ColumnSchema& col,
                              std::string_view sheet,
-                             std::string_view col_name,
                              uint64_t row,
                              std::string_view plaintext) -> std::optional<EncryptedCellBlob> {
-        auto key = this->get_key(key_id);
+        auto key = this->get_key(col.key_id);
         if (!key) return std::nullopt;
-        std::string aad = build_aad(sheet, col_name, row);
-        return aes256_gcm_encrypt(
-            std::span<const uint8_t, 32>(*key),
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()),
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+        std::string aad = build_cell_aad(col, sheet, row);
+        auto blob = aes256_gcm_encrypt(std::span<const uint8_t, 32>(*key), as_bytes_sv(plaintext), as_bytes_sv(aad));
+        SecureZeroMemory(key->data(), key->size());
+        return blob;
     };
     wb.set_crypto_hooks(std::move(hooks));
 }
@@ -423,8 +431,17 @@ bool CryptoKeyStore::encrypt_cell(
     if (!col.schema.encrypted) return false;
     auto key = get_key(col.schema.key_id);
     if (!key) return false;
+    if (col.schema.enc_uid.empty()) {
+        if (!col.encrypted_blobs_map().empty()) {
+            std::string err;
+            wb.upgrade_legacy_encryption(err, sh->name);
+            if (col.schema.enc_uid.empty()) return false;
+        } else {
+            col.schema.enc_uid = generate_column_uid();
+        }
+    }
 
-    std::string aad = build_aad(sh->name, col.schema.name, row);
+    std::string aad = build_cell_aad(col.schema, sh->name, row);
     auto blob = aes256_gcm_encrypt(
         std::span<const uint8_t, 32>(*key),
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()),
@@ -476,14 +493,19 @@ bool CryptoKeyStore::encrypt_existing_column(
         return false;
     }
 
+    ColumnSchema target_schema = col.schema;
+    target_schema.encrypted = true;
+    target_schema.key_id = key_id;
+    target_schema.enc_uid = generate_column_uid();
+
     auto rows = col.occupied_rows();
     std::vector<std::pair<uint64_t, EncryptedCellBlob>> encrypted;
     encrypted.reserve(rows.size());
     for (uint64_t r : rows) {
         CellValue val = col.get_raw_non_formula_value(r);
         if (val.is_empty()) continue;
-        std::string plain = val.to_raw_string();
-        std::string aad = build_aad(sh->name, col.schema.name, r);
+        std::string plain = val.to_storage_string(true);
+        std::string aad = build_cell_aad(target_schema, sh->name, r);
         auto blob = aes256_gcm_encrypt(
             std::span<const uint8_t, 32>(*key),
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plain.data()), plain.size()),
@@ -498,12 +520,15 @@ bool CryptoKeyStore::encrypt_existing_column(
     for (uint64_t r : rows) {
         col.clear_cell(r);
     }
-    col.schema.encrypted = true;
-    col.schema.key_id = key_id;
+    col.schema = target_schema;
     for (auto& [r, blob] : encrypted) {
         col.set_encrypted_blob(r, std::move(blob));
     }
+    // Plaintext must not survive in the commit log, AI drafts or the in-memory undo stack
+    wb.versioning().redact_column(sh->name, col_idx);
+    wb.clear_undo_history();
     attach_to_workbook(wb);
+    wb.rebuild_dag_and_recalc_all();
     return true;
 }
 
@@ -533,7 +558,7 @@ bool CryptoKeyStore::decrypt_column_to_plaintext(
     for (uint64_t r : rows) {
         const auto* blob = col.get_encrypted_blob(r);
         if (!blob) continue;
-        std::string aad = build_aad(sh->name, col.schema.name, r);
+        std::string aad = build_cell_aad(col.schema, sh->name, r);
         auto plain = aes256_gcm_decrypt(
             std::span<const uint8_t, 32>(*key),
             *blob,
@@ -552,9 +577,12 @@ bool CryptoKeyStore::decrypt_column_to_plaintext(
     }
     col.schema.encrypted = false;
     col.schema.key_id.clear();
+    col.schema.enc_uid.clear();
     for (auto& [r, val] : plain_cells) {
         col.set_value(r, val);
     }
+    wb.clear_undo_history();
+    wb.rebuild_dag_and_recalc_all();
     return true;
 }
 
