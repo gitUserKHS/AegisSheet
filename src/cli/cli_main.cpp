@@ -1,0 +1,167 @@
+#include "core/simd_kernels.hpp"
+#include "core/sql_engine.hpp"
+#include "core/workbook.hpp"
+#include "security/crypto.hpp"
+#include "security/gatekeeper.hpp"
+#include "security/safe_io.hpp"
+#include "security/wasm_sandbox.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void print_table(const aegis::SqlResult& sr) {
+    if (!sr.ok) {
+        std::cout << "  SQL Error: " << sr.error << "\n";
+        return;
+    }
+    for (size_t c = 0; c < sr.columns.size(); ++c) {
+        std::cout << (c == 0 ? "  " : " | ") << std::setw(14) << std::left << sr.columns[c].name;
+    }
+    std::cout << "\n  " << std::string(sr.columns.size() * 17, '-') << "\n";
+    for (const auto& r : sr.rows) {
+        for (size_t c = 0; c < r.size(); ++c) {
+            std::cout << (c == 0 ? "  " : " | ") << std::setw(14) << std::left << r[c].to_display_string(true);
+        }
+        std::cout << "\n";
+    }
+}
+
+int run_benchmark_and_showcase() {
+    using clock = std::chrono::steady_clock;
+
+    std::cout << "====================================================================\n";
+    std::cout << " AegisSheet C++20 Engine Benchmark & Zero-Trust AI Showcase\n";
+    std::cout << "====================================================================\n\n";
+
+    // 1. 2,000,000-row Sparse Columnar + AVX2 SIMD Benchmark
+    constexpr uint64_t N_ROWS = 2'000'000;
+    aegis::Workbook wb = aegis::create_demo_workbook();
+    wb.create_sheet("BigData", {
+        aegis::ColumnSchema{"Metric", aegis::StrongType::Double, aegis::Unit::parse("KRW").value(), false, ""},
+        aegis::ColumnSchema{"Summary", aegis::StrongType::Double, aegis::Unit::parse("KRW").value(), false, ""}
+    });
+
+    std::vector<double> data(N_ROWS);
+    for (uint64_t i = 0; i < N_ROWS; ++i) {
+        data[static_cast<size_t>(i)] = static_cast<double>((i % 1000) + 1) * 1.25;
+    }
+
+    auto t_load0 = clock::now();
+    wb.bulk_load_doubles("BigData", 0, 0, data);
+    auto t_load1 = clock::now();
+    double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+    const aegis::Sheet* big_sh = wb.get_sheet("BigData");
+    const auto stats = big_sh->columns[0].compute_stats(big_sh->max_row);
+
+    // Measure Scalar vs AVX2 across 2,000,000 rows (10 iterations for stable timing)
+    constexpr int ITERS = 10;
+    volatile double sink = 0.0;
+
+    auto t_sc0 = clock::now();
+    aegis::RangeAggResult sc_res{};
+    for (int it = 0; it < ITERS; ++it) {
+        sc_res = big_sh->columns[0].aggregate_range(0, N_ROWS - 1, false);
+        sink = sc_res.sum;
+    }
+    auto t_sc1 = clock::now();
+
+    auto t_avx0 = clock::now();
+    aegis::RangeAggResult avx_res{};
+    for (int it = 0; it < ITERS; ++it) {
+        avx_res = big_sh->columns[0].aggregate_range(0, N_ROWS - 1, true);
+        sink = avx_res.sum;
+    }
+    auto t_avx1 = clock::now();
+    (void)sink;
+
+    double sc_ms = std::chrono::duration<double, std::milli>(t_sc1 - t_sc0).count() / ITERS;
+    double avx_ms = std::chrono::duration<double, std::milli>(t_avx1 - t_avx0).count() / ITERS;
+    double speedup = (avx_ms > 0.0) ? (sc_ms / avx_ms) : 1.0;
+
+    std::cout << "[1] 2,000,000-Row Columnar Storage & AVX2 SIMD Benchmark\n";
+    std::cout << "  CPU AVX2 Supported : " << (aegis::simd::cpu_supports_avx2() ? "YES" : "NO (Scalar Fallback)") << "\n";
+    std::cout << "  Bulk Load 2M Rows  : " << std::fixed << std::setprecision(2) << load_ms << " ms\n";
+    std::cout << "  Allocated Chunks   : " << stats.allocated_chunks << " (4096 rows/chunk)\n";
+    std::cout << "  Memory Footprint   : " << (stats.memory_bytes / (1024.0 * 1024.0)) << " MiB\n";
+    std::cout << "  Scalar Agg (avg)   : " << std::setprecision(3) << sc_ms << " ms | Sum=" << std::setprecision(2) << sc_res.sum << "\n";
+    std::cout << "  AVX2 Agg (avg)     : " << std::setprecision(3) << avx_ms << " ms | Sum=" << std::setprecision(2) << avx_res.sum
+              << " | Min=" << avx_res.min_val << " | Max=" << avx_res.max_val << "\n";
+    std::cout << "  Speedup            : " << std::setprecision(2) << speedup << "x\n\n";
+
+    // Formula pushdown on 2M range
+    wb.set_cell("BigData", {0, 1}, "=SUM(A1:A2000000)", "bench", "human");
+    std::cout << "  Formula =SUM(A1:A2000000) -> " << wb.get_display_value("BigData", {0, 1}) << "\n\n";
+
+    // 2. Strong Typing, Decimal128 & Physical Units
+    std::cout << "[2] Strong Typing, Decimal128 & Unit Dimensional Analysis\n";
+    auto d_exact = aegis::Decimal128::from_string("0.1") + aegis::Decimal128::from_string("0.2");
+    std::cout << "  Decimal128(0.1) + Decimal128(0.2) = " << d_exact.to_string() << " (exact!)\n";
+    std::cout << "  Preserved OrderCode A1 = '" << wb.get_display_value("Sales", {0, 0})
+              << "', A5 = '" << wb.get_display_value("Sales", {4, 0}) << "'\n";
+    std::cout << "  Logistics Speed (325 km / 2.5 h) = " << wb.get_display_value("Logistics", {0, 3}) << "\n";
+    auto bad_unit = wb.set_cell("Logistics", {2, 3}, "=B1+C1");
+    std::cout << "  Adding Distance(m) + Time(s) (=B1+C1) -> " << bad_unit.value.to_display_string() << "\n\n";
+
+    // 3. Built-in SQL Engine
+    std::cout << "[3] Native SQL Engine (GROUP BY over Sales)\n";
+    auto sql_res = aegis::SqlEngine::execute(wb,
+        "SELECT Region, COUNT(*) AS Orders, SUM(Revenue) AS TotalRevenue FROM Sales GROUP BY Region ORDER BY TotalRevenue DESC");
+    print_table(sql_res);
+    std::cout << "\n";
+
+    // 4. Security: AES-256-GCM + WASM Sandbox + AI Gatekeeper Staging
+    std::cout << "[4] Security & Zero-Trust AI Agent Staging\n";
+    aegis::security::CryptoKeyStore ks;
+    aegis::security::WasmSandbox wasm;
+    std::string werr;
+    wasm.register_module("finance", aegis::security::WasmModuleBuilder::build_tax_calculator(), werr);
+    static constexpr uint8_t kSalt[] = {'A', 'e', 'g', 'i', 's'};
+    ks.unlock_with_passphrase("hr-key", "demo-pass", kSalt, 5000);
+    ks.attach_to_workbook(wb);
+    ks.encrypt_cell(wb, "Employees", 3, 0, "58000000");
+    ks.lock_all();
+
+    std::cout << "  Human view (locked Employees!D1): " << wb.get_display_value("Employees", {0, 3}, false) << "\n";
+    std::cout << "  Agent view (Employees!D1)       : " << wb.get_display_value("Employees", {0, 3}, true) << "\n";
+
+    aegis::security::SecurityGatekeeper gk(wb, ks, wasm);
+    aegis::security::CapabilityToken agent_tok;
+    agent_tok.session_id = "antigravity-cli";
+    agent_tok.max_cells_per_tx = 20;
+
+    auto prop = gk.propose_batch_patch(agent_tok, "draft/adjust-qty", "Increase Seoul order qty", {
+        {"Sales", {0, 2}, "150"}
+    });
+    std::cout << "  Staged branch: " << prop.branch_name
+              << " | Direct edits=" << prop.diff.direct_changes.size()
+              << " | Cascaded formula impacts=" << prop.diff.cascaded_changes.size() << "\n";
+    for (const auto& c : prop.diff.cascaded_changes) {
+        std::cout << "    Cascaded " << c.sheet << "!" << c.coord.to_a1() << ": "
+                  << c.before.value.to_display_string() << " -> " << c.after.value.to_display_string() << "\n";
+    }
+    std::string merr;
+    gk.approve_staging_branch("HumanReviewer", prop.branch_name, merr);
+    std::cout << "  After Human Approve -> Sales!E1 = " << wb.get_display_value("Sales", {0, 4}) << "\n";
+    std::cout << "  Audit Log SHA-256 Chain Verified: " << (gk.verify_audit_integrity() ? "YES" : "NO") << "\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--bench" || a == "--demo") {
+            return run_benchmark_and_showcase();
+        }
+    }
+    return run_benchmark_and_showcase();
+}

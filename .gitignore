@@ -1,0 +1,24 @@
+# Build outputs
+build/
+out/
+.vs/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Compiled binaries & intermediates
+*.exe
+*.obj
+*.lib
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.tlog
+
+# Temporary / local data
+*.tmp
+*.log

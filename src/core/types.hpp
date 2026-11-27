@@ -1,0 +1,284 @@
+#pragma once
+
+#include <array>
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+
+namespace aegis {
+
+// ============================================================================
+// Exact 128-bit Fixed-Scale Decimal (9 fractional digits, zero IEEE-754 drift)
+// ============================================================================
+struct Decimal128 {
+    static constexpr uint64_t SCALE = 1'000'000'000ULL; // 10^9
+
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    bool neg = false;
+
+    constexpr Decimal128() = default;
+    constexpr Decimal128(uint64_t lo_val, uint64_t hi_val, bool negative)
+        : lo(lo_val), hi(hi_val), neg(negative && (lo_val != 0 || hi_val != 0)) {}
+
+    [[nodiscard]] constexpr bool is_zero() const noexcept {
+        return lo == 0 && hi == 0;
+    }
+
+    static Decimal128 from_int64(int64_t v);
+    static std::optional<Decimal128> from_double(double v);
+    static std::optional<Decimal128> parse(std::string_view s);
+    static Decimal128 from_string(std::string_view s);
+
+    [[nodiscard]] std::string to_string() const;
+    [[nodiscard]] double to_double() const;
+
+    [[nodiscard]] Decimal128 abs() const noexcept {
+        return Decimal128{lo, hi, false};
+    }
+
+    [[nodiscard]] Decimal128 operator-() const noexcept {
+        if (is_zero()) return *this;
+        return Decimal128{lo, hi, !neg};
+    }
+
+    [[nodiscard]] bool operator==(const Decimal128& rhs) const noexcept {
+        if (is_zero() && rhs.is_zero()) return true;
+        return neg == rhs.neg && hi == rhs.hi && lo == rhs.lo;
+    }
+
+    [[nodiscard]] std::strong_ordering operator<=>(const Decimal128& rhs) const noexcept;
+
+    [[nodiscard]] Decimal128 operator+(const Decimal128& rhs) const;
+    [[nodiscard]] Decimal128 operator-(const Decimal128& rhs) const;
+    [[nodiscard]] Decimal128 operator*(const Decimal128& rhs) const;
+    [[nodiscard]] std::optional<Decimal128> checked_div(const Decimal128& rhs) const;
+    [[nodiscard]] Decimal128 operator/(const Decimal128& rhs) const;
+};
+
+// ============================================================================
+// Strong Types & Error Codes
+// ============================================================================
+enum class StrongType : uint8_t {
+    Any = 0,
+    Int64,
+    Double,
+    Decimal128,
+    String,
+    IsoDate,
+    Bool
+};
+
+[[nodiscard]] std::string_view to_string(StrongType t) noexcept;
+[[nodiscard]] std::optional<StrongType> parse_strong_type(std::string_view s) noexcept;
+
+enum class ErrorCode : uint8_t {
+    None = 0,
+    Ref,
+    DivZero,
+    UnitMismatch,
+    Cycle,
+    TypeError,
+    ValueError,
+    NameError,
+    WasmTrap,
+    SecurityBlocked
+};
+
+[[nodiscard]] std::string_view to_string(ErrorCode e) noexcept;
+
+// ============================================================================
+// Physical & Currency Unit Dimensional Analysis
+// ============================================================================
+enum class CurrencyCode : uint8_t {
+    None = 0,
+    KRW,
+    USD,
+    EUR,
+    JPY
+};
+
+[[nodiscard]] std::string_view to_string(CurrencyCode c) noexcept;
+[[nodiscard]] std::optional<CurrencyCode> parse_currency(std::string_view s) noexcept;
+
+struct Unit {
+    int8_t mass = 0;         // kg
+    int8_t length = 0;       // m
+    int8_t time = 0;         // s
+    int8_t temp = 0;         // K
+    CurrencyCode currency = CurrencyCode::None;
+    int8_t currency_exp = 0;
+    double scale_to_base = 1.0;
+    std::string symbol;
+
+    [[nodiscard]] bool is_empty() const noexcept {
+        return is_dimensionless() && symbol.empty() && scale_to_base == 1.0;
+    }
+
+    [[nodiscard]] bool is_dimensionless() const noexcept {
+        return mass == 0 && length == 0 && time == 0 && temp == 0 && currency_exp == 0;
+    }
+
+    [[nodiscard]] bool is_percent() const noexcept {
+        return is_dimensionless() && symbol == "%";
+    }
+
+    [[nodiscard]] bool same_dimensions(const Unit& other) const noexcept;
+    [[nodiscard]] bool is_compatible_for_add(const Unit& other) const noexcept;
+    [[nodiscard]] double conversion_factor_to(const Unit& target) const noexcept;
+
+    [[nodiscard]] std::optional<Unit> multiply(const Unit& rhs, double& out_numeric_factor) const;
+    [[nodiscard]] std::optional<Unit> divide(const Unit& rhs, double& out_numeric_factor) const;
+
+    [[nodiscard]] std::string to_string() const;
+    static std::optional<Unit> parse(std::string_view s);
+
+    bool operator==(const Unit& rhs) const noexcept {
+        return same_dimensions(rhs) &&
+               std::abs(scale_to_base - rhs.scale_to_base) <= 1e-12 &&
+               symbol == rhs.symbol;
+    }
+};
+
+// ============================================================================
+// Strict ISO-8601 Date (YYYY-MM-DD only; never guesses "1-2" as a date)
+// ============================================================================
+struct IsoDate {
+    int32_t year = 1970;
+    uint8_t month = 1;
+    uint8_t day = 1;
+
+    static std::optional<IsoDate> parse(std::string_view s) noexcept;
+    [[nodiscard]] std::string to_string() const;
+
+    auto operator<=>(const IsoDate&) const noexcept = default;
+    bool operator==(const IsoDate&) const noexcept = default;
+};
+
+// ============================================================================
+// 64-bit Row Cell Coordinates (Breaks Excel's 1,048,576 Row Cap)
+// ============================================================================
+struct CellCoord {
+    uint64_t row = 0; // 0-based
+    uint32_t col = 0; // 0-based
+
+    [[nodiscard]] std::string to_a1() const;
+    static std::optional<CellCoord> from_a1(std::string_view s) noexcept;
+
+    auto operator<=>(const CellCoord&) const noexcept = default;
+    bool operator==(const CellCoord&) const noexcept = default;
+};
+
+struct CellCoordHash {
+    size_t operator()(const CellCoord& c) const noexcept {
+        uint64_t h = c.row * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(c.col) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
+
+// ============================================================================
+// Tagged CellValue Variant + Unit
+// ============================================================================
+struct CellValue {
+    using Storage = std::variant<
+        std::monostate,
+        int64_t,
+        double,
+        Decimal128,
+        std::string,
+        IsoDate,
+        bool,
+        ErrorCode
+    >;
+
+    Storage data{};
+    Unit unit{};
+
+    CellValue() = default;
+    static CellValue empty() { return CellValue{}; }
+    static CellValue from_int(int64_t v, Unit u = {}) {
+        CellValue c;
+        c.data = v;
+        c.unit = std::move(u);
+        return c;
+    }
+    static CellValue from_double(double v, Unit u = {}) {
+        CellValue c;
+        c.data = v;
+        c.unit = std::move(u);
+        return c;
+    }
+    static CellValue from_decimal(Decimal128 v, Unit u = {}) {
+        CellValue c;
+        c.data = v;
+        c.unit = std::move(u);
+        return c;
+    }
+    static CellValue from_string(std::string s) {
+        CellValue c;
+        c.data = std::move(s);
+        return c;
+    }
+    static CellValue from_date(IsoDate d) {
+        CellValue c;
+        c.data = d;
+        return c;
+    }
+    static CellValue from_bool(bool b) {
+        CellValue c;
+        c.data = b;
+        return c;
+    }
+    static CellValue from_error(ErrorCode e) {
+        CellValue c;
+        c.data = e;
+        return c;
+    }
+
+    [[nodiscard]] bool is_empty() const noexcept { return std::holds_alternative<std::monostate>(data); }
+    [[nodiscard]] bool is_int() const noexcept { return std::holds_alternative<int64_t>(data); }
+    [[nodiscard]] bool is_double() const noexcept { return std::holds_alternative<double>(data); }
+    [[nodiscard]] bool is_decimal() const noexcept { return std::holds_alternative<Decimal128>(data); }
+    [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
+    [[nodiscard]] bool is_date() const noexcept { return std::holds_alternative<IsoDate>(data); }
+    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data); }
+    [[nodiscard]] bool is_error() const noexcept { return std::holds_alternative<ErrorCode>(data); }
+    [[nodiscard]] bool is_numeric() const noexcept { return is_int() || is_double() || is_decimal(); }
+
+    [[nodiscard]] ErrorCode error() const noexcept {
+        return is_error() ? std::get<ErrorCode>(data) : ErrorCode::None;
+    }
+
+    [[nodiscard]] StrongType inferred_type() const noexcept;
+    [[nodiscard]] std::optional<double> as_double() const noexcept;
+    [[nodiscard]] std::optional<Decimal128> as_decimal() const noexcept;
+    [[nodiscard]] std::string to_display_string(bool include_unit = true) const;
+    [[nodiscard]] std::string to_raw_string() const;
+
+    bool operator==(const CellValue& rhs) const noexcept {
+        return data == rhs.data && unit == rhs.unit;
+    }
+};
+
+// Strict input parser preventing Excel's silent coercion bugs ("00123", "1-2").
+struct ParseResult {
+    bool ok = true;
+    CellValue value{};
+    std::string error_message;
+};
+
+[[nodiscard]] ParseResult parse_strict_value(
+    std::string_view raw,
+    StrongType target_type,
+    const Unit& col_unit = {});
+
+// Helper for case-insensitive ASCII comparisons
+[[nodiscard]] std::string ascii_upper(std::string_view s);
+[[nodiscard]] std::string ascii_lower(std::string_view s);
+[[nodiscard]] std::string_view trim_sv(std::string_view s) noexcept;
+
+} // namespace aegis

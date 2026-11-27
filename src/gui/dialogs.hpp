@@ -1,0 +1,67 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+
+#include "core/storage.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace aegis::gui {
+
+[[nodiscard]] std::wstring utf8_to_wide(std::string_view s);
+[[nodiscard]] std::string wide_to_utf8(std::wstring_view w);
+
+[[nodiscard]] std::optional<std::string> open_file_dialog(
+    HWND owner,
+    const wchar_t* title,
+    const wchar_t* filter);
+
+[[nodiscard]] std::optional<std::string> save_file_dialog(
+    HWND owner,
+    const wchar_t* title,
+    const wchar_t* filter,
+    const wchar_t* default_ext);
+
+bool clipboard_set_text(HWND owner, std::string_view utf8);
+[[nodiscard]] std::optional<std::string> clipboard_get_text(HWND owner);
+
+[[nodiscard]] std::optional<std::string> prompt_text_dialog(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& label,
+    const std::string& initial,
+    bool password_mode = false);
+
+struct ColumnDialogResult {
+    bool accepted = false;
+    ColumnSchema schema{};
+    bool encryption_changed = false;
+    std::string passphrase;
+};
+
+[[nodiscard]] ColumnDialogResult column_schema_dialog(
+    HWND owner,
+    const ColumnSchema& current,
+    bool is_new_column);
+
+int confirm_yes_no_cancel(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& message);
+
+} // namespace aegis::gui

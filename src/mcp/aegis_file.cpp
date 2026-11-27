@@ -1,0 +1,375 @@
+#include "mcp/aegis_file.hpp"
+#include "mcp/json.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace aegis::mcp {
+
+namespace {
+
+std::wstring utf8_to_wide_path(std::string_view s) {
+#ifdef _WIN32
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+    return w;
+#else
+    return std::wstring(s.begin(), s.end());
+#endif
+}
+
+} // namespace
+
+bool save_aegis_file(
+    const Workbook& wb,
+    const security::CryptoKeyStore& keystore,
+    const std::string& utf8_path,
+    std::string& out_error) {
+    JsonValue root = JsonValue::object();
+    root["format"] = "AegisSheet-v1";
+    root["version"] = 1;
+
+    // 1. Key metadata (salts, PBKDF2 iterations, GCM verifiers)
+    JsonArray kmeta_arr;
+    for (const auto& [kid, meta] : keystore.all_key_metadata()) {
+        JsonValue km = JsonValue::object();
+        km["key_id"] = kid;
+        km["salt"] = security::to_hex(meta.salt);
+        km["iterations"] = static_cast<int64_t>(meta.iterations);
+        JsonValue ver = JsonValue::object();
+        ver["nonce"] = security::to_hex(meta.verifier.nonce);
+        ver["ct"] = security::to_hex(meta.verifier.ciphertext);
+        ver["tag"] = security::to_hex(meta.verifier.tag);
+        km["verifier"] = std::move(ver);
+        kmeta_arr.push_back(std::move(km));
+    }
+    root["key_metadata"] = std::move(kmeta_arr);
+
+    // 2. Sheets
+    JsonArray sheets_arr;
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        if (!sh) continue;
+        JsonValue sh_obj = JsonValue::object();
+        sh_obj["name"] = sh->name;
+        sh_obj["max_row"] = static_cast<int64_t>(sh->max_row);
+
+        JsonArray cols_arr;
+        for (const auto& col : sh->columns) {
+            JsonValue co = JsonValue::object();
+            co["name"] = col.schema.name;
+            co["type"] = std::string(to_string(col.schema.type));
+            co["unit"] = col.schema.unit.to_string();
+            co["encrypted"] = col.schema.encrypted;
+            co["key_id"] = col.schema.key_id;
+            co["width_px"] = static_cast<int64_t>(col.schema.width_px);
+
+            JsonArray vals_arr;
+            JsonArray forms_arr;
+            JsonArray blobs_arr;
+
+            for (uint64_t r : col.occupied_rows()) {
+                if (auto f = col.get_formula(r)) {
+                    JsonArray entry;
+                    entry.emplace_back(static_cast<int64_t>(r));
+                    entry.emplace_back(*f);
+                    forms_arr.push_back(std::move(entry));
+                } else if (const auto* b = col.get_encrypted_blob(r)) {
+                    JsonArray entry;
+                    entry.emplace_back(static_cast<int64_t>(r));
+                    entry.emplace_back(security::to_hex(b->nonce));
+                    entry.emplace_back(security::to_hex(b->ciphertext));
+                    entry.emplace_back(security::to_hex(b->tag));
+                    blobs_arr.push_back(std::move(entry));
+                } else {
+                    CellValue v = col.get_raw_non_formula_value(r);
+                    if (!v.is_empty()) {
+                        JsonArray entry;
+                        entry.emplace_back(static_cast<int64_t>(r));
+                        entry.emplace_back(v.to_display_string(true));
+                        vals_arr.push_back(std::move(entry));
+                    }
+                }
+            }
+
+            co["values"] = std::move(vals_arr);
+            co["formulas"] = std::move(forms_arr);
+            co["encrypted_blobs"] = std::move(blobs_arr);
+            cols_arr.push_back(std::move(co));
+        }
+        sh_obj["columns"] = std::move(cols_arr);
+        sheets_arr.push_back(std::move(sh_obj));
+    }
+    root["sheets"] = std::move(sheets_arr);
+
+    // 3. Git commit history
+    JsonArray commits_arr;
+    for (const auto& c : wb.versioning().commits()) {
+        JsonValue co = JsonValue::object();
+        co["id"] = static_cast<int64_t>(c.id);
+        co["hash"] = c.hash;
+        co["parent_id"] = static_cast<int64_t>(c.parent_id);
+        co["branch"] = c.branch;
+        co["author"] = c.author;
+        co["actor_type"] = c.actor_type;
+        co["message"] = c.message;
+        co["timestamp_ms"] = c.timestamp_ms;
+
+        JsonArray ch_arr;
+        for (const auto& ch : c.changes) {
+            JsonValue cho = JsonValue::object();
+            cho["sheet"] = ch.sheet;
+            cho["cell"] = ch.coord.to_a1();
+            cho["be"] = ch.before.exists;
+            cho["bf"] = ch.before.is_formula;
+            cho["br"] = ch.before.raw_input;
+            cho["ae"] = ch.after.exists;
+            cho["af"] = ch.after.is_formula;
+            cho["ar"] = ch.after.raw_input;
+            ch_arr.push_back(std::move(cho));
+        }
+        co["changes"] = std::move(ch_arr);
+        commits_arr.push_back(std::move(co));
+    }
+    root["commits"] = std::move(commits_arr);
+
+    const std::string payload = root.dump(2);
+    const std::string tmp_utf8 = utf8_path + ".tmp";
+
+    std::filesystem::path tmp_p(utf8_to_wide_path(tmp_utf8));
+    std::filesystem::path dst_p(utf8_to_wide_path(utf8_path));
+    {
+        std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            out_error = "Failed to open temporary file for writing: " + tmp_utf8;
+            return false;
+        }
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        ofs.flush();
+        if (!ofs) {
+            out_error = "Failed writing .aegis file payload";
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExW(tmp_p.c_str(), dst_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        out_error = "Atomic file replace failed (Win32 error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+#else
+    std::error_code ec;
+    std::filesystem::rename(tmp_p, dst_p, ec);
+    if (ec) {
+        out_error = "Rename failed: " + ec.message();
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool load_aegis_file(
+    Workbook& out_wb,
+    security::CryptoKeyStore& out_keystore,
+    const std::string& utf8_path,
+    std::string& out_error) {
+    std::filesystem::path p(utf8_to_wide_path(utf8_path));
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        out_error = "Unable to open .aegis file: " + utf8_path;
+        return false;
+    }
+    auto sz = ifs.tellg();
+    if (sz <= 0 || sz > 512LL * 1024 * 1024) {
+        out_error = "Invalid .aegis file size";
+        return false;
+    }
+    std::string raw(static_cast<size_t>(sz), '\0');
+    ifs.seekg(0);
+    if (!ifs.read(raw.data(), sz)) {
+        out_error = "Failed reading .aegis file";
+        return false;
+    }
+
+    std::string perr;
+    auto root_opt = JsonValue::parse(raw, perr);
+    if (!root_opt || !root_opt->is_object()) {
+        out_error = "Malformed .aegis JSON: " + perr;
+        return false;
+    }
+    const JsonValue& root = *root_opt;
+    const auto* fmt = root.get("format");
+    if (!fmt || !fmt->as_string() || *fmt->as_string() != "AegisSheet-v1") {
+        out_error = "Unsupported .aegis format";
+        return false;
+    }
+
+    Workbook wb;
+    out_keystore.lock_all();
+    out_keystore.clear_all_metadata();
+
+    // 1. Restore key metadata (keys stay locked until user enters passphrase!)
+    if (const auto* kmeta = root.get("key_metadata"); kmeta && kmeta->as_array()) {
+        for (const auto& km : *kmeta->as_array()) {
+            const auto* kid = km.get("key_id");
+            const auto* salt_hex = km.get("salt");
+            const auto* iter_v = km.get("iterations");
+            const auto* ver = km.get("verifier");
+            if (!kid || !kid->as_string() || !salt_hex || !salt_hex->as_string() || !ver) continue;
+
+            security::KeyMetadata meta;
+            auto sbytes = security::from_hex(*salt_hex->as_string());
+            if (!sbytes) continue;
+            meta.salt = std::move(*sbytes);
+            meta.iterations = iter_v && iter_v->as_int()
+                ? static_cast<uint32_t>(*iter_v->as_int()) : 50'000U;
+
+            const auto* vn = ver->get("nonce");
+            const auto* vc = ver->get("ct");
+            const auto* vt = ver->get("tag");
+            if (vn && vn->as_string() && vc && vc->as_string() && vt && vt->as_string()) {
+                auto nb = security::from_hex(*vn->as_string());
+                auto cb = security::from_hex(*vc->as_string());
+                auto tb = security::from_hex(*vt->as_string());
+                if (nb && cb && tb) {
+                    meta.verifier.nonce = std::move(*nb);
+                    meta.verifier.ciphertext = std::move(*cb);
+                    meta.verifier.tag = std::move(*tb);
+                    out_keystore.set_key_metadata(*kid->as_string(), std::move(meta));
+                }
+            }
+        }
+    }
+
+    // 2. Restore sheets
+    const auto* sheets_v = root.get("sheets");
+    if (!sheets_v || !sheets_v->as_array() || sheets_v->as_array()->empty()) {
+        out_error = "No sheets found in .aegis file";
+        return false;
+    }
+
+    for (const auto& sh_v : *sheets_v->as_array()) {
+        const auto* sname_v = sh_v.get("name");
+        const auto* cols_v = sh_v.get("columns");
+        if (!sname_v || !sname_v->as_string() || !cols_v || !cols_v->as_array()) continue;
+
+        std::vector<ColumnSchema> schemas;
+        for (const auto& cv : *cols_v->as_array()) {
+            ColumnSchema cs;
+            if (const auto* n = cv.get("name"); n && n->as_string()) cs.name = *n->as_string();
+            if (const auto* t = cv.get("type"); t && t->as_string()) {
+                cs.type = parse_strong_type(*t->as_string()).value_or(StrongType::Any);
+            }
+            if (const auto* u = cv.get("unit"); u && u->as_string() && !u->as_string()->empty()) {
+                if (auto parsed_u = Unit::parse(*u->as_string())) cs.unit = *parsed_u;
+            }
+            if (const auto* e = cv.get("encrypted"); e && e->as_bool()) cs.encrypted = *e->as_bool();
+            if (const auto* k = cv.get("key_id"); k && k->as_string()) cs.key_id = *k->as_string();
+            if (const auto* w = cv.get("width_px"); w && w->as_int()) {
+                cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 48, 800));
+            }
+            schemas.push_back(std::move(cs));
+        }
+
+        wb.create_sheet(*sname_v->as_string(), std::move(schemas));
+        Sheet* sh = wb.get_sheet(*sname_v->as_string());
+        if (!sh) continue;
+        if (const auto* mr = sh_v.get("max_row"); mr && mr->as_int()) {
+            sh->max_row = static_cast<uint64_t>(std::max<int64_t>(0, *mr->as_int()));
+        }
+
+        const auto& col_arr = *cols_v->as_array();
+        for (size_t ci = 0; ci < col_arr.size() && ci < sh->columns.size(); ++ci) {
+            Column& col = sh->columns[ci];
+            const JsonValue& cv = col_arr[ci];
+
+            if (const auto* vals = cv.get("values"); vals && vals->as_array()) {
+                for (const auto& entry : *vals->as_array()) {
+                    const auto* ea = entry.as_array();
+                    if (!ea || ea->size() < 2 || !(*ea)[0].as_int() || !(*ea)[1].as_string()) continue;
+                    uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
+                    auto pr = parse_strict_value(*(*ea)[1].as_string(), col.schema.type, col.schema.unit);
+                    col.set_value(r, pr.ok ? pr.value : CellValue::from_string(*(*ea)[1].as_string()));
+                    sh->max_row = std::max(sh->max_row, r + 1);
+                }
+            }
+
+            if (const auto* forms = cv.get("formulas"); forms && forms->as_array()) {
+                for (const auto& entry : *forms->as_array()) {
+                    const auto* ea = entry.as_array();
+                    if (!ea || ea->size() < 2 || !(*ea)[0].as_int() || !(*ea)[1].as_string()) continue;
+                    uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
+                    auto cf = FormulaCompiler::compile(*(*ea)[1].as_string());
+                    col.set_formula(r, *(*ea)[1].as_string(), std::move(cf));
+                    sh->max_row = std::max(sh->max_row, r + 1);
+                }
+            }
+
+            if (const auto* blobs = cv.get("encrypted_blobs"); blobs && blobs->as_array()) {
+                for (const auto& entry : *blobs->as_array()) {
+                    const auto* ea = entry.as_array();
+                    if (!ea || ea->size() < 4 || !(*ea)[0].as_int() ||
+                        !(*ea)[1].as_string() || !(*ea)[2].as_string() || !(*ea)[3].as_string()) continue;
+                    uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
+                    auto nb = security::from_hex(*(*ea)[1].as_string());
+                    auto cb = security::from_hex(*(*ea)[2].as_string());
+                    auto tb = security::from_hex(*(*ea)[3].as_string());
+                    if (nb && cb && tb) {
+                        col.set_encrypted_blob(r, EncryptedCellBlob{std::move(*nb), std::move(*cb), std::move(*tb)});
+                        sh->max_row = std::max(sh->max_row, r + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Restore Git commits
+    if (const auto* commits_v = root.get("commits"); commits_v && commits_v->as_array()) {
+        std::vector<Commit> commits;
+        for (const auto& cv : *commits_v->as_array()) {
+            Commit c;
+            if (const auto* v = cv.get("id"); v && v->as_int()) c.id = static_cast<uint64_t>(*v->as_int());
+            if (const auto* v = cv.get("hash"); v && v->as_string()) c.hash = *v->as_string();
+            if (const auto* v = cv.get("parent_id"); v && v->as_int()) c.parent_id = static_cast<uint64_t>(*v->as_int());
+            if (const auto* v = cv.get("branch"); v && v->as_string()) c.branch = *v->as_string();
+            if (const auto* v = cv.get("author"); v && v->as_string()) c.author = *v->as_string();
+            if (const auto* v = cv.get("actor_type"); v && v->as_string()) c.actor_type = *v->as_string();
+            if (const auto* v = cv.get("message"); v && v->as_string()) c.message = *v->as_string();
+            if (const auto* v = cv.get("timestamp_ms"); v && v->as_int()) c.timestamp_ms = *v->as_int();
+
+            if (const auto* chs = cv.get("changes"); chs && chs->as_array()) {
+                for (const auto& cho : *chs->as_array()) {
+                    CellChange ch;
+                    if (const auto* v = cho.get("sheet"); v && v->as_string()) ch.sheet = *v->as_string();
+                    if (const auto* v = cho.get("cell"); v && v->as_string()) {
+                        if (auto coord = CellCoord::from_a1(*v->as_string())) ch.coord = *coord;
+                    }
+                    if (const auto* v = cho.get("be"); v && v->as_bool()) ch.before.exists = *v->as_bool();
+                    if (const auto* v = cho.get("bf"); v && v->as_bool()) ch.before.is_formula = *v->as_bool();
+                    if (const auto* v = cho.get("br"); v && v->as_string()) ch.before.raw_input = *v->as_string();
+                    if (const auto* v = cho.get("ae"); v && v->as_bool()) ch.after.exists = *v->as_bool();
+                    if (const auto* v = cho.get("af"); v && v->as_bool()) ch.after.is_formula = *v->as_bool();
+                    if (const auto* v = cho.get("ar"); v && v->as_string()) ch.after.raw_input = *v->as_string();
+                    c.changes.push_back(std::move(ch));
+                }
+            }
+            commits.push_back(std::move(c));
+        }
+        wb.versioning().restore_commits(std::move(commits));
+    }
+
+    out_keystore.attach_to_workbook(wb);
+    wb.rebuild_dag_and_recalc_all();
+    out_wb = std::move(wb);
+    return true;
+}
+
+} // namespace aegis::mcp

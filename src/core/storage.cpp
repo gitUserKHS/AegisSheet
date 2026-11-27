@@ -1,0 +1,611 @@
+#include "core/storage.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <limits>
+
+namespace aegis {
+
+ColumnChunk::ColumnChunk(StrongType type) {
+    switch (type) {
+        case StrongType::Double:
+            f64.assign(CHUNK_ROWS, 0.0);
+            break;
+        case StrongType::Int64:
+            i64.assign(CHUNK_ROWS, 0);
+            break;
+        case StrongType::Decimal128:
+            dec.assign(CHUNK_ROWS, Decimal128{});
+            break;
+        case StrongType::String:
+            str.resize(CHUNK_ROWS);
+            break;
+        case StrongType::IsoDate:
+            date.assign(CHUNK_ROWS, IsoDate{});
+            break;
+        case StrongType::Bool:
+            bl.assign(CHUNK_ROWS, 0);
+            break;
+        case StrongType::Any:
+        default:
+            any.resize(CHUNK_ROWS);
+            break;
+    }
+}
+
+void ColumnChunk::set_present(size_t local_row, bool present) noexcept {
+    const size_t word = local_row >> 6;
+    const uint64_t bit = 1ULL << (local_row & 63);
+    const bool was_present = (present_bits[word] & bit) != 0;
+    if (present && !was_present) {
+        present_bits[word] |= bit;
+        ++non_empty_count;
+    } else if (!present && was_present) {
+        present_bits[word] &= ~bit;
+        if (non_empty_count > 0) --non_empty_count;
+    }
+}
+
+size_t ColumnChunk::memory_bytes() const noexcept {
+    size_t bytes = sizeof(*this);
+    bytes += f64.capacity() * sizeof(double);
+    bytes += i64.capacity() * sizeof(int64_t);
+    bytes += dec.capacity() * sizeof(Decimal128);
+    bytes += date.capacity() * sizeof(IsoDate);
+    bytes += bl.capacity() * sizeof(uint8_t);
+    bytes += any.capacity() * sizeof(CellValue);
+    bytes += str.capacity() * sizeof(std::string);
+    for (const auto& s : str) {
+        if (s.capacity() > 15) bytes += s.capacity();
+    }
+    return bytes;
+}
+
+ColumnChunk& Column::get_or_create_chunk(uint64_t chunk_id) {
+    auto it = chunks_.find(chunk_id);
+    if (it != chunks_.end()) return *it->second;
+    auto inserted = chunks_.emplace(chunk_id, std::make_unique<ColumnChunk>(schema.type));
+    return *inserted.first->second;
+}
+
+const ColumnChunk* Column::find_chunk(uint64_t chunk_id) const noexcept {
+    auto it = chunks_.find(chunk_id);
+    return (it == chunks_.end()) ? nullptr : it->second.get();
+}
+
+void Column::prune_chunk_if_empty(uint64_t chunk_id) {
+    auto it = chunks_.find(chunk_id);
+    if (it != chunks_.end() && it->second->non_empty_count == 0) {
+        chunks_.erase(it);
+    }
+}
+
+bool Column::has_formula(uint64_t row) const noexcept {
+    return formulas_.find(row) != formulas_.end();
+}
+
+std::optional<std::string> Column::get_formula(uint64_t row) const {
+    auto it = formulas_.find(row);
+    if (it == formulas_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::shared_ptr<const CompiledFormula> Column::get_compiled_formula(uint64_t row) const {
+    auto it = compiled_formulas_.find(row);
+    if (it == compiled_formulas_.end()) return nullptr;
+    return it->second;
+}
+
+void Column::set_value(uint64_t row, const CellValue& val) {
+    formulas_.erase(row);
+    compiled_formulas_.erase(row);
+    computed_cache_.erase(row);
+
+    const uint64_t chunk_id = row / CHUNK_ROWS;
+    const size_t local = static_cast<size_t>(row % CHUNK_ROWS);
+
+    if (val.is_empty()) {
+        auto* ch = const_cast<ColumnChunk*>(find_chunk(chunk_id));
+        if (ch) {
+            ch->set_present(local, false);
+            if (schema.type == StrongType::String && local < ch->str.size()) ch->str[local].clear();
+            if (schema.type == StrongType::Any && local < ch->any.size()) ch->any[local] = CellValue::empty();
+            prune_chunk_if_empty(chunk_id);
+        }
+        return;
+    }
+
+    auto& ch = get_or_create_chunk(chunk_id);
+    ch.set_present(local, true);
+
+    switch (schema.type) {
+        case StrongType::Double:
+            ch.f64[local] = val.as_double().value_or(0.0);
+            break;
+        case StrongType::Int64:
+            if (val.is_int()) ch.i64[local] = std::get<int64_t>(val.data);
+            else ch.i64[local] = static_cast<int64_t>(val.as_double().value_or(0.0));
+            break;
+        case StrongType::Decimal128:
+            ch.dec[local] = val.as_decimal().value_or(Decimal128{});
+            break;
+        case StrongType::String:
+            ch.str[local] = val.is_string() ? std::get<std::string>(val.data) : val.to_raw_string();
+            break;
+        case StrongType::IsoDate:
+            ch.date[local] = val.is_date() ? std::get<IsoDate>(val.data) : IsoDate{};
+            break;
+        case StrongType::Bool:
+            ch.bl[local] = (val.is_bool() && std::get<bool>(val.data)) ? 1 : 0;
+            break;
+        case StrongType::Any:
+        default:
+            ch.any[local] = val;
+            break;
+    }
+}
+
+void Column::set_formula(uint64_t row, std::string raw_formula, std::shared_ptr<const CompiledFormula> compiled) {
+    // Remove non-formula raw value if previously present
+    const uint64_t chunk_id = row / CHUNK_ROWS;
+    if (auto* ch = const_cast<ColumnChunk*>(find_chunk(chunk_id))) {
+        ch->set_present(static_cast<size_t>(row % CHUNK_ROWS), false);
+        prune_chunk_if_empty(chunk_id);
+    }
+    formulas_[row] = std::move(raw_formula);
+    compiled_formulas_[row] = std::move(compiled);
+}
+
+void Column::set_computed_value(uint64_t row, const CellValue& val) {
+    computed_cache_[row] = val;
+}
+
+void Column::clear_cell(uint64_t row) {
+    formulas_.erase(row);
+    compiled_formulas_.erase(row);
+    computed_cache_.erase(row);
+    encrypted_blobs_.erase(row);
+
+    const uint64_t chunk_id = row / CHUNK_ROWS;
+    const size_t local = static_cast<size_t>(row % CHUNK_ROWS);
+    if (auto* ch = const_cast<ColumnChunk*>(find_chunk(chunk_id))) {
+        ch->set_present(local, false);
+        if (schema.type == StrongType::String && local < ch->str.size()) ch->str[local].clear();
+        if (schema.type == StrongType::Any && local < ch->any.size()) ch->any[local] = CellValue::empty();
+        prune_chunk_if_empty(chunk_id);
+    }
+}
+
+CellValue Column::get_raw_non_formula_value(uint64_t row) const {
+    const uint64_t chunk_id = row / CHUNK_ROWS;
+    const size_t local = static_cast<size_t>(row % CHUNK_ROWS);
+    const ColumnChunk* ch = find_chunk(chunk_id);
+    if (!ch || !ch->is_present(local)) {
+        return CellValue::empty();
+    }
+    switch (schema.type) {
+        case StrongType::Double:
+            return CellValue::from_double(ch->f64[local], schema.unit);
+        case StrongType::Int64:
+            return CellValue::from_int(ch->i64[local], schema.unit);
+        case StrongType::Decimal128:
+            return CellValue::from_decimal(ch->dec[local], schema.unit);
+        case StrongType::String:
+            return CellValue::from_string(ch->str[local]);
+        case StrongType::IsoDate:
+            return CellValue::from_date(ch->date[local]);
+        case StrongType::Bool:
+            return CellValue::from_bool(ch->bl[local] != 0);
+        case StrongType::Any:
+        default:
+            return ch->any[local];
+    }
+}
+
+CellValue Column::get_value(uint64_t row) const {
+    if (auto it = formulas_.find(row); it != formulas_.end()) {
+        if (auto cit = computed_cache_.find(row); cit != computed_cache_.end()) {
+            return cit->second;
+        }
+        return CellValue::empty();
+    }
+    return get_raw_non_formula_value(row);
+}
+
+void Column::set_encrypted_blob(uint64_t row, EncryptedCellBlob blob) {
+    clear_cell(row);
+    encrypted_blobs_[row] = std::move(blob);
+}
+
+const EncryptedCellBlob* Column::get_encrypted_blob(uint64_t row) const noexcept {
+    auto it = encrypted_blobs_.find(row);
+    return (it == encrypted_blobs_.end()) ? nullptr : &it->second;
+}
+
+void Column::clear_encrypted_blob(uint64_t row) {
+    encrypted_blobs_.erase(row);
+}
+
+std::vector<uint64_t> Column::encrypted_rows() const {
+    std::vector<uint64_t> rows;
+    rows.reserve(encrypted_blobs_.size());
+    for (const auto& [r, _] : encrypted_blobs_) {
+        rows.push_back(r);
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+void Column::bulk_load_doubles(uint64_t start_row, std::span<const double> values) {
+    if (values.empty()) return;
+    if (schema.type != StrongType::Double && schema.type != StrongType::Any) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            set_value(start_row + i, CellValue::from_double(values[i], schema.unit));
+        }
+        return;
+    }
+
+    size_t idx = 0;
+    const size_t total = values.size();
+    while (idx < total) {
+        const uint64_t row = start_row + idx;
+        const uint64_t chunk_id = row / CHUNK_ROWS;
+        const size_t local = static_cast<size_t>(row % CHUNK_ROWS);
+        const size_t take = std::min(total - idx, static_cast<size_t>(CHUNK_ROWS) - local);
+
+        auto& ch = get_or_create_chunk(chunk_id);
+        if (schema.type == StrongType::Double) {
+            if (local == 0 && take == CHUNK_ROWS) {
+                std::memcpy(ch.f64.data(), values.data() + idx, take * sizeof(double));
+                ch.present_bits.fill(~0ULL);
+                ch.non_empty_count = static_cast<uint32_t>(CHUNK_ROWS);
+            } else {
+                for (size_t j = 0; j < take; ++j) {
+                    ch.f64[local + j] = values[idx + j];
+                    ch.set_present(local + j, true);
+                }
+            }
+        } else {
+            for (size_t j = 0; j < take; ++j) {
+                ch.any[local + j] = CellValue::from_double(values[idx + j], schema.unit);
+                ch.set_present(local + j, true);
+            }
+        }
+        idx += take;
+    }
+}
+
+void Column::bulk_load_ints(uint64_t start_row, std::span<const int64_t> values) {
+    if (values.empty()) return;
+    if (schema.type != StrongType::Int64 && schema.type != StrongType::Any) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            set_value(start_row + i, CellValue::from_int(values[i], schema.unit));
+        }
+        return;
+    }
+
+    size_t idx = 0;
+    const size_t total = values.size();
+    while (idx < total) {
+        const uint64_t row = start_row + idx;
+        const uint64_t chunk_id = row / CHUNK_ROWS;
+        const size_t local = static_cast<size_t>(row % CHUNK_ROWS);
+        const size_t take = std::min(total - idx, static_cast<size_t>(CHUNK_ROWS) - local);
+
+        auto& ch = get_or_create_chunk(chunk_id);
+        if (schema.type == StrongType::Int64) {
+            if (local == 0 && take == CHUNK_ROWS) {
+                std::memcpy(ch.i64.data(), values.data() + idx, take * sizeof(int64_t));
+                ch.present_bits.fill(~0ULL);
+                ch.non_empty_count = static_cast<uint32_t>(CHUNK_ROWS);
+            } else {
+                for (size_t j = 0; j < take; ++j) {
+                    ch.i64[local + j] = values[idx + j];
+                    ch.set_present(local + j, true);
+                }
+            }
+        } else {
+            for (size_t j = 0; j < take; ++j) {
+                ch.any[local + j] = CellValue::from_int(values[idx + j], schema.unit);
+                ch.set_present(local + j, true);
+            }
+        }
+        idx += take;
+    }
+}
+
+RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) const {
+    RangeAggResult out{};
+    out.unit = schema.unit;
+    if (r0 > r1) return out;
+
+    if (schema.encrypted) {
+        out.error = ErrorCode::SecurityBlocked;
+        return out;
+    }
+
+    const uint64_t first_chunk = r0 / CHUNK_ROWS;
+    const uint64_t last_chunk = r1 / CHUNK_ROWS;
+    const bool avx2_ok = use_avx2 && simd::cpu_supports_avx2();
+
+    double mn = std::numeric_limits<double>::infinity();
+    double mx = -std::numeric_limits<double>::infinity();
+    double sum = 0.0;
+    uint64_t count = 0;
+    Decimal128 dec_sum{};
+    Decimal128 dec_mn{};
+    Decimal128 dec_mx{};
+    bool has_dec = false;
+
+    auto it = chunks_.lower_bound(first_chunk);
+    for (; it != chunks_.end() && it->first <= last_chunk; ++it) {
+        const uint64_t cid = it->first;
+        const ColumnChunk& ch = *it->second;
+        const uint64_t chunk_base = cid * CHUNK_ROWS;
+        const size_t s = (cid == first_chunk) ? static_cast<size_t>(r0 - chunk_base) : 0;
+        const size_t e = (cid == last_chunk) ? static_cast<size_t>(r1 - chunk_base + 1) : static_cast<size_t>(CHUNK_ROWS);
+        if (s >= e) continue;
+
+        if (schema.type == StrongType::Double) {
+            simd::SimdAggResult part{};
+            if (ch.is_full()) {
+                if (avx2_ok) {
+                    part = simd::avx2_agg_f64_dense(ch.f64.data() + s, e - s);
+                    out.used_avx2 = true;
+                } else {
+                    part = simd::scalar_agg_f64_dense(ch.f64.data() + s, e - s);
+                }
+            } else {
+                part = simd::agg_f64_masked(ch.f64.data(), ch.present_bits.data(), s, e);
+            }
+            if (part.count > 0) {
+                sum += part.sum;
+                mn = std::min(mn, part.min_val);
+                mx = std::max(mx, part.max_val);
+                count += part.count;
+            }
+        } else if (schema.type == StrongType::Int64) {
+            simd::SimdAggResult part{};
+            if (ch.is_full()) {
+                if (avx2_ok) {
+                    int64_t s64 = simd::avx2_sum_i64_dense(ch.i64.data() + s, e - s);
+                    part = simd::scalar_agg_i64_dense(ch.i64.data() + s, e - s);
+                    part.sum = static_cast<double>(s64);
+                    out.used_avx2 = true;
+                } else {
+                    part = simd::scalar_agg_i64_dense(ch.i64.data() + s, e - s);
+                }
+            } else {
+                part = simd::agg_i64_masked(ch.i64.data(), ch.present_bits.data(), s, e);
+            }
+            if (part.count > 0) {
+                sum += part.sum;
+                mn = std::min(mn, part.min_val);
+                mx = std::max(mx, part.max_val);
+                count += part.count;
+            }
+        } else if (schema.type == StrongType::Decimal128) {
+            out.used_decimal = true;
+            for (size_t i = s; i < e; ++i) {
+                if (!ch.is_present(i)) continue;
+                const Decimal128& v = ch.dec[i];
+                dec_sum = dec_sum + v;
+                if (!has_dec) {
+                    dec_mn = v;
+                    dec_mx = v;
+                    has_dec = true;
+                } else {
+                    if (v < dec_mn) dec_mn = v;
+                    if (v > dec_mx) dec_mx = v;
+                }
+                ++count;
+            }
+        } else if (schema.type == StrongType::Any) {
+            for (size_t i = s; i < e; ++i) {
+                if (!ch.is_present(i)) continue;
+                const CellValue& v = ch.any[i];
+                if (auto dv = v.as_double(); dv.has_value()) {
+                    sum += *dv;
+                    mn = std::min(mn, *dv);
+                    mx = std::max(mx, *dv);
+                    ++count;
+                }
+            }
+        }
+    }
+
+    // Include any formula computed results whose row lies inside [r0, r1]
+    for (const auto& [row, val] : computed_cache_) {
+        if (row < r0 || row > r1) continue;
+        if (val.is_error()) {
+            out.error = val.error();
+            return out;
+        }
+        if (schema.type == StrongType::Decimal128 && val.as_decimal().has_value()) {
+            out.used_decimal = true;
+            Decimal128 dv = *val.as_decimal();
+            dec_sum = dec_sum + dv;
+            if (!has_dec) {
+                dec_mn = dv;
+                dec_mx = dv;
+                has_dec = true;
+            } else {
+                if (dv < dec_mn) dec_mn = dv;
+                if (dv > dec_mx) dec_mx = dv;
+            }
+            ++count;
+        } else if (auto dv = val.as_double(); dv.has_value()) {
+            sum += *dv;
+            mn = std::min(mn, *dv);
+            mx = std::max(mx, *dv);
+            ++count;
+        }
+    }
+
+    if (out.used_decimal) {
+        out.dec_sum = dec_sum;
+        out.sum = dec_sum.to_double();
+        out.min_val = has_dec ? dec_mn.to_double() : 0.0;
+        out.max_val = has_dec ? dec_mx.to_double() : 0.0;
+    } else if (count > 0) {
+        out.sum = sum;
+        out.min_val = mn;
+        out.max_val = mx;
+    }
+    out.count = count;
+    return out;
+}
+
+ColumnStats Column::compute_stats(uint64_t sheet_max_row) const {
+    ColumnStats st;
+    st.allocated_chunks = chunks_.size();
+    st.memory_bytes = sizeof(*this);
+    for (const auto& [_, ch] : chunks_) {
+        st.non_empty_count += ch->non_empty_count;
+        st.memory_bytes += ch->memory_bytes();
+    }
+    st.non_empty_count += formulas_.size() + encrypted_blobs_.size();
+    st.memory_bytes += formulas_.size() * 64 + computed_cache_.size() * sizeof(CellValue);
+
+    uint64_t span_rows = std::max(sheet_max_row, max_row_index() + 1);
+    st.null_count = (span_rows > st.non_empty_count) ? (span_rows - st.non_empty_count) : 0;
+
+    if (!schema.encrypted &&
+        (schema.type == StrongType::Double || schema.type == StrongType::Int64 ||
+         schema.type == StrongType::Decimal128 || schema.type == StrongType::Any)) {
+        auto agg = aggregate_range(0, max_row_index(), true);
+        if (agg.count > 0 && agg.error == ErrorCode::None) {
+            st.min_val = agg.min_val;
+            st.max_val = agg.max_val;
+        }
+    }
+    return st;
+}
+
+uint64_t Column::max_row_index() const noexcept {
+    uint64_t mx = 0;
+    if (!chunks_.empty()) {
+        const auto& last = *chunks_.rbegin();
+        const uint64_t base = last.first * CHUNK_ROWS;
+        const auto& bits = last.second->present_bits;
+        for (int w = static_cast<int>(bits.size()) - 1; w >= 0; --w) {
+            if (bits[static_cast<size_t>(w)] != 0) {
+                unsigned high_bit = 63U - static_cast<unsigned>(std::countl_zero(bits[static_cast<size_t>(w)]));
+                mx = std::max(mx, base + static_cast<uint64_t>(w) * 64ULL + high_bit);
+                break;
+            }
+        }
+    }
+    for (const auto& [r, _] : formulas_) mx = std::max(mx, r);
+    for (const auto& [r, _] : encrypted_blobs_) mx = std::max(mx, r);
+    return mx;
+}
+
+std::vector<uint64_t> Column::occupied_rows() const {
+    std::vector<uint64_t> rows;
+    for (const auto& [cid, ch] : chunks_) {
+        const uint64_t base = cid * CHUNK_ROWS;
+        for (size_t w = 0; w < ch->present_bits.size(); ++w) {
+            uint64_t mask = ch->present_bits[w];
+            while (mask != 0) {
+                unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+                rows.push_back(base + w * 64ULL + bit);
+                mask &= (mask - 1ULL);
+            }
+        }
+    }
+    for (const auto& [r, _] : formulas_) rows.push_back(r);
+    for (const auto& [r, _] : encrypted_blobs_) rows.push_back(r);
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+
+bool Column::insert_row(uint64_t at_row, std::string& out_error) {
+    auto rows = occupied_rows();
+    if (rows.size() > 250'000) {
+        out_error = "Row insertion blocked on columns with >250,000 occupied rows";
+        return false;
+    }
+    struct SavedEntry {
+        uint64_t new_row;
+        bool is_formula = false;
+        bool is_enc = false;
+        std::string formula;
+        std::shared_ptr<const CompiledFormula> compiled;
+        CellValue val;
+        EncryptedCellBlob blob;
+    };
+    std::vector<SavedEntry> moved;
+    for (uint64_t r : rows) {
+        if (r < at_row) continue;
+        SavedEntry se;
+        se.new_row = r + 1;
+        if (auto f = get_formula(r)) {
+            se.is_formula = true;
+            se.formula = *f;
+            se.compiled = get_compiled_formula(r);
+        } else if (const auto* b = get_encrypted_blob(r)) {
+            se.is_enc = true;
+            se.blob = *b;
+        } else {
+            se.val = get_raw_non_formula_value(r);
+        }
+        moved.push_back(std::move(se));
+    }
+    for (uint64_t r : rows) {
+        if (r >= at_row) clear_cell(r);
+    }
+    for (auto& se : moved) {
+        if (se.is_formula) set_formula(se.new_row, std::move(se.formula), std::move(se.compiled));
+        else if (se.is_enc) set_encrypted_blob(se.new_row, std::move(se.blob));
+        else set_value(se.new_row, se.val);
+    }
+    return true;
+}
+
+bool Column::delete_row(uint64_t at_row, std::string& out_error) {
+    auto rows = occupied_rows();
+    if (rows.size() > 250'000) {
+        out_error = "Row deletion blocked on columns with >250,000 occupied rows";
+        return false;
+    }
+    struct SavedEntry {
+        uint64_t new_row;
+        bool is_formula = false;
+        bool is_enc = false;
+        std::string formula;
+        std::shared_ptr<const CompiledFormula> compiled;
+        CellValue val;
+        EncryptedCellBlob blob;
+    };
+    std::vector<SavedEntry> moved;
+    for (uint64_t r : rows) {
+        if (r <= at_row) continue;
+        SavedEntry se;
+        se.new_row = r - 1;
+        if (auto f = get_formula(r)) {
+            se.is_formula = true;
+            se.formula = *f;
+            se.compiled = get_compiled_formula(r);
+        } else if (const auto* b = get_encrypted_blob(r)) {
+            se.is_enc = true;
+            se.blob = *b;
+        } else {
+            se.val = get_raw_non_formula_value(r);
+        }
+        moved.push_back(std::move(se));
+    }
+    for (uint64_t r : rows) {
+        if (r >= at_row) clear_cell(r);
+    }
+    for (auto& se : moved) {
+        if (se.is_formula) set_formula(se.new_row, std::move(se.formula), std::move(se.compiled));
+        else if (se.is_enc) set_encrypted_blob(se.new_row, std::move(se.blob));
+        else set_value(se.new_row, se.val);
+    }
+    return true;
+}
+
+} // namespace aegis

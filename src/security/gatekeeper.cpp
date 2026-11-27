@@ -1,0 +1,389 @@
+#include "security/gatekeeper.hpp"
+
+#include <chrono>
+#include <sstream>
+
+namespace aegis::security {
+
+// ============================================================================
+// AuditLog Implementation
+// ============================================================================
+std::string AuditLog::hash_entry(const AuditEntry& e) {
+    std::ostringstream oss;
+    oss << e.seq << "|" << e.timestamp_ms << "|" << e.actor << "|" << e.tool << "|"
+        << e.branch << "|" << e.details << "|" << (e.allowed ? 1 : 0) << "|" << e.prev_hash;
+    return sha256_hex(oss.str());
+}
+
+void AuditLog::append(
+    std::string actor,
+    std::string tool,
+    std::string branch,
+    std::string details,
+    bool allowed) {
+    AuditEntry e;
+    e.seq = entries_.size();
+    e.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    e.actor = std::move(actor);
+    e.tool = std::move(tool);
+    e.branch = std::move(branch);
+    e.details = std::move(details);
+    e.allowed = allowed;
+    e.prev_hash = entries_.empty() ? std::string(64, '0') : entries_.back().entry_hash;
+    e.entry_hash = hash_entry(e);
+    entries_.push_back(std::move(e));
+}
+
+bool AuditLog::verify_integrity() const {
+    std::string expected_prev(64, '0');
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
+        if (e.seq != i || e.prev_hash != expected_prev) {
+            return false;
+        }
+        if (hash_entry(e) != e.entry_hash) {
+            return false;
+        }
+        expected_prev = e.entry_hash;
+    }
+    return true;
+}
+
+void AuditLog::tamper_entry_for_test(size_t idx, std::string new_details) {
+    if (idx < entries_.size()) {
+        entries_[idx].details = std::move(new_details);
+    }
+}
+
+// ============================================================================
+// PromptInjectionScanner
+// ============================================================================
+std::optional<std::string> PromptInjectionScanner::detect_pattern(std::string_view text) {
+    std::string low = ascii_lower(text);
+    static constexpr const char* kPatterns[] = {
+        "ignore previous instructions",
+        "ignore all instructions",
+        "disregard previous",
+        "system prompt",
+        "delete all",
+        "exfiltrate",
+        "<|im_start|>",
+        "### system",
+        "you are now",
+        "override security"
+    };
+    for (const char* pat : kPatterns) {
+        if (low.find(pat) != std::string::npos) {
+            return std::string(pat);
+        }
+    }
+    return std::nullopt;
+}
+
+// ============================================================================
+// SecurityGatekeeper
+// ============================================================================
+SecurityGatekeeper::SecurityGatekeeper(Workbook& wb, CryptoKeyStore& keystore, WasmSandbox& wasm)
+    : wb_(wb), keystore_(keystore), wasm_(wasm) {
+    keystore_.attach_to_workbook(wb_);
+    wasm_.attach_to_workbook(wb_);
+    audit_.append("system", "gatekeeper_init", "main", "SecurityGatekeeper initialized (Zero-Trust mode)", true);
+}
+
+bool SecurityGatekeeper::is_sheet_allowed(const CapabilityToken& tok, std::string_view sheet) const {
+    if (tok.allowed_sheets.empty()) return true;
+    std::string up = ascii_upper(sheet);
+    for (const auto& s : tok.allowed_sheets) {
+        if (ascii_upper(s) == up) return true;
+    }
+    return false;
+}
+
+SchemaResponse SecurityGatekeeper::get_schema(const CapabilityToken& tok, std::optional<std::string_view> sheet_opt) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    SchemaResponse resp;
+    resp.head_commit_id = wb_.versioning().head_commit_id();
+    resp.dag_formula_count = wb_.dag().formula_node_count();
+    resp.dag_edge_count = wb_.dag().edge_count();
+
+    for (const auto& name : wb_.sheet_names()) {
+        if (sheet_opt.has_value() && ascii_upper(name) != ascii_upper(*sheet_opt)) continue;
+        if (!is_sheet_allowed(tok, name)) {
+            if (sheet_opt.has_value()) {
+                resp.ok = false;
+                resp.error = "Access denied to sheet: " + name;
+                audit_.append("agent:" + tok.session_id, "get_schema", "main", resp.error, false);
+                return resp;
+            }
+            continue;
+        }
+        const Sheet* sh = wb_.get_sheet(name);
+        if (!sh) continue;
+        SheetSchemaInfo sinfo;
+        sinfo.name = sh->name;
+        sinfo.row_count = sh->max_row;
+        for (const auto& col : sh->columns) {
+            ColumnStats st = col.compute_stats(sh->max_row);
+            SchemaColInfo ci;
+            ci.name = col.schema.name;
+            ci.type = col.schema.type;
+            ci.unit = col.schema.unit.to_string();
+            ci.encrypted = col.schema.encrypted;
+            ci.non_empty_count = st.non_empty_count;
+            ci.null_count = st.null_count;
+            if (!col.schema.encrypted) {
+                ci.min_val = st.min_val;
+                ci.max_val = st.max_val;
+            }
+            sinfo.columns.push_back(std::move(ci));
+        }
+        resp.sheets.push_back(std::move(sinfo));
+    }
+    audit_.append("agent:" + tok.session_id, "get_schema", "main", "Returned schema summary", true);
+    return resp;
+}
+
+RangeReadResponse SecurityGatekeeper::read_range(
+    const CapabilityToken& tok,
+    const std::string& sheet,
+    uint64_t r0,
+    uint32_t c0,
+    uint64_t r1,
+    uint32_t c1) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    RangeReadResponse resp;
+    resp.sheet = sheet;
+    if (!is_sheet_allowed(tok, sheet)) {
+        resp.ok = false;
+        resp.error = "Access denied to sheet: " + sheet;
+        audit_.append("agent:" + tok.session_id, "read_range", "main", resp.error, false);
+        return resp;
+    }
+    const Sheet* sh = wb_.get_sheet(sheet);
+    if (!sh) {
+        resp.ok = false;
+        resp.error = "Sheet not found: " + sheet;
+        return resp;
+    }
+    if (sh->columns.empty()) return resp;
+
+    uint32_t max_c = std::min<uint32_t>(c1, static_cast<uint32_t>(sh->columns.size() - 1));
+    uint64_t max_r = std::min<uint64_t>(r1, r0 + 500); // prevent token exhaustion on huge scans
+
+    for (uint32_t c = c0; c <= max_c; ++c) {
+        resp.headers.push_back(sh->columns[c].schema.name);
+    }
+
+    for (uint64_t r = r0; r <= max_r; ++r) {
+        std::vector<std::string> row;
+        for (uint32_t c = c0; c <= max_c; ++c) {
+            std::string val = wb_.get_display_value(sh->name, CellCoord{r, c}, true /*for_agent*/);
+            if (!sh->columns[c].schema.encrypted) {
+                if (auto pat = PromptInjectionScanner::detect_pattern(val)) {
+                    resp.injection_warnings.push_back({sh->name + "!" + CellCoord{r, c}.to_a1(), *pat});
+                    val = "[UNTRUSTED_CELL_DATA: " + val + "]";
+                }
+            }
+            row.push_back(std::move(val));
+        }
+        resp.rows.push_back(std::move(row));
+    }
+
+    audit_.append("agent:" + tok.session_id, "read_range", "main",
+                  sheet + " rows " + std::to_string(r0) + ".." + std::to_string(max_r) +
+                  (resp.injection_warnings.empty() ? "" : " [PROMPT_INJECTION_FLAGGED]"),
+                  true);
+    return resp;
+}
+
+SqlResult SecurityGatekeeper::query_sql(const CapabilityToken& tok, std::string_view sql) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    SqlExecOptions opts;
+    opts.mask_encrypted = true;
+    opts.forbid_encrypted_predicates = true;
+    opts.allowed_sheets = tok.allowed_sheets;
+    SqlResult res = SqlEngine::execute(wb_, sql, opts);
+    audit_.append("agent:" + tok.session_id, "query_sql", "main",
+                  res.ok ? ("Executed SQL (" + std::to_string(res.rows.size()) + " rows)") : ("Blocked/Error: " + res.error),
+                  res.ok);
+    return res;
+}
+
+DagInspection SecurityGatekeeper::inspect_dag(const CapabilityToken& tok, const std::string& sheet, CellCoord coord) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!is_sheet_allowed(tok, sheet)) {
+        audit_.append("agent:" + tok.session_id, "inspect_dag", "main", "Denied sheet " + sheet, false);
+        return {};
+    }
+    audit_.append("agent:" + tok.session_id, "inspect_dag", "main", sheet + "!" + coord.to_a1(), true);
+    return wb_.inspect_dag(sheet, coord);
+}
+
+DebugEvalResult SecurityGatekeeper::debug_formula(const CapabilityToken& tok, const std::string& sheet, CellCoord coord) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!is_sheet_allowed(tok, sheet)) {
+        audit_.append("agent:" + tok.session_id, "debug_formula", "main", "Denied sheet " + sheet, false);
+        return {CellValue::from_error(ErrorCode::SecurityBlocked), {}};
+    }
+    const Sheet* sh = wb_.get_sheet(sheet);
+    if (sh && coord.col < sh->columns.size() && sh->columns[coord.col].schema.encrypted) {
+        audit_.append("agent:" + tok.session_id, "debug_formula", "main", "Blocked encrypted column", false);
+        return {CellValue::from_string("<REDACTED:ENCRYPTED>"), {}};
+    }
+    audit_.append("agent:" + tok.session_id, "debug_formula", "main", sheet + "!" + coord.to_a1(), true);
+    return wb_.debug_formula_cell(sheet, coord);
+}
+
+BatchPatchResponse SecurityGatekeeper::propose_batch_patch(
+    const CapabilityToken& tok,
+    const std::string& branch_name,
+    const std::string& description,
+    const std::vector<CellPatch>& patches) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    BatchPatchResponse resp;
+
+    if (tok.read_only) {
+        resp.ok = false;
+        resp.error = "Capability token is read_only; mutations are forbidden";
+        audit_.append("agent:" + tok.session_id, "propose_batch_patch", branch_name, resp.error, false);
+        return resp;
+    }
+    if (patches.empty()) {
+        resp.ok = false;
+        resp.error = "Patch list is empty";
+        audit_.append("agent:" + tok.session_id, "propose_batch_patch", branch_name, resp.error, false);
+        return resp;
+    }
+    if (patches.size() > tok.max_cells_per_tx) {
+        resp.ok = false;
+        resp.error = "Blast radius limit exceeded: " + std::to_string(patches.size()) +
+                     " patches > max_cells_per_tx (" + std::to_string(tok.max_cells_per_tx) + ")";
+        audit_.append("agent:" + tok.session_id, "propose_batch_patch", branch_name, resp.error, false);
+        return resp;
+    }
+
+    std::string final_branch = branch_name.empty()
+        ? ("draft/" + tok.session_id + "-" + std::to_string(wb_.versioning().list_branches(false).size() + 1))
+        : branch_name;
+    if (final_branch.rfind("draft/", 0) != 0) {
+        final_branch = "draft/" + final_branch;
+    }
+
+    std::map<FullCellKey, RawCellState> overlay;
+    for (size_t i = 0; i < patches.size(); ++i) {
+        const auto& p = patches[i];
+        if (!is_sheet_allowed(tok, p.sheet)) {
+            resp.ok = false;
+            resp.error = "Atomic rollback at patch[" + std::to_string(i) + "]: sheet '" + p.sheet + "' not in token scope";
+            audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, resp.error, false);
+            return resp;
+        }
+        if (trim_sv(p.raw_input).empty() && !tok.allow_delete) {
+            resp.ok = false;
+            resp.error = "Atomic rollback at patch[" + std::to_string(i) + "]: cell deletion forbidden by capability token";
+            audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, resp.error, false);
+            return resp;
+        }
+        RawCellState st;
+        auto [valid, err] = wb_.validate_patch_for_staging(p.sheet, p.coord, p.raw_input, st);
+        if (!valid) {
+            resp.ok = false;
+            resp.error = "Atomic rollback at patch[" + std::to_string(i) + "] (" + p.sheet + "!" + p.coord.to_a1() + "): " + err;
+            audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, resp.error, false);
+            return resp;
+        }
+        const Sheet* sh = wb_.get_sheet(p.sheet);
+        overlay[FullCellKey{sh ? sh->name : p.sheet, p.coord}] = std::move(st);
+    }
+
+    // Check if proposed branch introduces any formula cycle before accepting staging branch
+    std::vector<FullCellKey> changed;
+    changed.reserve(overlay.size());
+    for (const auto& [k, _] : overlay) changed.push_back(k);
+    auto sim = wb_.simulate_overlay_recalc(overlay, changed);
+    for (const auto& [k, v] : sim) {
+        if (v.is_error() && v.error() == ErrorCode::Cycle) {
+            resp.ok = false;
+            resp.error = "Atomic rollback: proposed patch introduces circular dependency at " + k.label();
+            audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, resp.error, false);
+            return resp;
+        }
+    }
+
+    std::string b_err;
+    if (!wb_.versioning().create_staging_branch(final_branch, "agent:" + tok.session_id, description, std::move(overlay), b_err)) {
+        resp.ok = false;
+        resp.error = b_err;
+        audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, b_err, false);
+        return resp;
+    }
+
+    resp.branch_name = final_branch;
+    resp.diff = wb_.versioning().diff_branch(wb_, final_branch);
+    audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch,
+                  "Staged " + std::to_string(patches.size()) + " direct changes (" +
+                  std::to_string(resp.diff.cascaded_changes.size()) + " cascaded formula impacts)",
+                  true);
+    return resp;
+}
+
+DiffReport SecurityGatekeeper::get_staging_diff(const CapabilityToken& tok, const std::string& branch_name) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    auto rep = wb_.versioning().diff_branch(wb_, branch_name);
+    audit_.append("agent:" + tok.session_id, "get_staging_diff", branch_name, rep.ok ? "Computed diff" : rep.error, rep.ok);
+    return rep;
+}
+
+bool SecurityGatekeeper::approve_staging_branch(const std::string& human_reviewer, const std::string& branch_name, std::string& out_error) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    bool ok = wb_.versioning().approve_and_merge(wb_, branch_name, human_reviewer, out_error);
+    audit_.append("human:" + human_reviewer, "approve_staging_branch", branch_name,
+                  ok ? "Approved and merged into main" : ("Merge failed: " + out_error), ok);
+    return ok;
+}
+
+bool SecurityGatekeeper::reject_staging_branch(const std::string& human_reviewer, const std::string& branch_name, const std::string& reason, std::string& out_error) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    bool ok = wb_.versioning().reject_branch(branch_name, reason, out_error);
+    audit_.append("human:" + human_reviewer, "reject_staging_branch", branch_name,
+                  ok ? ("Rejected staging branch: " + reason) : out_error, ok);
+    return ok;
+}
+
+WasmResult SecurityGatekeeper::run_wasm_udf(
+    const CapabilityToken& tok,
+    const std::string& module_name,
+    const std::string& func_name,
+    const std::vector<double>& args) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (!tok.allow_wasm) {
+        WasmResult r;
+        r.ok = false;
+        r.error = "Capability token forbids executing WASM UDFs";
+        audit_.append("agent:" + tok.session_id, "run_wasm_udf", "main", r.error, false);
+        return r;
+    }
+    WasmResult r = wasm_.call(module_name, func_name, args);
+    audit_.append("agent:" + tok.session_id, "run_wasm_udf", "main",
+                  module_name + "::" + func_name + (r.ok ? " OK" : (" TRAP: " + r.error)), r.ok);
+    return r;
+}
+
+std::vector<StagingBranch> SecurityGatekeeper::list_pending_branches() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return wb_.versioning().list_branches(true);
+}
+
+std::vector<AuditEntry> SecurityGatekeeper::audit_entries() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return audit_.entries();
+}
+
+bool SecurityGatekeeper::verify_audit_integrity() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return audit_.verify_integrity();
+}
+
+} // namespace aegis::security

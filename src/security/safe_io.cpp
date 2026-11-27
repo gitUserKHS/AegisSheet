@@ -1,0 +1,501 @@
+#include "security/safe_io.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+namespace aegis::security {
+
+namespace {
+
+bool is_plain_numeric(std::string_view s) noexcept {
+    s = trim_sv(s);
+    if (s.empty()) return false;
+    double d = 0.0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), d);
+    return ec == std::errc{} && ptr == s.data() + s.size();
+}
+
+uint16_t read_le16(std::span<const uint8_t> s, size_t off) noexcept {
+    return static_cast<uint16_t>(s[off]) | (static_cast<uint16_t>(s[off + 1]) << 8);
+}
+
+uint32_t read_le32(std::span<const uint8_t> s, size_t off) noexcept {
+    return static_cast<uint32_t>(s[off]) |
+           (static_cast<uint32_t>(s[off + 1]) << 8) |
+           (static_cast<uint32_t>(s[off + 2]) << 16) |
+           (static_cast<uint32_t>(s[off + 3]) << 24);
+}
+
+bool is_unsafe_zip_path(std::string_view name) noexcept {
+    if (name.empty()) return true;
+    if (name.front() == '/' || name.front() == '\\') return true;
+    if (name.size() >= 2 && std::isalpha(static_cast<unsigned char>(name[0])) && name[1] == ':') return true;
+    if (name.find("..") != std::string_view::npos) {
+        // Reject parent directory traversal components
+        size_t pos = 0;
+        while (pos < name.size()) {
+            size_t sep = name.find_first_of("/\\", pos);
+            std::string_view comp = (sep == std::string_view::npos) ? name.substr(pos) : name.substr(pos, sep - pos);
+            if (comp == "..") return true;
+            if (sep == std::string_view::npos) break;
+            pos = sep + 1;
+        }
+    }
+    if (name.find('\0') != std::string_view::npos) return true;
+    return false;
+}
+
+} // namespace
+
+bool is_formula_injection_payload(std::string_view field) noexcept {
+    if (field.empty()) return false;
+    char first = field.front();
+    if (first == '=' || first == '@' || first == '\t' || first == '\r') {
+        return true;
+    }
+    if ((first == '+' || first == '-') && !is_plain_numeric(field)) {
+        return true;
+    }
+    return false;
+}
+
+std::string neutralize_csv_field(std::string_view field) {
+    if (is_formula_injection_payload(field)) {
+        return "'" + std::string(field);
+    }
+    return std::string(field);
+}
+
+CsvImportReport import_csv_safe(
+    Workbook& wb,
+    const std::string& sheet_name,
+    std::span<const char> bytes,
+    const CsvImportOptions& opts) {
+    CsvImportReport rep;
+    if (bytes.size() > opts.max_file_bytes) {
+        rep.ok = false;
+        rep.error = "CSV exceeds maximum file size limit";
+        return rep;
+    }
+
+    // Parse RFC-4180 CSV with strict bounds via std::span<const char>
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string> current_row;
+    std::string field;
+    bool in_quotes = false;
+
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        char c = bytes[i];
+        if (in_quotes) {
+            if (c == '"') {
+                if (i + 1 < bytes.size() && bytes[i + 1] == '"') {
+                    field.push_back('"');
+                    ++i;
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push_back(c);
+            }
+        } else {
+            if (c == '"' && field.empty()) {
+                in_quotes = true;
+            } else if (c == ',') {
+                current_row.push_back(std::move(field));
+                field.clear();
+                if (current_row.size() > opts.max_columns) {
+                    rep.ok = false;
+                    rep.error = "CSV column count exceeds max_columns limit";
+                    return rep;
+                }
+            } else if (c == '\r' || c == '\n') {
+                if (c == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n') {
+                    ++i;
+                }
+                current_row.push_back(std::move(field));
+                field.clear();
+                if (!(current_row.size() == 1 && current_row[0].empty())) {
+                    rows.push_back(std::move(current_row));
+                }
+                current_row.clear();
+            } else {
+                field.push_back(c);
+            }
+        }
+        if (field.size() > opts.max_field_bytes) {
+            rep.ok = false;
+            rep.error = "CSV field exceeds max_field_bytes limit (possible DoS)";
+            return rep;
+        }
+    }
+    if (in_quotes) {
+        rep.ok = false;
+        rep.error = "Malformed CSV: unterminated quoted field";
+        return rep;
+    }
+    if (!field.empty() || !current_row.empty()) {
+        current_row.push_back(std::move(field));
+        rows.push_back(std::move(current_row));
+    }
+
+    if (rows.empty()) {
+        wb.create_or_replace_sheet(sheet_name, {});
+        return rep;
+    }
+
+    size_t start_row = 0;
+    uint32_t ncols = 0;
+    for (const auto& r : rows) {
+        ncols = std::max(ncols, static_cast<uint32_t>(r.size()));
+    }
+
+    std::vector<std::string> headers(ncols);
+    if (opts.has_header) {
+        for (uint32_t c = 0; c < ncols; ++c) {
+            headers[c] = (c < rows[0].size() && !trim_sv(rows[0][c]).empty())
+                ? std::string(trim_sv(rows[0][c]))
+                : ("Col" + std::to_string(c + 1));
+        }
+        start_row = 1;
+    } else {
+        for (uint32_t c = 0; c < ncols; ++c) {
+            headers[c] = "Col" + std::to_string(c + 1);
+        }
+    }
+
+    // Neutralize formula injections before schema inference or storage!
+    for (size_t r = start_row; r < rows.size(); ++r) {
+        for (size_t c = 0; c < rows[r].size(); ++c) {
+            if (opts.neutralize_formula_injection && is_formula_injection_payload(rows[r][c])) {
+                rows[r][c] = neutralize_csv_field(rows[r][c]);
+                ++rep.neutralized_injections;
+            }
+        }
+    }
+
+    if (rep.neutralized_injections > 0) {
+        rep.warnings.push_back(
+            "Neutralized " + std::to_string(rep.neutralized_injections) +
+            " potential CSV formula injection payload(s).");
+    }
+
+    // Infer strict column types if requested
+    std::vector<ColumnSchema> schemas;
+    schemas.reserve(ncols);
+    for (uint32_t c = 0; c < ncols; ++c) {
+        ColumnSchema cs;
+        cs.name = headers[c];
+        cs.type = StrongType::Any;
+
+        if (opts.infer_schema && start_row < rows.size()) {
+            bool all_empty = true;
+            bool all_int = true;
+            bool all_double = true;
+            bool all_date = true;
+            bool any_leading_zero_code = false;
+
+            for (size_t r = start_row; r < rows.size(); ++r) {
+                if (c >= rows[r].size()) continue;
+                std::string_view v = trim_sv(rows[r][c]);
+                if (v.empty()) continue;
+                all_empty = false;
+
+                if (v.size() >= 2 && v[0] == '0' && v[1] >= '0' && v[1] <= '9') {
+                    any_leading_zero_code = true;
+                }
+                if (!IsoDate::parse(v).has_value()) all_date = false;
+                auto pr_int = parse_strict_value(v, StrongType::Int64);
+                if (!pr_int.ok) all_int = false;
+                auto pr_dbl = parse_strict_value(v, StrongType::Double);
+                if (!pr_dbl.ok) all_double = false;
+            }
+
+            if (!all_empty) {
+                if (any_leading_zero_code) cs.type = StrongType::String;
+                else if (all_date) cs.type = StrongType::IsoDate;
+                else if (all_int) cs.type = StrongType::Int64;
+                else if (all_double) cs.type = StrongType::Double;
+                else cs.type = StrongType::String;
+            }
+        }
+        schemas.push_back(std::move(cs));
+    }
+
+    wb.create_or_replace_sheet(sheet_name, std::move(schemas));
+    Sheet* sh = wb.get_sheet(sheet_name);
+    if (!sh) {
+        rep.ok = false;
+        rep.error = "Failed to initialize sheet";
+        return rep;
+    }
+
+    uint64_t out_r = 0;
+    for (size_t r = start_row; r < rows.size(); ++r, ++out_r) {
+        for (uint32_t c = 0; c < rows[r].size(); ++c) {
+            const std::string& cell_str = rows[r][c];
+            if (cell_str.empty()) continue;
+            auto pr = parse_strict_value(cell_str, sh->columns[c].schema.type, sh->columns[c].schema.unit);
+            if (pr.ok) {
+                sh->columns[c].set_value(out_r, pr.value);
+            } else {
+                sh->columns[c].set_value(out_r, CellValue::from_string(cell_str));
+            }
+        }
+    }
+    sh->max_row = out_r;
+    rep.rows_loaded = out_r;
+    rep.cols_loaded = ncols;
+    return rep;
+}
+
+CsvImportReport import_csv_file_safe(
+    Workbook& wb,
+    const std::string& sheet_name,
+    const std::string& file_path,
+    const CsvImportOptions& opts) {
+    CsvImportReport rep;
+    std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        rep.ok = false;
+        rep.error = "Unable to open CSV file: " + file_path;
+        return rep;
+    }
+    auto size = ifs.tellg();
+    if (size < 0 || static_cast<size_t>(size) > opts.max_file_bytes) {
+        rep.ok = false;
+        rep.error = "CSV file exceeds size limit";
+        return rep;
+    }
+    std::vector<char> buf(static_cast<size_t>(size));
+    ifs.seekg(0);
+    if (!buf.empty() && !ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()))) {
+        rep.ok = false;
+        rep.error = "Failed reading CSV file";
+        return rep;
+    }
+    return import_csv_safe(wb, sheet_name, buf, opts);
+}
+
+std::string export_csv_safe(
+    const Workbook& wb,
+    const std::string& sheet_name,
+    bool escape_formula_injection,
+    bool for_agent) {
+    const Sheet* sh = wb.get_sheet(sheet_name);
+    if (!sh) return "";
+
+    std::ostringstream oss;
+    auto write_escaped = [&](std::string s) {
+        if (escape_formula_injection && is_formula_injection_payload(s)) {
+            s = "'" + s;
+        }
+        bool quote = s.find_first_of(",\"\r\n") != std::string::npos;
+        if (!quote) {
+            oss << s;
+        } else {
+            oss << '"';
+            for (char ch : s) {
+                if (ch == '"') oss << "\"\"";
+                else oss << ch;
+            }
+            oss << '"';
+        }
+    };
+
+    for (size_t c = 0; c < sh->columns.size(); ++c) {
+        if (c > 0) oss << ',';
+        write_escaped(sh->columns[c].schema.name);
+    }
+    oss << '\n';
+
+    for (uint64_t r = 0; r < sh->max_row; ++r) {
+        for (uint32_t c = 0; c < sh->columns.size(); ++c) {
+            if (c > 0) oss << ',';
+            write_escaped(wb.get_display_value(sh->name, CellCoord{r, c}, for_agent));
+        }
+        oss << '\n';
+    }
+    return oss.str();
+}
+
+ZipValidationResult validate_zip_archive_safe(
+    std::span<const uint8_t> data,
+    const ZipSecurityOptions& opts) {
+    ZipValidationResult res;
+    if (data.size() < 22) {
+        res.safe = false;
+        res.reason = "Truncated or invalid ZIP archive";
+        return res;
+    }
+
+    // Scan Local File Headers (PK\x03\x04) and Central Directory Headers (PK\x01\x02) safely via span
+    size_t pos = 0;
+    bool saw_local = false;
+    while (pos + 4 <= data.size()) {
+        uint32_t sig = read_le32(data, pos);
+        if (sig == 0x04034B50U) { // Local file header
+            saw_local = true;
+            if (pos + 30 > data.size()) {
+                res.safe = false;
+                res.reason = "Truncated ZIP local file header";
+                return res;
+            }
+            uint32_t comp_size = read_le32(data, pos + 18);
+            uint32_t uncomp_size = read_le32(data, pos + 22);
+            uint16_t name_len = read_le16(data, pos + 26);
+            uint16_t extra_len = read_le16(data, pos + 28);
+
+            size_t header_end = pos + 30;
+            if (header_end + name_len + extra_len > data.size()) {
+                res.safe = false;
+                res.reason = "ZIP header lengths exceed archive bounds";
+                return res;
+            }
+            std::string_view fname(reinterpret_cast<const char*>(data.data() + header_end), name_len);
+            if (is_unsafe_zip_path(fname)) {
+                res.safe = false;
+                res.reason = "Unsafe ZIP path traversal entry detected: " + std::string(fname);
+                return res;
+            }
+
+            ++res.entry_count;
+            if (res.entry_count > opts.max_entries) {
+                res.safe = false;
+                res.reason = "ZIP entry count exceeds security limit";
+                return res;
+            }
+
+            res.total_compressed += comp_size;
+            res.declared_uncompressed += uncomp_size;
+            if (res.declared_uncompressed > opts.max_uncompressed_bytes) {
+                res.safe = false;
+                res.reason = "ZIP bomb blocked: uncompressed size exceeds limit";
+                return res;
+            }
+            double ratio = static_cast<double>(uncomp_size) / static_cast<double>(std::max<uint32_t>(1, comp_size));
+            if (uncomp_size > 1024 && ratio > opts.max_compression_ratio) {
+                res.safe = false;
+                res.reason = "ZIP bomb blocked: suspicious compression ratio";
+                return res;
+            }
+
+            size_t data_off = header_end + name_len + extra_len;
+            if (comp_size > data.size() - data_off) {
+                // Allow central-directory-only synthetic inspection if sizes were declared larger than payload (also suspicious!)
+                res.safe = false;
+                res.reason = "ZIP entry payload truncated or oversized";
+                return res;
+            }
+            pos = data_off + comp_size;
+        } else if (sig == 0x02014B50U) { // Central directory header
+            if (pos + 46 > data.size()) {
+                res.safe = false;
+                res.reason = "Truncated ZIP central directory";
+                return res;
+            }
+            uint32_t comp_size = read_le32(data, pos + 20);
+            uint32_t uncomp_size = read_le32(data, pos + 24);
+            uint16_t name_len = read_le16(data, pos + 28);
+            uint16_t extra_len = read_le16(data, pos + 30);
+            uint16_t comment_len = read_le16(data, pos + 32);
+            if (pos + 46 + name_len + extra_len + comment_len > data.size()) {
+                res.safe = false;
+                res.reason = "ZIP central directory entry exceeds archive bounds";
+                return res;
+            }
+            std::string_view fname(reinterpret_cast<const char*>(data.data() + pos + 46), name_len);
+            if (is_unsafe_zip_path(fname)) {
+                res.safe = false;
+                res.reason = "Unsafe ZIP central directory path traversal: " + std::string(fname);
+                return res;
+            }
+            if (uncomp_size > opts.max_uncompressed_bytes) {
+                res.safe = false;
+                res.reason = "ZIP bomb blocked in central directory";
+                return res;
+            }
+            double ratio = static_cast<double>(uncomp_size) / static_cast<double>(std::max<uint32_t>(1, comp_size));
+            if (uncomp_size > 1024 && ratio > opts.max_compression_ratio) {
+                res.safe = false;
+                res.reason = "ZIP bomb ratio blocked in central directory";
+                return res;
+            }
+            pos += 46 + name_len + extra_len + comment_len;
+        } else if (sig == 0x06054B50U) { // End of central directory
+            break;
+        } else {
+            res.safe = false;
+            res.reason = "Invalid ZIP signature";
+            return res;
+        }
+    }
+
+    if (!saw_local && res.entry_count == 0) {
+        res.safe = false;
+        res.reason = "No valid ZIP entries found";
+    }
+    return res;
+}
+
+XmlValidationResult validate_xml_safe(std::string_view xml) {
+    std::string up = ascii_upper(xml);
+    if (up.find("<!DOCTYPE") != std::string::npos) {
+        return {false, "XXE blocked: <!DOCTYPE declarations are forbidden"};
+    }
+    if (up.find("<!ENTITY") != std::string::npos) {
+        return {false, "XXE / Billion-Laughs blocked: <!ENTITY declarations are forbidden"};
+    }
+    if (up.find("SYSTEM \"") != std::string::npos || up.find("PUBLIC \"") != std::string::npos) {
+        return {false, "XXE blocked: external SYSTEM/PUBLIC entity references are forbidden"};
+    }
+    return {true, ""};
+}
+
+void ExternalDataPolicy::add_allowed_domain(std::string domain) {
+    allowed_domains_.push_back(ascii_lower(trim_sv(domain)));
+}
+
+void ExternalDataPolicy::clear_allowed_domains() {
+    allowed_domains_.clear();
+}
+
+void ExternalDataPolicy::set_approval_callback(std::function<bool(std::string_view url)> cb) {
+    approval_cb_ = std::move(cb);
+}
+
+ExternalDataPolicy::Decision ExternalDataPolicy::check_access(std::string_view url) const {
+    std::string low = ascii_lower(trim_sv(url));
+    if (low.rfind("https://", 0) != 0) {
+        return {false, "Zero-Trust policy blocks non-HTTPS external request"};
+    }
+    std::string_view rest = std::string_view(low).substr(8);
+    size_t slash = rest.find_first_of(":/?#");
+    std::string_view host = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    if (host.empty()) {
+        return {false, "Invalid host in external URL"};
+    }
+
+    bool in_allowlist = false;
+    for (const auto& dom : allowed_domains_) {
+        if (host == dom || (host.size() > dom.size() + 1 &&
+                            host.substr(host.size() - dom.size()) == dom &&
+                            host[host.size() - dom.size() - 1] == '.')) {
+            in_allowlist = true;
+            break;
+        }
+    }
+    if (!in_allowlist) {
+        return {false, "Domain '" + std::string(host) + "' is not in Zero-Trust allowlist"};
+    }
+
+    if (!approval_cb_ || !approval_cb_(url)) {
+        return {false, "Explicit user approval required for external URL: " + std::string(url)};
+    }
+    return {true, "Allowed (allowlisted + explicitly approved)"};
+}
+
+} // namespace aegis::security
