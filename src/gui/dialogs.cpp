@@ -1,9 +1,12 @@
 #include "gui/dialogs.hpp"
 
 #include <commdlg.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
+#include <set>
 #include <vector>
 
 namespace aegis::gui {
@@ -80,9 +83,10 @@ bool clipboard_set_text(HWND owner, std::string_view utf8) {
     }
     std::memcpy(ptr, w.c_str(), bytes);
     GlobalUnlock(hmem);
-    SetClipboardData(CF_UNICODETEXT, hmem);
+    bool ok = SetClipboardData(CF_UNICODETEXT, hmem) != nullptr;
+    if (!ok) GlobalFree(hmem);
     CloseClipboard();
-    return true;
+    return ok;
 }
 
 std::optional<std::string> clipboard_get_text(HWND owner) {
@@ -387,6 +391,138 @@ std::optional<std::string> prompt_text_dialog(
     run_modal_loop(dlg, owner, st.done);
     if (!st.accepted) return std::nullopt;
     return st.text;
+}
+
+FilterChoice filter_checklist(HWND owner, const std::wstring& title, std::map<std::string, bool>& values) {
+    struct State {
+        bool done = false;
+        FilterChoice result = FilterChoice::Cancel;
+        HWND list{}, search{};
+        std::map<std::string, bool>* values;
+        std::vector<std::pair<const std::string, bool>*> shown; // rows currently in the list view
+        std::wstring query;
+
+        void sync() { // list view check boxes -> values
+            for (size_t i = 0; i < shown.size(); ++i) shown[i]->second = ListView_GetCheckState(list, static_cast<int>(i)) != 0;
+        }
+        static std::wstring fold(std::wstring s) {
+            for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+            return s;
+        }
+        void rebuild() {
+            SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+            ListView_DeleteAllItems(list);
+            shown.clear();
+            const std::wstring needle = fold(query);
+            int i = 0;
+            for (auto& entry : *values) {
+                auto text = entry.first.empty() ? std::wstring(L"(빈 셀)") : utf8_to_wide(entry.first);
+                if (!needle.empty() && fold(text).find(needle) == std::wstring::npos) continue;
+                LVITEMW item{};
+                item.mask = LVIF_TEXT;
+                item.iItem = i;
+                item.pszText = text.data();
+                ListView_InsertItem(list, &item);
+                ListView_SetCheckState(list, i, entry.second);
+                shown.push_back(&entry);
+                ++i;
+            }
+            SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(list, nullptr, TRUE);
+        }
+    };
+    auto proc = +[](HWND w, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m == WM_CREATE) SetWindowLongPtrW(w, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+        auto* st = (State*)GetWindowLongPtrW(w, GWLP_USERDATA);
+        if (st && m == WM_CLOSE) {
+            st->done = true;
+            return 0;
+        }
+        if (st && m == WM_COMMAND) {
+            switch (LOWORD(wp)) {
+            case 10:
+            case 11: // applies to the rows the search currently shows, like Excel
+                for (int i = 0; i < ListView_GetItemCount(st->list); ++i)
+                    ListView_SetCheckState(st->list, i, LOWORD(wp) == 10);
+                return 0;
+            case 13:
+                if (HIWORD(wp) == EN_CHANGE) {
+                    st->sync();
+                    int n = GetWindowTextLengthW(st->search);
+                    std::wstring q(static_cast<size_t>(n) + 1, L'\0');
+                    GetWindowTextW(st->search, q.data(), n + 1);
+                    q.resize(static_cast<size_t>(n));
+                    st->query = std::move(q);
+                    st->rebuild();
+                }
+                return 0;
+            case IDOK: {
+                st->sync();
+                if (!st->query.empty()) { // searching then applying keeps only the matching checked values
+                    std::set<const std::string*> visible;
+                    for (auto* p : st->shown) visible.insert(&p->first);
+                    for (auto& item : *st->values)
+                        if (!visible.contains(&item.first)) item.second = false;
+                }
+                st->result = FilterChoice::Apply;
+                st->done = true;
+                return 0;
+            }
+            case 12:
+                st->result = FilterChoice::Custom;
+                st->done = true;
+                return 0;
+            case IDCANCEL:
+                st->done = true;
+                return 0;
+            }
+        }
+        return DefWindowProcW(w, m, wp, lp);
+    };
+    auto instance = GetModuleHandleW(nullptr);
+    INITCOMMONCONTROLSEX init{sizeof(init), ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&init);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = proc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"AegisFilterChecklist";
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    State state{};
+    state.values = &values;
+    set_dialog_dpi(owner);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               0, 0, S(400), S(450), owner, nullptr, instance, &state);
+    if (!dlg) return FilterChoice::Cancel;
+    auto button = [&](int id, const wchar_t* label, int x, int y, int width) {
+        auto w = CreateWindowW(L"BUTTON", label, WS_VISIBLE | WS_CHILD | WS_TABSTOP, S(x), S(y), S(width), S(27), dlg,
+                               (HMENU)(INT_PTR)id, instance, nullptr);
+        SendMessageW(w, WM_SETFONT, (WPARAM)get_ui_font(), TRUE);
+    };
+    button(10, L"모두 선택", 10, 8, 85);
+    button(11, L"모두 해제", 100, 8, 85);
+    button(12, L"조건 입력…", 255, 8, 110);
+    auto label = CreateWindowW(L"STATIC", L"검색:", WS_VISIBLE | WS_CHILD, S(10), S(46), S(40), S(20), dlg, nullptr, instance, nullptr);
+    SendMessageW(label, WM_SETFONT, (WPARAM)get_ui_font(), TRUE);
+    state.search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, S(52),
+                                   S(42), S(322), S(25), dlg, (HMENU)(INT_PTR)13, instance, nullptr);
+    SendMessageW(state.search, WM_SETFONT, (WPARAM)get_ui_font(), TRUE);
+    state.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER, S(10), S(74),
+                                 S(364), S(280), dlg, nullptr, instance, nullptr);
+    ListView_SetExtendedListViewStyle(state.list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    LVCOLUMNW col{};
+    col.mask = LVCF_WIDTH;
+    col.cx = S(331);
+    ListView_InsertColumn(state.list, 0, &col);
+    state.rebuild();
+    button(IDOK, L"적용", 195, 367, 85);
+    button(IDCANCEL, L"취소", 285, 367, 85);
+    center_over_owner(dlg, owner, S(400), S(450));
+    SetFocus(state.search);
+    run_modal_loop(dlg, owner, state.done);
+    return state.result;
 }
 
 ColumnDialogResult column_schema_dialog(

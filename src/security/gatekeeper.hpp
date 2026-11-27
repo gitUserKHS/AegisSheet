@@ -24,7 +24,7 @@ struct CapabilityToken {
     uint32_t max_cells_per_tx = 100;         // Blast radius cap
     bool allow_delete = false;
     bool allow_wasm = false;
-    bool require_staging = true;
+    bool require_staging = false; // A restricted token can require review even when the host permits automatic changes.
 };
 
 // ============================================================================
@@ -120,6 +120,7 @@ struct CellPatch {
 };
 
 struct BatchPatchResponse {
+    bool applied = false;
     bool ok = true;
     std::string error;
     std::string branch_name;
@@ -131,6 +132,8 @@ struct BatchPatchResponse {
 // ============================================================================
 class SecurityGatekeeper {
 public:
+    bool auto_apply() { std::lock_guard<std::recursive_mutex> lock(mu_); return auto_apply_; }
+    void set_auto_apply(bool enabled) { std::lock_guard<std::recursive_mutex> lock(mu_); auto_apply_ = enabled; }
     SecurityGatekeeper(Workbook& wb, CryptoKeyStore& keystore, WasmSandbox& wasm);
 
     [[nodiscard]] SchemaResponse get_schema(const CapabilityToken& tok, std::optional<std::string_view> sheet_opt);
@@ -174,6 +177,7 @@ public:
     [[nodiscard]] std::recursive_mutex& mutex() const noexcept { return mu_; }
 
 private:
+    bool auto_apply_ = false;
     Workbook& wb_;
     CryptoKeyStore& keystore_;
     WasmSandbox& wasm_;

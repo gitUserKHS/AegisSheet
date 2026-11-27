@@ -1,3 +1,4 @@
+#include "cli/utf8_args.hpp"
 #include "core/workbook.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/mcp_server.hpp"
@@ -8,7 +9,9 @@
 
 #include <atomic>
 #include <csignal>
+#include <charconv>
 #include <iostream>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -33,6 +36,7 @@ int main(int argc, char** argv) {
 #endif
     bool use_stdio = true;
     std::string pipe_name;
+    bool auto_apply = false;
     bool load_demo = true;
     std::string csv_arg;
     std::string aegis_file;
@@ -41,33 +45,46 @@ int main(int argc, char** argv) {
     token.session_id = "mcp-agent-1";
     token.max_cells_per_tx = 100;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+    auto args=aegis::cli::utf8_args(argc,argv);
+    for (size_t i=1; i<args.size(); ++i) {
+        std::string arg = args[i];
+        if (arg == "--connect-live") {
+            uint32_t expected=0;
+            if (i+1<args.size()) {
+                const auto& pid=args[i+1];
+                auto [end,ec]=std::from_chars(pid.data(),pid.data()+pid.size(),expected);
+                if (ec!=std::errc{} || end!=pid.data()+pid.size() || !expected) return 2;
+            }
+            aegis::mcp::run_live_stdio(std::cin,std::cout,expected);
+            return 0;
+        }
         if (arg == "--stdio") {
             use_stdio = true;
-        } else if (arg == "--pipe" && i + 1 < argc) {
-            pipe_name = argv[++i];
+        } else if (arg == "--pipe" && i + 1 < args.size()) {
+            pipe_name = args[++i];
             use_stdio = false;
-        } else if (arg == "--file" && i + 1 < argc) {
-            aegis_file = argv[++i];
+        } else if (arg == "--file" && i + 1 < args.size()) {
+            aegis_file = args[++i];
             load_demo = false;
         } else if (arg == "--demo") {
             load_demo = true;
         } else if (arg == "--empty") {
             load_demo = false;
-        } else if (arg == "--csv" && i + 1 < argc) {
-            csv_arg = argv[++i];
+        } else if (arg == "--csv" && i + 1 < args.size()) {
+            csv_arg = args[++i];
             load_demo = false;
+        } else if (arg == "--auto-approve") {
+            auto_apply = true;
         } else if (arg == "--read-only") {
             token.read_only = true;
-        } else if (arg == "--max-cells" && i + 1 < argc) {
-            token.max_cells_per_tx = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--max-cells" && i + 1 < args.size()) {
+            token.max_cells_per_tx = static_cast<uint32_t>(std::stoul(args[++i]));
         } else if (arg == "--allow-wasm") {
             token.allow_wasm = true;
-        } else if (arg == "--session" && i + 1 < argc) {
-            token.session_id = argv[++i];
-        } else if (arg == "--sheets" && i + 1 < argc) {
-            std::string list = argv[++i];
+        } else if (arg == "--session" && i + 1 < args.size()) {
+            token.session_id = args[++i];
+        } else if (arg == "--sheets" && i + 1 < args.size()) {
+            std::string list = args[++i];
             std::stringstream ss(list);
             std::string item;
             while (std::getline(ss, item, ',')) {
@@ -84,7 +101,11 @@ int main(int argc, char** argv) {
     std::string wasm_err;
     wasm.register_module("finance", aegis::security::WasmModuleBuilder::build_tax_calculator(), wasm_err);
 
+    std::filesystem::file_time_type file_version{};
+    auto file_path = std::filesystem::path(std::u8string(aegis_file.begin(),aegis_file.end()));
     if (!aegis_file.empty()) {
+        std::error_code ec;
+        file_version = std::filesystem::last_write_time(file_path,ec);
         std::string ferr;
         if (!aegis::mcp::load_aegis_file(wb, keystore, aegis_file, ferr)) {
             std::cerr << "[AegisMCP] Failed to load .aegis file: " << ferr << "\n";
@@ -117,6 +138,12 @@ int main(int argc, char** argv) {
     aegis::security::SecurityGatekeeper gk(wb, keystore, wasm);
     aegis::mcp::McpServer server(gk, token);
 
+    gk.set_auto_apply(auto_apply);
+    if (auto_apply && !aegis_file.empty())
+        server.set_persist_callback([&](std::string& error) {
+            std::lock_guard<std::recursive_mutex> lock(gk.mutex());
+            return aegis::mcp::save_aegis_file(wb, keystore, aegis_file, error, &file_version);
+        });
     if (use_stdio) {
         server.run_stdio(std::cin, std::cout);
         return 0;

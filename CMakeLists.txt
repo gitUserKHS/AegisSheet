@@ -12,6 +12,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}")
 
 if(MSVC)
     add_compile_options(/utf-8 /EHsc /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN)
+    # Keep the installed executables self-contained on Windows.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -82,8 +84,23 @@ add_executable(aegis_mcp_server src/cli/mcp_main.cpp)
 target_link_libraries(aegis_mcp_server PRIVATE aegis_mcp)
 
 if(WIN32)
+    target_link_libraries(aegis_mcp_server PRIVATE shell32)
     add_executable(aegis_gui WIN32 src/gui/gui_main.cpp src/gui/dialogs.cpp)
-    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32)
+    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32)
+
+    set(AEGIS_DEPLOY_DIR "C:/AegisSheet" CACHE PATH "Automatic deployment directory (empty to disable)")
+    install(TARGETS aegis_gui aegis_cli aegis_mcp_server
+        RUNTIME DESTINATION . COMPONENT AegisRuntime)
+    install(FILES AegisSheet.bat README.md DESTINATION . COMPONENT AegisRuntime)
+
+    if(NOT AEGIS_DEPLOY_DIR STREQUAL "")
+        add_custom_target(aegis_deploy ALL
+            COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
+                    --config "$<CONFIG>" --component AegisRuntime --prefix "${AEGIS_DEPLOY_DIR}"
+            DEPENDS aegis_gui aegis_cli aegis_mcp_server aegis_tests
+            COMMENT "Updating AegisSheet in ${AEGIS_DEPLOY_DIR}"
+            VERBATIM)
+    endif()
 endif()
 
 enable_testing()

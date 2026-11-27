@@ -1,3 +1,4 @@
+#include "core/autofill.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -25,6 +26,7 @@
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
 #include "gui/dialogs.hpp"
+#include "gui/func_signatures.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -35,6 +37,8 @@
 #include "security/wasm_sandbox.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -108,7 +112,9 @@ enum MenuCmd {
     CMD_AI_COPY_MCP_CFG,
     CMD_AI_APPROVE,
     CMD_AI_REJECT,
+    CMD_AI_AUTO, CMD_EDIT_REPLACE,
 
+    CMD_FREEZE_TOP = 1480, CMD_FREEZE_CELL, CMD_UNFREEZE,
     CMD_VIEW_TOGGLE_INSP = 1501,
     CMD_VIEW_TAB_DAG,
     CMD_VIEW_TAB_HISTORY,
@@ -140,7 +146,7 @@ enum MenuCmd {
     CMD_AL_LEFT,
     CMD_AL_CENTER,
     CMD_AL_RIGHT,
-    CMD_CF_ADD,
+    CMD_CF_ADD, CMD_CF_FORMULA, CMD_CF_BAR, CMD_CF_SCALE, CMD_CF_SCALE3, CMD_MERGE, CMD_UNMERGE, CMD_BORDERS, CMD_BORDER_COLOR, CMD_BORDER_CLEAR, CMD_VBA_EXCEL, CMD_PIVOT_CREATE, CMD_PIVOT_REFRESH, CMD_MACRO_RECORD, CMD_MACRO_RUN,
     CMD_CF_CLEAR_SEL,
     CMD_CF_CLEAR_ALL,
     CMD_FILTER_TOGGLE,
@@ -153,7 +159,17 @@ enum MenuCmd {
     CMD_CHART_DELETE,
     CMD_CHART_TITLE,
     CMD_COL_INSERT,
-    CMD_COL_DELETE
+    CMD_COL_DELETE,
+    CMD_FMT_WRAP,
+    CMD_ROW_HEIGHT,
+    CMD_ROW_AUTOFIT,
+    CMD_VALIDATION,
+    CMD_VALIDATION_CLEAR,
+    CMD_PASTE_ALL,
+    CMD_PASTE_VALUES,
+    CMD_PASTE_FORMULAS,
+    CMD_PASTE_FORMATS,
+    CMD_PASTE_TRANSPOSE
 };
 
 enum HitId {
@@ -209,6 +225,8 @@ enum HitId {
     HIT_CHART,
     HIT_COL_INSERT,
     HIT_COL_DELETE,
+    HIT_FMT_WRAP,
+    HIT_VALIDATION_DROPDOWN,
 
     HIT_SHEET_BASE = 200,
     HIT_FILTER_BASE = 5000 // + column index: AutoFilter dropdown buttons
@@ -322,7 +340,7 @@ public:
 
         formula_edit_ = CreateWindowExW(
             0, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_MULTILINE | ES_AUTOVSCROLL, // multi-line: Alt+Enter line breaks
             145, 48, 500, 24, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5001)), hinst, nullptr);
         sql_edit_ = CreateWindowExW(
             0, L"EDIT", utf8_to_wide(sql_query_).c_str(),
@@ -342,8 +360,8 @@ public:
                 SetWindowLongPtrW(sql_edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(sql_subclass_proc)));
         }
 
-        mcp_server_.set_on_change_callback([this]() {
-            if (hwnd_) PostMessageW(hwnd_, WM_APP_REFRESH, 0, 0);
+        mcp_server_.set_on_change_callback([this](bool applied) {
+            if (hwnd_) PostMessageW(hwnd_, WM_APP_REFRESH, applied, 0);
         });
 
         if (!ensure_device_resources()) return false;
@@ -416,8 +434,8 @@ public:
     static constexpr float kToolbarH = 76.0f; // two rows: file/edit tools + formatting tools
 
     // ---- Cell-text formats keyed by (bold, italic, alignment) ----
-    IDWriteTextFormat* cell_format(bool bold, bool italic, int align /*0 left,1 center,2 right*/) {
-        const int key = (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2);
+    IDWriteTextFormat* cell_format(bool bold, bool italic, int align /*0 left,1 center,2 right*/, bool wrap = false) {
+        const int key = (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2) | (wrap ? 16 : 0);
         if (auto it = fmt_cache_.find(key); it != fmt_cache_.end()) return it->second;
         IDWriteTextFormat* f = nullptr;
         if (FAILED(dw_factory_->CreateTextFormat(L"Segoe UI", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
@@ -425,7 +443,7 @@ public:
                                                  DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"ko-kr", &f)) || !f) {
             return txt_small_;
         }
-        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
         f->SetTrimming(&trim, nullptr);
         f->SetTextAlignment(align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : (align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING));
@@ -504,14 +522,21 @@ public:
         layout_child_controls();
     }
 
+    // Grid / inspector divider; the ratio is changed by dragging the divider
+    [[nodiscard]] float split_x_for(float W) const {
+        if (!inspector_open_) return W;
+        return std::clamp(W * inspector_ratio_, 460.0f, std::max(460.0f, W - 300.0f));
+    }
+
     void layout_child_controls() {
         if (!hwnd_) return;
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         const float W = std::max(640.0f, to_dip(rc.right - rc.left));
-        const float split_x = inspector_open_ ? std::max(460.0f, W * 0.62f) : W;
+        const float split_x = split_x_for(W);
 
-        if (formula_edit_) {
+        if (inline_) inline_layout();
+        else if (formula_edit_) {
             MoveWindow(formula_edit_, px(146), px(kToolbarH + 6), std::max(px(120), px(split_x - 160)), px(22), TRUE);
         }
         if (sql_edit_) {
@@ -564,6 +589,7 @@ public:
             }
         }
         if (formula_edit_) {
+            for (size_t p = text.find('\n'); p != std::string::npos; p = text.find('\n', p + 2)) text.insert(p, 1, '\r');
             SetWindowTextW(formula_edit_, utf8_to_wide(text).c_str());
         }
     }
@@ -628,7 +654,7 @@ public:
                           std::to_string(rep.formulas) + "개" +
                           (rep.formulas_as_values ? (" (지원하지 않는 수식 " + std::to_string(rep.formulas_as_values) + "개는 값으로 가져옴)") : "");
         }
-        if (!rep.warnings.empty() && !smoke_test_ && rep.formulas_as_values > 0) {
+        if (!rep.warnings.empty() && !smoke_test_) {
             std::string all;
             for (const auto& w : rep.warnings) all += "• " + w + "\n";
             MessageBoxW(hwnd_, utf8_to_wide(all).c_str(), L"Excel 가져오기 참고", MB_ICONINFORMATION);
@@ -685,7 +711,7 @@ public:
     }
 
     bool save_to_path(const std::string& path) {
-        if (has_ext(path, ".xlsx")) return export_xlsx_to(path, true);
+        if (has_ext(path, ".xlsx") || has_ext(path, ".xlsm")) return export_xlsx_to(path, true);
         std::string err;
         bool ok = false;
         {
@@ -751,7 +777,7 @@ public:
     void export_xlsx_interactive() {
         auto p = aegis::gui::save_file_dialog(
             hwnd_, L"Excel 통합 문서로 내보내기",
-            L"Excel 통합 문서 (*.xlsx)\0*.xlsx\0모든 파일 (*.*)\0*.*\0", L"xlsx");
+            L"Excel 통합 문서 (*.xlsx)\0*.xlsx\0Excel 매크로 통합 문서 (*.xlsm)\0*.xlsm\0모든 파일 (*.*)\0*.*\0", L"xlsx");
         if (p) export_xlsx_to(*p, false);
     }
 
@@ -789,7 +815,7 @@ public:
     bool save_as_interactive() {
         auto p = aegis::gui::save_file_dialog(
             hwnd_, L"다른 이름으로 저장",
-            L"AegisSheet 통합 문서 - 형식/암호화/기록 보존 (*.aegis)\0*.aegis\0Excel 통합 문서 (*.xlsx)\0*.xlsx\0모든 파일 (*.*)\0*.*\0", L"aegis");
+            L"AegisSheet 통합 문서 - 형식/암호화/기록 보존 (*.aegis)\0*.aegis\0Excel 통합 문서 (*.xlsx)\0*.xlsx\0Excel 매크로 통합 문서 (*.xlsm)\0*.xlsm\0모든 파일 (*.*)\0*.*\0", L"aegis");
         if (!p) return false;
         return save_to_path(*p);
     }
@@ -897,12 +923,46 @@ public:
         GetWindowTextW(formula_edit_, w.data(), len + 1);
         w.resize(static_cast<size_t>(len));
         std::string input = wide_to_utf8(w);
+        // The editor is multi-line (Alt+Enter); cells store LF line breaks
+        for (size_t p = input.find("\r\n"); p != std::string::npos; p = input.find("\r\n", p)) input.erase(p, 1);
+        editor_reopened_ = false;
 
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-            auto er = wb_.set_cell(active_sheet_, active_, input, "human", "human");
+            if (auto why = wb_.check_validation(active_sheet_, active_, input)) {
+                status_msg_ = "입력 제한: " + *why;
+                const int answer = smoke_test_ ? IDCANCEL
+                                               : MessageBoxW(hwnd_, utf8_to_wide(*why + "\n\n다시 입력하려면 [다시 시도]를 누르세요.").c_str(),
+                                                             L"데이터 유효성 검사", MB_RETRYCANCEL | MB_ICONSTOP);
+                if (answer == IDRETRY) { // reopen the editor with what was typed
+                    start_inline();
+                    SetWindowTextW(formula_edit_, w.c_str());
+                    SendMessageW(formula_edit_, EM_SETSEL, 0, -1);
+                    editor_reopened_ = true;
+                } else {
+                    sync_formula_bar();
+                }
+                return;
+            }
+            aegis::EditResult er;
+            if (input.find('\n') != std::string::npos && !input.starts_with("=")) {
+                // A line break turns on wrap text and grows the row, in the same undo step
+                const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, active_);
+                aegis::CellStyle st = cur ? *cur : aegis::CellStyle{};
+                std::vector<std::pair<uint64_t, uint32_t>> heights;
+                st.wrap = true;
+                const auto* sh = wb_.get_sheet(active_sheet_);
+                const float need = needed_height(input, st, col_width(active_.col));
+                if (sh && need > sh->row_height(active_.row)) heights.emplace_back(active_.row, static_cast<uint32_t>(need));
+                aegis::CellStyles styles;
+                if (!cur || !cur->wrap) styles[active_] = st;
+                er = wb_.set_cells_batch(active_sheet_, {{active_, input}}, "human", "셀 편집 " + active_.to_a1(), styles, heights);
+            } else {
+                er = wb_.set_cell(active_sheet_, active_, input, "human", "human");
+            }
             if (!er.ok) {
-                status_msg_ = "입력 거부 (" + std::string(aegis::to_string(er.value.error())) + "): " + er.error;
+                status_msg_ = "입력 거부" + (er.value.is_error() ? " (" + std::string(aegis::to_string(er.value.error())) + ")" : std::string()) +
+                              ": " + er.error;
                 if (!smoke_test_) MessageBeep(MB_ICONWARNING);
                 sync_formula_bar();
                 return;
@@ -915,6 +975,7 @@ public:
     }
 
     void move_selection(int dr, int dc, bool extend_sel) {
+        tag_revision_ = 0;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         uint64_t max_r = sh ? std::max<uint64_t>(sh->max_row + 100, 1000) : 1000;
@@ -922,6 +983,11 @@ public:
 
         refresh_filter_view();
         if (filt_on_) max_r = view_total();
+        if (sh)
+            if (const auto* m = sh->merge_at(active_)) {
+                if (dc > 0) active_.col = m->end.col;
+                if (dr > 0) active_.row = m->end.row;
+            }
         int64_t nr = static_cast<int64_t>(row_to_view(active_.row)) + dr; // rows hidden by a filter are skipped
         int64_t nc = static_cast<int64_t>(active_.col) + dc;
         if (nr < 0) nr = 0;
@@ -930,123 +996,142 @@ public:
         if (static_cast<uint32_t>(nc) >= max_c) nc = static_cast<int64_t>(max_c - 1);
 
         active_ = {view_to_row(static_cast<uint64_t>(nr)), static_cast<uint32_t>(nc)};
+        if (sh) if (auto* m = sh->merge_at(active_)) active_ = m->start;
         if (!extend_sel) anchor_ = active_;
         selected_chart_ = -1;
 
         uint64_t vis_r = std::max<uint64_t>(1, last_vis_rows_);
         const uint64_t av = static_cast<uint64_t>(nr);
-        if (av < scroll_row_) scroll_row_ = av;
+        if (av >= pinned_rows() && av < scroll_row_+pinned_rows()) scroll_row_ = av-pinned_rows();
         if (av >= scroll_row_ + vis_r) scroll_row_ = av - vis_r + 1;
-        if (active_.col < scroll_col_) scroll_col_ = active_.col;
+        if (active_.col >= pinned_cols() && active_.col < scroll_col_+pinned_cols()) scroll_col_ = active_.col-pinned_cols();
         if (active_.col >= scroll_col_ + std::max<uint32_t>(1, last_vis_cols_ - 1)) {
             scroll_col_ = active_.col - std::max<uint32_t>(1, last_vis_cols_ - 1) + 1;
         }
         sync_formula_bar();
     }
 
-    void copy_selection(bool is_cut = false) {
-        auto [s, e] = selection_bounds();
-        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
-            status_msg_ = "복사 범위가 너무 큽니다 (최대 200,000셀)";
-            return;
+    using Coord = aegis::CellCoord;
+    using Edits = std::vector<std::pair<Coord, std::string>>;
+    aegis::FillCell capture(Coord coord) {
+        auto state = wb_.capture_raw_state(active_sheet_, coord);
+        auto* style = wb_.cell_style(active_sheet_, coord);
+        auto value = wb_.get_cell_value(active_sheet_, coord);
+        auto* sheet = wb_.get_sheet(active_sheet_);
+        if (sheet && coord.col < sheet->columns.size()) {
+            const auto& schema = sheet->columns[coord.col].schema;
+            if (schema.encrypted && !wb_.is_key_unlocked(schema.key_id)) return {coord, "****", "****", false, {}};
         }
-        std::ostringstream oss;
-        {
-            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-            for (uint64_t r = s.row; r <= e.row; ++r) {
-                if (r > s.row) oss << "\r\n";
-                for (uint32_t c = s.col; c <= e.col; ++c) {
-                    if (c > s.col) oss << '\t';
-                    const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-                    if (sh && c < sh->columns.size()) {
-                        const auto& col = sh->columns[c];
-                        if (col.schema.encrypted && !wb_.is_key_unlocked(col.schema.key_id)) {
-                            oss << "****";
-                        } else {
-                            auto st = wb_.capture_raw_state(active_sheet_, {r, c});
-                            if (st.exists) oss << st.raw_input; // formulas & exact values, not rounded display
-                        }
-                    }
-                }
+        auto raw = state.exists ? state.raw_input : value.to_raw_string();
+        return {coord, raw, aegis::cell_input_text(value), state.is_formula, style ? *style : aegis::CellStyle{}};
+    }
+    bool bounded(Coord s, Coord e) {
+        if ((row_to_view(e.row) - row_to_view(s.row) + 1) * (e.col - s.col + 1) <= 200000) return true;
+        status_msg_ = "한 번에 최대 200,000셀까지 편집할 수 있습니다";
+        return false;
+    }
+    bool apply_edits(const Edits& edits, const aegis::CellStyles& styles, const std::string& label) {
+        if (edits.empty() && styles.empty()) return false;
+        auto result = wb_.set_cells_batch(active_sheet_, edits, "human", label, styles);
+        if (!result.ok) {
+            status_msg_ = label + " 실패: " + result.error;
+            return false;
+        }
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = label;
+        return true;
+    }
+    bool copy_selection(bool cut = false) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        refresh_filter_view();
+        auto [s, e] = selection_bounds();
+        if (!bounded(s, e)) return false;
+        std::vector<std::vector<aegis::FillCell>> rows;
+        std::ostringstream output;
+        for (auto i = row_to_view(s.row); view_to_row(i) <= e.row; ++i) {
+            if (!rows.empty()) output << "\r\n";
+            auto& row = rows.emplace_back();
+            for (auto c = s.col; c <= e.col; ++c) {
+                if (!row.empty()) output << '\t';
+                row.push_back(capture({view_to_row(i), c}));
+                output << row.back().raw;
             }
         }
-        clip_text_ = oss.str();
-        clip_origin_ = s;
-        clip_is_cut_ = is_cut;
-        aegis::gui::clipboard_set_text(hwnd_, clip_text_);
-        status_msg_ = s.to_a1() + ":" + e.to_a1() + (is_cut ? " 잘라내기" : " 복사") + " 완료";
+        if (rows.empty() || !aegis::gui::clipboard_set_text(hwnd_, output.str())) return false;
+        clip_cells_ = std::move(rows);
+        clip_sequence_ = GetClipboardSequenceNumber();
+        clip_is_cut_ = cut;
+        status_msg_ = cut ? "잘라내기" : "복사 완료";
+        return true;
     }
-
     void clear_selection() {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        refresh_filter_view();
         auto [s, e] = selection_bounds();
-        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
-            status_msg_ = "한 번에 지울 수 있는 범위는 최대 200,000셀입니다";
-            return;
-        }
-        std::vector<std::pair<aegis::CellCoord, std::string>> edits;
-        for (uint64_t r = s.row; r <= e.row; ++r) {
-            for (uint32_t c = s.col; c <= e.col; ++c) {
-                edits.emplace_back(aegis::CellCoord{r, c}, "");
-            }
-        }
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", "Clear " + s.to_a1() + ":" + e.to_a1());
-        if (!er.ok) {
-            status_msg_ = "지우기 실패: " + er.error;
-            return;
-        }
-        dirty_ = true;
-        sync_formula_bar();
-        update_title();
-        status_msg_ = s.to_a1() + ":" + e.to_a1() + " 내용을 지웠습니다";
+        if (!bounded(s, e)) return;
+        Edits edits;
+        for (auto i = row_to_view(s.row); view_to_row(i) <= e.row; ++i)
+            for (auto c = s.col; c <= e.col; ++c)
+                edits.emplace_back(Coord{view_to_row(i), c}, "");
+        apply_edits(edits, {}, "내용 지우기");
     }
-
     void cut_selection() {
-        copy_selection(true);
-        clear_selection();
+        if (copy_selection(true)) clear_selection();
     }
 
-    // Ctrl+D / Ctrl+R: copy the first row/column of the selection across it (relative refs shift)
+    // Evaluate a line of seeds independently for each selected column or row.
+    bool fill_range(Coord s, Coord e, Coord tip, bool vertical, aegis::FillMode mode, std::string* preview = nullptr) {
+        refresh_filter_view();
+        auto lo = vertical ? int64_t(row_to_view(s.row)) : int64_t(s.col);
+        auto hi = vertical ? int64_t(row_to_view(e.row)) : int64_t(e.col);
+        auto stop = vertical ? int64_t(row_to_view(tip.row)) : int64_t(tip.col);
+        auto first = vertical ? s.col : row_to_view(s.row);
+        auto last = vertical ? e.col : row_to_view(e.row);
+        if ((std::max(hi, stop) - std::min(lo, stop) + 1) * (last - first + 1) > 200000) {
+            status_msg_ = "채우기 한도는 200,000셀입니다";
+            return false;
+        }
+        if (stop == hi) return false;
+        bool shrink = stop >= lo && stop < hi;
+        auto coord = [&](int64_t i, uint64_t lane) -> Coord {
+            return vertical ? Coord{view_to_row(i), uint32_t(lane)} : Coord{view_to_row(lane), uint32_t(i)};
+        };
+        Edits edits;
+        aegis::CellStyles styles;
+        for (auto lane = preview ? last : first; lane <= last; ++lane) {
+            std::vector<aegis::FillCell> seeds;
+            if (!shrink)
+                for (auto i = lo; i <= hi; ++i)
+                    seeds.push_back(capture(coord(i, lane)));
+            auto begin = stop < lo ? stop : shrink ? stop + 1 : hi + 1;
+            auto end = stop < lo ? lo - 1 : shrink ? hi : stop;
+            if (preview) begin = end = stop;
+            for (auto i = begin; i <= end; ++i) {
+                auto dest = coord(i, lane);
+                auto value = shrink ? "" : aegis::fill_value(seeds, i - lo, dest, mode);
+                if (preview) {
+                    *preview = shrink ? "내용 지우기" : value;
+                    return true;
+                }
+                if (mode != aegis::FillMode::Formats || shrink) edits.emplace_back(dest, value);
+                if (!shrink && mode != aegis::FillMode::WithoutFormats)
+                    styles[dest] = seeds[aegis::cycle_index(i - lo, seeds.size())].style;
+            }
+        }
+        return apply_edits(edits, styles, shrink ? "채우기 영역 줄이기" : "자동 채우기");
+    }
     void fill_selection(bool down) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
         auto [s, e] = selection_bounds();
-        if (down ? (e.row == s.row) : (e.col == s.col)) {
-            status_msg_ = down ? "채울 범위를 아래로 2행 이상 선택하세요 (Ctrl+D)" : "채울 범위를 오른쪽으로 2열 이상 선택하세요 (Ctrl+R)";
-            return;
-        }
-        if ((e.row - s.row + 1) * (e.col - s.col + 1) > 200'000) {
-            status_msg_ = "채우기 범위가 너무 큽니다 (최대 200,000셀)";
-            return;
-        }
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        std::vector<std::pair<aegis::CellCoord, std::string>> edits;
-        if (down) {
-            for (uint32_t c = s.col; c <= e.col; ++c) {
-                auto src = wb_.capture_raw_state(active_sheet_, {s.row, c});
-                for (uint64_t r = s.row + 1; r <= e.row; ++r) {
-                    std::string v = !src.exists ? "" : (src.is_formula ? aegis::offset_formula(src.raw_input, static_cast<int64_t>(r - s.row), 0) : src.raw_input);
-                    edits.emplace_back(aegis::CellCoord{r, c}, std::move(v));
-                }
-            }
-        } else {
-            for (uint64_t r = s.row; r <= e.row; ++r) {
-                auto src = wb_.capture_raw_state(active_sheet_, {r, s.col});
-                for (uint32_t c = s.col + 1; c <= e.col; ++c) {
-                    std::string v = !src.exists ? "" : (src.is_formula ? aegis::offset_formula(src.raw_input, 0, static_cast<int64_t>(c - s.col)) : src.raw_input);
-                    edits.emplace_back(aegis::CellCoord{r, c}, std::move(v));
-                }
-            }
-        }
-        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", down ? "아래로 채우기" : "오른쪽으로 채우기");
-        if (!er.ok) {
-            status_msg_ = "채우기 실패: " + er.error;
-            return;
-        }
-        dirty_ = true;
-        sync_formula_bar();
-        update_title();
-        status_msg_ = std::string(down ? "아래로" : "오른쪽으로") + " 채웠습니다 (" + std::to_string(edits.size()) + "셀)";
+        auto seed_end = e;
+        if (down)
+            seed_end.row = s.row;
+        else
+            seed_end.col = s.col;
+        fill_range(s, seed_end, e, down, aegis::FillMode::Copy);
     }
-
     void select_all() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
@@ -1058,53 +1143,127 @@ public:
         status_msg_ = "전체 선택 (" + std::to_string(rows) + "행 x " + std::to_string(cols) + "열)";
     }
 
-    void paste_clipboard() {
-        auto txt = aegis::gui::clipboard_get_text(hwnd_);
-        if (!txt || txt->empty()) return;
-
-        std::vector<std::pair<aegis::CellCoord, std::string>> edits;
-        std::istringstream lines(*txt);
-        std::string line;
-        uint64_t r_off = 0;
-        while (std::getline(lines, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::istringstream cols(line);
-            std::string cell;
-            uint32_t c_off = 0;
-            while (std::getline(cols, cell, '\t')) {
-                edits.emplace_back(aegis::CellCoord{active_.row + r_off, active_.col + c_off}, cell);
-                ++c_off;
-            }
-            if (!line.empty() && line.back() == '\t') {
-                edits.emplace_back(aegis::CellCoord{active_.row + r_off, active_.col + c_off}, "");
-            }
-            ++r_off;
+    enum class PasteMode { All, Values, Formulas, Formats, Transpose };
+    enum class TagKind { Fill, Paste };
+    TagKind tag_kind_ = TagKind::Fill;
+    PasteMode paste_mode_ = PasteMode::All;
+    Coord paste_origin_{};
+    static const char* paste_label(PasteMode mode) {
+        switch (mode) {
+            case PasteMode::Values: return "값만 붙여넣기";
+            case PasteMode::Formulas: return "수식만 붙여넣기";
+            case PasteMode::Formats: return "서식만 붙여넣기";
+            case PasteMode::Transpose: return "행/열 바꿔 붙여넣기";
+            default: return "붙여넣기";
         }
-        if (edits.empty()) return;
+    }
+    static HMENU build_paste_special_menu() {
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, CMD_PASTE_ALL, L"모두 (원본 서식 유지)");
+        AppendMenuW(m, MF_STRING, CMD_PASTE_VALUES, L"값만\tCtrl+Shift+V");
+        AppendMenuW(m, MF_STRING, CMD_PASTE_FORMULAS, L"수식만 (서식 제외)");
+        AppendMenuW(m, MF_STRING, CMD_PASTE_FORMATS, L"서식만");
+        AppendMenuW(m, MF_STRING, CMD_PASTE_TRANSPOSE, L"행/열 바꿈");
+        return m;
+    }
+    void paste_clipboard(bool values_only = false) { paste_with(values_only ? PasteMode::Values : PasteMode::All); }
 
-        // Copied inside AegisSheet: formulas behave like Excel copy/paste (relative refs shift).
-        // Cut + paste moves formulas unchanged.
-        const bool internal = (*txt == clip_text_) && !clip_text_.empty();
-        if (internal && !clip_is_cut_) {
-            const int64_t dr = static_cast<int64_t>(active_.row) - static_cast<int64_t>(clip_origin_.row);
-            const int64_t dc = static_cast<int64_t>(active_.col) - static_cast<int64_t>(clip_origin_.col);
-            for (auto& [coord, val] : edits) {
-                if (!val.empty() && val.front() == '=') val = aegis::offset_formula(val, dr, dc);
+    // Pastes at the top-left of the selection, then selects the pasted block and offers the ▾ options tag
+    bool paste_with(PasteMode mode, std::optional<Coord> at = std::nullopt) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        refresh_filter_view();
+        const bool internal = !clip_cells_.empty() && clip_sequence_ == GetClipboardSequenceNumber();
+        const bool cut = internal && clip_is_cut_;
+        const Coord origin = at ? *at : selection_bounds().first;
+        const bool transpose = mode == PasteMode::Transpose;
+        std::vector<std::vector<aegis::FillCell>> grid;
+        if (internal) {
+            grid = clip_cells_;
+        } else {
+            if (mode == PasteMode::Formats) {
+                status_msg_ = "서식만 붙여넣기는 AegisSheet 안에서 복사한 셀에만 쓸 수 있습니다";
+                return false;
+            }
+            auto text = aegis::gui::clipboard_get_text(hwnd_);
+            if (!text || text->empty()) return false;
+            std::istringstream input(*text);
+            std::string line;
+            size_t cells = 0;
+            while (std::getline(input, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                auto& row = grid.emplace_back();
+                size_t pos = 0;
+                do {
+                    auto tab = line.find('\t', pos);
+                    auto value = line.substr(pos, tab - pos);
+                    row.push_back({{}, value, value, false, {}});
+                    if (++cells > 200000) {
+                        status_msg_ = "붙여넣기 한도는 200,000셀입니다";
+                        return false;
+                    }
+                    if (tab == std::string::npos) break;
+                    pos = tab + 1;
+                } while (true);
             }
         }
-
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        auto er = wb_.set_cells_batch(active_sheet_, edits, "human", "붙여넣기 " + active_.to_a1());
-        if (!er.ok) {
-            status_msg_ = "붙여넣기 거부: " + er.error;
-            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(er.error).c_str(), L"붙여넣기 검증 오류", MB_ICONWARNING);
-            return;
+        if (grid.empty()) return false;
+        Edits edits;
+        aegis::CellStyles styles;
+        const auto first = row_to_view(origin.row);
+        uint64_t max_i = 0;
+        uint32_t max_j = 0;
+        for (size_t i = 0; i < grid.size(); ++i) {
+            for (size_t j = 0; j < grid[i].size(); ++j) {
+                const auto& source = grid[i][j];
+                const size_t di = transpose ? j : i, dj = transpose ? i : j;
+                const Coord dest{view_to_row(first + di), static_cast<uint32_t>(origin.col + dj)};
+                max_i = std::max<uint64_t>(max_i, di);
+                max_j = std::max<uint32_t>(max_j, static_cast<uint32_t>(dj));
+                if (internal && mode != PasteMode::Values && mode != PasteMode::Formulas) styles[dest] = source.style;
+                if (mode == PasteMode::Formats) continue;
+                auto raw = mode == PasteMode::Values ? source.value : source.raw;
+                if (mode != PasteMode::Values && source.formula && !cut)
+                    raw = aegis::offset_formula(raw, int64_t(dest.row) - int64_t(source.origin.row),
+                                                int64_t(dest.col) - source.origin.col);
+                edits.emplace_back(dest, raw);
+            }
         }
-        if (internal && clip_is_cut_) clip_text_.clear(); // a cut pastes once
-        dirty_ = true;
+        if (!apply_edits(edits, styles, paste_label(mode))) return false;
+        // Select the pasted block with the active cell at its top-left, like Excel
+        active_ = origin;
+        anchor_ = {view_to_row(first + max_i), origin.col + max_j};
         sync_formula_bar();
-        update_title();
-        status_msg_ = active_.to_a1() + "에 " + std::to_string(edits.size()) + "셀을 붙여넣었습니다";
+        if (cut) {
+            clip_cells_.clear();
+        } else {
+            tag_kind_ = TagKind::Paste;
+            tag_revision_ = wb_.revision();
+            tag_sheet_ = active_sheet_;
+            paste_mode_ = mode;
+            paste_origin_ = origin;
+        }
+        return true;
+    }
+    void paste_options() {
+        HMENU menu = build_paste_special_menu();
+        const int checked[] = {CMD_PASTE_ALL, CMD_PASTE_VALUES, CMD_PASTE_FORMULAS, CMD_PASTE_FORMATS, CMD_PASTE_TRANSPOSE};
+        CheckMenuItem(menu, checked[static_cast<int>(paste_mode_)], MF_BYCOMMAND | MF_CHECKED);
+        POINT p{};
+        GetCursorPos(&p);
+        const int choice = TrackPopupMenu(menu, TPM_RETURNCMD, p.x, p.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        if (!choice) return;
+        const auto mode = static_cast<PasteMode>(std::find(std::begin(checked), std::end(checked), choice) - std::begin(checked));
+        if (mode == paste_mode_ || tag_sheet_ != active_sheet_ || tag_revision_ != wb_.revision() ||
+            wb_.undo_label() != paste_label(paste_mode_))
+            return;
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        if (!wb_.undo("human")) return;
+        const Coord origin = paste_origin_;
+        if (!paste_with(mode, origin)) {
+            wb_.redo("human"); // keep the previous paste if the new kind cannot be applied
+            tag_revision_ = wb_.revision();
+        }
     }
 
     void ensure_active_sheet_valid() {
@@ -1154,24 +1313,93 @@ public:
         }
     }
 
-    void find_dialog() {
-        auto q = aegis::gui::prompt_text_dialog(hwnd_, L"찾기", L"찾을 텍스트 또는 숫자:", last_find_, false);
-        if (!q || q->empty()) return;
-        last_find_ = *q;
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        auto hits = wb_.find_cells(active_sheet_, *q, false, 200);
-        if (hits.empty()) {
-            status_msg_ = "'" + *q + "'을(를) 찾을 수 없습니다";
+    HWND search_window_ = nullptr;
+    FINDREPLACEW search_{};
+    wchar_t find_buffer_[512]{}, replace_buffer_[512]{};
+    bool search_replaces_ = false;
+    void find_dialog(bool replace = false) {
+        if (search_window_) {
+            if (replace == search_replaces_) {
+                SetForegroundWindow(search_window_);
+                return;
+            }
+            SendMessageW(search_window_, WM_CLOSE, 0, 0);
+        }
+        search_ = {};
+        search_.lStructSize = sizeof(search_);
+        search_.hwndOwner = hwnd_;
+        search_.lpstrFindWhat = find_buffer_;
+        search_.wFindWhatLen = 512;
+        search_.lpstrReplaceWith = replace_buffer_;
+        search_.wReplaceWithLen = 512;
+        search_.Flags = FR_DOWN | FR_HIDEWHOLEWORD;
+        search_replaces_ = replace;
+        search_window_ = replace ? ReplaceTextW(&search_) : FindTextW(&search_);
+    }
+    void search_action(const FINDREPLACEW& request) {
+        if (request.Flags & FR_DIALOGTERM) {
+            search_window_ = nullptr;
             return;
         }
-        // Pick first match strictly after active_, wrapping around
-        aegis::CellCoord target = hits.front();
-        for (const auto& h : hits) {
-            if (h > active_) { target = h; break; }
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        bool sensitive = (request.Flags & FR_MATCHCASE) != 0;
+        auto normalize = [&](std::string s) { return sensitive ? s : aegis::ascii_lower(s); };
+        auto needle = normalize(wide_to_utf8(find_buffer_));
+        auto replacement = wide_to_utf8(replace_buffer_);
+        if (needle.empty()) return;
+        Edits edits;
+        std::vector<Coord> hits;
+        for (uint32_t c = 0; c < sh->columns.size(); ++c) {
+            const auto& column = sh->columns[c];
+            if (column.schema.encrypted && !wb_.is_key_unlocked(column.schema.key_id)) continue;
+            for (auto r : column.occupied_rows()) {
+                Coord coord{r, c};
+                if (wb_.row_hidden(*sh, r)) continue;
+                auto state = wb_.capture_raw_state(active_sheet_, coord);
+                auto raw = state.raw_input, key = normalize(raw);
+                auto pos = key.find(needle);
+                if (pos == std::string::npos &&
+                    (search_replaces_ ||
+                     normalize(wb_.get_display_value(active_sheet_, coord, false)).find(needle) == std::string::npos))
+                    continue;
+                hits.push_back(coord);
+                if (!(request.Flags & FR_REPLACEALL) && (!(request.Flags & FR_REPLACE) || coord != active_)) continue;
+                if (edits.size() >= 200000) {
+                    status_msg_ = "한 번에 최대 200,000셀까지 바꿀 수 있습니다";
+                    return;
+                }
+                std::string result;
+                size_t from = 0;
+                while (pos != std::string::npos) {
+                    result.append(raw, from, pos - from);
+                    result += replacement;
+                    from = pos + needle.size();
+                    pos = key.find(needle, from);
+                }
+                edits.emplace_back(coord, result + raw.substr(from));
+            }
         }
-        anchor_ = active_ = target;
+        if (!edits.empty() && !apply_edits(edits, {}, "바꾸기 " + std::to_string(edits.size()) + "셀")) return;
+        if (request.Flags & FR_REPLACEALL) {
+            if (edits.empty()) status_msg_ = "바꿀 셀이 없습니다";
+            return;
+        }
+        if (hits.empty()) {
+            status_msg_ = "찾는 내용이 없습니다";
+            return;
+        }
+        std::sort(hits.begin(), hits.end());
+        if (request.Flags & FR_DOWN) {
+            auto it = std::upper_bound(hits.begin(), hits.end(), active_);
+            active_ = it == hits.end() ? hits.front() : *it;
+        } else {
+            auto it = std::lower_bound(hits.begin(), hits.end(), active_);
+            active_ = it == hits.begin() ? hits.back() : *std::prev(it);
+        }
         move_selection(0, 0, false);
-        status_msg_ = "'" + *q + "' 찾음: " + target.to_a1() + " (총 " + std::to_string(hits.size()) + "개)";
+        status_msg_ = "찾은 셀 " + active_.to_a1();
     }
 
     void goto_dialog() {
@@ -1381,32 +1609,48 @@ public:
         status_msg_ = "모든 암호화 키를 잠그고 메모리에서 지웠습니다";
     }
 
+    // Inserts as many rows as the selection spans, above it
     void insert_row_above() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.insert_row(active_sheet_, active_.row, err)) {
+        refresh_filter_view();
+        auto [s, e] = selection_bounds();
+        const uint64_t count = std::min<uint64_t>(selected_visible_rows().size(), 10000);
+        if (!wb_.insert_rows(active_sheet_, s.row, count, err)) {
             status_msg_ = "행 삽입 실패: " + err;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"행 삽입", MB_ICONWARNING);
             return;
         }
+        (void)e;
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = std::to_string(active_.row + 1) + "행에 새 행을 삽입했습니다 (수식 참조 자동 조정)";
+        status_msg_ = std::to_string(s.row + 1) + "행 위에 새 행 " + std::to_string(count) + "개를 삽입했습니다 (수식 참조 자동 조정)";
     }
 
+    // Deletes every visible row of the selection (rows hidden by a filter are kept, like Excel)
     void delete_current_row() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.delete_row(active_sheet_, active_.row, err)) {
+        refresh_filter_view();
+        auto rows = selected_visible_rows();
+        if (rows.empty()) return;
+        if (rows.size() > 100000) {
+            status_msg_ = "한 번에 최대 100,000행까지 삭제할 수 있습니다";
+            return;
+        }
+        const uint64_t top = rows.front();
+        if (!wb_.delete_rows(active_sheet_, rows, err)) {
             status_msg_ = "행 삭제 실패: " + err;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"행 삭제", MB_ICONWARNING);
             return;
         }
+        anchor_ = active_ = {top, active_.col};
         dirty_ = true;
+        refresh_filter_view();
         sync_formula_bar();
         update_title();
-        status_msg_ = std::to_string(active_.row + 1) + "행을 삭제했습니다 (Ctrl+Z로 되돌리기)";
+        status_msg_ = std::to_string(rows.size()) + "개 행을 삭제했습니다 (Ctrl+Z로 되돌리기)";
     }
 
     void sort_current_col(bool asc) {
@@ -1487,6 +1731,8 @@ public:
         status_msg_ = msg;
     }
 
+    void agent_applied() { dirty_ = true; update_title(); if (GetFocus() != formula_edit_) sync_formula_bar(); status_msg_ = "AI 변경을 자동 적용했습니다"; }
+
     void simulate_ai_patch() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         if (!wb_.get_sheet("Sales")) {
@@ -1496,6 +1742,7 @@ public:
         auto prop = gk_.propose_batch_patch(
             make_agent_token(), "", "Sample AI proposal: update Sales Qty",
             {{"Sales", {0, 2}, "180"}, {"Sales", {2, 2}, "250"}});
+        if (prop.applied) { dirty_ = true; sync_formula_bar(); update_title(); status_msg_ = "AI 변경을 자동 적용했습니다"; return; }
         if (prop.ok) {
             inspector_open_ = true;
             tab_ = InspectorTab::AiDiff;
@@ -1567,21 +1814,23 @@ public:
         aegis::mcp::JsonValue entry = aegis::mcp::JsonValue::object();
         entry["command"] = srv;
         aegis::mcp::JsonArray args;
-        args.emplace_back("--stdio");
-        if (!current_file_path_.empty()) {
-            args.emplace_back("--file");
-            args.emplace_back(current_file_path_);
+        bool live = pipe_server_.is_running() || current_file_path_.empty() ||
+                    !aegis::ascii_lower(current_file_path_).ends_with(".aegis");
+        if (live) {
+            args.emplace_back("--connect-live");
+            args.emplace_back(std::to_string(GetCurrentProcessId()));
         } else {
-            args.emplace_back("--demo");
+            args.emplace_back("--stdio");
+            if (gk_.auto_apply()) args.emplace_back("--auto-approve");
+            args.emplace_back("--file"); args.emplace_back(current_file_path_);
+            args.emplace_back("--max-cells"); args.emplace_back("50");
+            args.emplace_back("--allow-wasm");
         }
-        args.emplace_back("--max-cells");
-        args.emplace_back("50");
-        args.emplace_back("--allow-wasm");
         entry["args"] = std::move(args);
         servers["aegissheet"] = std::move(entry);
         root["mcpServers"] = std::move(servers);
         aegis::gui::clipboard_set_text(hwnd_, root.dump(2));
-        status_msg_ = "MCP 서버 설정 JSON을 클립보드에 복사했습니다";
+        status_msg_ = live && !pipe_server_.is_running() ? "라이브 설정을 복사했습니다. 이 창에서 MCP 파이프를 켜면 연결됩니다" : "MCP 서버 설정 JSON을 복사했습니다";
     }
 
     void set_inspector(bool open, InspectorTab t) {
@@ -1614,7 +1863,8 @@ public:
         constexpr float COL_HDR_H = 32.0f;
         constexpr float ROW_H = 25.0f;
 
-        const float split_x = inspector_open_ ? std::max(460.0f, W * 0.62f) : W;
+        const float split_x = split_x_for(W);
+        split_x_ = split_x;
         const float grid_top = TOOLBAR_H + FORMULA_H;
         const float grid_bottom = H - STATUS_H - SHEET_TAB_H - SB_SIZE;
         const float grid_right = split_x - SB_SIZE;
@@ -1699,6 +1949,7 @@ public:
         add_fmt(HIT_AL_LEFT, 40, L"왼쪽", al == aegis::HAlign::Left);
         add_fmt(HIT_AL_CENTER, 50, L"가운데", al == aegis::HAlign::Center);
         add_fmt(HIT_AL_RIGHT, 50, L"오른쪽", al == aegis::HAlign::Right);
+        add_fmt(HIT_FMT_WRAP, 56, L"줄 바꿈", act_style && act_style->wrap);
         sep();
         add_fmt(HIT_CF, 84, L"조건부 서식 ▾", false);
         add_fmt(HIT_FILTER_TOGGLE, 50, L"필터", act_sheet && act_sheet->filter.active);
@@ -1709,20 +1960,31 @@ public:
 
         // 2. Formula Bar Background (native EDIT sits at x=146..split_x-14)
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
-        std::string coord_lbl = active_sheet_ + "!" + active_.to_a1();
+        std::string coord_lbl = edit_origin_ ? edit_origin_->sheet + "!" + edit_origin_->active.to_a1()
+                                             : active_sheet_ + "!" + active_.to_a1();
         draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(10, TOOLBAR_H + 6, 140, TOOLBAR_H + 26), br_sel_border_, txt_bold_);
         D2D1_RECT_F fbox = D2D1::RectF(142, TOOLBAR_H + 3, split_x - 10, TOOLBAR_H + FORMULA_H - 3);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_input_);
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_grid_line_, 1.0f);
 
+        if (inline_) draw_txt(editor_text(),fbox,br_text_,txt_small_);
         // 3. Virtualized Grid
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         refresh_filter_view();
         uint32_t ncols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
         uint64_t total_rows = view_total();
         auto [sel_s, sel_e] = selection_bounds();
+        // While a formula picks references on another sheet, that sheet's own selection is not shown
+        const bool show_sel = !(edit_origin_ && edit_origin_->sheet != active_sheet_);
+        if (!show_sel) sel_s = sel_e = Coord{UINT64_MAX / 2, UINT32_MAX / 2};
 
         grid_rect_ = D2D1::RectF(0, grid_top, grid_right, grid_bottom);
+        if (inline_) {
+            auto rect=range_rect(active_,active_);
+            if (rect.right<=rect.left || rect.bottom<=rect.top || rect.left>=grid_right || rect.top>=grid_bottom) {
+                inline_=false; layout_child_controls();
+            } else inline_layout();
+        }
         rt_->PushAxisAlignedClip(grid_rect_, D2D1_ANTIALIAS_MODE_ALIASED);
         rt_->FillRectangle(D2D1::RectF(0, grid_top, grid_right, grid_top + COL_HDR_H), br_header_);
 
@@ -1730,24 +1992,14 @@ public:
             if (sh && c < sh->columns.size()) return static_cast<float>(sh->columns[c].schema.width_px);
             return 132.0f;
         };
-        // x of a column's left edge (may be negative / off-screen)
-        auto col_left = [&](uint32_t c) -> float {
-            float x = ROW_HDR_W;
-            if (c >= scroll_col_) {
-                for (uint32_t k = scroll_col_; k < c; ++k) x += get_col_w(k);
-            } else {
-                for (uint32_t k = c; k < scroll_col_; ++k) x -= get_col_w(k);
-            }
-            return x;
-        };
-        auto row_top = [&](uint64_t r) -> float {
-            const double v = static_cast<double>(row_to_view(r)) - static_cast<double>(scroll_row_);
-            return grid_top + COL_HDR_H + static_cast<float>(v) * ROW_H;
-        };
+        auto col_left = [&](uint32_t c) { return column_x(c); };
+        auto row_top = [&](uint64_t r) { return row_y(r); };
 
         std::vector<std::pair<uint32_t, std::pair<float, float>>> vis_col_spans;
         float cx = ROW_HDR_W;
-        for (uint32_t c = scroll_col_; c < ncols && cx < grid_right; ++c) {
+        for (uint32_t slot = 0; cx < grid_right; ++slot) {
+            uint32_t c = slot < pinned_cols() ? slot : slot + scroll_col_;
+            if (c >= ncols) break;
             float cw = get_col_w(c);
             float x1 = cx + cw;
             vis_col_spans.push_back({c, {cx, x1}});
@@ -1776,16 +2028,21 @@ public:
         }
         last_vis_cols_ = static_cast<uint32_t>(std::max<size_t>(1, vis_col_spans.size()));
 
-        uint64_t vis_rows = static_cast<uint64_t>(std::max(1.0f, std::ceil((grid_bottom - (grid_top + COL_HDR_H)) / ROW_H)));
-        last_vis_rows_ = vis_rows;
+        aegis::CondExtentCache extents;
         const bool has_rules = sh && !sh->cond_rules.empty();
-
-        for (uint64_t vr = 0; vr < vis_rows; ++vr) {
-            const uint64_t view = scroll_row_ + vr;
+        row_borders_.clear();
+        const uint64_t pinned_r = pinned_rows();
+        uint64_t full_rows = 0;
+        float row_cursor = grid_top + COL_HDR_H;
+        for (uint64_t vr = 0; row_cursor < grid_bottom; ++vr) {
+            const uint64_t view = vr < pinned_r ? vr : vr + scroll_row_;
             if (view >= total_rows) break;
             const uint64_t r = view_to_row(view);
-            float y0 = grid_top + COL_HDR_H + static_cast<float>(vr) * ROW_H;
-            float y1 = y0 + ROW_H;
+            float y0 = row_cursor;
+            float y1 = y0 + (sh ? static_cast<float>(sh->row_height(r)) : ROW_H);
+            row_cursor = y1;
+            if (y1 <= grid_bottom) ++full_rows;
+            row_borders_.push_back({r, y1});
 
             bool row_sel = (r >= sel_s.row && r <= sel_e.row);
             rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
@@ -1798,17 +2055,23 @@ public:
                 float x1 = span.second;
                 aegis::CellValue cv;
                 aegis::CellStyle st;
+                std::optional<aegis::DataBar> bar;
                 const bool in_sheet = sh && c < sh->columns.size();
                 if (in_sheet) {
                     cv = wb_.get_cell_value(active_sheet_, {r, c}, false);
                     if (const aegis::CellStyle* base = wb_.cell_style(active_sheet_, {r, c})) st = *base;
-                    if (has_rules) st = wb_.effective_style(active_sheet_, {r, c}, cv);
+                    if (has_rules) st = wb_.effective_style(active_sheet_, {r, c}, cv, &bar, &extents);
                 }
                 if (st.fill_color) rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(*st.fill_color));
+                if (bar) {
+                    float axis = x0 + 2 + (x1 - x0 - 4) * float(bar->axis), end = x0 + 2 + (x1 - x0 - 4) * float(bar->fraction);
+                    rt_->FillRectangle({std::min(axis, end), y0 + 3, std::max(axis, end), y1 - 3}, dyn_brush(bar->color));
+                }
+                draw_borders(st, {x0, y0, x1, y1});
                 if (r >= sel_s.row && r <= sel_e.row && c >= sel_s.col && c <= sel_e.col) {
                     rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
                 }
-                if (r == active_.row && c == active_.col) {
+                if (show_sel && r == active_.row && c == active_.col) {
                     rt_->DrawRectangle(D2D1::RectF(x0 + 1, y0 + 1, x1 - 1, y1 - 1), br_sel_border_, 1.8f);
                 }
                 if (!in_sheet) continue;
@@ -1834,42 +2097,99 @@ public:
                 if (st.align == aegis::HAlign::Center) align = 1;
                 else if (st.align == aegis::HAlign::Right) align = 2;
                 else if (st.align == aegis::HAlign::General && (cv.is_numeric() || cv.is_date())) align = 2;
-                IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align);
+                IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align, st.wrap);
                 const std::wstring wtxt = utf8_to_wide(disp);
-                const D2D1_RECT_F trc = D2D1::RectF(x0 + 6, y0 + 4, std::max(x0 + 8.0f, text_right), y1 - 2);
+                // Wrapped text starts at the top; a single line sits on the bottom of a tall row like Excel
+                const D2D1_RECT_F trc = st.wrap ? D2D1::RectF(x0 + 6, y0 + 3, std::max(x0 + 8.0f, text_right), y1 - 2)
+                                                : D2D1::RectF(x0 + 6, std::max(y0 + 4, y1 - 21), std::max(x0 + 8.0f, text_right), y1 - 2);
                 if (st.underline) {
                     IDWriteTextLayout* layout = nullptr;
                     if (SUCCEEDED(dw_factory_->CreateTextLayout(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt,
                                                                  trc.right - trc.left, trc.bottom - trc.top, &layout)) && layout) {
                         layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(wtxt.size())});
-                        rt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), layout, tbr);
+                        rt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), layout, tbr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         layout->Release();
                     }
                 } else {
-                    rt_->DrawText(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt, trc, tbr);
+                    rt_->DrawText(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt, trc, tbr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
         }
+        last_vis_rows_ = std::max<uint64_t>(1, full_rows);
         rt_->DrawLine(D2D1::Point2F(ROW_HDR_W, grid_top), D2D1::Point2F(ROW_HDR_W, grid_bottom), br_grid_line_, 1.2f);
 
+        if (sh && !sh->merges.empty()) {
+            for (const auto& m : sh->merges) {
+                auto value = wb_.get_cell_value(active_sheet_, m.start, false);
+                auto style = wb_.effective_style(active_sheet_, m.start, value);
+                for_each_pane(m.start, m.end, [&](D2D1_RECT_F rect, D2D1_RECT_F) {
+                    rt_->FillRectangle(rect, style.fill_color ? dyn_brush(*style.fill_color) : br_bg_);
+                    rt_->DrawRectangle(rect, show_sel && m.contains(active_) ? br_sel_border_ : style.borders ? br_muted_ : br_grid_line_);
+                    draw_borders(style, rect);
+                    rect.left += 6;
+                    rect.top += 4;
+                    rect.right -= 6;
+                    auto text = style.num_format.empty() ? value.to_display_string(true) : aegis::format_with_pattern(value, style.num_format);
+                    draw_txt(utf8_to_wide(text), rect, style.font_color ? dyn_brush(*style.font_color) : br_text_,
+                             cell_format(style.bold, style.italic,
+                                         style.align == aegis::HAlign::Center  ? 1
+                                         : style.align == aegis::HAlign::Right ? 2
+                                                                               : 0,
+                                         style.wrap));
+                });
+            }
+        }
+
+        // Frozen-pane dividers: a stronger line where the panes meet
+        if (const uint32_t pc = pinned_cols(); pc) {
+            const float fx = freeze_x();
+            rt_->DrawLine(D2D1::Point2F(fx, grid_top), D2D1::Point2F(fx, grid_bottom), br_muted_, 2.0f);
+        }
+        if (const uint64_t pr = pinned_rows(); pr) {
+            const float fy = freeze_y();
+            rt_->DrawLine(D2D1::Point2F(0, fy), D2D1::Point2F(grid_right, fy), br_muted_, 2.0f);
+        }
+
         // Dynamic-array spill outline around the active cell's block (like Excel's blue frame)
-        if (sh) {
+        if (sh && show_sel) {
             if (auto anchor = wb_.spill_anchor_of(active_sheet_, active_)) {
                 if (auto it = sh->spills.find(*anchor); it != sh->spills.end() && !it->second.blocked) {
-                    float sx0 = col_left(anchor->col);
-                    float sx1 = col_left(anchor->col + it->second.cols);
-                    float sy0 = row_top(anchor->row);
-                    float sy1 = row_top(anchor->row + it->second.rows);
-                    rt_->DrawRectangle(D2D1::RectF(sx0 + 1, sy0 + 1, sx1 - 1, sy1 - 1), br_sel_border_, 1.5f, dash_stroke_);
+                    Coord last{anchor->row + it->second.rows - 1, anchor->col + it->second.cols - 1};
+                    for_each_pane(*anchor, last, [&](D2D1_RECT_F rc, D2D1_RECT_F) {
+                        rt_->DrawRectangle(D2D1::RectF(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), br_sel_border_, 1.5f, dash_stroke_);
+                    });
                 }
             }
         }
 
+        if (show_sel) draw_fill();
+        if (ref_mark_ && GetFocus()==formula_edit_ && ref_sheet_ == active_sheet_) {
+            Coord s{std::min(ref_start_.row,ref_end_.row),std::min(ref_start_.col,ref_end_.col)};
+            Coord e{std::max(ref_start_.row,ref_end_.row),std::max(ref_start_.col,ref_end_.col)};
+            for_each_pane(s, e, [&](D2D1_RECT_F rc, D2D1_RECT_F) { rt_->DrawRectangle(rc, dyn_brush(0xF59E0B), 2, dash_stroke_); });
+        }
+        // Data-validation dropdown button next to the active cell
+        validation_btn_ = {};
+        if (sh && show_sel && !inline_) {
+            if (const auto* dv = sh->validation_at(active_); dv && dv->kind == aegis::ValidationKind::List) {
+                auto rc = range_rect(active_, active_);
+                if (const auto* m = sh->merge_at(active_)) rc = range_rect(m->start, m->end);
+                if (rc.right > ROW_HDR_W && rc.right + 18 <= grid_right && rc.bottom > grid_top + COL_HDR_H && rc.bottom <= grid_bottom) {
+                    // upper part of the right edge, clear of the fill handle in the corner
+                    validation_btn_ = D2D1::RectF(rc.right + 1, rc.top + 1, rc.right + 18, std::min(rc.top + 21, rc.bottom - 5));
+                    rt_->FillRectangle(validation_btn_, br_btn_);
+                    rt_->DrawRectangle(validation_btn_, br_grid_line_);
+                    draw_txt(L"▾", D2D1::RectF(validation_btn_.left + 3, validation_btn_.top, validation_btn_.right, validation_btn_.bottom), br_text_, txt_small_);
+                }
+            }
+        }
         // Charts float over the grid
         chart_rects_.clear();
         if (sh) {
             for (size_t i = 0; i < sh->charts.size(); ++i) {
                 const aegis::ChartSpec& ch = sh->charts[i];
+                // Pane coordinates already place an anchor scrolled out of view above/left of the
+                // freeze line, so a floating drawing keeps its extent as it scrolls away.
                 float x0 = col_left(ch.anchor.col) + 4.0f;
                 float y0 = row_top(ch.anchor.row) + 4.0f;
                 float w = static_cast<float>(ch.width_px);
@@ -1888,7 +2208,7 @@ public:
 
         // 4. Draggable Vertical & Horizontal Virtualized Scrollbars
         vscroll_track_ = D2D1::RectF(grid_right, grid_top + COL_HDR_H, split_x, grid_bottom);
-        (void)total_rows;
+        const uint64_t vis_rows = last_vis_rows_;
         rt_->FillRectangle(vscroll_track_, br_input_);
         float vsb_h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top);
         float vthumb_h = std::max(26.0f, vsb_h * std::min(1.0f, static_cast<float>(vis_rows) / static_cast<float>(total_rows)));
@@ -1940,14 +2260,17 @@ public:
             rt_->PopAxisAlignedClip();
         }
 
+        draw_call_tip();
+
         // 7. Bottom Status Bar + Live Selection Stats
         rt_->FillRectangle(D2D1::RectF(0, H - STATUS_H, W, H), br_header_);
         std::string agg_hud;
-        uint64_t sel_cells = (sel_e.row - sel_s.row + 1) * (sel_e.col - sel_s.col + 1);
+        uint64_t sel_cells = (row_to_view(sel_e.row) - row_to_view(sel_s.row) + 1) * (sel_e.col - sel_s.col + 1);
         if (sel_cells > 1 && sel_cells <= 200'000 && sh) {
             double sum = 0.0;
             uint64_t ncount = 0;
-            for (uint64_t r = sel_s.row; r <= sel_e.row; ++r) {
+            for (auto i = row_to_view(sel_s.row); view_to_row(i) <= sel_e.row; ++i) {
+                auto r = view_to_row(i);
                 for (uint32_t c = sel_s.col; c <= sel_e.col; ++c) {
                     if (c < sh->columns.size() && !sh->columns[c].schema.encrypted) {
                         aegis::CellValue v = wb_.get_cell_value(active_sheet_, {r, c}, false);
@@ -1991,33 +2314,756 @@ public:
     // ------------------------------------------------------------------------
     // Mouse & Keyboard Handling
     // ------------------------------------------------------------------------
+    float col_width(uint32_t c) const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        return sh && c < sh->columns.size() ? float(sh->columns[c].schema.width_px) : 132.f;
+    }
+    // ---- Grid geometry -------------------------------------------------------
+    // The grid has up to four panes: frozen rows/columns never scroll; the scrolling pane starts at
+    // freeze_x()/freeze_y(). Coordinates are computed per pane, so a cell scrolled under the frozen
+    // pane gets a position left of / above the freeze line and is clipped away instead of being
+    // squashed onto the line.
+    float row_h(uint64_t view) const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        return sh ? float(sh->row_height(view_to_row(view))) : 25.f;
+    }
+    bool row_visible(uint64_t r) const { return !filt_on_ || view_to_row(row_to_view(r)) == r; }
+    float span_h(uint64_t a, uint64_t b) const { // total height of view rows [a, b)
+        if (b <= a) return 0;
+        double total = 25.0 * double(b - a);
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (sh && !sh->row_heights.empty()) {
+            const uint64_t ra = view_to_row(a), rb = view_to_row(b);
+            for (auto it = sh->row_heights.lower_bound(ra); it != sh->row_heights.end() && it->first < rb; ++it)
+                if (row_visible(it->first)) total += double(it->second) - 25.0;
+        }
+        return float(total);
+    }
+    float body_top() const { return grid_rect_.top + 32; }
+    uint64_t pinned_rows() const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || !sh->frozen_rows) return 0;
+        const uint64_t want = row_to_view(sh->frozen_rows);
+        const float limit = grid_rect_.bottom - grid_rect_.top - 57;
+        float y = 0;
+        uint64_t n = 0;
+        while (n < want && y + row_h(n) < limit) y += row_h(n++);
+        return n;
+    }
+    uint32_t pinned_cols() const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        float x = 64;
+        uint32_t n = 0;
+        while (sh && n < sh->frozen_cols && x + col_width(n) < grid_rect_.right - 52)
+            x += col_width(n++);
+        return n;
+    }
+    float freeze_x() const {
+        float x = 64;
+        for (uint32_t i = 0, n = pinned_cols(); i < n; ++i) x += col_width(i);
+        return x;
+    }
+    float freeze_y() const { return body_top() + span_h(0, pinned_rows()); }
+    float col_x_in(bool frozen_pane, uint32_t c) const {
+        if (frozen_pane) {
+            float x = 64;
+            for (uint32_t i = 0; i < c; ++i) x += col_width(i);
+            return x;
+        }
+        const uint32_t first = pinned_cols() + scroll_col_;
+        float x = freeze_x();
+        if (c >= first)
+            for (uint32_t i = first; i < c; ++i) x += col_width(i);
+        else
+            for (uint32_t i = c; i < first; ++i) x -= col_width(i);
+        return x;
+    }
+    float row_y_in(bool frozen_pane, uint64_t view) const {
+        if (frozen_pane) return body_top() + span_h(0, view);
+        const uint64_t first = pinned_rows() + scroll_row_;
+        const float y = freeze_y();
+        return view >= first ? y + span_h(first, view) : y - span_h(view, first);
+    }
+    float column_x(uint32_t c) const { return col_x_in(c < pinned_cols(), c); }
+    float row_y(uint64_t r) const {
+        const uint64_t v = row_to_view(r);
+        return row_y_in(v < pinned_rows(), v);
+    }
+    // Rectangle of a block in the pane that holds its top-left cell
+    D2D1_RECT_F range_rect(Coord s, Coord e) const {
+        const bool fc = s.col < pinned_cols();
+        const uint64_t vs = row_to_view(s.row), ve = row_to_view(e.row);
+        const bool fr = vs < pinned_rows();
+        return {col_x_in(fc, s.col), row_y_in(fr, vs), col_x_in(fc, e.col + 1), row_y_in(fr, ve + 1)};
+    }
+    // Calls draw(rect, clip) once for every pane the block shows in, with that pane clipped
+    template <class Draw>
+    void for_each_pane(Coord s, Coord e, Draw&& draw) {
+        const uint32_t pc = pinned_cols();
+        const uint64_t pr = pinned_rows();
+        const float fx = freeze_x(), fy = freeze_y();
+        const uint64_t vs = row_to_view(s.row), ve = row_to_view(e.row);
+        for (int fr = 1; fr >= 0; --fr) {
+            if (fr ? vs >= pr : ve < pr) continue;
+            for (int fc = 1; fc >= 0; --fc) {
+                if (fc ? s.col >= pc : e.col < pc) continue;
+                const D2D1_RECT_F clip{fc ? 64.f : fx, fr ? body_top() : fy, fc ? fx : grid_rect_.right,
+                                       fr ? fy : grid_rect_.bottom};
+                if (clip.right <= clip.left || clip.bottom <= clip.top) continue;
+                const D2D1_RECT_F rect{col_x_in(fc, s.col), row_y_in(fr, vs), col_x_in(fc, e.col + 1),
+                                       row_y_in(fr, ve + 1)};
+                if (rect.right <= clip.left || rect.left >= clip.right || rect.bottom <= clip.top || rect.top >= clip.bottom)
+                    continue;
+                rt_->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                draw(rect, clip);
+                rt_->PopAxisAlignedClip();
+            }
+        }
+    }
+    bool hit_view_row(float my, uint64_t& view) const {
+        if (my < body_top()) return false;
+        const uint64_t pr = pinned_rows(), total = view_total();
+        float y = body_top();
+        for (uint64_t vr = 0; vr < 200000; ++vr) {
+            const uint64_t v = vr < pr ? vr : vr + scroll_row_;
+            if (v >= total) return false;
+            const float h = row_h(v);
+            if (my < y + h) {
+                view = v;
+                return true;
+            }
+            y += h;
+            if (y > grid_rect_.bottom + 2) return false;
+        }
+        return false;
+    }
+    bool hit_col(float mx, uint32_t& out) const {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        const uint32_t ncols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
+        const uint32_t pc = pinned_cols();
+        float cx = grid_rect_.left + 64.0f;
+        for (uint32_t slot = 0; slot < ncols; ++slot) {
+            const uint32_t c = slot < pc ? slot : slot + scroll_col_;
+            if (c >= ncols) break;
+            const float cw = col_width(c);
+            if (mx >= cx && mx < cx + cw) {
+                out = c;
+                return true;
+            }
+            cx += cw;
+            if (cx > grid_rect_.right) break;
+        }
+        return false;
+    }
+    uint32_t last_col_index() const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        return sh && !sh->columns.empty() ? static_cast<uint32_t>(sh->columns.size() - 1) : 11;
+    }
+    uint64_t last_row_index() const {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        return sh && sh->max_row ? sh->max_row - 1 : 0;
+    }
+    bool full_rows_selected() const {
+        auto [s, e] = selection_bounds();
+        return s.col == 0 && e.col >= last_col_index();
+    }
+    bool full_cols_selected() const {
+        auto [s, e] = selection_bounds();
+        return s.row == 0 && e.row >= last_row_index() && last_row_index() > 0;
+    }
+    bool on_splitter(float mx, float my) const {
+        const float h = rt_ ? rt_->GetSize().height : 0.0f;
+        return inspector_open_ && std::abs(mx - split_x_) <= 4.0f && my > kToolbarH && my < h - 26.0f;
+    }
+    bool on_row_border(float mx, float my) const {
+        if (mx >= 64.0f || my <= body_top()) return false;
+        for (const auto& [row, y] : row_borders_)
+            if (std::abs(my - y) <= 3.0f) return true;
+        return false;
+    }
+    // Rows the row-structure commands act on: every visible row of the selection
+    std::vector<uint64_t> selected_visible_rows() const {
+        auto [s, e] = selection_bounds();
+        std::vector<uint64_t> rows;
+        for (auto v = row_to_view(s.row); view_to_row(v) <= e.row && rows.size() <= 100000; ++v) rows.push_back(view_to_row(v));
+        return rows;
+    }
+    void freeze_at(int cmd) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        Coord split = cmd == CMD_FREEZE_TOP ? Coord{1, 0} : cmd == CMD_FREEZE_CELL ? active_ : Coord{};
+        wb_.freeze_panes(active_sheet_, split);
+        scroll_col_ = 0;
+        scroll_row_ = 0;
+        dirty_ = true;
+        update_title();
+    }
+
     bool hit_grid_cell(float mx, float my, aegis::CellCoord& out_coord) const {
-        if (mx < grid_rect_.left + 64.0f || mx > grid_rect_.right ||
-            my < grid_rect_.top + 32.0f || my > grid_rect_.bottom) {
+        if (mx < grid_rect_.left + 64.0f || mx > grid_rect_.right || my < grid_rect_.top + 32.0f ||
+            my > grid_rect_.bottom) {
             return false;
         }
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        uint32_t ncols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
-        float cx = grid_rect_.left + 64.0f;
-        uint32_t hit_c = scroll_col_;
-        bool found_c = false;
-        for (uint32_t c = scroll_col_; c < ncols; ++c) {
-            float cw = (sh && c < sh->columns.size()) ? static_cast<float>(sh->columns[c].schema.width_px) : 132.0f;
-            if (mx >= cx && mx < cx + cw) {
-                hit_c = c;
-                found_c = true;
-                break;
-            }
-            cx += cw;
-        }
-        if (!found_c) return false;
-        uint64_t vr = static_cast<uint64_t>((my - (grid_rect_.top + 32.0f)) / 25.0f);
-        out_coord = {view_to_row(scroll_row_ + vr), hit_c};
+        uint32_t hit_c = 0;
+        uint64_t view = 0;
+        if (!hit_col(mx, hit_c) || !hit_view_row(my, view)) return false;
+        out_coord = {view_to_row(view), hit_c};
+        if (sh)
+            if (auto* m = sh->merge_at(out_coord)) out_coord = m->start;
         return true;
     }
 
+    struct FillDrag {
+        Coord start{}, end{}, tip{};
+        bool vertical = true;
+    };
+    FillDrag fill_;
+    bool filling_ = false;
+    uint64_t tag_revision_ = 0;
+    std::string tag_sheet_;
+    D2D1_RECT_F handle_{}, tag_{};
+    float pointer_x_ = 0, pointer_y_ = 0;
+    static bool inside(D2D1_RECT_F r, float x, float y) {
+        return r.right > r.left && r.bottom > r.top && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    }
+    void start_fill() {
+        auto [s, e] = selection_bounds();
+        fill_ = {s, e, e, true};
+        tag_revision_ = 0;
+    }
+    void finish_fill(aegis::FillMode mode) {
+        auto [s, e, tip, vertical] = fill_;
+        if (!fill_range(s, e, tip, vertical, mode)) return;
+        if (vertical) {
+            if (tip.row < s.row)
+                s.row = tip.row;
+            else
+                e.row = tip.row;
+        } else {
+            if (tip.col < s.col)
+                s.col = tip.col;
+            else
+                e.col = tip.col;
+        }
+        anchor_ = s;
+        active_ = e;
+        sync_formula_bar();
+        if (vertical ? tip.row < fill_.start.row || tip.row > fill_.end.row
+                     : tip.col < fill_.start.col || tip.col > fill_.end.col) {
+            tag_revision_ = wb_.revision();
+            tag_sheet_ = active_sheet_;
+            tag_kind_ = TagKind::Fill;
+        }
+    }
+    void fill_options() {
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, 1, L"연속 데이터 채우기");
+        AppendMenuW(menu, MF_STRING, 2, L"셀 복사");
+        AppendMenuW(menu, MF_STRING, 3, L"서식만 채우기");
+        AppendMenuW(menu, MF_STRING, 4, L"서식 없이 채우기");
+        POINT p{};
+        GetCursorPos(&p);
+        auto choice = TrackPopupMenu(menu, TPM_RETURNCMD, p.x, p.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        if (!choice || tag_sheet_ != active_sheet_ || tag_revision_ != wb_.revision() ||
+            wb_.undo_label() != "자동 채우기")
+            return;
+        if (!wb_.undo("human")) return;
+        tag_revision_ = 0;
+        auto modes = std::array{aegis::FillMode::Series, aegis::FillMode::Copy, aegis::FillMode::Formats,
+                                aegis::FillMode::WithoutFormats};
+        finish_fill(modes[choice - 1]);
+        if (!tag_revision_) wb_.redo("human");
+    }
+    void double_fill() {
+        start_fill();
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        auto i = row_to_view(fill_.end.row) + 1;
+        auto has = [&](uint32_t c, uint64_t r) {
+            return c < sh->columns.size() && r < sh->max_row && !wb_.get_cell_value(active_sheet_, {r, c}).is_empty();
+        };
+        auto c = fill_.start.col && has(fill_.start.col - 1, view_to_row(i)) ? fill_.start.col - 1 : fill_.end.col + 1;
+        while (has(c, view_to_row(i)))
+            fill_.tip.row = view_to_row(i++);
+        finish_fill(aegis::FillMode::Automatic);
+    }
+    void update_fill(Coord hit, float x, float y) {
+        auto r = range_rect(fill_.start, fill_.end);
+        float dx = std::max({r.left - x, x - r.right, 0.f}), dy = std::max({r.top - y, y - r.bottom, 0.f});
+        fill_.vertical = dx || dy ? dy >= dx : (r.bottom - y) / 25 >= (r.right - x) / std::max(1.f, col_width(hit.col));
+        fill_.tip = hit;
+    }
+    void draw_fill() {
+        auto [s, e] = selection_bounds();
+        handle_ = {};
+        tag_ = {};
+        // The outline is drawn pane by pane, so a selection crossing the freeze line stays continuous and the
+        // part scrolled under the frozen pane is clipped instead of being drawn on the divider.
+        D2D1_RECT_F corner{};
+        for_each_pane(s, e, [&](D2D1_RECT_F rc, D2D1_RECT_F clip) {
+            rt_->DrawRectangle(rc, br_sel_border_, 1.6f);
+            if (rc.right >= clip.left && rc.right <= clip.right + 1 && rc.bottom >= clip.top && rc.bottom <= clip.bottom + 1)
+                corner = rc;
+        });
+        rt_->PushAxisAlignedClip({64, grid_rect_.top + 32, grid_rect_.right, grid_rect_.bottom},
+                                 D2D1_ANTIALIAS_MODE_ALIASED);
+        const auto rc = corner;
+        if (rc.right > rc.left && rc.bottom > rc.top) {
+            handle_ = {rc.right - 4, rc.bottom - 4, rc.right + 4, rc.bottom + 4};
+            rt_->FillRectangle(handle_, br_sel_border_);
+            if (tag_revision_ && tag_revision_ == wb_.revision() && tag_sheet_ == active_sheet_) {
+                tag_ = {rc.right + 5, rc.bottom + 5, rc.right + 26, rc.bottom + 25};
+                rt_->FillRectangle(tag_, br_header_);
+                draw_text_c(L"▾", tag_, br_sel_border_, txt_small_);
+            }
+        }
+        if (filling_) {
+            auto f = fill_;
+            if (f.vertical) {
+                if (f.tip.row < f.start.row)
+                    f.start.row = f.tip.row;
+                else
+                    f.end.row = f.tip.row;
+            } else if (f.tip.col < f.start.col)
+                f.start.col = f.tip.col;
+            else
+                f.end.col = f.tip.col;
+            rt_->PopAxisAlignedClip();
+            for_each_pane(f.start, f.end, [&](D2D1_RECT_F r, D2D1_RECT_F) { rt_->DrawRectangle(r, br_sel_border_, 2, dash_stroke_); });
+            rt_->PushAxisAlignedClip({64, grid_rect_.top + 32, grid_rect_.right, grid_rect_.bottom}, D2D1_ANTIALIAS_MODE_ALIASED);
+            std::string value;
+            if (fill_range(fill_.start, fill_.end, fill_.tip, fill_.vertical,
+                           GetKeyState(VK_CONTROL) < 0 ? aegis::FillMode::Alternate : aegis::FillMode::Automatic,
+                           &value)) {
+                float x = std::clamp(pointer_x_ + 12, 64.f, std::max(64.f, grid_rect_.right - 145));
+                float y = std::clamp(pointer_y_ + 14, grid_rect_.top + 32,
+                                     std::max(grid_rect_.top + 32, grid_rect_.bottom - 24));
+                D2D1_RECT_F box{x, y, x + 145, y + 24};
+                rt_->FillRectangle(box, br_header_);
+                draw_text_c(utf8_to_wide(value), box, br_text_, txt_small_);
+            }
+        }
+        rt_->PopAxisAlignedClip();
+    }
+    void drag_tick() {
+        if (!(dragging_sel_ || filling_ || ref_drag_ || dragging_rows_ || dragging_cols_)) return;
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        float x = pointer_x_, y = pointer_y_;
+        auto* sh = wb_.get_sheet(active_sheet_);
+        auto cols = sh ? std::max<size_t>(12, sh->columns.size()) : 12;
+        if (x >= grid_rect_.right - 6 && scroll_col_ + last_vis_cols_ < cols) ++scroll_col_;
+        if (x <= 66 && scroll_col_) --scroll_col_;
+        if (y >= grid_rect_.bottom - 6 && scroll_row_ + last_vis_rows_ < view_total()) ++scroll_row_;
+        if (y <= grid_rect_.top + 34 && scroll_row_) --scroll_row_;
+        on_mouse_move(x, y);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    void autofit(uint32_t col) {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || col >= sh->columns.size()) return;
+        float width = 52;
+        auto measure = [&](const std::string& raw, IDWriteTextFormat* format) {
+            auto text = utf8_to_wide(raw);
+            IDWriteTextLayout* layout{};
+            if (SUCCEEDED(
+                    dw_factory_->CreateTextLayout(text.c_str(), UINT32(text.size()), format, 100000, 1000, &layout))) {
+                DWRITE_TEXT_METRICS metrics{};
+                layout->GetMetrics(&metrics);
+                layout->Release();
+                width = std::max(width, metrics.widthIncludingTrailingWhitespace + 18);
+            }
+        };
+        measure(sh->columns[col].schema.name, txt_small_);
+        for (auto r : sh->columns[col].occupied_rows()) {
+            if (width >= 1790) break;
+            auto value = wb_.get_cell_value(active_sheet_, {r, col});
+            if (value.is_empty()) continue;
+            auto st = wb_.effective_style(active_sheet_, {r, col}, value);
+            measure(st.num_format.empty() ? value.to_display_string(true)
+                                          : aegis::format_with_pattern(value, st.num_format),
+                    cell_format(st.bold, st.italic, 0));
+        }
+        wb_.resize_column(active_sheet_, col, uint32_t(std::min(1790.f, std::ceil(width))));
+        dirty_ = true;
+        update_title();
+    }
+
+    bool inline_ = false, ref_drag_ = false, ref_mark_ = false, editing_changed_ = false;
+    Coord ref_start_{}, ref_end_{};
+    DWORD ref_left_ = 0, ref_right_ = 0;
+    std::string ref_sheet_; // sheet the marked reference points into
+    // Where a formula is being edited while the user browses other sheets to pick references
+    struct EditOrigin {
+        std::string sheet;
+        Coord active, anchor;
+        uint64_t scroll_row = 0;
+        uint32_t scroll_col = 0;
+    };
+    std::optional<EditOrigin> edit_origin_;
+    bool editor_reopened_ = false; // commit was refused by data validation and the editor is open again
+    HWND suggestions_ = nullptr;
+    WNDPROC suggestions_orig_proc_ = nullptr;
+    std::vector<std::string> matches_;
+    DWORD prefix_start_ = 0, prefix_end_ = 0;
+    std::wstring editor_text() const {
+        int n = GetWindowTextLengthW(formula_edit_);
+        std::wstring text(n + 1, 0);
+        GetWindowTextW(formula_edit_, text.data(), n + 1);
+        text.resize(n);
+        return text;
+    }
+    void inline_layout() {
+        auto r = range_rect(active_, active_);
+        if (auto* sh = wb_.get_sheet(active_sheet_))
+            if (auto m = sh->merge_at(active_)) r = range_rect(m->start, m->end);
+        auto w = std::max(40.f, std::min(grid_rect_.right - r.left, r.right - r.left));
+        float h = r.bottom - r.top;
+        // Like Excel, the in-cell editor grows to the right (and down for Alt+Enter lines) to fit its text
+        if (HDC dc = GetDC(formula_edit_)) {
+            HGDIOBJ old = SelectObject(dc, edit_font_);
+            const auto text = editor_text();
+            int lines = 0;
+            float widest = 0;
+            for (size_t pos = 0; pos <= text.size();) {
+                ++lines;
+                size_t end = text.find(L'\n', pos);
+                std::wstring line = text.substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos);
+                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                SIZE sz{};
+                GetTextExtentPoint32W(dc, line.c_str(), static_cast<int>(line.size()), &sz);
+                widest = std::max(widest, to_dip(sz.cx));
+                if (end == std::wstring::npos) break;
+                pos = end + 1;
+            }
+            SelectObject(dc, old);
+            ReleaseDC(formula_edit_, dc);
+            w = std::max(w, std::min(grid_rect_.right - r.left - 2, widest + 16));
+            h = std::max(h, std::min(grid_rect_.bottom - r.top - 2, 20.0f * static_cast<float>(lines) + 5));
+        }
+        RECT current{};
+        GetWindowRect(formula_edit_, &current);
+        MapWindowPoints(nullptr, hwnd_, (POINT*)&current, 2);
+        int x = px(r.left + 1), y = px(r.top + 1), width = px(w - 2), height = px(std::max(23.f, h - 2));
+        if (current.left != x || current.top != y || current.right - current.left != width ||
+            current.bottom - current.top != height) {
+            const bool taller = height > current.bottom - current.top;
+            MoveWindow(formula_edit_, x, y, width, height, TRUE);
+            if (taller) { // a grown multi-line editor should show its first line again
+                SendMessageW(formula_edit_, EM_LINESCROLL, 0, -1000);
+                SendMessageW(formula_edit_, EM_SCROLLCARET, 0, 0);
+            }
+        }
+    }
+    void start_inline() {
+        inline_ = true;
+        inline_layout();
+        SetFocus(formula_edit_);
+    }
+    void hide_matches() {
+        if (suggestions_) ShowWindow(suggestions_, SW_HIDE);
+        matches_.clear();
+    }
+    void finish_editor() {
+        hide_matches();
+        ref_mark_ = false;
+        inline_ = false;
+        editing_changed_ = false;
+        restore_edit_origin();
+        layout_child_controls();
+    }
+    // Back to the sheet and cell whose formula is being edited (after browsing other sheets)
+    void restore_edit_origin() {
+        if (!edit_origin_) return;
+        active_sheet_ = edit_origin_->sheet;
+        active_ = edit_origin_->active;
+        anchor_ = edit_origin_->anchor;
+        scroll_row_ = edit_origin_->scroll_row;
+        scroll_col_ = edit_origin_->scroll_col;
+        edit_origin_.reset();
+        selected_chart_ = -1;
+        refresh_filter_view();
+    }
+    // A click may insert a cell reference only where one can start: right after = ( , ; or an operator,
+    // or over the reference the previous click inserted. Anywhere else the click ends the edit.
+    bool ref_insert_point() {
+        auto t = editor_text();
+        DWORD lo = 0, hi = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        if (ref_mark_ && lo == ref_right_ && hi == ref_right_) return true;
+        size_t i = std::min<size_t>(lo, t.size());
+        while (i > 0 && (t[i - 1] == L' ' || t[i - 1] == L'\n' || t[i - 1] == L'\r')) --i;
+        if (i == 0) return false;
+        return std::wstring_view(L"=(,;+-*/^&<>:{").find(t[i - 1]) != std::wstring_view::npos;
+    }
+    int sheet_tab_at(float mx, float my) const {
+        for (const auto& h : hits_)
+            if (h.id >= HIT_SHEET_BASE && h.id < HIT_FILTER_BASE && inside(h.rect, mx, my)) return h.id - HIT_SHEET_BASE;
+        return -1;
+    }
+    // Switch the view to another sheet while the formula editor keeps focus (Excel's cross-sheet pointing)
+    void browse_sheet_for_reference(int idx) {
+        auto names = wb_.sheet_names();
+        if (idx < 0 || static_cast<size_t>(idx) >= names.size() || names[idx] == active_sheet_) return;
+        if (!edit_origin_) edit_origin_ = EditOrigin{active_sheet_, active_, anchor_, scroll_row_, scroll_col_};
+        DWORD lo = 0, hi = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        if (!(ref_mark_ && lo == ref_right_ && hi == ref_right_)) {
+            ref_left_ = lo;
+            ref_right_ = hi;
+        }
+        active_sheet_ = names[idx];
+        if (active_sheet_ == edit_origin_->sheet) {
+            active_ = edit_origin_->active;
+            anchor_ = edit_origin_->anchor;
+            scroll_row_ = edit_origin_->scroll_row;
+            scroll_col_ = edit_origin_->scroll_col;
+        } else {
+            scroll_row_ = 0;
+            scroll_col_ = 0;
+        }
+        selected_chart_ = -1;
+        hide_matches();
+        if (inline_) {
+            inline_ = false;
+            layout_child_controls(); // keep editing in the formula bar while another sheet is shown
+        }
+        refresh_filter_view();
+        SetFocus(formula_edit_);
+        status_msg_ = "'" + active_sheet_ + "' 시트의 셀을 클릭하면 참조가 들어갑니다 - Enter 확정, Esc 취소";
+    }
+    static std::string sheet_prefix(const std::string& name) {
+        bool plain = !name.empty() && !(name[0] >= '0' && name[0] <= '9');
+        for (unsigned char ch : name)
+            if (!(std::isalnum(ch) || ch == '_') || ch >= 0x80) plain = false;
+        if (plain) return name + "!";
+        std::string quoted = "'";
+        for (char ch : name) {
+            quoted += ch;
+            if (ch == '\'') quoted += '\'';
+        }
+        return quoted + "'!";
+    }
+    void update_matches() {
+        hide_matches();
+        if (GetFocus() != formula_edit_) return;
+        auto text = editor_text();
+        if (text.empty() || text[0] != L'=') return;
+        DWORD start = 0, end = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        if (start != end || end > text.size()) return;
+        auto letter = [](wchar_t c) { return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L'.'; };
+        while (start && letter(text[start - 1]))
+            --start;
+        if (start == end || (end < text.size() && text[end] == L'(')) return;
+        auto prefix = aegis::ascii_upper(wide_to_utf8(text.substr(start, end - start)));
+        static const auto names = aegis::builtin_function_names();
+        for (const auto& name : names)
+            if (name.starts_with(prefix)) matches_.push_back(name);
+        if (matches_.empty()) return;
+        if (!suggestions_) {
+            suggestions_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                           WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 0, 0, 0, 0, hwnd_,
+                                           nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (suggestions_) {
+                // Clicks are handled in the subclass so every row (including the preselected first one)
+                // inserts its function and the formula editor never loses focus
+                SendMessageW(suggestions_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), FALSE);
+                SetWindowLongPtrW(suggestions_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+                suggestions_orig_proc_ = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(suggestions_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(suggestions_subclass_proc)));
+            }
+        }
+        SendMessageW(suggestions_, LB_RESETCONTENT, 0, 0);
+        for (const auto& name : matches_)
+            SendMessageW(suggestions_, LB_ADDSTRING, 0, (LPARAM)utf8_to_wide(name).c_str());
+        SendMessageW(suggestions_, LB_SETCURSEL, 0, 0);
+        prefix_start_ = start;
+        prefix_end_ = end;
+        RECT r{};
+        GetWindowRect(formula_edit_, &r);
+        MapWindowPoints(nullptr, hwnd_, (POINT*)&r, 2);
+        SetWindowPos(suggestions_, HWND_TOP, r.left, r.bottom, px(175),
+                     px(5 + 18 * float(std::min<size_t>(6, matches_.size()))), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    }
+    bool accept_match() {
+        if (matches_.empty()) return false;
+        int i = int(SendMessageW(suggestions_, LB_GETCURSEL, 0, 0));
+        if (i < 0 || size_t(i) >= matches_.size()) return false;
+        auto value = utf8_to_wide(matches_[i] + "(");
+        hide_matches();
+        SetFocus(formula_edit_);
+        SendMessageW(formula_edit_, EM_SETSEL, prefix_start_, prefix_end_);
+        SendMessageW(formula_edit_, EM_REPLACESEL, TRUE, (LPARAM)value.c_str());
+        return true;
+    }
+    bool editor_command(HWND control, unsigned code) {
+        if (control == formula_edit_ && code == EN_CHANGE && GetFocus() == formula_edit_) {
+            editing_changed_ = true;
+            update_matches();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return false;
+    }
+    void update_reference(Coord tip) {
+        ref_end_ = tip;
+        auto a = Coord{std::min(ref_start_.row, tip.row), std::min(ref_start_.col, tip.col)};
+        auto b = Coord{std::max(ref_start_.row, tip.row), std::max(ref_start_.col, tip.col)};
+        std::string text = a.to_a1() + (a == b ? "" : ":" + b.to_a1());
+        if (edit_origin_ && active_sheet_ != edit_origin_->sheet) text = sheet_prefix(active_sheet_) + text;
+        auto value = utf8_to_wide(text);
+        SendMessageW(formula_edit_, EM_SETSEL, ref_left_, ref_right_);
+        SendMessageW(formula_edit_, EM_REPLACESEL, TRUE, (LPARAM)value.c_str());
+        ref_right_ = ref_left_ + DWORD(value.size());
+        ref_mark_ = true;
+        ref_sheet_ = active_sheet_;
+        editing_changed_ = true;
+        hide_matches();
+    }
+    // F4: cycles A1 -> $A$1 -> A$1 -> $A1. Both ends of a range change together ("A2:A10" -> "$A$2:$A$10"),
+    // and the reference the mouse just inserted is toggled as a whole.
+    void toggle_reference() {
+        auto t = editor_text();
+        DWORD lo = 0, hi = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        const bool marked = ref_mark_ && ref_left_ <= ref_right_ && ref_right_ <= t.size() && lo == ref_right_;
+        if (marked) {
+            lo = ref_left_;
+            hi = ref_right_;
+        } else {
+            auto valid = [](wchar_t c) {
+                return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'$' || c == L':';
+            };
+            lo = std::min<DWORD>(lo, static_cast<DWORD>(t.size()));
+            hi = std::min<DWORD>(std::max(hi, lo), static_cast<DWORD>(t.size()));
+            while (lo && valid(t[lo - 1])) --lo;
+            while (hi < t.size() && valid(t[hi])) ++hi;
+        }
+        std::wstring token = t.substr(lo, hi - lo), prefix;
+        if (auto bang = token.rfind(L'!'); bang != std::wstring::npos) {
+            prefix = token.substr(0, bang + 1);
+            token.erase(0, bang + 1);
+        }
+        std::vector<std::wstring> parts;
+        for (size_t pos = 0;;) {
+            auto colon = token.find(L':', pos);
+            parts.push_back(token.substr(pos, colon == std::wstring::npos ? std::wstring::npos : colon - pos));
+            if (colon == std::wstring::npos) break;
+            pos = colon + 1;
+        }
+        if (parts.empty() || parts.size() > 2) return;
+        // next state from the first part: (col $, row $)
+        auto state_of = [](const std::wstring& ref) -> std::optional<std::pair<bool, bool>> {
+            auto digit = ref.find_first_of(L"0123456789");
+            if (digit == std::wstring::npos || !digit) return std::nullopt;
+            return std::pair{ref[0] == L'$', ref[digit - 1] == L'$'};
+        };
+        auto first = state_of(parts[0]);
+        if (!first) return;
+        std::pair<bool, bool> next = !first->first && !first->second ? std::pair{true, true}
+                                     : first->first && first->second ? std::pair{false, true}
+                                     : !first->first                 ? std::pair{true, false}
+                                                                     : std::pair{false, false};
+        std::wstring out = prefix;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            std::wstring ref = parts[i];
+            ref.erase(std::remove(ref.begin(), ref.end(), L'$'), ref.end());
+            if (!Coord::from_a1(wide_to_utf8(ref))) return;
+            auto digit = ref.find_first_of(L"0123456789");
+            if (next.second) ref.insert(digit, L"$");
+            if (next.first) ref.insert(0, L"$");
+            out += (i ? L":" : L"") + ref;
+        }
+        SendMessageW(formula_edit_, EM_SETSEL, lo, hi);
+        SendMessageW(formula_edit_, EM_REPLACESEL, TRUE, (LPARAM)out.c_str());
+        hide_matches();
+        if (marked) ref_right_ = lo + static_cast<DWORD>(out.size()); // the next click still replaces it
+        else ref_mark_ = false;
+    }
+    void jump(int dr, int dc, bool extend) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        refresh_filter_view();
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        auto pos = dr ? int64_t(row_to_view(active_.row)) : int64_t(active_.col);
+        auto limit = dr ? int64_t(view_total()) : int64_t(std::max<size_t>(12, sh->columns.size()));
+        auto step = dr ? dr : dc;
+        auto coord = [&](int64_t i) {
+            return dr ? Coord{view_to_row(i), active_.col} : Coord{active_.row, uint32_t(i)};
+        };
+        auto used = [&](int64_t i) {
+            auto c = coord(i);
+            return c.col < sh->columns.size() &&
+                   (sh->columns[c.col].get_formula(c.row) || !wb_.get_cell_value(active_sheet_, c).is_empty());
+        };
+        auto i = pos + step;
+        if (i < 0 || i >= limit) return;
+        bool block = used(pos) && used(i);
+        while (i + step >= 0 && i + step < limit && (block ? used(i + step) : !used(i)))
+            i += step;
+        active_ = coord(i);
+        move_selection(0, 0, extend);
+    }
+
     void on_lbutton_down(float mx, float my) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        pointer_x_ = mx;
+        pointer_y_ = my;
+        if (GetFocus() == formula_edit_) {
+            const bool formula = editor_text().starts_with(L"=");
+            const bool browsing = edit_origin_ && edit_origin_->sheet != active_sheet_;
+            if (formula && (browsing || ref_insert_point())) {
+                if (int tab = sheet_tab_at(mx, my); tab >= 0) {
+                    browse_sheet_for_reference(tab);
+                    return;
+                }
+                Coord ref{};
+                if (hit_grid_cell(mx, my, ref)) {
+                    DWORD lo = 0, hi = 0;
+                    SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+                    if (!(ref_mark_ && lo == ref_right_ && hi == ref_right_)) { // otherwise replace the last pick
+                        ref_left_ = lo;
+                        ref_right_ = hi;
+                    }
+                    ref_start_ = ref;
+                    ref_drag_ = true;
+                    update_reference(ref);
+                    SetCapture(hwnd_);
+                    SetTimer(hwnd_, 71, 80, nullptr);
+                    return;
+                }
+            }
+            // A finished formula (or plain value): the click commits it and then acts normally
+            bool changed = editing_changed_ || edit_origin_.has_value();
+            finish_editor();
+            if (changed) {
+                commit_formula_bar();
+                if (editor_reopened_) return;
+            }
+        }
         SetFocus(hwnd_);
+        // 0. Grid / inspector divider
+        if (on_splitter(mx, my)) {
+            dragging_split_ = true;
+            SetCapture(hwnd_);
+            return;
+        }
+        // 0b. Row border in the row header: drag to resize the row
+        if (mx < 64.0f && my > body_top()) {
+            for (const auto& [row, y] : row_borders_) {
+                if (std::abs(my - y) <= 3.0f) {
+                    resizing_row_ = static_cast<int64_t>(row);
+                    resize_start_y_ = my;
+                    const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+                    resize_orig_h_ = sh ? sh->row_height(row) : 25;
+                    resize_had_h_ = sh && sh->row_heights.contains(row);
+                    SetCapture(hwnd_);
+                    return;
+                }
+            }
+        }
         // 1. Check column border resize drag
         if (my >= grid_rect_.top && my <= grid_rect_.top + 32.0f) {
             for (const auto& [col_idx, x_border] : col_borders_) {
@@ -2033,15 +3079,15 @@ public:
         }
 
         // 2. Check scrollbar drags
-        if (mx >= vscroll_track_.left && mx <= vscroll_track_.right &&
-            my >= vscroll_track_.top && my <= vscroll_track_.bottom) {
+        if (mx >= vscroll_track_.left && mx <= vscroll_track_.right && my >= vscroll_track_.top &&
+            my <= vscroll_track_.bottom) {
             dragging_vscroll_ = true;
             SetCapture(hwnd_);
             drag_vscroll_to(my);
             return;
         }
-        if (mx >= hscroll_track_.left && mx <= hscroll_track_.right &&
-            my >= hscroll_track_.top && my <= hscroll_track_.bottom) {
+        if (mx >= hscroll_track_.left && mx <= hscroll_track_.right && my >= hscroll_track_.top &&
+            my <= hscroll_track_.bottom) {
             dragging_hscroll_ = true;
             SetCapture(hwnd_);
             drag_hscroll_to(mx);
@@ -2063,16 +3109,65 @@ public:
                 selected_chart_ = static_cast<int>(it->first);
                 resizing_chart_ = (mx >= rc.right - 14.0f && my >= rc.bottom - 14.0f);
                 dragging_chart_ = !resizing_chart_;
+                chart_original_rect_ = rc;
                 chart_drag_start_x_ = mx;
                 chart_drag_start_y_ = my;
                 chart_drag_dx_ = chart_drag_dy_ = 0.0f;
                 SetCapture(hwnd_);
-                status_msg_ = "차트 선택됨 - 끌어서 이동, 오른쪽 아래 모서리로 크기 조절, Delete로 삭제, 오른쪽 클릭으로 편집";
+                status_msg_ =
+                    "차트 선택됨 - 끌어서 이동, 오른쪽 아래 모서리로 크기 조절, Delete로 삭제, 오른쪽 클릭으로 편집";
                 return;
             }
         }
         selected_chart_ = -1;
 
+        if (inside(validation_btn_, mx, my)) {
+            show_validation_list();
+            return;
+        }
+        if (inside(tag_, mx, my)) {
+            if (tag_kind_ == TagKind::Paste) paste_options();
+            else fill_options();
+            return;
+        }
+        if (inside(handle_, mx, my)) {
+            start_fill();
+            filling_ = true;
+            SetCapture(hwnd_);
+            SetTimer(hwnd_, 71, 80, nullptr);
+            return;
+        }
+        tag_revision_ = 0;
+        const bool shift_down = GetKeyState(VK_SHIFT) < 0;
+        // 4a. Row header -> select whole rows (drag or Shift+click extends)
+        if (mx < 64.0f && my > body_top() && my < grid_rect_.bottom) {
+            uint64_t view = 0;
+            if (hit_view_row(my, view)) {
+                const uint64_t r = view_to_row(view);
+                if (!shift_down || !full_rows_selected()) anchor_ = {r, last_col_index()};
+                anchor_.col = last_col_index();
+                active_ = {r, 0};
+                dragging_rows_ = true;
+                SetTimer(hwnd_, 71, 80, nullptr);
+                SetCapture(hwnd_);
+                sync_formula_bar();
+            }
+            return;
+        }
+        // 4b. Column header -> select whole columns
+        if (mx > 64.0f && my >= grid_rect_.top && my < body_top()) {
+            uint32_t c = 0;
+            if (hit_col(mx, c)) {
+                if (!shift_down || !full_cols_selected()) anchor_ = {last_row_index(), c};
+                anchor_.row = last_row_index();
+                active_ = {0, c};
+                dragging_cols_ = true;
+                SetTimer(hwnd_, 71, 80, nullptr);
+                SetCapture(hwnd_);
+                sync_formula_bar();
+            }
+            return;
+        }
         // 4. Click inside grid -> start selection
         aegis::CellCoord hit{};
         if (hit_grid_cell(mx, my, hit)) {
@@ -2080,12 +3175,38 @@ public:
             active_ = hit;
             if (!shift) anchor_ = hit;
             dragging_sel_ = true;
+            SetTimer(hwnd_, 71, 80, nullptr);
             SetCapture(hwnd_);
             sync_formula_bar();
         }
     }
 
     void on_lbutton_dblclk(float mx, float my) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        if (inside(handle_, mx, my)) {
+            double_fill();
+            return;
+        }
+        if (on_splitter(mx, my)) {
+            inspector_ratio_ = 0.62f;
+            layout_child_controls();
+            return;
+        }
+        if (mx < 64.0f && my > body_top()) {
+            for (const auto& [row, y] : row_borders_)
+                if (std::abs(my - y) <= 3.0f) {
+                    auto [s, e] = selection_bounds();
+                    if (full_rows_selected() && row >= s.row && row <= e.row) autofit_rows(selected_visible_rows());
+                    else autofit_rows({row});
+                    return;
+                }
+        }
+        if (my >= grid_rect_.top && my <= grid_rect_.top + 32)
+            for (auto [c, x] : col_borders_)
+                if (std::abs(mx - x) <= 5) {
+                    autofit(c);
+                    return;
+                }
         for (const auto& ch : col_headers_) {
             if (mx >= ch.second.left && mx <= ch.second.right && my >= ch.second.top && my <= ch.second.bottom) {
                 edit_column_schema_dialog(ch.first);
@@ -2104,25 +3225,69 @@ public:
             anchor_ = active_ = hit;
             sync_formula_bar();
             if (formula_edit_) {
-                SetFocus(formula_edit_);
+                start_inline();
                 SendMessageW(formula_edit_, EM_SETSEL, 0, -1);
             }
         }
     }
 
     void on_mouse_move(float mx, float my) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        pointer_x_ = mx;
+        pointer_y_ = my;
+        if (filling_ || dragging_sel_ || ref_drag_) {
+            mx = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
+            my = std::clamp(my, grid_rect_.top + 32.1f, std::max(grid_rect_.top + 32.1f, grid_rect_.bottom - 1));
+            Coord hit{};
+            if (hit_grid_cell(mx, my, hit)) {
+                if (filling_) update_fill(hit, mx, my);
+                if (ref_drag_) update_reference(hit);
+            }
+            if (filling_ || ref_drag_) return;
+        }
+        if (dragging_split_) {
+            RECT rc{};
+            GetClientRect(hwnd_, &rc);
+            const float W = std::max(640.0f, to_dip(rc.right - rc.left));
+            inspector_ratio_ = std::clamp(mx / W, 0.30f, 0.88f);
+            layout_child_controls();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (resizing_row_ >= 0) {
+            const int h = std::clamp(static_cast<int>(resize_orig_h_) + static_cast<int>(my - resize_start_y_), 8, 600);
+            if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_)) sh->row_heights[static_cast<uint64_t>(resizing_row_)] = uint32_t(h);
+            status_msg_ = "행 높이: " + std::to_string(h) + "px";
+            return;
+        }
+        if (dragging_rows_ || dragging_cols_) {
+            const float y = std::clamp(my, body_top() + 0.1f, std::max(body_top() + 0.1f, grid_rect_.bottom - 1));
+            const float x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
+            uint64_t view = 0;
+            uint32_t c = 0;
+            if (dragging_rows_ && hit_view_row(y, view)) active_ = {view_to_row(view), 0};
+            if (dragging_cols_ && hit_col(x, c)) active_ = {0, c};
+            return;
+        }
         if (resizing_col_ >= 0) {
             float dx = mx - resize_start_x_;
-            uint32_t nw = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(resize_orig_w_) + static_cast<int>(dx), 52, 600));
+            uint32_t nw = static_cast<uint32_t>(
+                std::clamp<int>(static_cast<int>(resize_orig_w_) + static_cast<int>(dx), 52, 1790));
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-            if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_); sh && static_cast<size_t>(resizing_col_) < sh->columns.size()) {
+            if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+                sh && static_cast<size_t>(resizing_col_) < sh->columns.size()) {
                 sh->columns[static_cast<size_t>(resizing_col_)].schema.width_px = nw;
-                dirty_ = true;
             }
             return;
         }
-        if (dragging_vscroll_) { drag_vscroll_to(my); return; }
-        if (dragging_hscroll_) { drag_hscroll_to(mx); return; }
+        if (dragging_vscroll_) {
+            drag_vscroll_to(my);
+            return;
+        }
+        if (dragging_hscroll_) {
+            drag_hscroll_to(mx);
+            return;
+        }
         if (dragging_chart_ || resizing_chart_) {
             chart_drag_dx_ = mx - chart_drag_start_x_;
             chart_drag_dy_ = my - chart_drag_start_y_;
@@ -2141,16 +3306,120 @@ public:
         bool on_border = false;
         if (my >= grid_rect_.top && my <= grid_rect_.top + 32.0f) {
             for (const auto& [_, xb] : col_borders_) {
-                if (std::abs(mx - xb) <= 5.0f) { on_border = true; break; }
+                if (std::abs(mx - xb) <= 5.0f) {
+                    on_border = true;
+                    break;
+                }
             }
         }
-        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(on_border ? 32644 : 32512)));
+        const bool sizing_we = on_border || on_splitter(mx, my);
+        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(inside(handle_, mx, my) ? 32515
+                                                        : sizing_we           ? 32644
+                                                        : on_row_border(mx, my) ? 32645
+                                                                                : 32512)));
     }
 
-    void on_lbutton_up() {
-        if (dragging_chart_ || resizing_chart_) {
+    void cancel_chart_drag() {
+        dragging_chart_ = false;
+        resizing_chart_ = false;
+        chart_drag_dx_ = chart_drag_dy_ = 0;
+    }
+
+    void cancel_interaction() {
+        KillTimer(hwnd_, 71);
+        if (resizing_col_ >= 0) {
+            auto* sh = wb_.get_sheet(active_sheet_);
+            if (sh && size_t(resizing_col_) < sh->columns.size())
+                sh->columns[resizing_col_].schema.width_px = resize_orig_w_;
+        }
+        resizing_col_ = -1;
+        restore_row_preview();
+        dragging_sel_ = dragging_hscroll_ = dragging_vscroll_ = filling_ = ref_drag_ = false;
+        dragging_rows_ = dragging_cols_ = dragging_split_ = false;
+        cancel_chart_drag();
+    }
+    // Undo the live preview of a row-height drag (the real change goes through the undo stack)
+    void restore_row_preview() {
+        if (resizing_row_ < 0) return;
+        if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_)) {
+            if (resize_had_h_) sh->row_heights[static_cast<uint64_t>(resizing_row_)] = resize_orig_h_;
+            else sh->row_heights.erase(static_cast<uint64_t>(resizing_row_));
+        }
+        resizing_row_ = -1;
+    }
+    void on_lbutton_up(float mx, float my) {
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        Coord released{};
+        auto x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
+        auto y = std::clamp(my, grid_rect_.top + 32.1f, std::max(grid_rect_.top + 32.1f, grid_rect_.bottom - 1));
+        if ((dragging_sel_ || ref_drag_ || filling_) && hit_grid_cell(x, y, released)) {
+            if (dragging_sel_) {
+                active_ = released;
+                sync_formula_bar();
+            }
+            if (ref_drag_) update_reference(released);
+            if (filling_ && !inside(handle_, mx, my)) update_fill(released, x, y);
+        }
+        if (filling_) {
+            finish_fill(GetKeyState(VK_CONTROL) < 0 ? aegis::FillMode::Alternate : aegis::FillMode::Automatic);
+        }
+        if (filling_ || ref_drag_) {
             ReleaseCapture();
+            return;
+        }
+        if (dragging_split_) {
+            dragging_split_ = false;
+            ReleaseCapture();
+            return;
+        }
+        if (dragging_rows_ || dragging_cols_) {
+            dragging_rows_ = dragging_cols_ = false;
+            KillTimer(hwnd_, 71);
+            ReleaseCapture();
+            sync_formula_bar();
+            return;
+        }
+        if (resizing_row_ >= 0) {
+            const uint64_t row = static_cast<uint64_t>(resizing_row_);
+            aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+            const uint32_t final_h = sh ? sh->row_height(row) : 25;
+            restore_row_preview();
+            if (final_h != resize_orig_h_) {
+                // Dragging a border of a selected row resizes every selected row, like Excel
+                auto [s, e] = selection_bounds();
+                std::vector<std::pair<uint64_t, uint32_t>> heights;
+                if (full_rows_selected() && row >= s.row && row <= e.row)
+                    for (auto r : selected_visible_rows()) heights.emplace_back(r, final_h);
+                else
+                    heights.emplace_back(row, final_h);
+                wb_.resize_rows(active_sheet_, heights);
+                dirty_ = true;
+                update_title();
+                status_msg_ = "행 높이 " + std::to_string(final_h) + "px (" + std::to_string(heights.size()) + "행)";
+            }
+            ReleaseCapture();
+            return;
+        }
+        if (resizing_col_ >= 0) {
+            auto* sh = wb_.get_sheet(active_sheet_);
+            if (sh && size_t(resizing_col_) < sh->columns.size()) {
+                auto& width = sh->columns[resizing_col_].schema.width_px;
+                auto final_width = width;
+                width = resize_orig_w_;
+                wb_.resize_column(active_sheet_, resizing_col_, final_width);
+                if (final_width != resize_orig_w_) {
+                    dirty_ = true;
+                    update_title();
+                }
+            }
+            resizing_col_ = -1;
+            ReleaseCapture();
+        }
+        if (dragging_chart_ || resizing_chart_) {
+            chart_drag_dx_ = mx - chart_drag_start_x_;
+            chart_drag_dy_ = my - chart_drag_start_y_;
             finish_chart_drag();
+            ReleaseCapture();
         }
         if (resizing_col_ >= 0 || dragging_vscroll_ || dragging_hscroll_ || dragging_sel_) {
             ReleaseCapture();
@@ -2195,16 +3464,51 @@ public:
             }
         }
 
+        // Right-click on the row header: whole-row menu
+        if (mx < 64.0f && my > body_top() && my < grid_rect_.bottom) {
+            uint64_t view = 0;
+            if (hit_view_row(my, view)) {
+                const uint64_t r = view_to_row(view);
+                auto [s, e] = selection_bounds();
+                if (!full_rows_selected() || r < s.row || r > e.row) {
+                    anchor_ = {r, last_col_index()};
+                    active_ = {r, 0};
+                    sync_formula_bar();
+                }
+                const auto n = std::to_wstring(selected_visible_rows().size());
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, (L"위에 행 " + n + L"개 삽입").c_str());
+                AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, (L"행 " + n + L"개 삭제").c_str());
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_ROW_HEIGHT, L"행 높이...");
+                AppendMenuW(m, MF_STRING, CMD_ROW_AUTOFIT, L"행 높이 자동 맞춤");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_EDIT_CUT, L"잘라내기\tCtrl+X");
+                AppendMenuW(m, MF_STRING, CMD_EDIT_COPY, L"복사\tCtrl+C");
+                AppendMenuW(m, MF_STRING, CMD_EDIT_PASTE, L"붙여넣기\tCtrl+V");
+                AppendMenuW(m, MF_STRING, CMD_EDIT_CLEAR, L"내용 지우기\tDel");
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
+                DestroyMenu(m);
+            }
+            return;
+        }
+
         // Right-click on column header?
         for (const auto& ch : col_headers_) {
             if (mx >= ch.second.left && mx <= ch.second.right && my >= ch.second.top && my <= ch.second.bottom) {
-                active_.col = ch.first;
-                anchor_.col = ch.first;
+                auto [s, e] = selection_bounds();
+                if (!full_cols_selected() || ch.first < s.col || ch.first > e.col) {
+                    anchor_ = {last_row_index(), ch.first};
+                    active_ = {0, ch.first};
+                    sync_formula_bar();
+                }
+                auto [s2, e2] = selection_bounds();
+                const auto n = std::to_wstring(e2.col - s2.col + 1);
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
                 AppendMenuW(m, MF_STRING, CMD_COL_ADD, L"열 추가...");
-                AppendMenuW(m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
-                AppendMenuW(m, MF_STRING, CMD_COL_DELETE, L"열 삭제");
+                AppendMenuW(m, MF_STRING, CMD_COL_INSERT, (L"왼쪽에 열 " + n + L"개 삽입").c_str());
+                AppendMenuW(m, MF_STRING, CMD_COL_DELETE, (L"열 " + n + L"개 삭제").c_str());
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬 (가→하, 0→9)");
                 AppendMenuW(m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
@@ -2226,20 +3530,28 @@ public:
             AppendMenuW(m, MF_STRING, CMD_EDIT_CUT, L"잘라내기\tCtrl+X");
             AppendMenuW(m, MF_STRING, CMD_EDIT_COPY, L"복사\tCtrl+C");
             AppendMenuW(m, MF_STRING, CMD_EDIT_PASTE, L"붙여넣기\tCtrl+V");
+            AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(build_paste_special_menu()), L"선택하여 붙여넣기");
             AppendMenuW(m, MF_STRING, CMD_EDIT_CLEAR, L"내용 지우기\tDel");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_EDIT_FILL_DOWN, L"아래로 채우기\tCtrl+D");
             AppendMenuW(m, MF_STRING, CMD_EDIT_FILL_RIGHT, L"오른쪽으로 채우기\tCtrl+R");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, L"위에 행 삽입");
-            AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, L"행 삭제");
-            AppendMenuW(m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
-            AppendMenuW(m, MF_STRING, CMD_COL_DELETE, L"열 삭제");
+            {
+                auto [s2, e2] = selection_bounds();
+                const auto rows = std::to_wstring(selected_visible_rows().size());
+                const auto cols = std::to_wstring(e2.col - s2.col + 1);
+                AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, (L"위에 행 " + rows + L"개 삽입").c_str());
+                AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, (L"행 " + rows + L"개 삭제").c_str());
+                AppendMenuW(m, MF_STRING, CMD_COL_INSERT, (L"왼쪽에 열 " + cols + L"개 삽입").c_str());
+                AppendMenuW(m, MF_STRING, CMD_COL_DELETE, (L"열 " + cols + L"개 삭제").c_str());
+            }
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_FMT_BOLD, L"굵게\tCtrl+B");
+            AppendMenuW(m, MF_STRING, CMD_FMT_WRAP, L"텍스트 줄 바꿈");
             AppendMenuW(m, MF_STRING, CMD_FMT_FILL, L"채우기 색...");
             AppendMenuW(m, MF_STRING, CMD_FMT_CLEAR, L"서식 지우기");
             AppendMenuW(m, MF_STRING, CMD_CF_ADD, L"조건부 서식 - 셀 강조 규칙...");
+            AppendMenuW(m, MF_STRING, CMD_VALIDATION, L"데이터 유효성 검사 (드롭다운 목록)...");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
             AppendMenuW(m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록 보기");
@@ -2250,9 +3562,10 @@ public:
 
     void on_wheel(int delta) {
         if (GetKeyState(VK_SHIFT) < 0) {
-            int step = (delta > 0) ? -1 : 1;
-            if (step < 0 && scroll_col_ == 0) return;
-            scroll_col_ = static_cast<uint32_t>(static_cast<int>(scroll_col_) + step);
+            auto* sh=wb_.get_sheet(active_sheet_);
+            auto cols=sh ? std::max<size_t>(12,sh->columns.size()) : 12;
+            auto limit=cols>last_vis_cols_ ? cols-last_vis_cols_ : 0;
+            scroll_col_=uint32_t(std::clamp<int64_t>(int64_t(scroll_col_)+(delta>0?-1:1),0,limit));
             return;
         }
         int step = (delta > 0) ? -5 : 5;
@@ -2261,7 +3574,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         refresh_filter_view();
         uint64_t max_r = view_total();
-        if (scroll_row_ >= max_r) scroll_row_ = max_r - 1;
+        scroll_row_ = std::min(scroll_row_,max_r>last_vis_rows_ ? max_r-last_vis_rows_ : 0);
     }
 
     void on_key_down(WPARAM vk) {
@@ -2276,7 +3589,8 @@ public:
             if (vk == 'Y') { do_redo(); return; }
             if (vk == 'C') { copy_selection(); return; }
             if (vk == 'X') { cut_selection(); return; }
-            if (vk == 'V') { paste_clipboard(); return; }
+            if (vk == 'V') { paste_clipboard(shift); return; }
+            if (vk == 'H') { find_dialog(true); return; }
             if (vk == 'F') { find_dialog(); return; }
             if (vk == 'G') { goto_dialog(); return; }
             if (vk == 'D') { fill_selection(true); return; }
@@ -2285,6 +3599,9 @@ public:
             if (vk == 'I') { on_command(CMD_FMT_ITALIC); return; }
             if (vk == 'U') { on_command(CMD_FMT_UNDERLINE); return; }
             if (vk == 'L' && shift) { on_command(CMD_FILTER_TOGGLE); return; }
+            if (vk==VK_UP || vk==VK_DOWN || vk==VK_LEFT || vk==VK_RIGHT) {
+                jump((vk==VK_DOWN)-(vk==VK_UP),(vk==VK_RIGHT)-(vk==VK_LEFT),shift); return;
+            }
             if (vk == VK_NEXT || vk == VK_PRIOR) { // Ctrl+PgDn / Ctrl+PgUp: next / previous sheet
                 auto names = wb_.sheet_names();
                 auto it = std::find(names.begin(), names.end(), active_sheet_);
@@ -2339,7 +3656,7 @@ public:
         }
         if (vk == VK_F2 || vk == VK_RETURN) {
             if (formula_edit_) {
-                SetFocus(formula_edit_);
+                start_inline();
                 int len = GetWindowTextLengthW(formula_edit_);
                 SendMessageW(formula_edit_, EM_SETSEL, len, len);
             }
@@ -2351,14 +3668,52 @@ public:
         if (ch < 32 || (GetKeyState(VK_CONTROL) < 0)) return;
         if (formula_edit_) {
             std::wstring s(1, ch);
+            start_inline();
             SetWindowTextW(formula_edit_, s.c_str());
-            SetFocus(formula_edit_);
             SendMessageW(formula_edit_, EM_SETSEL, 1, 1);
         }
     }
 
     void on_command(int id) {
         switch (id) {
+            case CMD_MACRO_RECORD:
+            case CMD_MACRO_RUN:
+                cell_macro_dialog(id == CMD_MACRO_RECORD);
+                break;
+            case CMD_PIVOT_CREATE:
+                create_pivot_dialog();
+                break;
+            case CMD_PIVOT_REFRESH: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                auto* sh = wb_.get_sheet(active_sheet_);
+                if (!sh) break;
+                auto it = std::find_if(sh->pivots.begin(), sh->pivots.end(), [&](const auto& p) { return p.output.contains(active_); });
+                if (it == sh->pivots.end()) {
+                    status_msg_ = "새로 고칠 피벗 테이블의 셀을 선택해줘.";
+                    break;
+                }
+                std::string err;
+                if (wb_.refresh_pivot(active_sheet_, it - sh->pivots.begin(), err)) {
+                    dirty_ = true;
+                    sync_formula_bar();
+                    update_title();
+                    status_msg_ = "피벗 테이블을 새로 고쳤어.";
+                } else
+                    status_msg_ = err;
+                break;
+            }
+            case CMD_VBA_EXCEL: {
+                // Opening Excel is an explicit user action. Excel owns macro permissions and execution.
+                auto path = aegis::gui::save_file_dialog(hwnd_, L"Excel에서 VBA 편집·실행할 복사본 저장",
+                                                         L"Excel 매크로 통합 문서 (*.xlsm)\0*.xlsm\0", L"xlsm");
+                if (path && has_ext(*path, ".xlsm") && export_xlsx_to(*path, false)) {
+                    auto full = std::filesystem::absolute(utf8_to_wide(*path)).wstring();
+                    auto arg = L"\"" + full + L"\"";
+                    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"excel.exe", arg.c_str(), nullptr, SW_SHOWNORMAL)) <= 32)
+                        status_msg_ = "복사본을 저장했어. Excel에서 열어 Alt+F8로 매크로를 실행할 수 있어.";
+                }
+                break;
+            }
             case CMD_FILE_NEW: new_blank_workbook(); break;
             case CMD_FILE_OPEN: open_aegis_interactive(); break;
             case CMD_FILE_IMPORT_XLSX: import_xlsx_sheets_interactive(); break;
@@ -2376,6 +3731,7 @@ public:
             case CMD_EDIT_COPY: copy_selection(); break;
             case CMD_EDIT_PASTE: paste_clipboard(); break;
             case CMD_EDIT_CLEAR: clear_selection(); break;
+            case CMD_EDIT_REPLACE: find_dialog(true); break;
             case CMD_EDIT_FIND: find_dialog(); break;
             case CMD_EDIT_GOTO: goto_dialog(); break;
             case CMD_FMT_BOLD: toggle_font_flag(0); break;
@@ -2394,7 +3750,47 @@ public:
             case CMD_AL_LEFT: set_alignment(aegis::HAlign::Left); break;
             case CMD_AL_CENTER: set_alignment(aegis::HAlign::Center); break;
             case CMD_AL_RIGHT: set_alignment(aegis::HAlign::Right); break;
-            case CMD_CF_ADD: add_conditional_format(); break;
+            case CMD_CF_FORMULA:
+            case CMD_CF_BAR:
+            case CMD_CF_SCALE:
+            case CMD_CF_SCALE3:
+            case CMD_CF_ADD:
+                add_conditional_format(id);
+                break;
+            case CMD_MERGE:
+            case CMD_UNMERGE: {
+                auto [s, e] = selection_bounds();
+                std::string err;
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                if (wb_.merge_cells(active_sheet_, {s, e}, id == CMD_UNMERGE, err)) {
+                    active_ = anchor_ = s;
+                    dirty_ = true;
+                    sync_formula_bar();
+                    update_title();
+                } else
+                    status_msg_ = err;
+                break;
+            }
+            case CMD_BORDER_COLOR: {
+                if (auto color = choose_color(0x638EC6))
+                    format_selection(
+                        [&](aegis::CellStyle& st) {
+                            if (!st.borders) st.borders = 15;
+                            for (auto& pen : st.pens)
+                                pen.rgb = *color;
+                        },
+                        "테두리 색");
+                break;
+            }
+            case CMD_BORDERS:
+            case CMD_BORDER_CLEAR:
+                format_selection(
+                    [id](aegis::CellStyle& st) {
+                        st.borders = id == CMD_BORDERS ? 15 : 0;
+                        st.pens = {};
+                    },
+                    "테두리 변경");
+                break;
             case CMD_CF_CLEAR_SEL: clear_conditional_formats(false); break;
             case CMD_CF_CLEAR_ALL: clear_conditional_formats(true); break;
             case CMD_FILTER_TOGGLE: toggle_filter(); break;
@@ -2408,6 +3804,26 @@ public:
             case CMD_CHART_TITLE: retitle_chart(); break;
             case CMD_COL_INSERT: insert_column_left(); break;
             case CMD_COL_DELETE: delete_current_column(); break;
+            case CMD_FMT_WRAP: toggle_wrap(); break;
+            case CMD_ROW_HEIGHT: row_height_dialog(); break;
+            case CMD_ROW_AUTOFIT: autofit_rows(selected_visible_rows()); break;
+            case CMD_VALIDATION: validation_dialog(); break;
+            case CMD_VALIDATION_CLEAR: {
+                auto [s, e] = selection_bounds();
+                std::string err;
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                if (wb_.clear_validations(active_sheet_, s, e, err)) {
+                    dirty_ = true;
+                    update_title();
+                    status_msg_ = "선택 영역의 데이터 유효성 검사를 지웠습니다";
+                }
+                break;
+            }
+            case CMD_PASTE_ALL: paste_with(PasteMode::All); break;
+            case CMD_PASTE_VALUES: paste_with(PasteMode::Values); break;
+            case CMD_PASTE_FORMULAS: paste_with(PasteMode::Formulas); break;
+            case CMD_PASTE_FORMATS: paste_with(PasteMode::Formats); break;
+            case CMD_PASTE_TRANSPOSE: paste_with(PasteMode::Transpose); break;
             case CMD_EDIT_FILL_DOWN: fill_selection(true); break;
             case CMD_EDIT_FILL_RIGHT: fill_selection(false); break;
             case CMD_EDIT_SELECT_ALL: select_all(); break;
@@ -2435,9 +3851,17 @@ public:
 
             case CMD_AI_TOGGLE_PIPE: toggle_pipe_server(); break;
             case CMD_AI_COPY_MCP_CFG: copy_mcp_config_json(); break;
+            case CMD_AI_AUTO: {
+                bool enabled = !gk_.auto_apply();
+                gk_.set_auto_apply(enabled);
+                CheckMenuItem(GetMenu(hwnd_), CMD_AI_AUTO, MF_BYCOMMAND | (enabled ? MF_CHECKED : MF_UNCHECKED));
+                status_msg_ = enabled ? "이 세션의 새 AI 제안을 자동 적용합니다" : "새 AI 제안에 사용자 승인이 필요합니다";
+                break;
+            }
             case CMD_AI_APPROVE: dispatch_hit(HIT_APPROVE_DIFF); break;
             case CMD_AI_REJECT: dispatch_hit(HIT_REJECT_DIFF); break;
 
+            case CMD_FREEZE_TOP: case CMD_FREEZE_CELL: case CMD_UNFREEZE: freeze_at(id); break;
             case CMD_VIEW_TOGGLE_INSP: set_inspector(!inspector_open_, tab_); break;
             case CMD_VIEW_TAB_DAG: set_inspector(true, InspectorTab::DagAndDebug); break;
             case CMD_VIEW_TAB_HISTORY: set_inspector(true, InspectorTab::GitHistory); break;
@@ -2535,15 +3959,33 @@ public:
         format_selection([al](aegis::CellStyle& st) { st.align = al; }, "맞춤 변경");
     }
 
-    void add_conditional_format() {
+    void add_conditional_format(int id) {
         auto [s, e] = selection_bounds();
-        auto crit = aegis::gui::prompt_text_dialog(
-            hwnd_, L"조건부 서식 - 셀 강조 규칙",
-            L"강조할 조건 (>=1000, <0, 서울, *역*, 서울|부산, <>):", ">=1000", false);
-        if (!crit) return;
-        auto color = choose_color(0xFFC7CE);
+        aegis::CondRule rule{s, e, "", {}};
+        if (id == CMD_CF_FORMULA || id == CMD_CF_ADD) {
+            bool formula = id == CMD_CF_FORMULA;
+            auto crit = aegis::gui::prompt_text_dialog(hwnd_, L"조건부 서식",
+                                                       formula ? L"선택 영역의 왼쪽 위 셀을 기준으로 수식을 입력하세요"
+                                                               : L"강조할 조건 (>=1000, <0, 서울, *역*)",
+                                                       formula ? "=" + s.to_a1() + ">0" : ">=1000", false);
+            if (!crit) return;
+            rule.criterion = std::string(aegis::trim_sv(*crit));
+            rule.kind = formula ? aegis::CondKind::Formula : aegis::CondKind::Highlight;
+        } else {
+            rule.kind = id == CMD_CF_BAR ? aegis::CondKind::DataBar : aegis::CondKind::ColorScale;
+            if (id == CMD_CF_SCALE || id == CMD_CF_SCALE3) {
+                auto low = choose_color(0xFFFFFF);
+                if (!low) return;
+                rule.low_color = *low;
+                if (id == CMD_CF_SCALE3) {
+                    auto mid = choose_color(0xFFEB84);
+                    if (!mid) return;
+                    rule.midpoint_color = *mid;
+                }
+            }
+        }
+        auto color = choose_color(id == CMD_CF_BAR || id == CMD_CF_SCALE ? 0x638EC6 : 0xFFC7CE);
         if (!color) return;
-        aegis::CondRule rule{s, e, std::string(aegis::trim_sv(*crit)), {}};
         rule.style.fill_color = *color;
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
@@ -2553,7 +3995,7 @@ public:
         }
         dirty_ = true;
         update_title();
-        status_msg_ = "조건부 서식 추가: " + s.to_a1() + ":" + e.to_a1() + " 에서 '" + rule.criterion + "'인 셀 강조";
+        status_msg_ = "조건부 서식 추가: " + s.to_a1() + ":" + e.to_a1();
     }
 
     void clear_conditional_formats(bool whole_sheet) {
@@ -2636,7 +4078,97 @@ public:
         update_title();
     }
 
+    void cell_macro_dialog(bool record) {
+        std::string names, first;
+        if (auto sh = wb_.get_sheet(active_sheet_))
+            for (const auto& [name, m] : sh->macros) {
+                if (first.empty()) first = name;
+                names += (names.empty() ? "" : ", ") + name;
+            }
+        if (!record && names.empty()) {
+            status_msg_ = "먼저 값과 수식이 있는 범위를 선택해 입력 매크로를 저장해줘.";
+            return;
+        }
+        auto name = aegis::gui::prompt_text_dialog(hwnd_, record ? L"선택 영역을 입력 매크로로 저장" : L"현재 셀부터 입력 매크로 실행",
+                                                   record ? L"이 시트에서 사용할 매크로 이름 (.aegis에 저장)"
+                                                          : L"실행할 매크로 이름: " + utf8_to_wide(names),
+                                                   record ? "" : first, false);
+        if (!name || name->empty()) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (record) {
+            auto [a, b] = selection_bounds();
+            std::string err;
+            if (!wb_.record_cell_macro(active_sheet_, {a, b}, *name, err)) {
+                status_msg_ = err;
+                return;
+            }
+        } else {
+            auto r = wb_.run_cell_macro(active_sheet_, *name, active_);
+            if (!r.ok) {
+                status_msg_ = r.error;
+                return;
+            }
+        }
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = (record ? "입력 매크로 저장: " : "입력 매크로 실행: ") + *name;
+    }
+
+    void create_pivot_dialog() {
+        auto [a, b] = selection_bounds();
+        if (a.row == b.row || a.col == b.col) {
+            status_msg_ = "머리글을 포함해 두 열 이상 선택해줘.";
+            return;
+        }
+        auto cols = aegis::gui::prompt_text_dialog(hwnd_, L"피벗 테이블", L"행 레이블 열과 값 열의 머리글 셀 (예: A1,B1)",
+                                                   a.to_a1() + "," + aegis::CellCoord{a.row, b.col}.to_a1(), false);
+        if (!cols) return;
+        auto comma = cols->find(',');
+        if (comma == std::string::npos) {
+            status_msg_ = "머리글 셀 두 개를 쉼표로 구분해줘.";
+            return;
+        }
+        auto key = aegis::CellCoord::from_a1(aegis::trim_sv(cols->substr(0, comma)));
+        auto value = aegis::CellCoord::from_a1(aegis::trim_sv(cols->substr(comma + 1)));
+        if (!key || !value || key->row != a.row || value->row != a.row) {
+            status_msg_ = "선택한 범위 첫 행의 머리글 주소를 입력해줘.";
+            return;
+        }
+        auto op = aegis::gui::prompt_text_dialog(hwnd_, L"피벗 테이블", L"집계 방식 (SUM 합계, COUNT 개수, AVERAGE 평균)", "SUM", false);
+        if (!op) return;
+        auto fn = aegis::ascii_upper(aegis::trim_sv(*op));
+        if (fn != "SUM" && fn != "COUNT" && fn != "AVERAGE") {
+            status_msg_ = "SUM, COUNT, AVERAGE 중 하나를 입력해줘.";
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::string sheet;
+        unsigned i = 1;
+        do {
+            sheet = "Pivot" + std::to_string(i++);
+        } while (wb_.get_sheet(sheet));
+        aegis::PivotTable p{sheet, active_sheet_, {a, b}, {}, key->col, value->col};
+        p.op = fn == "COUNT" ? aegis::PivotOp::Count : fn == "AVERAGE" ? aegis::PivotOp::Average : aegis::PivotOp::Sum;
+        p.caption = fn + " " + wb_.get_display_value(active_sheet_, *value, false);
+        std::string err;
+        if (!wb_.create_pivot(sheet, p, err)) {
+            status_msg_ = err;
+            return;
+        }
+        active_sheet_ = sheet;
+        anchor_ = active_ = {0, 0};
+        scroll_col_ = 0;
+        scroll_row_ = 0;
+        selected_chart_ = -1;
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "피벗 테이블을 새 시트에 만들었어.";
+    }
+
     void filter_column_dialog(uint32_t col) {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         std::string err;
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         if (!sh || !sh->filter.active) {
@@ -2647,21 +4179,61 @@ public:
             status_msg_ = "필터 범위 밖의 열입니다";
             return;
         }
-        // Offer a few distinct values as a hint, like Excel's checklist
-        std::vector<std::string> samples;
-        for (uint64_t r = sh->filter.header_row + 1; r < sh->max_row && samples.size() < 8; ++r) {
-            std::string v = wb_.get_display_value(active_sheet_, {r, col}, false);
-            if (!v.empty() && std::find(samples.begin(), samples.end(), v) == samples.end()) samples.push_back(v);
+        // A checklist is only useful (and only fast) for a bounded number of distinct values; above the cap
+        // the column is filtered with a typed condition instead, so no unseen value is silently unchecked.
+        constexpr size_t kMaxChoices = 10000;
+        bool truncated = false;
+        HCURSOR previous_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        std::map<std::string,bool> choices;
+        for (uint64_t r=sh->filter.header_row+1; r<sh->max_row; ++r) {
+            auto cell=wb_.get_cell_value(active_sheet_,{r,col});
+            auto value=cell.to_raw_string();
+            if (choices.contains(value)) continue;
+            if (choices.size() >= kMaxChoices) { truncated = true; break; }
+            bool checked=true;
+            if (auto it=sh->filter.values.find(col); it!=sh->filter.values.end()) checked=it->second.contains(value);
+            else if (auto rule=sh->filter.criteria.find(col); rule!=sh->filter.criteria.end()) {
+                checked=aegis::criteria_text_matches(rule->second,cell);
+                if (auto other=sh->filter.second.find(col); other!=sh->filter.second.end()) {
+                    bool match=aegis::criteria_text_matches(other->second.criterion,cell);
+                    checked=other->second.conjunction ? checked && match : checked || match;
+                }
+            }
+            choices.emplace(std::move(value),checked);
         }
-        std::string hint;
-        for (size_t i = 0; i < samples.size(); ++i) hint += (i ? ", " : "") + samples[i];
+        SetCursor(previous_cursor);
+        auto choice = truncated ? aegis::gui::FilterChoice::Custom
+                                : aegis::gui::filter_checklist(hwnd_, L"필터 · " + utf8_to_wide(sh->columns[col].schema.name), choices);
+        if (truncated) status_msg_ = "고유값이 10,000개를 넘어 값 목록 대신 조건으로 필터합니다";
+        if (choice==aegis::gui::FilterChoice::Cancel) return;
+        if (choice==aegis::gui::FilterChoice::Apply) {
+            std::set<std::string> selected;
+            for (auto& [v,on]:choices) if (on) selected.insert(v);
+            bool all=selected.size()==choices.size();
+            if (!wb_.set_filter_criterion(active_sheet_,col,"",err,{},all?std::nullopt:std::optional{selected})) { status_msg_=err; return; }
+            scroll_row_=0; refresh_filter_view();
+            if (wb_.row_hidden(*sh,active_.row)) anchor_=active_={sh->filter.header_row,col};
+            dirty_=true; update_title(); sync_formula_bar(); status_msg_="선택한 값으로 필터를 적용했습니다"; return;
+        }
         std::string current;
         if (auto it = sh->filter.criteria.find(col); it != sh->filter.criteria.end()) current = it->second;
-        std::wstring label = L"표시할 조건 (비우면 모두 표시). 예: 서울|부산, >=1000, *역*\\n값: " + utf8_to_wide(hint);
+        if (auto it = sh->filter.second.find(col); it != sh->filter.second.end())
+            current += (it->second.conjunction ? " AND " : " OR ") + it->second.criterion;
+        std::wstring label = truncated ? L"고유값이 많아 조건으로 필터합니다. 예: 서울*, >=10 AND <30"
+                                       : L"예: 서울|부산, >=10 AND <30, <5 OR >20";
         auto crit = aegis::gui::prompt_text_dialog(hwnd_, L"필터 - " + utf8_to_wide(sh->columns[col].schema.name), label, current, false);
         if (!crit) return;
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.set_filter_criterion(active_sheet_, col, std::string(aegis::trim_sv(*crit)), err)) {
+
+        std::string first(aegis::trim_sv(*crit));
+        std::optional<aegis::FilterClause> second;
+        for (std::string sep : {" AND ", " OR "}) {
+            auto pos = aegis::ascii_upper(first).find(sep);
+            if (pos == std::string::npos) continue;
+            second = aegis::FilterClause{std::string(aegis::trim_sv(first.substr(pos + sep.size()))), sep == " AND "};
+            first.resize(pos);
+            break;
+        }
+        if (!wb_.set_filter_criterion(active_sheet_, col, first, err, second)) {
             status_msg_ = "필터 실패: " + err;
             return;
         }
@@ -2750,6 +4322,7 @@ public:
     }
 
     void finish_chart_drag() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         const bool moved = dragging_chart_;
         const bool resized = resizing_chart_;
         dragging_chart_ = resizing_chart_ = false;
@@ -2758,23 +4331,38 @@ public:
         if (std::abs(chart_drag_dx_) < 3.0f && std::abs(chart_drag_dy_) < 3.0f) return;
         aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
         if (moved) {
-            for (const auto& [idx, rc] : chart_rects_) {
-                if (static_cast<int>(idx) != selected_chart_) continue;
-                aegis::CellCoord hit{};
-                if (hit_grid_cell(std::max(rc.left + 2.0f, grid_rect_.left + 66.0f), std::max(rc.top + 2.0f, grid_rect_.top + 34.0f), hit)) {
-                    ch.anchor = hit;
-                }
-            }
+            aegis::CellCoord hit{};
+            float x = std::clamp(chart_original_rect_.left + chart_drag_dx_ + 2, grid_rect_.left + 65, grid_rect_.right - 1);
+            float y = std::clamp(chart_original_rect_.top + chart_drag_dy_ + 2, grid_rect_.top + 33, grid_rect_.bottom - 1);
+            if (hit_grid_cell(x, y, hit)) ch.anchor = hit;
         } else if (resized) {
             ch.width_px = static_cast<uint32_t>(std::max(200.0f, static_cast<float>(ch.width_px) + chart_drag_dx_));
             ch.height_px = static_cast<uint32_t>(std::max(140.0f, static_cast<float>(ch.height_px) + chart_drag_dy_));
         }
         chart_drag_dx_ = chart_drag_dy_ = 0.0f;
         std::string err;
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
+        if (!wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err)) { status_msg_ = err; return; }
         dirty_ = true;
         update_title();
+    }
+
+    void draw_borders(const aegis::CellStyle& style, D2D1_RECT_F r) {
+        auto edge = [&](int i, float ax, float ay, float bx, float by) {
+            if (!(style.borders & (1 << i))) return;
+            auto& pen = style.pens[i];
+            auto* brush = pen.rgb ? dyn_brush(*pen.rgb) : br_muted_;
+            float width = pen.pattern == 5 ? 3.f : pen.pattern == 2 || pen.pattern == 8 || pen.pattern == 10 || pen.pattern == 12 ? 2.f : 1.f;
+            bool dashed = pen.pattern == 3 || pen.pattern == 4 || pen.pattern >= 8;
+            rt_->DrawLine({ax, ay}, {bx, by}, brush, width, dashed ? dash_stroke_ : nullptr);
+            if (pen.pattern == 6) {
+                float dx = i == 0 ? 2.f : i == 1 ? -2.f : 0.f, dy = i == 2 ? 2.f : i == 3 ? -2.f : 0.f;
+                rt_->DrawLine({ax + dx, ay + dy}, {bx + dx, by + dy}, brush);
+            }
+        };
+        edge(0, r.left + 1, r.top, r.left + 1, r.bottom);
+        edge(1, r.right - 1, r.top, r.right - 1, r.bottom);
+        edge(2, r.left, r.top + 1, r.right, r.top + 1);
+        edge(3, r.left, r.bottom - 1, r.right, r.bottom - 1);
     }
 
     void draw_chart(const aegis::ChartSpec& ch, const aegis::ChartData& cd, D2D1_RECT_F rc, bool selected) {
@@ -2943,6 +4531,62 @@ public:
                       horiz ? D2D1::Point2F(zero, plot.bottom) : D2D1::Point2F(plot.right, zero), br_muted_, 1.2f);
     }
 
+    // Function argument hint under the formula editor: "VLOOKUP(찾을_값, 범위, 열_번호, [정확히_일치])"
+    // with the argument at the caret in bold
+    void draw_call_tip() {
+        if (!formula_edit_ || GetFocus() != formula_edit_) return;
+        const auto text = editor_text();
+        if (text.empty() || text[0] != L'=') return;
+        DWORD lo = 0, hi = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        const auto tip = aegis::gui::call_at(text, lo);
+        if (!tip) return;
+        const auto& sigs = aegis::gui::function_signatures();
+        const auto it = sigs.find(tip->function);
+        if (it == sigs.end()) return;
+        const auto params = aegis::gui::split_signature(it->second);
+        size_t target = tip->argument;
+        if (!params.empty() && target >= params.size()) target = params.back() == L"..." ? params.size() - 1 : params.size();
+        std::wstring line = utf8_to_wide(tip->function) + L"(";
+        size_t hl_start = 0, hl_len = 0;
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (i) line += L", ";
+            if (i == target) {
+                hl_start = line.size();
+                hl_len = params[i].size();
+            }
+            line += params[i];
+        }
+        line += L")";
+        RECT er{};
+        GetWindowRect(formula_edit_, &er);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&er), 2);
+        float x = to_dip(er.left), y = to_dip(er.bottom) + 2.0f;
+        if (suggestions_ && IsWindowVisible(suggestions_)) {
+            RECT lr{};
+            GetWindowRect(suggestions_, &lr);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&lr), 2);
+            x = to_dip(lr.right) + 4.0f;
+        }
+        IDWriteTextLayout* layout = nullptr;
+        if (FAILED(dw_factory_->CreateTextLayout(line.c_str(), static_cast<UINT32>(line.size()), txt_small_, 1200.0f, 30.0f, &layout)) || !layout)
+            return;
+        if (hl_len) {
+            const DWRITE_TEXT_RANGE range{static_cast<UINT32>(hl_start), static_cast<UINT32>(hl_len)};
+            layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+            layout->SetDrawingEffect(br_sel_border_, range);
+        }
+        DWRITE_TEXT_METRICS m{};
+        layout->GetMetrics(&m);
+        const auto size = rt_->GetSize();
+        x = std::max(4.0f, std::min(x, size.width - m.widthIncludingTrailingWhitespace - 16.0f));
+        const D2D1_RECT_F box{x, y, x + m.widthIncludingTrailingWhitespace + 12.0f, y + m.height + 8.0f};
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br_header_);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br_sel_border_, 1.0f);
+        rt_->DrawTextLayout(D2D1::Point2F(x + 6.0f, y + 4.0f), layout, br_text_);
+        layout->Release();
+    }
+
     void draw_text_c(const std::wstring& w, D2D1_RECT_F rc, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt) {
         rt_->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt, rc, br);
     }
@@ -2953,7 +4597,9 @@ public:
     void insert_column_left() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.insert_column(active_sheet_, active_.col, err)) {
+        auto [s, e] = selection_bounds();
+        const uint32_t count = e.col - s.col + 1;
+        if (!wb_.insert_columns(active_sheet_, s.col, count, err)) {
             status_msg_ = "열 삽입 실패: " + err;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 삽입", MB_ICONWARNING);
             return;
@@ -2961,21 +4607,177 @@ public:
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "열을 삽입했습니다 (수식 참조 자동 조정, Ctrl+Z로 되돌리기)";
+        status_msg_ = "열 " + std::to_string(count) + "개를 삽입했습니다 (수식 참조 자동 조정, Ctrl+Z로 되돌리기)";
     }
 
     void delete_current_column() {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.delete_column(active_sheet_, active_.col, err)) {
+        auto [s, e] = selection_bounds();
+        const uint32_t count = e.col - s.col + 1;
+        if (!wb_.delete_columns(active_sheet_, s.col, count, err)) {
             status_msg_ = "열 삭제 실패: " + err;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 삭제", MB_ICONWARNING);
+            return;
+        }
+        const auto* sh = wb_.get_sheet(active_sheet_);
+        const uint32_t col = sh ? std::min<uint32_t>(s.col, static_cast<uint32_t>(sh->columns.size() - 1)) : 0;
+        anchor_ = active_ = {active_.row, col};
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "열 " + std::to_string(count) + "개를 삭제했습니다 (이 열을 가리키던 수식은 #REF!, Ctrl+Z로 되돌리기)";
+    }
+
+    // ------------------------------------------------------------------------
+    // Row height, wrap text, data validation
+    // ------------------------------------------------------------------------
+    // Height a cell's text needs: wrapped text is measured at the column width, line breaks always count
+    float needed_height(const std::string& text, const aegis::CellStyle& st, float width) {
+        if (text.empty() || (!st.wrap && text.find('\n') == std::string::npos)) return 25.0f;
+        const auto w = utf8_to_wide(text);
+        IDWriteTextLayout* layout = nullptr;
+        float h = 25.0f;
+        if (SUCCEEDED(dw_factory_->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), cell_format(st.bold, st.italic, 0, st.wrap),
+                                                     std::max(10.0f, width - 12.0f), 10000.0f, &layout)) && layout) {
+            DWRITE_TEXT_METRICS m{};
+            layout->GetMetrics(&m);
+            layout->Release();
+            h = std::max(h, std::ceil(m.height + 8.0f));
+        }
+        return std::min(h, 600.0f);
+    }
+    float row_needed_height(uint64_t row) {
+        auto* sh = wb_.get_sheet(active_sheet_);
+        float need = 25.0f;
+        if (!sh) return need;
+        for (uint32_t c = 0; c < sh->columns.size(); ++c) {
+            auto v = wb_.get_cell_value(active_sheet_, {row, c}, false);
+            if (v.is_empty()) continue;
+            auto st = wb_.effective_style(active_sheet_, {row, c}, v);
+            auto text = st.num_format.empty() ? v.to_display_string(true) : aegis::format_with_pattern(v, st.num_format);
+            need = std::max(need, needed_height(text, st, col_width(c)));
+        }
+        return need;
+    }
+    void autofit_rows(const std::vector<uint64_t>& rows) {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (rows.size() > 5000) {
+            status_msg_ = "행 높이 자동 맞춤은 한 번에 5,000행까지 할 수 있습니다";
+            return;
+        }
+        std::vector<std::pair<uint64_t, uint32_t>> heights;
+        for (auto r : rows) heights.emplace_back(r, static_cast<uint32_t>(row_needed_height(r)));
+        wb_.resize_rows(active_sheet_, heights);
+        dirty_ = true;
+        update_title();
+        status_msg_ = "행 높이를 내용에 맞췄습니다 (" + std::to_string(rows.size()) + "행)";
+    }
+    void row_height_dialog() {
+        auto rows = selected_visible_rows();
+        if (rows.empty()) return;
+        auto* sh = wb_.get_sheet(active_sheet_);
+        const uint32_t current = sh ? sh->row_height(rows.front()) : 25;
+        auto text = aegis::gui::prompt_text_dialog(hwnd_, L"행 높이", L"행 높이 (픽셀, 8~600 / 기본 25):", std::to_string(current), false);
+        if (!text) return;
+        int h = 0;
+        auto sv = aegis::trim_sv(*text);
+        auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), h);
+        if (ec != std::errc{} || p != sv.data() + sv.size() || h < 8 || h > 600) {
+            status_msg_ = "8에서 600 사이의 숫자를 입력해줘";
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::vector<std::pair<uint64_t, uint32_t>> heights;
+        for (auto r : rows) heights.emplace_back(r, static_cast<uint32_t>(h));
+        wb_.resize_rows(active_sheet_, heights);
+        dirty_ = true;
+        update_title();
+        status_msg_ = "행 높이 " + std::to_string(h) + "px (" + std::to_string(rows.size()) + "행)";
+    }
+    void toggle_wrap() {
+        const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, active_);
+        const bool on = !(cur && cur->wrap);
+        format_selection([on](aegis::CellStyle& st) { st.wrap = on; }, on ? "텍스트 줄 바꿈" : "텍스트 줄 바꿈 해제");
+        if (!on) return;
+        // Grow (never shrink) the rows so the wrapped text shows, like Excel's automatic row height
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto rows = selected_visible_rows();
+        if (rows.size() > 5000) return;
+        auto* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        std::vector<std::pair<uint64_t, uint32_t>> heights;
+        for (auto r : rows) {
+            const auto need = static_cast<uint32_t>(row_needed_height(r));
+            if (need > sh->row_height(r)) heights.emplace_back(r, need);
+        }
+        if (!heights.empty()) wb_.resize_rows(active_sheet_, heights);
+    }
+    void validation_dialog() {
+        auto [s, e] = selection_bounds();
+        std::string current;
+        if (const auto* sh = wb_.get_sheet(active_sheet_))
+            if (const auto* v = sh->validation_at(s)) current = aegis::validation_spec(*v);
+        auto spec = aegis::gui::prompt_text_dialog(
+            hwnd_, L"데이터 유효성 검사",
+            L"목록: 서울,부산,인천   숫자: 1~100   정수: 정수 1~100   (비우면 규칙 삭제)", current, false);
+        if (!spec) return;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (aegis::trim_sv(*spec).empty()) {
+            if (wb_.clear_validations(active_sheet_, s, e, err)) status_msg_ = "데이터 유효성 검사를 지웠습니다";
+            dirty_ = true;
+            update_title();
+            return;
+        }
+        auto rule = aegis::parse_validation_spec(*spec, {s, e});
+        if (!rule) {
+            status_msg_ = "규칙을 이해하지 못했어: 쉼표로 구분한 목록이나 '1~100' 같은 범위를 입력해줘";
+            return;
+        }
+        if (!wb_.add_validation(active_sheet_, *rule, err)) {
+            status_msg_ = "유효성 검사 실패: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = rule->kind == aegis::ValidationKind::List
+                          ? "드롭다운 목록을 설정했습니다 (" + s.to_a1() + ":" + e.to_a1() + ") - 셀 오른쪽 ▾ 또는 Alt+↓"
+                          : "입력 범위를 제한했습니다: " + aegis::validation_spec(*rule);
+    }
+    bool active_has_list() const {
+        const auto* sh = wb_.get_sheet(active_sheet_);
+        const auto* v = sh ? sh->validation_at(active_) : nullptr;
+        return v && v->kind == aegis::ValidationKind::List;
+    }
+    void show_validation_list() {
+        const auto* sh = wb_.get_sheet(active_sheet_);
+        const auto* v = sh ? sh->validation_at(active_) : nullptr;
+        if (!v || v->kind != aegis::ValidationKind::List) return;
+        const auto items = v->items; // the menu runs a message loop; keep a copy
+        const auto current = wb_.capture_raw_state(active_sheet_, active_).raw_input;
+        HMENU m = CreatePopupMenu();
+        for (size_t i = 0; i < items.size() && i < 500; ++i)
+            AppendMenuW(m, MF_STRING | (items[i] == current ? MF_CHECKED : 0), i + 1, utf8_to_wide(items[i]).c_str());
+        POINT p{px(validation_btn_.left), px(validation_btn_.bottom)};
+        if (validation_btn_.right <= validation_btn_.left) {
+            auto rc = range_rect(active_, active_);
+            p = {px(rc.left), px(rc.bottom)};
+        }
+        ClientToScreen(hwnd_, &p);
+        const int choice = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN, p.x, p.y, 0, hwnd_, nullptr);
+        DestroyMenu(m);
+        if (choice <= 0 || static_cast<size_t>(choice) > items.size()) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto er = wb_.set_cell(active_sheet_, active_, items[choice - 1], "human", "human");
+        if (!er.ok) {
+            status_msg_ = "입력 거부: " + er.error;
             return;
         }
         dirty_ = true;
         sync_formula_bar();
         update_title();
-        status_msg_ = "열을 삭제했습니다 (이 열을 가리키던 수식은 #REF!, Ctrl+Z로 되돌리기)";
+        status_msg_ = active_.to_a1() + " = " + items[choice - 1];
     }
 
     void show_function_list() {
@@ -2996,12 +4798,15 @@ public:
             L"Ctrl+N 새 문서   Ctrl+O 열기(.aegis/.xlsx/.csv)   Ctrl+S 저장   Ctrl+Shift+S 다른 이름으로 저장\n"
             L"Ctrl+Z 실행 취소   Ctrl+Y 다시 실행   (정렬·행 삽입/삭제·시트 작업도 되돌릴 수 있습니다)\n"
             L"Ctrl+C / X / V 복사·잘라내기·붙여넣기 (Excel과 호환, 수식 참조 자동 이동)\n"
-            L"Ctrl+D 아래로 채우기   Ctrl+R 오른쪽으로 채우기   Ctrl+A 전체 선택\n"
+            L"Ctrl+Shift+V 값만 붙여넣기   Ctrl+D 아래로 채우기   Ctrl+R 오른쪽으로 채우기   Ctrl+A 전체 선택\n"
             L"Ctrl+B / I / U 굵게·기울임·밑줄   Ctrl+Shift+L 필터 켜기/끄기   Delete(차트 선택 시) 차트 삭제\n"
-            L"Ctrl+F 찾기   Ctrl+G 이동   Ctrl+Home 맨 처음   End 마지막 행\n"
+            L"Ctrl+F 찾기   Ctrl+H 바꾸기   Ctrl+G 이동   Ctrl+Home 맨 처음   End 마지막 행\n"
             L"F2 / Enter 셀 편집   Esc 편집 취소   Tab 오른쪽 셀   Shift+화살표 범위 선택   Del 지우기\n"
-            L"열 머리글 더블클릭: 이름·형식·단위·AES-256 암호화 설정\n"
-            L"열 머리글 오른쪽 클릭: 정렬   셀 오른쪽 클릭: 행 삽입/삭제·채우기",
+            L"F4 수식 참조 고정 (범위는 양끝 함께)   Ctrl+화살표 데이터 끝   열 경계 더블클릭 너비 맞춤\n"
+            L"Alt+Enter 셀 안에서 줄 바꿈   Alt+↓ 드롭다운 목록 열기   수식 입력 중 시트 탭 클릭: 다른 시트 참조\n"
+            L"행/열 머리글 클릭·드래그: 행/열 전체 선택   행 경계 드래그: 높이 조절, 더블클릭: 높이 자동 맞춤\n"
+            L"열 머리글 더블클릭: 이름·형식·단위·AES-256 암호화 설정   검사기 경계 드래그: 패널 너비 조절\n"
+            L"행/열 머리글 오른쪽 클릭: 선택한 수만큼 삽입/삭제·정렬   붙여넣기 후 ▾: 값만·서식만·행/열 바꿈",
             L"단축키", MB_ICONINFORMATION);
     }
 
@@ -3047,13 +4852,14 @@ private:
     int selected_chart_ = -1;
     bool dragging_chart_ = false;
     bool resizing_chart_ = false;
+    D2D1_RECT_F chart_original_rect_{};
     float chart_drag_start_x_ = 0.0f;
     float chart_drag_start_y_ = 0.0f;
     float chart_drag_dx_ = 0.0f;
     float chart_drag_dy_ = 0.0f;
     float dpi_ = 96.0f;
-    std::string clip_text_;
-    aegis::CellCoord clip_origin_{0, 0};
+    std::vector<std::vector<aegis::FillCell>> clip_cells_;
+    DWORD clip_sequence_ = 0;
     bool clip_is_cut_ = false;
 
     ID2D1SolidColorBrush* br_bg_ = nullptr;
@@ -3090,7 +4896,6 @@ private:
     bool inspector_open_ = true;
     InspectorTab tab_ = InspectorTab::DagAndDebug;
     size_t hist_cursor_ = 0;
-    std::string last_find_;
     std::string sql_query_ = "SELECT * FROM Sheet1 LIMIT 25";
     aegis::SqlResult sql_result_;
     std::string status_msg_ = "준비 | F1: 단축키, 도움말 > 함수 목록, 열 머리글 더블클릭: 형식·단위·암호화";
@@ -3108,37 +4913,84 @@ private:
     bool dragging_sel_ = false;
     bool dragging_vscroll_ = false;
     bool dragging_hscroll_ = false;
+    bool dragging_rows_ = false; // row-header selection drag
+    bool dragging_cols_ = false; // column-header selection drag
     int resizing_col_ = -1;
     float resize_start_x_ = 0.0f;
     uint32_t resize_orig_w_ = 132;
+    std::vector<std::pair<uint64_t, float>> row_borders_; // painted rows: (row, bottom y)
+    int64_t resizing_row_ = -1;
+    float resize_start_y_ = 0.0f;
+    uint32_t resize_orig_h_ = 25;
+    bool resize_had_h_ = false;
+    float inspector_ratio_ = 0.62f; // grid share of the window width when the inspector is open
+    float split_x_ = 0.0f;
+    bool dragging_split_ = false;
+    D2D1_RECT_F validation_btn_{};
 
     static LRESULT CALLBACK formula_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* app = reinterpret_cast<AegisApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_KEYDOWN && app) {
             bool shift = (GetKeyState(VK_SHIFT) < 0);
+            if (wParam==VK_F4) { app->toggle_reference(); return 0; }
+            if (!app->matches_.empty()) {
+                if (wParam==VK_TAB && app->accept_match()) return 0;
+                if (wParam==VK_UP || wParam==VK_DOWN) {
+                    auto i=SendMessageW(app->suggestions_,LB_GETCURSEL,0,0);
+                    SendMessageW(app->suggestions_,LB_SETCURSEL,std::clamp<int>(int(i)+(wParam==VK_DOWN?1:-1),0,int(app->matches_.size()-1)),0);
+                    return 0;
+                }
+            }
             if (wParam == VK_RETURN) {
+                app->finish_editor();
                 app->commit_formula_bar(shift ? -1 : 1, 0);
-                SetFocus(app->hwnd_);
+                if (!app->editor_reopened_) SetFocus(app->hwnd_);
                 InvalidateRect(app->hwnd_, nullptr, FALSE);
                 return 0;
             }
             if (wParam == VK_TAB) {
+                app->finish_editor();
                 app->commit_formula_bar(0, shift ? -1 : 1);
-                SetFocus(app->hwnd_);
+                if (!app->editor_reopened_) SetFocus(app->hwnd_);
                 InvalidateRect(app->hwnd_, nullptr, FALSE);
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
+                app->finish_editor();
                 app->sync_formula_bar();
                 SetFocus(app->hwnd_);
                 InvalidateRect(app->hwnd_, nullptr, FALSE);
                 return 0;
             }
         }
-        if (msg == WM_CHAR && (wParam == L'\r' || wParam == L'\t' || wParam == 27)) {
+        if (msg == WM_SYSKEYDOWN && app && wParam == VK_RETURN) { // Alt+Enter: line break inside the cell
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
+            app->hide_matches();
+            return 0;
+        }
+        if (msg == WM_SYSCHAR && wParam == L'\r') return 0;
+        if (msg == WM_CHAR && (wParam == L'\r' || wParam == L'\n' || wParam == L'\t' || wParam == 27)) {
             return 0; // suppress system beep
         }
-        return CallWindowProcW(app ? app->formula_orig_proc_ : DefWindowProcW, hwnd, msg, wParam, lParam);
+        LRESULT result = CallWindowProcW(app ? app->formula_orig_proc_ : DefWindowProcW, hwnd, msg, wParam, lParam);
+        // Caret moves change which argument the function tip highlights
+        if (app && (msg == WM_KEYUP || msg == WM_LBUTTONUP)) InvalidateRect(app->hwnd_, nullptr, FALSE);
+        return result;
+    }
+
+    static LRESULT CALLBACK suggestions_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        auto* app = reinterpret_cast<AegisApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (app && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)) {
+            const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lParam);
+            if (HIWORD(hit) == 0) {
+                SendMessageW(hwnd, LB_SETCURSEL, LOWORD(hit), 0);
+                app->accept_match();
+                InvalidateRect(app->hwnd_, nullptr, FALSE);
+            }
+            return 0; // do not let the list take focus from the formula editor
+        }
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        return CallWindowProcW(app && app->suggestions_orig_proc_ ? app->suggestions_orig_proc_ : DefWindowProcW, hwnd, msg, wParam, lParam);
     }
 
     static LRESULT CALLBACK sql_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -3197,9 +5049,14 @@ private:
             case HIT_FILTER_TOGGLE: on_command(CMD_FILTER_TOGGLE); break;
             case HIT_COL_INSERT: on_command(CMD_COL_INSERT); break;
             case HIT_COL_DELETE: on_command(CMD_COL_DELETE); break;
+            case HIT_FMT_WRAP: on_command(CMD_FMT_WRAP); break;
             case HIT_CF: {
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_CF_ADD, L"셀 강조 규칙 추가 (예: >=1000, 서울, *역*)...");
+                AppendMenuW(m, MF_STRING, CMD_CF_FORMULA, L"수식으로 강조...");
+                AppendMenuW(m, MF_STRING, CMD_CF_BAR, L"데이터 막대...");
+                AppendMenuW(m, MF_STRING, CMD_CF_SCALE, L"두 색조...");
+                AppendMenuW(m, MF_STRING, CMD_CF_SCALE3, L"세 색조 (최소·중앙값·최대)...");
                 AppendMenuW(m, MF_STRING, CMD_CF_CLEAR_SEL, L"선택 영역의 규칙 지우기");
                 AppendMenuW(m, MF_STRING, CMD_CF_CLEAR_ALL, L"시트의 모든 규칙 지우기");
                 POINT pt{};
@@ -3434,7 +5291,7 @@ private:
         }
 
         if (tab_ == InspectorTab::AiDiff) {
-            draw_txt(L"AI 제안 검토 (사람 승인 후 반영)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
+            draw_txt(gk_.auto_apply() ? L"AI 변경 자동 적용 중" : L"AI 제안 검토 (사람 승인 후 반영)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 26.0f;
             auto pending = gk_.list_pending_branches();
             if (pending.empty()) {
@@ -3571,12 +5428,14 @@ HMENU build_main_menu() {
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CUT, L"잘라내기(&T)\tCtrl+X");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_COPY, L"복사(&C)\tCtrl+C");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_PASTE, L"붙여넣기(&P)\tCtrl+V");
+    AppendMenuW(edit_m, MF_POPUP, reinterpret_cast<UINT_PTR>(AegisApp::build_paste_special_menu()), L"선택하여 붙여넣기(&S)");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_CLEAR, L"내용 지우기(&L)\tDel");
     AppendMenuW(edit_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FILL_DOWN, L"아래로 채우기(&D)\tCtrl+D");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FILL_RIGHT, L"오른쪽으로 채우기\tCtrl+R");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_SELECT_ALL, L"전체 선택\tCtrl+A");
     AppendMenuW(edit_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit_m, MF_STRING, CMD_EDIT_REPLACE,L"바꾸기...\tCtrl+H");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_FIND, L"찾기(&F)...\tCtrl+F");
     AppendMenuW(edit_m, MF_STRING, CMD_EDIT_GOTO, L"이동(&G)...\tCtrl+G");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(edit_m), L"편집(&E)");
@@ -3589,8 +5448,10 @@ HMENU build_main_menu() {
     AppendMenuW(sheet_m, MF_STRING, CMD_COL_ADD, L"열 추가 (형식 지정)(&T)...");
     AppendMenuW(sheet_m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·AES-256 암호화)(&S)...");
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_INSERT, L"위에 행 삽입(&I)");
-    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_DELETE, L"현재 행 삭제(&L)");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_INSERT, L"선택한 행 수만큼 위에 삽입(&I)");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_DELETE, L"선택한 행 삭제(&L)");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_HEIGHT, L"행 높이(&H)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_ROW_AUTOFIT, L"행 높이 자동 맞춤");
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sheet_m, MF_STRING, CMD_SORT_ASC, L"현재 열 기준 오름차순 정렬");
     AppendMenuW(sheet_m, MF_STRING, CMD_SORT_DESC, L"현재 열 기준 내림차순 정렬");
@@ -3606,11 +5467,15 @@ HMENU build_main_menu() {
     AppendMenuW(ai_m, MF_STRING, CMD_AI_TOGGLE_PIPE, L"MCP 파이프 서버 시작/중지(&N)");
     AppendMenuW(ai_m, MF_STRING, CMD_AI_COPY_MCP_CFG, L"MCP 설정 JSON 복사(&C)");
     AppendMenuW(ai_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_AUTO, L"이 세션에서 AI 변경 자동 적용");
     AppendMenuW(ai_m, MF_STRING, CMD_AI_APPROVE, L"대기 중인 AI 제안 승인(&A)");
     AppendMenuW(ai_m, MF_STRING, CMD_AI_REJECT, L"대기 중인 AI 제안 거절(&R)");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(ai_m), L"AI / MCP(&A)");
 
     HMENU view_m = CreatePopupMenu();
+    AppendMenuW(view_m, MF_STRING, CMD_FREEZE_TOP,L"첫 행 고정");
+    AppendMenuW(view_m, MF_STRING, CMD_FREEZE_CELL,L"현재 셀 기준 틀 고정");
+    AppendMenuW(view_m, MF_STRING, CMD_UNFREEZE,L"틀 고정 해제");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"검사기 패널 표시/숨기기(&T)");
     AppendMenuW(view_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DAG, L"수식 의존성 & 디버거(&D)");
@@ -3647,8 +5512,18 @@ HMENU build_main_menu() {
     AppendMenuW(al_m, MF_STRING, CMD_AL_CENTER, L"가운데");
     AppendMenuW(al_m, MF_STRING, CMD_AL_RIGHT, L"오른쪽");
     AppendMenuW(fmt_m, MF_POPUP, reinterpret_cast<UINT_PTR>(al_m), L"맞춤(&A)");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_WRAP, L"텍스트 줄 바꿈(&W)");
     AppendMenuW(fmt_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fmt_m, MF_STRING, CMD_CF_ADD, L"조건부 서식 - 셀 강조 규칙...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_FORMULA, L"수식으로 강조...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_BAR, L"데이터 막대...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_SCALE, L"두 색조...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_SCALE3, L"세 색조 (최소·중앙값·최대)...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_MERGE, L"선택 영역 병합");
+    AppendMenuW(fmt_m, MF_STRING, CMD_UNMERGE, L"병합 해제");
+    AppendMenuW(fmt_m, MF_STRING, CMD_BORDERS, L"모든 테두리");
+    AppendMenuW(fmt_m, MF_STRING, CMD_BORDER_COLOR, L"테두리 색...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_BORDER_CLEAR, L"테두리 지우기");
     AppendMenuW(fmt_m, MF_STRING, CMD_CF_CLEAR_SEL, L"조건부 서식 - 선택 영역 규칙 지우기");
     AppendMenuW(fmt_m, MF_STRING, CMD_CF_CLEAR_ALL, L"조건부 서식 - 시트 규칙 모두 지우기");
     AppendMenuW(fmt_m, MF_SEPARATOR, 0, nullptr);
@@ -3657,8 +5532,16 @@ HMENU build_main_menu() {
 
     HMENU data_m = CreatePopupMenu();
     AppendMenuW(data_m, MF_STRING, CMD_FILTER_TOGGLE, L"필터 켜기/끄기(&F)\tCtrl+Shift+L");
+    AppendMenuW(data_m, MF_STRING, CMD_PIVOT_CREATE, L"선택 범위로 피벗 테이블 만들기...");
+    AppendMenuW(data_m, MF_STRING, CMD_PIVOT_REFRESH, L"피벗 테이블 새로 고침");
+    AppendMenuW(data_m, MF_STRING, CMD_MACRO_RECORD, L"선택 영역을 입력 매크로로 저장...");
+    AppendMenuW(data_m, MF_STRING, CMD_MACRO_RUN, L"현재 셀부터 입력 매크로 실행...");
+    AppendMenuW(data_m, MF_STRING, CMD_VBA_EXCEL, L"Excel에서 VBA 매크로 편집·실행 (복사본)...");
     AppendMenuW(data_m, MF_STRING, CMD_FILTER_COLUMN, L"현재 열 필터 조건...");
     AppendMenuW(data_m, MF_STRING, CMD_FILTER_CLEAR_CRITERIA, L"필터 조건 모두 지우기");
+    AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(data_m, MF_STRING, CMD_VALIDATION, L"데이터 유효성 검사 (드롭다운 목록·숫자 범위)(&V)...");
+    AppendMenuW(data_m, MF_STRING, CMD_VALIDATION_CLEAR, L"선택 영역 유효성 검사 지우기");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬");
     AppendMenuW(data_m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
@@ -3668,8 +5551,8 @@ HMENU build_main_menu() {
     AppendMenuW(data_m, MF_STRING, CMD_CHART_LINE, L"차트 삽입 - 꺾은선형");
     AppendMenuW(data_m, MF_STRING, CMD_CHART_PIE, L"차트 삽입 - 원형");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(data_m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
-    AppendMenuW(data_m, MF_STRING, CMD_COL_DELETE, L"현재 열 삭제");
+    AppendMenuW(data_m, MF_STRING, CMD_COL_INSERT, L"선택한 열 수만큼 왼쪽에 삽입");
+    AppendMenuW(data_m, MF_STRING, CMD_COL_DELETE, L"선택한 열 삭제");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(data_m), L"데이터(&D)");
 
     HMENU help_m = CreatePopupMenu();
@@ -3684,6 +5567,8 @@ HMENU build_main_menu() {
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* app = reinterpret_cast<AegisApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    static const UINT find_message=RegisterWindowMessageW(FINDMSGSTRINGW);
+    if (app && msg==find_message) { app->search_action(*reinterpret_cast<FINDREPLACEW*>(lParam)); InvalidateRect(hwnd,nullptr,FALSE); return 0; }
     switch (msg) {
         case WM_CREATE: {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -3709,6 +5594,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_COMMAND:
+            if (app && lParam && app->editor_command((HWND)lParam,HIWORD(wParam))) return 0;
             if (app && HIWORD(wParam) == 0 && lParam == 0) {
                 app->on_command(LOWORD(wParam));
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -3733,9 +5619,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (wParam & MK_LBUTTON) InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_TIMER: if (app && wParam==71) app->drag_tick(); return 0;
+        case WM_CAPTURECHANGED:
+            if (app) { app->cancel_interaction(); InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
         case WM_LBUTTONUP:
             if (app) {
-                app->on_lbutton_up();
+                app->on_lbutton_up(app->to_dip(GET_X_LPARAM(lParam)),app->to_dip(GET_Y_LPARAM(lParam)));
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -3760,6 +5650,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_SYSKEYDOWN: // Alt+Down opens a cell's validation list, like Excel
+            if (app && wParam == VK_DOWN && app->active_has_list()) {
+                app->show_validation_list();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_CHAR:
             if (app) {
                 app->on_char(static_cast<wchar_t>(wParam));
@@ -3785,6 +5682,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_APP_REFRESH:
+            if (app && wParam) app->agent_applied();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_DPICHANGED:
@@ -3895,6 +5793,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (app.search_window_ && IsDialogMessageW(app.search_window_,&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

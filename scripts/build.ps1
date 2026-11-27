@@ -20,34 +20,24 @@ if (-not (Test-Path $vcvars)) {
 $env:VSCMD_SKIP_SENDTELEMETRY = "1"
 
 Write-Host "[AegisSheet] Configuring ($BuildType) with MSVC x64 + Ninja..."
-$ninjaOk = $false
 $makeArg = if (Test-Path $vsNinja) { "-DCMAKE_MAKE_PROGRAM=`"$vsNinja`"" } else { "" }
 $cmdConfigure = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" -S `"$repoRoot`" -B `"$buildDir`" -G Ninja $makeArg -DCMAKE_BUILD_TYPE=$BuildType -DCMAKE_CXX_COMPILER=cl"
 cmd /c $cmdConfigure
-if ($LASTEXITCODE -eq 0) {
-    Write-Host "[AegisSheet] Building all targets with Ninja..."
-    $cmdBuild = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" --build `"$buildDir`" --parallel"
-    cmd /c $cmdBuild
-    if ($LASTEXITCODE -eq 0) {
-        $ninjaOk = $true
-    }
-}
-
-if (-not $ninjaOk) {
-    Write-Warning "Ninja failed; falling back to Visual Studio 18 2026 generator..."
-    if (Test-Path $buildDir) {
-        Remove-Item -Recurse -Force $buildDir
-    }
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Ninja configuration failed; using the Visual Studio generator..."
+    $buildDir = Join-Path $buildDir "visual-studio"
     $cmdFallback = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" -S `"$repoRoot`" -B `"$buildDir`" -G `"Visual Studio 18 2026`" -A x64"
     cmd /c $cmdFallback
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed with code $LASTEXITCODE"
     }
-    $cmdBuildVs = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" --build `"$buildDir`" --config $BuildType --parallel"
-    cmd /c $cmdBuildVs
-    if ($LASTEXITCODE -ne 0) {
-        throw "CMake build failed with code $LASTEXITCODE"
-    }
+}
+
+Write-Host "[AegisSheet] Building all targets..."
+$cmdBuild = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" --build `"$buildDir`" --config $BuildType --parallel"
+cmd /c $cmdBuild
+if ($LASTEXITCODE -ne 0) {
+    throw "Build or deployment failed with code $LASTEXITCODE. See the output above."
 }
 
 if ($RunTests) {

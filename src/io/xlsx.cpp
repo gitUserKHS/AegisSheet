@@ -308,6 +308,11 @@ public:
 
     [[nodiscard]] bool has(const std::string& name) const { return entries_.count(ascii_lower(name)) > 0; }
 
+    bool has_prefix(std::string_view prefix) const {
+        auto it=entries_.lower_bound(std::string(prefix));
+        return it != entries_.end() && it->first.starts_with(prefix);
+    }
+
     std::optional<std::string> read(const std::string& name, uint64_t max_bytes, std::string& err) const {
         auto it = entries_.find(ascii_lower(name));
         if (it == entries_.end()) { err = "Missing part: " + name; return std::nullopt; }
@@ -450,7 +455,7 @@ std::vector<uint8_t> deflate_impl(std::span<const uint8_t> in) {
 
 class ZipWriter {
 public:
-    void add(const std::string& name, const std::string& content) {
+    void add(const std::string& name, std::string_view content) {
         Entry e;
         e.name = name;
         e.offset = buf_.size();
@@ -742,15 +747,52 @@ bool is_date_format_code(std::string_view code) {
     return has_date;
 }
 
+constexpr std::array<std::string_view, 14> border_patterns{
+    "none",         "thin",    "medium",        "dashed",     "dotted",           "thick",       "double", "hair",
+    "mediumDashed", "dashDot", "mediumDashDot", "dashDotDot", "mediumDashDotDot", "slantDashDot"};
+
 // Removes Excel's file-format-only function prefixes (_xlfn.XLOOKUP -> XLOOKUP) outside strings
+// Copy quoted Excel strings and sheet names as a unit, including doubled quote characters.
+size_t quoted_end(std::string_view text, size_t pos) {
+    const char quote = text[pos++];
+    while (pos < text.size()) {
+        if (text[pos++] != quote) continue;
+        if (pos == text.size() || text[pos] != quote) break;
+        ++pos;
+    }
+    return pos;
+}
 std::string formula_from_ooxml(std::string_view f) {
     std::string out;
     out.reserve(f.size());
-    bool in_str = false;
     for (size_t i = 0; i < f.size(); ++i) {
         char c = f[i];
-        if (c == '"') in_str = !in_str;
-        if (!in_str && c == '_' && i + 6 <= f.size()) {
+        if (c == '"' || c == '\'') {
+            auto end = quoted_end(f, i);
+            out.append(f.substr(i, end - i));
+            i = end - 1;
+            continue;
+        }
+        if ((c == 'A' || c == 'a') && ascii_upper(f.substr(i, 12)) == "ANCHORARRAY(") {
+            auto start = i + 12, end = start;
+            while (end < f.size() && f[end] != ')') {
+                if (f[end] == '\'')
+                    end = quoted_end(f, end);
+                else
+                    ++end;
+            }
+            if (end < f.size()) {
+                auto ref = trim_sv(f.substr(start, end - start));
+                auto parsed = FormulaCompiler::compile(ref);
+                if (parsed->compile_ok && parsed->code.size() == 2 && parsed->code[0].op == Opcode::LoadCell) {
+                    out.append(ref);
+                    out.push_back('#');
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if (c == '_' && i + 6 <= f.size()) {
             std::string pre = ascii_lower(f.substr(i, 6));
             if (pre == "_xlfn." || pre == "_xlws.") {
                 i += 5;
@@ -783,7 +825,7 @@ bool is_builtin_date_numfmt(int id) {
 }
 
 uint32_t column_px_from_width(double w) {
-    return static_cast<uint32_t>(std::clamp(std::lround(w * 7.0 + 5.0), 40L, 800L));
+    return static_cast<uint32_t>(std::clamp(std::lround(w * 7.0 + 5.0), 40L, 1790L));
 }
 
 std::string unique_sheet_name(const Workbook& wb, std::string name) {
@@ -868,6 +910,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         bool hidden = false;
     };
     std::vector<SheetRef> sheet_refs;
+    const bool import_workbook = wb.sheet_names().empty();
+    std::string workbook_code_name;
     bool date1904 = false;
     {
         SaxHandler h;
@@ -879,6 +923,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 if (const auto* v = attr(a, "state")) s.hidden = (*v != "visible");
                 sheet_refs.push_back(std::move(s));
             } else if (name == "workbookPr") {
+                if (const auto* v = attr(a, "codeName")) workbook_code_name = *v;
                 if (const auto* v = attr(a, "date1904")) date1904 = (*v == "1" || *v == "true");
             }
         };
@@ -907,6 +952,23 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     }
     if (shared_strings_path.empty() && zip.has(wb_dir + "sharedStrings.xml")) shared_strings_path = wb_dir + "sharedStrings.xml";
     if (styles_path.empty() && zip.has(wb_dir + "styles.xml")) styles_path = wb_dir + "styles.xml";
+
+    std::vector<uint8_t> vba;
+    for (const auto& [id, type] : rel_types) {
+        if (!type.ends_with("/vbaProject")) continue;
+        if (!import_workbook) {
+            rep.warnings.push_back("Sheet import excludes the source workbook's VBA project");
+            break;
+        }
+        auto project = zip.read(rel_targets[id], budget, err);
+        if (!project) return fail(err);
+        budget -= project->size();
+        vba.assign(project->begin(), project->end());
+        if (zip.has_prefix("xl/vbaprojectsignature") || zip.has_prefix("xl/activex/") || zip.has_prefix("xl/ctrlprops/") || zip.has_prefix("customui/")) {
+            rep.warnings.push_back("VBA code is preserved. Signatures, controls and custom ribbons are not exported; save edits to a separate file.");
+        }
+        break;
+    }
 
     // 2. Shared strings (rich-text runs concatenated, phonetic guides skipped)
     std::vector<std::string> sst;
@@ -945,6 +1007,9 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             std::vector<FontInfo> fonts;
             std::vector<std::optional<uint32_t>> fills;
             bool in_cell_xfs = false, in_fonts = false, in_fills = false, in_dxfs = false, in_font = false, in_fill = false;
+            std::vector<BorderFormat> borders;
+            int border_side = -1;
+            bool in_borders = false;
             bool in_xf = false;
             FontInfo cur_font;
             std::optional<uint32_t> cur_fill;
@@ -959,7 +1024,25 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 {3, "#,##0"}, {4, "#,##0.00"}, {9, "0%"}, {10, "0.00%"}, {11, "0.00E+00"}};
             SaxHandler h;
             h.on_start = [&](std::string_view name, const XmlAttrs& a, bool self_closing) {
-                if (name == "numFmt") {
+                if (name == "borders")
+                    in_borders = true;
+                else if (in_borders && name == "border") {
+                    borders.emplace_back();
+                    border_side = -1;
+                } else if (in_borders && !borders.empty() && attr(a, "style")) {
+                    border_side = name == "left" || name == "start"  ? 0
+                                  : name == "right" || name == "end" ? 1
+                                  : name == "top"                    ? 2
+                                  : name == "bottom"                 ? 3
+                                                                     : -1;
+                    auto it = std::find(border_patterns.begin(), border_patterns.end(), *attr(a, "style"));
+                    if (border_side >= 0 && it != border_patterns.end() && it != border_patterns.begin()) {
+                        borders.back().borders |= uint8_t(1 << border_side);
+                        borders.back().pens[border_side].pattern = uint8_t(it - border_patterns.begin());
+                    }
+                } else if (in_borders && name == "color" && border_side >= 0) {
+                    borders.back().pens[border_side].rgb = rgb_of(a);
+                } else if (name == "numFmt") {
                     const std::string* id = attr(a, "numFmtId");
                     const std::string* code = attr(a, "formatCode");
                     if (id && code) custom[std::atoi(id->c_str())] = *code;
@@ -974,13 +1057,19 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 } else if (name == "font" && (in_fonts || in_dxfs)) {
                     in_font = true;
                     cur_font = FontInfo{};
-                    if (self_closing) { in_font = false; if (in_fonts) fonts.push_back(cur_font); }
+                    if (self_closing) {
+                        in_font = false;
+                        if (in_fonts) fonts.push_back(cur_font);
+                    }
                 } else if (in_font && (name == "b" || name == "i" || name == "u")) {
                     const std::string* v = attr(a, "val");
                     bool on = !v || (*v != "0" && *v != "false" && *v != "none");
-                    if (name == "b") cur_font.b = on;
-                    else if (name == "i") cur_font.i = on;
-                    else cur_font.u = on;
+                    if (name == "b")
+                        cur_font.b = on;
+                    else if (name == "i")
+                        cur_font.i = on;
+                    else
+                        cur_font.u = on;
                 } else if (in_font && name == "color") {
                     cur_font.color = rgb_of(a);
                 } else if (name == "fill" && (in_fills || in_dxfs)) {
@@ -996,6 +1085,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     bool is_date = is_builtin_date_numfmt(id);
                     std::optional<Unit> unit;
                     CellStyle st;
+                    if (const auto* border = attr(a, "borderId")) {
+                        auto n = std::strtoul(border->c_str(), nullptr, 10);
+                        if (n < borders.size()) static_cast<BorderFormat&>(st) = borders[n];
+                    }
                     if (auto it = custom.find(id); it != custom.end()) {
                         is_date = is_date_format_code(it->second);
                         if (!is_date) unit = unit_from_format_code(it->second);
@@ -1003,8 +1096,14 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                             std::string code;
                             int depth = 0;
                             for (char ch : it->second) { // drop [$-412] / [Red] tags we do not render
-                                if (ch == '[') { ++depth; continue; }
-                                if (ch == ']') { if (depth) --depth; continue; }
+                                if (ch == '[') {
+                                    ++depth;
+                                    continue;
+                                }
+                                if (ch == ']') {
+                                    if (depth) --depth;
+                                    continue;
+                                }
                                 if (!depth) code.push_back(ch);
                             }
                             if (ascii_upper(code) != "GENERAL" && code != "@") st.num_format = code;
@@ -1029,18 +1128,30 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     in_xf = !self_closing;
                 } else if (in_xf && name == "alignment") {
                     if (const std::string* hz = attr(a, "horizontal")) {
-                        if (*hz == "left") xf_style.back().align = HAlign::Left;
-                        else if (*hz == "center" || *hz == "centerContinuous") xf_style.back().align = HAlign::Center;
-                        else if (*hz == "right") xf_style.back().align = HAlign::Right;
+                        if (*hz == "left")
+                            xf_style.back().align = HAlign::Left;
+                        else if (*hz == "center" || *hz == "centerContinuous")
+                            xf_style.back().align = HAlign::Center;
+                        else if (*hz == "right")
+                            xf_style.back().align = HAlign::Right;
                     }
+                    if (const std::string* wt = attr(a, "wrapText"); wt && (*wt == "1" || *wt == "true"))
+                        xf_style.back().wrap = true;
                 }
             };
             h.on_end = [&](std::string_view name) {
-                if (name == "cellXfs") in_cell_xfs = false;
-                else if (name == "xf") in_xf = false;
-                else if (name == "fonts") in_fonts = false;
-                else if (name == "fills") in_fills = false;
-                else if (name == "dxfs") in_dxfs = false;
+                if (in_borders && name != "color") border_side = -1;
+                if (name == "borders") in_borders = false;
+                if (name == "cellXfs")
+                    in_cell_xfs = false;
+                else if (name == "xf")
+                    in_xf = false;
+                else if (name == "fonts")
+                    in_fonts = false;
+                else if (name == "fills")
+                    in_fills = false;
+                else if (name == "dxfs")
+                    in_dxfs = false;
                 else if (name == "font" && in_font) {
                     in_font = false;
                     if (in_dxfs) {
@@ -1053,8 +1164,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     }
                 } else if (name == "fill" && in_fill) {
                     in_fill = false;
-                    if (in_dxfs) cur_dxf.fill_color = cur_fill;
-                    else fills.push_back(cur_fill);
+                    if (in_dxfs)
+                        cur_dxf.fill_color = cur_fill;
+                    else
+                        fills.push_back(cur_fill);
                 } else if (name == "dxf" && in_dxfs) {
                     dxf_style.push_back(cur_dxf);
                 }
@@ -1063,6 +1176,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         }
     }
 
+    std::map<std::string,std::string> imported_names;
     // 4. Worksheets
     uint64_t total_cells = 0;
     for (const auto& sref : sheet_refs) {
@@ -1079,6 +1193,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         if (!xml) return fail(err);
 
         const std::string sheet_name = unique_sheet_name(wb, sref.name);
+        imported_names[sref.name] = sheet_name;
         if (!wb.create_sheet(sheet_name, {})) return fail("Could not create sheet '" + sheet_name + "'");
         Sheet* sh = wb.get_sheet(sheet_name);
         rep.sheets.push_back(sheet_name);
@@ -1108,9 +1223,18 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         // conditional formatting / autofilter parsing state
         std::vector<std::pair<CellCoord, CellCoord>> cf_ranges;
         std::string cf_type, cf_op, cf_text, cf_formula;
+        std::vector<uint32_t> cf_colors;
+        std::vector<std::string> cf_thresholds;
+        double midpoint_percentile = 0;
         int cf_dxf = -1;
         bool in_cf_rule = false, in_cf_formula = false, in_filter_col = false;
+        // data validation parsing state
+        bool in_dv = false;
+        int dv_field = 0; // 1 = inside <formula1>, 2 = inside <formula2>
+        std::string dv_type, dv_op, dv_sqref, dv_f1, dv_f2;
+        bool filter_and = false;
         uint32_t filter_col = 0;
+        bool literal_filter = false;
         std::vector<std::string> filter_vals;
         std::vector<std::string> custom_filters;
         auto apply_style_of = [&](int st_idx) {
@@ -1159,9 +1283,6 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 if (!f_text.empty()) {
                     formula = xml_unescape(f_text);
                     if (f_kind == "shared" && !f_si.empty()) shared[f_si] = SharedFormula{formula, cur};
-                    if (f_kind == "array" && !f_ref.empty()) {
-                        if (auto blk = parse_range(f_ref)) array_blocks.push_back(*blk);
-                    }
                 } else if (f_kind == "shared" && !f_si.empty()) {
                     if (auto it = shared.find(f_si); it != shared.end()) {
                         formula = offset_formula(it->second.text,
@@ -1174,6 +1295,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 std::string with_eq = "=" + formula_from_ooxml(formula);
                 auto cf = FormulaCompiler::compile(with_eq);
                 if (cf->compile_ok) {
+                    if (f_kind == "array") if (auto blk = parse_range(f_ref)) array_blocks.push_back(*blk);
                     col.set_formula(cur.row, std::move(with_eq), std::move(cf));
                     ++rep.formulas;
                     max_row = std::max(max_row, cur.row + 1);
@@ -1228,13 +1350,45 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
 
         SaxHandler h;
         h.on_start = [&](std::string_view name, const XmlAttrs& a, bool self_closing) {
-            if (name == "row") {
-                if (const auto* r = attr(a, "r")) row_cursor = std::strtoull(r->c_str(), nullptr, 10);
-                else ++row_cursor;
+            if (name == "sheetPr") {
+                if (const auto* code = attr(a, "codeName"); code && import_workbook) sh->code_name = *code;
+            } else if (name == "pane") {
+                const auto* state = attr(a,"state");
+                if (state && (*state == "frozen" || *state == "frozenSplit")) {
+                    if (auto* v = attr(a,"xSplit")) sh->frozen_cols = uint32_t(std::clamp(std::atoi(v->c_str()),0,1024));
+                    if (auto* v = attr(a,"ySplit")) sh->frozen_rows = std::clamp(std::atoi(v->c_str()),0,2000000);
+                }
+            } else if (name == "row") {
+                if (const auto* r = attr(a, "r"))
+                    row_cursor = std::strtoull(r->c_str(), nullptr, 10);
+                else
+                    ++row_cursor;
                 col_cursor = 0;
+                if (const auto* ht = attr(a, "ht"); ht && row_cursor >= 1 && row_cursor <= 1048576) {
+                    const double pt = std::atof(ht->c_str());
+                    const auto* custom = attr(a, "customHeight");
+                    const bool is_custom = custom && (*custom == "1" || *custom == "true");
+                    if (pt > 0 && (is_custom || pt > 20.5))
+                        sh->row_heights[row_cursor - 1] = static_cast<uint32_t>(std::clamp(std::lround(pt / 0.75), 8L, 600L));
+                }
+            } else if (name == "dataValidation") {
+                in_dv = true;
+                dv_type = attr(a, "type") ? *attr(a, "type") : "";
+                dv_op = attr(a, "operator") ? *attr(a, "operator") : "between";
+                dv_sqref = attr(a, "sqref") ? *attr(a, "sqref") : "";
+                dv_f1.clear();
+                dv_f2.clear();
+            } else if (in_dv && (name == "formula1" || name == "formula2")) {
+                dv_field = self_closing ? 0 : name == "formula1" ? 1 : 2;
             } else if (name == "c") {
                 in_c = true;
-                c_type.clear(); v_text.clear(); f_text.clear(); is_text.clear(); f_kind.clear(); f_si.clear(); f_ref.clear();
+                c_type.clear();
+                v_text.clear();
+                f_text.clear();
+                is_text.clear();
+                f_kind.clear();
+                f_si.clear();
+                f_ref.clear();
                 has_f = false;
                 style = 0;
                 if (const auto* r = attr(a, "r")) {
@@ -1266,6 +1420,12 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 in_is_t = !self_closing;
             } else if (name == "drawing") {
                 if (const auto* id = attr(a, "id")) drawing_rid = *id;
+            } else if (name == "mergeCell") {
+                if (const auto* ref = attr(a, "ref"))
+                    if (auto m = parse_range(*ref); m && m->second.col < 1024 && m->second.row < 1048576 && m->first != m->second) {
+                        sh->merges.push_back({m->first, m->second});
+                        ensure_cols(m->second.col);
+                    }
             } else if (name == "autoFilter") {
                 if (const auto* rf = attr(a, "ref")) {
                     if (auto blk = parse_range(*rf)) sh->filter = AutoFilter{true, blk->first.row, blk->first.col, blk->second.col, {}};
@@ -1273,8 +1433,15 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             } else if (name == "filterColumn" && sh->filter.active) {
                 in_filter_col = true;
                 filter_col = sh->filter.c0 + static_cast<uint32_t>(std::atoi(attr(a, "colId") ? attr(a, "colId")->c_str() : "0"));
+                literal_filter = false;
                 filter_vals.clear();
                 custom_filters.clear();
+            } else if (in_filter_col && name == "filters") {
+                literal_filter = true;
+                if (auto blank = attr(a,"blank"); blank && (*blank == "1" || *blank == "true")) filter_vals.emplace_back();
+            } else if (in_filter_col && name == "customFilters") {
+                const auto* flag = attr(a, "and");
+                filter_and = flag && (*flag == "1" || *flag == "true");
             } else if (in_filter_col && name == "filter") {
                 if (const auto* v = attr(a, "val")) filter_vals.push_back(*v);
             } else if (in_filter_col && name == "customFilter") {
@@ -1302,6 +1469,14 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 cf_text = attr(a, "text") ? *attr(a, "text") : "";
                 cf_dxf = attr(a, "dxfId") ? std::atoi(attr(a, "dxfId")->c_str()) : -1;
                 cf_formula.clear();
+                cf_colors.clear();
+                cf_thresholds.clear();
+                midpoint_percentile = 0;
+            } else if (in_cf_rule && name == "color") {
+                if (const auto* v = attr(a, "rgb")) cf_colors.push_back(std::strtoul(v->c_str(), nullptr, 16) & 0xFFFFFF);
+            } else if (in_cf_rule && name == "cfvo") {
+                cf_thresholds.push_back(attr(a, "type") ? *attr(a, "type") : "");
+                if (cf_thresholds.size() == 2 && attr(a, "val")) midpoint_percentile = std::atof(attr(a, "val")->c_str());
             } else if (in_cf_rule && name == "formula") {
                 in_cf_formula = !self_closing;
             } else if (name == "col") {
@@ -1311,7 +1486,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 if (mn && mx && w) {
                     uint32_t lo = static_cast<uint32_t>(std::max(1, std::atoi(mn->c_str())));
                     uint32_t hi = static_cast<uint32_t>(std::min(std::atoi(mx->c_str()), 1024));
-                    for (uint32_t c = lo; c <= hi && c - lo < 1024; ++c) widths[c - 1] = column_px_from_width(std::atof(w->c_str()));
+                    for (uint32_t c = lo; c <= hi && c - lo < 1024; ++c)
+                        widths[c - 1] = column_px_from_width(std::atof(w->c_str()));
                 }
             }
         };
@@ -1325,7 +1501,34 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             else if (name == "rPh") --rph_depth;
             else if (name == "t") in_is_t = false;
             else if (name == "formula") in_cf_formula = false;
-            else if (name == "filterColumn" && in_filter_col) {
+            else if (name == "formula1" || name == "formula2") dv_field = 0;
+            else if (name == "dataValidation" && in_dv) {
+                in_dv = false;
+                std::string f1 = xml_unescape(dv_f1), f2 = xml_unescape(dv_f2);
+                std::optional<std::string> spec;
+                if (dv_type == "list" && f1.size() >= 2 && f1.front() == '"' && f1.back() == '"') {
+                    spec = f1.substr(1, f1.size() - 2);
+                } else if ((dv_type == "whole" || dv_type == "decimal") && dv_op == "between" && !f1.empty() && !f2.empty()) {
+                    spec = (dv_type == "whole" ? "정수 " : "") + f1 + "~" + f2;
+                }
+                bool used = false;
+                if (spec) {
+                    std::string_view rest = dv_sqref;
+                    while (!rest.empty()) {
+                        size_t sp = rest.find(' ');
+                        if (auto blk = parse_range(rest.substr(0, sp)); blk && blk->second.col < 1024)
+                            if (auto v = parse_validation_spec(*spec, {blk->first, blk->second})) {
+                                sh->validations.push_back(std::move(*v));
+                                used = true;
+                            }
+                        if (sp == std::string_view::npos) break;
+                        rest.remove_prefix(sp + 1);
+                    }
+                }
+                if (!used)
+                    rep.warnings.push_back(sheet_name + ": data validation '" + dv_type + "' (" + dv_sqref +
+                                           ") is not supported and was skipped");
+            } else if (name == "filterColumn" && in_filter_col) {
                 in_filter_col = false;
                 std::string crit;
                 if (!filter_vals.empty()) {
@@ -1333,10 +1536,11 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 } else if (custom_filters.size() == 1) {
                     crit = custom_filters[0];
                 } else if (!custom_filters.empty()) {
-                    crit = custom_filters[0]; // AND of two conditions cannot be expressed: keep the first
-                    rep.warnings.push_back(sheet_name + ": filter on column " + default_label(filter_col) + " simplified to its first condition");
+                    crit = custom_filters[0];
+                    sh->filter.second[filter_col] = {custom_filters[1], filter_and};
                 }
-                if (!crit.empty()) sh->filter.criteria[filter_col] = crit;
+                if (literal_filter) sh->filter.values[filter_col] = {filter_vals.begin(),filter_vals.end()};
+                if (!custom_filters.empty() || literal_filter) sh->filter.criteria[filter_col] = crit;
             } else if (name == "cfRule" && in_cf_rule) {
                 in_cf_rule = false;
                 std::string crit;
@@ -1344,7 +1548,14 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 std::string f = xml_unescape(cf_formula);
                 std::string operand = f;
                 if (operand.size() >= 2 && operand.front() == '"' && operand.back() == '"') operand = operand.substr(1, operand.size() - 2);
-                if (cf_type == "cellIs") {
+                CondKind kind = CondKind::Highlight;
+                if (cf_type == "dataBar" || cf_type == "colorScale") {
+                    kind = cf_type == "dataBar" ? CondKind::DataBar : CondKind::ColorScale;
+                    const bool three = kind == CondKind::ColorScale && cf_colors.size() == 3 && midpoint_percentile == 50 &&
+                                       cf_thresholds == std::vector<std::string>{"min", "percentile", "max"};
+                    ok = three ||
+                         cf_colors.size() == (kind == CondKind::DataBar ? 1 : 2) && cf_thresholds == std::vector<std::string>{"min", "max"};
+                } else if (cf_type == "cellIs") {
                     static const std::map<std::string, std::string> kOps = {
                         {"equal", ""}, {"notEqual", "<>"}, {"greaterThan", ">"}, {"greaterThanOrEqual", ">="},
                         {"lessThan", "<"}, {"lessThanOrEqual", "<="}};
@@ -1357,8 +1568,9 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     crit = "";
                 } else if (cf_type == "notContainsBlanks") {
                     crit = "<>";
-                } else if (cf_type == "expression" && ascii_upper(f).rfind("COUNTIF(", 0) == 0 &&
-                           f.size() > 4 && f.compare(f.size() - 4, 4, "\")>0") == 0 && f.find('"') != std::string::npos) {
+                } else if (cf_type == "expression" && !cf_ranges.empty() &&
+                           ascii_upper(f).starts_with("COUNTIF(" + cf_ranges.front().first.to_a1() + ",\"") && f.size() > 4 &&
+                           f.compare(f.size() - 4, 4, "\")>0") == 0 && f.find('"') != std::string::npos) {
                     // COUNTIF(<cell>,"<criterion>")>0 - the form AegisSheet writes for wildcard rules
                     const size_t q1 = f.find('"');
                     std::string inner = f.substr(q1 + 1, f.size() - 4 - (q1 + 1));
@@ -1366,6 +1578,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         crit.push_back(inner[k]);
                         if (inner[k] == '"' && k + 1 < inner.size() && inner[k + 1] == '"') ++k;
                     }
+                } else if (cf_type == "expression") {
+                    kind = CondKind::Formula;
+                    crit = "=" + formula_from_ooxml(f);
+                    ok = FormulaCompiler::compile(crit)->compile_ok;
                 } else {
                     ok = false;
                 }
@@ -1374,7 +1590,15 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 } else {
                     CellStyle st = (cf_dxf >= 0 && static_cast<size_t>(cf_dxf) < dxf_style.size()) ? dxf_style[static_cast<size_t>(cf_dxf)] : CellStyle{};
                     if (st.is_default()) st.fill_color = 0xFFC7CE;
-                    for (const auto& [ra, rb] : cf_ranges) sh->cond_rules.push_back(CondRule{ra, rb, crit, st});
+                    if (!cf_colors.empty()) st.fill_color = cf_colors.back();
+                    for (const auto& [ra, rb] : cf_ranges) {
+                        auto expression = kind == CondKind::Formula
+                                              ? offset_formula(crit, int64_t(ra.row) - int64_t(cf_ranges.front().first.row),
+                                                               int64_t(ra.col) - cf_ranges.front().first.col)
+                                              : crit;
+                        sh->cond_rules.push_back({ra, rb, expression, st, kind, cf_colors.empty() ? 0xFFFFFFU : cf_colors.front()});
+                        if (cf_colors.size() == 3) sh->cond_rules.back().midpoint_color = cf_colors[1];
+                    }
                 }
             }
         };
@@ -1383,6 +1607,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             else if (in_f) f_text.append(text);
             else if (in_is_t) is_text += xml_unescape(text);
             else if (in_cf_formula) cf_formula.append(text);
+            else if (dv_field == 1) dv_f1.append(text);
+            else if (dv_field == 2) dv_f2.append(text);
         };
         if (!sax_parse(*xml, h, err)) return fail(sheet_name + ": " + err);
         if (limit_hit) {
@@ -1401,12 +1627,12 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         }
         if (sref.hidden) rep.warnings.push_back("Sheet '" + sheet_name + "' was hidden in Excel");
 
-        // Charts: worksheet -> drawing -> chart parts
-        if (!drawing_rid.empty()) {
+        // Read the worksheet's implicit PivotTable relationships and chart drawing.
+        {
             const std::string& sheet_path = rt->second;
             const std::string sheet_dir = sheet_path.substr(0, sheet_path.rfind('/') + 1);
             const std::string sheet_file = sheet_path.substr(sheet_dir.size());
-            auto rels_of = [&](const std::string& dir, const std::string& file) {
+            auto rels_of = [&](const std::string& dir, const std::string& file, std::vector<std::string>* pivots = nullptr) {
                 std::map<std::string, std::string> m;
                 std::string rp = dir + "_rels/" + file + ".rels";
                 if (!zip.has(rp)) return m;
@@ -1416,19 +1642,94 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         if (nm != "Relationship") return;
                         const std::string* id = attr(a, "Id");
                         const std::string* tg = attr(a, "Target");
-                        if (id && tg) m[*id] = resolve_part(dir, *tg);
+                        if (id && tg) {
+                            m[*id] = resolve_part(dir,*tg);
+                            const auto* type=attr(a,"Type");
+                            if (pivots && type && type->ends_with("/pivotTable")) pivots->push_back(m[*id]);
+                        }
                     };
                     std::string e2;
                     sax_parse(*rx, rh, e2);
                 }
                 return m;
             };
-            auto srels = rels_of(sheet_dir, sheet_file);
+            std::vector<std::string> pivot_paths;
+            auto srels = rels_of(sheet_dir,sheet_file,&pivot_paths);
+            if (!pivot_paths.empty()) {
+                for (const auto& path : pivot_paths) {
+                    PivotTable p;
+                    auto xml_table = read_part(path);
+                    if (!xml_table) return fail(err);
+                    bool in_rows = false, supported = true, location = false, source = false;
+                    std::vector<int> rows, measures;
+                    SaxHandler th;
+                    th.on_start = [&](std::string_view tag, const XmlAttrs& a, bool) {
+                        auto val = [&](const char* key) {
+                            auto v = attr(a, key);
+                            return v ? *v : std::string{};
+                        };
+                        if (tag == "pivotTableDefinition")
+                            p.name = val("name");
+                        else if (tag == "location") {
+                            if (auto b = parse_range(val("ref"))) {
+                                p.output = {b->first, b->second};
+                                location = true;
+                            }
+                        } else if (tag == "rowFields")
+                            in_rows = true;
+                        else if (in_rows && tag == "field")
+                            rows.push_back(std::atoi(val("x").c_str()));
+                        else if (tag == "colFields" || tag == "pageFields" || tag == "filters" || tag == "pivotArea")
+                            supported = false;
+                        else if (tag == "dataField") {
+                            measures.push_back(std::atoi(val("fld").c_str()));
+                            p.caption = val("name");
+                            auto op = val("subtotal");
+                            if (op == "average")
+                                p.op = PivotOp::Average;
+                            else if (op == "count")
+                                p.op = PivotOp::Count;
+                            else if (!op.empty() && op != "sum")
+                                supported = false;
+                        }
+                    };
+                    th.on_end = [&](std::string_view tag) {
+                        if (tag == "rowFields") in_rows = false;
+                    };
+                    if (!sax_parse(*xml_table, th, err)) return fail(err);
+                    auto dir = path.substr(0, path.rfind('/') + 1);
+                    auto cache_rels = rels_of(dir, path.substr(dir.size()));
+                    for (const auto& [rid, cache_path] : cache_rels) {
+                        auto cache_xml = read_part(cache_path);
+                        if (!cache_xml) continue;
+                        SaxHandler ch;
+                        ch.on_start = [&](std::string_view tag, const XmlAttrs& a, bool) {
+                            if (tag != "worksheetSource" || !attr(a, "sheet") || !attr(a, "ref")) return;
+                            if (auto b = parse_range(*attr(a, "ref"))) {
+                                p.source_sheet = *attr(a, "sheet");
+                                p.source = {b->first, b->second};
+                                source = true;
+                            }
+                        };
+                        if (!sax_parse(*cache_xml, ch, err)) return fail(err);
+                    }
+                    if (supported && source && location && rows.size() == 1 && measures.size() == 1 && rows.front() >= 0 &&
+                        measures.front() >= 0 && p.source.end.col < 1024 && p.source.end.row < 1048576 && p.output.end.col < 1024 &&
+                        p.output.end.row < 1048576 && p.output.end.col == p.output.start.col + 1 &&
+                        uint32_t(rows.front()) <= p.source.end.col - p.source.start.col &&
+                        uint32_t(measures.front()) <= p.source.end.col - p.source.start.col) {
+                        p.group_col = p.source.start.col + rows.front();
+                        p.value_col = p.source.start.col + measures.front();
+                        sh->pivots.push_back(std::move(p));
+                    } else
+                        rep.warnings.push_back(sheet_name + ": unsupported pivot layout; only displayed cells were imported");
+                }
+            }
             if (auto dit = srels.find(drawing_rid); dit != srels.end() && zip.has(dit->second)) {
                 const std::string ddir = dit->second.substr(0, dit->second.rfind('/') + 1);
                 auto drels = rels_of(ddir, dit->second.substr(ddir.size()));
                 if (auto dx = read_part(dit->second)) {
-                    struct Anchor { CellCoord from{}, to{}; std::string rid; };
+                    struct Anchor { CellCoord from{}, to{}; std::string rid; uint32_t width=0,height=0; };
                     std::vector<Anchor> anchors;
                     Anchor cur_a;
                     int in_from = 0, in_to = 0;
@@ -1436,7 +1737,14 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     SaxHandler dh;
                     dh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
                         if (nm == "twoCellAnchor" || nm == "oneCellAnchor") cur_a = Anchor{};
-                        else if (nm == "from") in_from = 1;
+                        else if (nm == "ext" && attr(a, "cx") && attr(a, "cy")) {
+                            double w = std::atof(attr(a, "cx")->c_str()) / 9525, h = std::atof(attr(a, "cy")->c_str()) / 9525;
+                            if (w > 0 && h > 0) {
+                                cur_a.width = uint32_t(std::clamp(std::round(w), 160., 2000.));
+                                cur_a.height = uint32_t(std::clamp(std::round(h), 120., 1500.));
+                            }
+                        } else if (nm == "from")
+                            in_from = 1;
                         else if (nm == "to") in_to = 1;
                         else if ((in_from || in_to) && (nm == "col" || nm == "row")) { field = std::string(nm); txt.clear(); }
                         else if (nm == "chart") { if (const auto* id = attr(a, "id")) cur_a.rid = *id; }
@@ -1464,6 +1772,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         ch.anchor = an.from;
                         ch.width_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.col > an.from.col ? an.to.col - an.from.col : 5) * 110), 240, 1600));
                         ch.height_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.row > an.from.row ? an.to.row - an.from.row : 14) * 20), 160, 1200));
+                        if (an.width && an.height) { ch.width_px=an.width; ch.height_px=an.height; }
                         bool found_type = false;
                         std::string cur_f, title, cur_ref_kind;
                         bool in_title = false, in_f_el = false;
@@ -1518,6 +1827,13 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     if (rep.formulas_as_values > 5) {
         rep.warnings.push_back(std::to_string(rep.formulas_as_values - 5) + " more unsupported formulas were imported as values");
     }
+    for (const auto& name : rep.sheets)
+        for (auto& p : wb.get_sheet(name)->pivots)
+            if (imported_names.contains(p.source_sheet)) p.source_sheet = imported_names.at(p.source_sheet);
+    if (import_workbook) {
+        wb.vba_project = std::move(vba);
+        wb.code_name = std::move(workbook_code_name);
+    }
     wb.rebuild_dag_and_recalc_all();
     return rep;
 }
@@ -1548,24 +1864,21 @@ XlsxImportReport import_xlsx_file(Workbook& wb, const std::string& utf8_path, co
 // ============================================================================
 std::string formula_to_ooxml(std::string_view f) {
     static const std::map<std::string, std::string> kFuture = {
-        {"XLOOKUP", "_xlfn.XLOOKUP"}, {"IFS", "_xlfn.IFS"}, {"SWITCH", "_xlfn.SWITCH"}, {"CONCAT", "_xlfn.CONCAT"},
+        {"ANCHORARRAY", "_xlfn.ANCHORARRAY"}, {"XLOOKUP", "_xlfn.XLOOKUP"}, {"IFS", "_xlfn.IFS"}, {"SWITCH", "_xlfn.SWITCH"}, {"CONCAT", "_xlfn.CONCAT"},
         {"TEXTJOIN", "_xlfn.TEXTJOIN"}, {"MAXIFS", "_xlfn.MAXIFS"}, {"MINIFS", "_xlfn.MINIFS"}, {"IFNA", "_xlfn.IFNA"},
         {"XOR", "_xlfn.XOR"}, {"DAYS", "_xlfn.DAYS"}, {"STDEV.S", "_xlfn.STDEV.S"}, {"STDEV.P", "_xlfn.STDEV.P"},
         {"VAR.S", "_xlfn.VAR.S"}, {"VAR.P", "_xlfn.VAR.P"}, {"CEILING.MATH", "_xlfn.CEILING.MATH"},
         {"FLOOR.MATH", "_xlfn.FLOOR.MATH"}, {"SORT", "_xlfn._xlws.SORT"}, {"FILTER", "_xlfn._xlws.FILTER"},
         {"SORTBY", "_xlfn.SORTBY"}, {"UNIQUE", "_xlfn.UNIQUE"}, {"SEQUENCE", "_xlfn.SEQUENCE"}};
     std::string out;
+    const auto expanded = rewrite_formula_refs(f, [](const ParsedRef& ref) { return ref; }, true);
+    f = expanded;
     out.reserve(f.size() + 16);
     size_t i = 0;
     while (i < f.size()) {
         char c = f[i];
-        if (c == '"') {
-            size_t j = i + 1;
-            while (j < f.size()) {
-                if (f[j] == '"' && j + 1 < f.size() && f[j + 1] == '"') { j += 2; continue; }
-                if (f[j] == '"') { ++j; break; }
-                ++j;
-            }
+        if (c == '"' || c == '\'') {
+            size_t j = quoted_end(f, i);
             out.append(f.substr(i, j - i));
             i = j;
             continue;
@@ -1627,8 +1940,8 @@ public:
         return static_cast<int>(fills_.size() - 1);
     }
 
-    int xf(int nf, int fo, int fi, HAlign al) {
-        Xf x{nf, fo, fi, al};
+    int xf(int nf, int fo, int fi, HAlign al, int borders, bool wrap = false) {
+        Xf x{nf, fo, fi, al, borders, wrap};
         if (auto it = xf_ids_.find(x.key()); it != xf_ids_.end()) return it->second;
         xfs_.push_back(x);
         int id = static_cast<int>(xfs_.size() - 1);
@@ -1655,7 +1968,14 @@ public:
         } else if (header) {
             fo = font(true, false, false, std::nullopt);
         }
-        return xf(nf, fo, fi, al);
+        int border = 0;
+        if (st && st->borders) {
+            const BorderFormat& format = *st;
+            auto [it, added] = border_ids_.emplace(format, static_cast<int>(border_formats_.size()));
+            if (added) border_formats_.push_back(format);
+            border = it->second;
+        }
+        return xf(nf, fo, fi, al, border, st && st->wrap);
     }
 
     int dxf(const CellStyle& st) {
@@ -1696,18 +2016,38 @@ public:
         for (size_t k = 2; k < fills_.size(); ++k) {
             s += "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"" + hex(*fills_[k]) + "\"/><bgColor indexed=\"64\"/></patternFill></fill>";
         }
-        s += "</fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+        s += "</fills><borders count=\"" + std::to_string(border_formats_.size()) + "\">";
+        for (const auto& format : border_formats_) {
+            s += "<border>";
+            size_t side_id = 0;
+            for (std::string side : {"left", "right", "top", "bottom"}) {
+                const auto& pen = format.pens[side_id];
+                if (format.borders & (1 << side_id)) {
+                    s += "<" + side + " style=\"" + std::string(border_patterns.at(pen.pattern)) + "\">";
+                    s += pen.rgb ? "<color rgb=\"" + hex(*pen.rgb) + "\"/>" : "<color auto=\"1\"/>";
+                    s += "</" + side + ">";
+                } else
+                    s += "<" + side + "/>";
+                ++side_id;
+            }
+            s += "<diagonal/></border>";
+        }
+        s += "</borders>"
              "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>";
         s += "<cellXfs count=\"" + std::to_string(xfs_.size()) + "\">";
         static const char* kAlign[] = {"", "left", "center", "right"};
         for (const auto& x : xfs_) {
-            s += "<xf numFmtId=\"" + std::to_string(x.nf) + "\" fontId=\"" + std::to_string(x.fo) + "\" fillId=\"" +
-                 std::to_string(x.fi) + "\" borderId=\"0\" xfId=\"0\"";
+            s += "<xf numFmtId=\"" + std::to_string(x.nf) + "\" fontId=\"" + std::to_string(x.fo) + "\" fillId=\"" + std::to_string(x.fi) +
+                 "\" borderId=\"" + std::to_string(x.borders) + "\" xfId=\"0\"";
+            if (x.borders) s += " applyBorder=\"1\"";
             if (x.nf) s += " applyNumberFormat=\"1\"";
             if (x.fo) s += " applyFont=\"1\"";
             if (x.fi) s += " applyFill=\"1\"";
-            if (x.al != HAlign::General) {
-                s += " applyAlignment=\"1\"><alignment horizontal=\"" + std::string(kAlign[static_cast<int>(x.al)]) + "\"/></xf>";
+            if (x.al != HAlign::General || x.wrap) {
+                s += " applyAlignment=\"1\"><alignment";
+                if (x.al != HAlign::General) s += " horizontal=\"" + std::string(kAlign[static_cast<int>(x.al)]) + "\"";
+                if (x.wrap) s += " wrapText=\"1\"";
+                s += "/></xf>";
             } else {
                 s += "/>";
             }
@@ -1735,17 +2075,136 @@ private:
     struct Xf {
         int nf = 0, fo = 0, fi = 0;
         HAlign al = HAlign::General;
-        [[nodiscard]] uint64_t key() const {
-            return (static_cast<uint64_t>(nf) << 40) | (static_cast<uint64_t>(fo) << 22) | (static_cast<uint64_t>(fi) << 4) | static_cast<uint64_t>(al);
-        }
+        int borders = 0;
+        bool wrap = false;
+        [[nodiscard]] std::tuple<int, int, int, HAlign, int, bool> key() const { return {nf, fo, fi, al, borders, wrap}; }
     };
     std::vector<std::string> custom_;
     std::map<std::string, int> custom_ids_;
     std::vector<Font> fonts_;
     std::vector<std::optional<uint32_t>> fills_;
     std::vector<Xf> xfs_;
-    std::map<uint64_t, int> xf_ids_;
+    std::map<std::tuple<int, int, int, HAlign, int, bool>, int> xf_ids_;
+    std::map<BorderFormat, int> border_ids_;
+    std::vector<BorderFormat> border_formats_{BorderFormat{}};
     std::vector<CellStyle> dxfs_;
+};
+
+constexpr std::string_view main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+constexpr std::string_view office_rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+std::string rel_element(const std::string& id, const std::string& kind, const std::string& target) {
+    return "<Relationship Id=\"" + id + "\" Type=\"" + std::string(office_rels) + "/" + kind + "\" Target=\"" + target + "\"/>";
+}
+std::string rel_document(const std::string& body) {
+    return "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + body + "</Relationships>";
+}
+std::string pivot_item(const CellValue& value) {
+    if (value.is_empty()) return "<m/>";
+    std::string tag = value.is_numeric() ? "n" : value.is_bool() ? "b" : value.is_error() ? "e" : value.is_date() ? "d" : "s";
+    std::string v = value.is_numeric() ? format_double_roundtrip(*value.as_double())
+                    : value.is_bool()  ? (std::get<bool>(value.data) ? "1" : "0")
+                                       : value.to_display_string(false);
+    if (value.is_date()) v += "T00:00:00";
+    return "<" + tag + " v=\"" + xml_escape(v, true) + "\"/>";
+}
+
+struct PivotPackage {
+    std::string types, caches, workbook_rels;
+    unsigned count = 0;
+
+    std::string add(ZipWriter& zip, const Sheet& src, const PivotTable& p, uint64_t src_shift, uint64_t dst_shift) {
+        const std::string n = std::to_string(++count);
+        const std::string ns = " xmlns=\"" + std::string(main_ns) + "\"";
+        const auto a = p.source.start, b = p.source.end;
+        const auto width = b.col - a.col + 1;
+        std::vector<std::map<std::string, size_t>> lookup(width);
+        std::vector<std::vector<std::string>> items(width);
+        std::string records;
+        for (uint64_t r = a.row + 1; r <= b.row; ++r) {
+            records += "<r>";
+            for (uint32_t c = a.col; c <= b.col; ++c) {
+                auto i = c - a.col;
+                auto item = pivot_item(src.columns[c].get_value(r));
+                auto [it, fresh] = lookup[i].emplace(item, items[i].size());
+                if (fresh) items[i].push_back(std::move(item));
+                records += c == p.group_col ? "<x v=\"" + std::to_string(it->second) + "\"/>" : items[i][it->second];
+            }
+            records += "</r>";
+        }
+        std::string fields, cache_fields, row_items;
+        std::set<std::string> used;
+        for (uint32_t c = a.col; c <= b.col; ++c) {
+            auto base = src.columns[c].get_value(a.row).to_display_string(false);
+            if (base.empty()) base = "Field" + std::to_string(c - a.col + 1);
+            std::string name = base;
+            for (int k = 2; !used.insert(ascii_upper(name)).second; ++k)
+                name = base + std::to_string(k);
+            const auto& values = items[c - a.col];
+            std::set<char> kinds;
+            for (const auto& v : values)
+                kinds.insert(v[1]);
+            auto flag = [](std::string key, bool on) { return " " + key + "=\"" + (on ? "1" : "0") + "\""; };
+            cache_fields +=
+                "<cacheField numFmtId=\"0\" name=\"" + xml_escape(name, true) + "\"><sharedItems count=\"" +
+                std::to_string(c == p.group_col ? values.size() : 0) + "\"" + flag("containsBlank", kinds.contains('m')) +
+                flag("containsString", kinds.contains('s')) + flag("containsNumber", kinds.contains('n')) +
+                flag("containsDate", kinds.contains('d')) + flag("containsNonDate", kinds.size() != 1 || !kinds.contains('d')) +
+                flag("containsSemiMixedTypes", kinds.contains('s') || kinds.contains('b') || kinds.contains('e') || kinds.contains('m')) +
+                flag("containsMixedTypes", kinds.size() > 1) + ">";
+            if (c == p.group_col)
+                for (const auto& v : values)
+                    cache_fields += v;
+            cache_fields += "</sharedItems></cacheField>";
+            if (c == p.group_col) {
+                fields += "<pivotField axis=\"axisRow\" showAll=\"0\"><items count=\"" + std::to_string(values.size() + 1) + "\">";
+                for (size_t i = 0; i < values.size(); ++i) {
+                    fields += "<item x=\"" + std::to_string(i) + "\"/>";
+                    row_items += "<i><x v=\"" + std::to_string(i) + "\"/></i>";
+                }
+                fields += "<item t=\"default\"/></items></pivotField>";
+            } else
+                fields += c == p.value_col ? "<pivotField dataField=\"1\" showAll=\"0\"/>" : "<pivotField showAll=\"0\"/>";
+        }
+        const auto rows = std::to_string(b.row - a.row), cols = std::to_string(width);
+        const auto ref = CellCoord{a.row + src_shift, a.col}.to_a1() + ":" + CellCoord{b.row + src_shift, b.col}.to_a1();
+        const auto start = p.output.start;
+        const auto groups = items[p.group_col - a.col].size();
+        const auto loc = CellCoord{start.row + dst_shift, start.col}.to_a1() + ":" +
+                         CellCoord{start.row + dst_shift + groups + 1, start.col + 1}.to_a1();
+        const std::string op = p.op == PivotOp::Average ? "average" : p.op == PivotOp::Count ? "count" : "sum";
+        auto part = [&](std::string dir, std::string kind, std::string content) {
+            auto file = kind + n + ".xml";
+            zip.add("xl/" + dir + "/" + file, content);
+            types += "<Override PartName=\"/xl/" + dir + "/" + file +
+                     "\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml." + kind + "+xml\"/>";
+            return file;
+        };
+        auto data = part("pivotCache", "pivotCacheRecords",
+                         "<pivotCacheRecords" + ns + " count=\"" + rows + "\">" + records + "</pivotCacheRecords>");
+        auto cache =
+            part("pivotCache", "pivotCacheDefinition",
+                 "<pivotCacheDefinition" + ns + " xmlns:r=\"" + std::string(office_rels) +
+                     "\" r:id=\"records\" minRefreshableVersion=\"3\" createdVersion=\"3\" refreshedVersion=\"6\" recordCount=\"" + rows +
+                     "\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"" + ref + "\" sheet=\"" + xml_escape(src.name, true) +
+                     "\"/></cacheSource><cacheFields count=\"" + cols + "\">" + cache_fields + "</cacheFields></pivotCacheDefinition>");
+        auto table =
+            part("pivotTables", "pivotTable",
+                 "<pivotTableDefinition" + ns + " name=\"" + xml_escape(p.name, true) + "\" cacheId=\"" + n +
+                     "\" dataCaption=\"Values\" createdVersion=\"3\" updatedVersion=\"3\"><location ref=\"" + loc +
+                     "\" firstHeaderRow=\"1\" firstDataRow=\"1\" firstDataCol=\"1\"/><pivotFields count=\"" + cols + "\">" + fields +
+                     "</pivotFields><rowFields count=\"1\"><field x=\"" + std::to_string(p.group_col - a.col) +
+                     "\"/></rowFields><rowItems count=\"" + std::to_string(groups + 1) + "\">" + row_items +
+                     "<i t=\"grand\"><x/></i></rowItems><colItems count=\"1\"><i/></colItems><dataFields count=\"1\"><dataField name=\"" +
+                     xml_escape(p.caption, true) + "\" fld=\"" + std::to_string(p.value_col - a.col) + "\" subtotal=\"" + op +
+                     "\"/></dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" "
+                     "showColHeaders=\"1\"/></pivotTableDefinition>");
+        zip.add("xl/pivotTables/_rels/" + table + ".rels",
+                rel_document(rel_element("cache", "pivotCacheDefinition", "../pivotCache/" + cache)));
+        zip.add("xl/pivotCache/_rels/" + cache + ".rels", rel_document(rel_element("records", "pivotCacheRecords", data)));
+        workbook_rels += rel_element("cache" + n, "pivotCacheDefinition", "pivotCache/" + cache);
+        caches += "<pivotCache cacheId=\"" + n + "\" r:id=\"cache" + n + "\"/>";
+        return rel_element("pivot" + n, "pivotTable", "../pivotTables/" + table);
+    }
 };
 
 std::string abs_ref(CellCoord c) {
@@ -1817,10 +2276,10 @@ std::string cf_rules_xml(const std::string& criterion, int dxf_id, int& priority
     return out;
 }
 
-std::string filter_column_xml(uint32_t col_id, const std::string& criterion) {
+std::string filter_column_xml(uint32_t col_id, const std::string& criterion, const FilterClause* second) {
     std::string x = "<filterColumn colId=\"" + std::to_string(col_id) + "\">";
     const bool has_op = criterion.find_first_of("<>=") == 0;
-    if (!has_op) {
+    if (!has_op && !second) {
         x += "<filters>";
         std::string_view rest = criterion;
         while (true) {
@@ -1834,13 +2293,17 @@ std::string filter_column_xml(uint32_t col_id, const std::string& criterion) {
         static const std::vector<std::pair<std::string, std::string>> kOps = {
             {"<>", "notEqual"}, {">=", "greaterThanOrEqual"}, {"<=", "lessThanOrEqual"}, {">", "greaterThan"},
             {"<", "lessThan"}, {"=", "equal"}};
-        for (const auto& [p, name] : kOps) {
-            if (criterion.rfind(p, 0) == 0) {
-                x += "<customFilters><customFilter operator=\"" + name + "\" val=\"" +
-                     xml_escape(criterion.substr(p.size()), true) + "\"/></customFilters>";
-                break;
+        auto clause = [&](const std::string& text) {
+            for (const auto& [p, name] : kOps) {
+                if (text.starts_with(p))
+                    return "<customFilter operator=\"" + name + "\" val=\"" + xml_escape(text.substr(p.size()), true) + "\"/>";
             }
-        }
+            return "<customFilter val=\"" + xml_escape(text, true) + "\"/>";
+        };
+        x += second && second->conjunction ? "<customFilters and=\"1\">" : "<customFilters>";
+        x += clause(criterion);
+        if (second) x += clause(second->criterion);
+        x += "</customFilters>";
     }
     return x + "</filterColumn>";
 }
@@ -1914,23 +2377,18 @@ std::string drawing_xml(const Sheet& sh, uint64_t shift) {
         const auto& ch = sh.charts[i];
         const uint64_t fr = ch.anchor.row + shift;
         const uint32_t fc = ch.anchor.col;
-        // Convert the pixel size into a cell span using the sheet's column widths (rows ~20 px)
-        uint32_t tc = fc;
-        uint32_t acc = 0;
-        while (acc < ch.width_px && tc < 16383) {
-            acc += (tc < sh.columns.size()) ? sh.columns[tc].schema.width_px : 110;
-            ++tc;
-        }
-        const uint64_t tr = fr + std::max<uint64_t>(1, ch.height_px / 20);
-        x += "<xdr:twoCellAnchor editAs=\"oneCell\"><xdr:from><xdr:col>" + std::to_string(fc) + "</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>" +
-             std::to_string(fr) + "</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>" + std::to_string(tc) +
-             "</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>" + std::to_string(tr) + "</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
-             "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"" + std::to_string(i + 2) + "\" name=\"Chart " +
-             std::to_string(i + 1) + "\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/>"
-             "<a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
-             "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
-             "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId" + std::to_string(i + 1) +
-             "\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>";
+        x +=
+            "<xdr:oneCellAnchor><xdr:from><xdr:col>" + std::to_string(fc) + "</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>" +
+            std::to_string(fr) + "</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx=\"" +
+            std::to_string(uint64_t(ch.width_px) * 9525) + "\" cy=\"" + std::to_string(uint64_t(ch.height_px) * 9525) +
+            "\"/>"
+            "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"" +
+            std::to_string(i + 2) + "\" name=\"Chart " + std::to_string(i + 1) +
+            "\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/>"
+            "<a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
+            "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId" +
+            std::to_string(i + 1) + "\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>";
     }
     return x + "</xdr:wsDr>";
 }
@@ -1946,6 +2404,11 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         return rep;
     }
 
+    if (!opts.macro_enabled && !wb.vba_project.empty()) {
+        rep.ok = false;
+        rep.error = "Save as .xlsm or .aegis to preserve the workbook's VBA project";
+        return rep;
+    }
     StyleBook styles;
 
     // Sheets whose columns carry custom names get a header row; references shift accordingly
@@ -1973,6 +2436,8 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     std::vector<std::string> defined_names;
     std::vector<int> drawing_of_sheet(names.size(), -1);
     int drawing_count = 0;
+    PivotPackage pivot_package;
+    bool has_dynamic = false;
     int chart_count = 0;
     std::vector<std::pair<std::string, std::string>> extra_parts; // path -> content
     std::vector<std::string> drawing_paths, chart_paths;
@@ -2002,6 +2467,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             const int s = styles.for_cell(st, v);
             auto open = [&](const char* t) {
                 std::string o = "<c r=\"" + ref + "\"";
+                if (f_xml.starts_with("<f t=\"array\"")) { o += " cm=\"1\""; has_dynamic = true; }
                 if (t) o += std::string(" t=\"") + t + "\"";
                 if (s) o += " s=\"" + std::to_string(s) + "\"";
                 return o + ">";
@@ -2050,10 +2516,17 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                     if (auto f = col.get_formula(r)) {
                         if (ascii_upper(*f).find("WASM(") == std::string::npos) {
                             std::string attrs;
-                            if (auto sp = sh->spills.find(CellCoord{r, c}); sp != sh->spills.end() && !sp->second.blocked) {
-                                // Dynamic array: legacy array-formula form keeps the whole block in every Excel version
-                                attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + ":" +
-                                        CellCoord{r + shift + sp->second.rows - 1, c + sp->second.cols - 1}.to_a1() + "\"";
+                            if (auto sp = sh->spills.find(CellCoord{r, c}); sp != sh->spills.end()) {
+                                // Cell metadata marks this array as resizable in Excel.
+                                if (sp->second.blocked)
+                                    attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + "\"";
+                                else
+                                    attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + ":" +
+                                            CellCoord{r + shift + sp->second.rows - 1, c + sp->second.cols - 1}.to_a1() + "\"";
+                            }
+                            if (attrs.empty()) {
+                                auto compiled = col.get_compiled_formula(r);
+                                if (compiled && compiled->may_spill) attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + "\"";
                             }
                             f_xml = "<f" + attrs + ">" + xml_escape(export_formula(sh->name, *f)) + "</f>";
                         }
@@ -2073,6 +2546,46 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                     emit_value(cc.row, cc.col, sh->columns[cc.col].get_value(cc.row), "");
                 }
             }
+        }
+        // The cached worksheet and the cache definition must describe the same source revision.
+        for (const auto& p : sh->pivots) {
+            PivotData data;
+            if (!wb.pivot_data(p, data, rep.error)) {
+                rep.ok = false;
+                return rep;
+            }
+            auto start = p.output.start;
+            const auto bottom = start.row + data.groups.size() + 1;
+            if (bottom + shift >= kExcelMaxRows || start.col >= 1023) {
+                rep.ok = false;
+                rep.error = "Pivot result exceeds worksheet limits";
+                return rep;
+            }
+            for (uint32_t c = start.col; c <= start.col + 1; ++c) {
+                if (c < sh->columns.size() && sh->columns[c].schema.encrypted) {
+                    rep.ok = false;
+                    rep.error = "Encrypted pivot output";
+                    return rep;
+                }
+                for (uint64_t r = start.row; r <= std::max(p.output.end.row, bottom); ++r) {
+                    if (!p.output.contains({r, c}) && grid.contains(r + shift) && grid.at(r + shift).contains(c)) {
+                        rep.ok = false;
+                        rep.error = "Move cells below the pivot before exporting";
+                        return rep;
+                    }
+                    if (grid.contains(r + shift)) rep.cells -= grid.at(r + shift).erase(c);
+                }
+            }
+            auto title = wb.get_cell_value(sh->name, start);
+            emit_value(start.row, start.col, title.is_empty() ? CellValue::from_string("행 레이블") : title, "");
+            emit_value(start.row, start.col + 1, CellValue::from_string(p.caption), "");
+            auto r = start.row + 1;
+            for (const auto& group : data.groups) {
+                emit_value(r, start.col, group.label.is_empty() ? CellValue::from_string("(빈 값)") : group.label, "");
+                emit_value(r++, start.col + 1, group.result(p.op), "");
+            }
+            emit_value(r, start.col, CellValue::from_string("총합계"), "");
+            emit_value(r, start.col + 1, data.grand.result(p.op), "");
         }
         // Formatting on otherwise empty cells
         for (const auto& [cc, st] : sh->styles) {
@@ -2095,8 +2608,15 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         x += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
         x += "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
              "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">";
-        if (shift) {
-            x += "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>";
+        if (!sh->code_name.empty()) x += "<sheetPr codeName=\"" + xml_escape(sh->code_name,true) + "\"/>";
+        if (shift || sh->frozen_cols || sh->frozen_rows) {
+            auto rows = sh->frozen_rows + shift;
+            auto cols = sh->frozen_cols;
+            x += "<sheetViews><sheetView workbookViewId=\"0\"><pane";
+            if (cols) x += " xSplit=\"" + std::to_string(cols) + "\"";
+            if (rows) x += " ySplit=\"" + std::to_string(rows) + "\"";
+            x += " topLeftCell=\"" + CellCoord{rows,cols}.to_a1() + "\" activePane=\"" +
+                 (rows && cols ? "bottomRight" : rows ? "bottomLeft" : "topRight") + "\" state=\"frozen\"/></sheetView></sheetViews>";
         }
         x += "<sheetFormatPr defaultRowHeight=\"15\"/>";
         if (!sh->columns.empty()) {
@@ -2113,8 +2633,20 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         std::set<uint64_t> row_ids;
         for (const auto& [r, _] : grid) row_ids.insert(r);
         row_ids.insert(hidden.begin(), hidden.end());
+        std::map<uint64_t, uint32_t> heights; // exported row index -> px
+        for (const auto& [r, h] : sh->row_heights) {
+            if (r + shift >= kExcelMaxRows) break;
+            heights[r + shift] = h;
+            row_ids.insert(r + shift);
+        }
         for (uint64_t r : row_ids) {
-            x += "<row r=\"" + std::to_string(r + 1) + "\"" + (hidden.count(r) ? " hidden=\"1\"" : "") + ">";
+            x += "<row r=\"" + std::to_string(r + 1) + "\"" + (hidden.count(r) ? " hidden=\"1\"" : "");
+            if (auto ht = heights.find(r); ht != heights.end()) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), " ht=\"%.2f\" customHeight=\"1\"", ht->second * 0.75); // px -> pt
+                x += buf;
+            }
+            x += ">";
             if (auto it = grid.find(r); it != grid.end()) {
                 for (auto& [c, cell] : it->second) x += cell;
             }
@@ -2127,19 +2659,80 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             const uint64_t lr = std::max<uint64_t>(hr, (sh->max_row > 0 ? sh->max_row - 1 : 0) + shift);
             const std::string ref = CellCoord{hr, sh->filter.c0}.to_a1() + ":" + CellCoord{lr, sh->filter.c1}.to_a1();
             x += "<autoFilter ref=\"" + ref + "\">";
-            for (const auto& [c, crit] : sh->filter.criteria) x += filter_column_xml(c - sh->filter.c0, crit);
+            for (const auto& [c, crit] : sh->filter.criteria) {
+                if (auto it = sh->filter.values.find(c); it != sh->filter.values.end()) {
+                    x += "<filterColumn colId=\"" + std::to_string(c-sh->filter.c0) + "\"><filters";
+                    x += it->second.contains("") ? " blank=\"1\">" : ">";
+                    for (const auto& val : it->second)
+                        if (!val.empty()) x += "<filter val=\"" + xml_escape(val,true) + "\"/>";
+                    x += "</filters></filterColumn>";
+                } else x += filter_column_xml(c-sh->filter.c0,crit,sh->filter.second.contains(c) ? &sh->filter.second.at(c) : nullptr);
+            }
             x += "</autoFilter>";
             defined_names.push_back("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"" + std::to_string(si) +
                                     "\" hidden=\"1\">" + xml_escape(sheet_ref(sh->name.substr(0, 31), {hr, sh->filter.c0}, {lr, sh->filter.c1})) +
                                     "</definedName>");
+        }
+        if (!sh->merges.empty()) {
+            x += "<mergeCells count=\"" + std::to_string(sh->merges.size()) + "\">";
+            for (auto m : sh->merges) {
+                m.start.row += shift;
+                m.end.row += shift;
+                x += "<mergeCell ref=\"" + m.start.to_a1() + ":" + m.end.to_a1() + "\"/>";
+            }
+            x += "</mergeCells>";
         }
         int priority = 1;
         for (const auto& rule : sh->cond_rules) {
             CellCoord a{rule.start.row + shift, rule.start.col};
             CellCoord b{rule.end.row + shift, rule.end.col};
             const std::string sqref = (a == b) ? a.to_a1() : a.to_a1() + ":" + b.to_a1();
-            x += "<conditionalFormatting sqref=\"" + sqref + "\">" + cf_rules_xml(rule.criterion, styles.dxf(rule.style), priority, a) +
-                 "</conditionalFormatting>";
+            x += "<conditionalFormatting sqref=\"" + sqref + "\">";
+            if (rule.kind == CondKind::Highlight)
+                x += cf_rules_xml(rule.criterion, styles.dxf(rule.style), priority, a);
+            else if (rule.kind == CondKind::Formula) {
+                x += "<cfRule type=\"expression\" priority=\"" + std::to_string(priority++) + "\" dxfId=\"" +
+                     std::to_string(styles.dxf(rule.style)) + "\"><formula>" + xml_escape(export_formula(sh->name, rule.criterion)) +
+                     "</formula></cfRule>";
+            } else {
+                const std::string tag = rule.kind == CondKind::DataBar ? "dataBar" : "colorScale";
+                auto color = [](uint32_t rgb) {
+                    char hex[16];
+                    std::snprintf(hex, sizeof(hex), "FF%06X", rgb & 0xffffff);
+                    return "<color rgb=\"" + std::string(hex) + "\"/>";
+                };
+                x += "<cfRule type=\"" + tag + "\" priority=\"" + std::to_string(priority++) + "\"><" + tag + "><cfvo type=\"min\"/>";
+                if (rule.midpoint_color) x += "<cfvo type=\"percentile\" val=\"50\"/>";
+                x += "<cfvo type=\"max\"/>";
+                if (rule.kind == CondKind::ColorScale) x += color(rule.low_color);
+                if (rule.midpoint_color) x += color(*rule.midpoint_color);
+                x += color(rule.style.fill_color.value_or(0x638EC6)) + "</" + tag + "></cfRule>";
+            }
+            x += "</conditionalFormatting>";
+        }
+        if (!sh->validations.empty()) {
+            x += "<dataValidations count=\"" + std::to_string(sh->validations.size()) + "\">";
+            for (const auto& v : sh->validations) {
+                CellCoord a{v.range.start.row + shift, v.range.start.col};
+                CellCoord b{std::min<uint64_t>(v.range.end.row + shift, kExcelMaxRows - 1), v.range.end.col};
+                const std::string sqref = (a == b) ? a.to_a1() : a.to_a1() + ":" + b.to_a1();
+                if (v.kind == ValidationKind::List) {
+                    std::string list;
+                    for (const auto& item : v.items) list += (list.empty() ? "" : ",") + item;
+                    x += "<dataValidation type=\"list\" allowBlank=\"1\" showInputMessage=\"1\" showErrorMessage=\"1\" sqref=\"" +
+                         sqref + "\"><formula1>" + xml_escape("\"" + list + "\"") + "</formula1></dataValidation>";
+                } else {
+                    x += std::string("<dataValidation type=\"") + (v.kind == ValidationKind::Whole ? "whole" : "decimal") +
+                         "\" operator=\"between\" allowBlank=\"1\" showErrorMessage=\"1\" sqref=\"" + sqref + "\"><formula1>" +
+                         format_double_roundtrip(v.min) + "</formula1><formula2>" + format_double_roundtrip(v.max) +
+                         "</formula2></dataValidation>";
+                }
+            }
+            x += "</dataValidations>";
+        }
+        std::string sheet_rels;
+        for (const auto& p : sh->pivots) {
+            sheet_rels += pivot_package.add(zip, *wb.get_sheet(p.source_sheet), p, has_header(p.source_sheet), shift);
         }
         if (!sh->charts.empty()) {
             const int d = ++drawing_count;
@@ -2160,12 +2753,15 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                          std::to_string(cn) + ".xml\"/>";
             }
             extra_parts.emplace_back("xl/drawings/_rels/drawing" + std::to_string(d) + ".xml.rels", drels + "</Relationships>");
-            extra_parts.emplace_back("xl/worksheets/_rels/sheet" + std::to_string(si + 1) + ".xml.rels",
-                                     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-                                     "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-                                     "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" "
-                                     "Target=\"../drawings/drawing" + std::to_string(d) + ".xml\"/></Relationships>");
-        }
+            extra_parts.emplace_back(
+                "xl/worksheets/_rels/sheet" + std::to_string(si + 1) + ".xml.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" "
+                "Target=\"../drawings/drawing" +
+                    std::to_string(d) + ".xml\"/>" + sheet_rels + "</Relationships>");
+        } else if (!sheet_rels.empty())
+            extra_parts.emplace_back("xl/worksheets/_rels/sheet" + std::to_string(si + 1) + ".xml.rels", rel_document(sheet_rels));
         x += "</worksheet>";
         sheet_xml[si] = std::move(x);
     }
@@ -2184,7 +2780,22 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     }
     for (const auto& p : drawing_paths) ct += "<Override PartName=\"" + p + "\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>";
     for (const auto& p : chart_paths) ct += "<Override PartName=\"" + p + "\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>";
-    ct += "</Types>";
+    if (opts.macro_enabled) {
+        const std::string standard = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+        ct.replace(ct.find(standard), standard.size(), "application/vnd.ms-excel.sheet.macroEnabled.main+xml");
+        if (!wb.vba_project.empty()) {
+            ct += R"(<Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>)";
+            zip.add("xl/vbaProject.bin", std::string_view(reinterpret_cast<const char*>(wb.vba_project.data()), wb.vba_project.size()));
+        }
+    }
+    if (has_dynamic) {
+        ct +=
+            R"(<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>)";
+        zip.add(
+            "xl/metadata.xml",
+            R"(<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>)");
+    }
+    ct += pivot_package.types + "</Types>";
 
     const std::string root_rels =
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -2200,6 +2811,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     std::string wbx = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                       "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
                       "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>";
+    if (!wb.code_name.empty()) wbx.insert(wbx.find("<sheets>"),"<workbookPr codeName=\"" + xml_escape(wb.code_name,true) + "\"/>");
     std::string wbrels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                          "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
     for (size_t i = 0; i < names.size(); ++i) {
@@ -2217,7 +2829,16 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         for (const auto& d : defined_names) wbx += d;
         wbx += "</definedNames>";
     }
-    wbx += "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>";
+    wbx += "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>";
+    if (!pivot_package.caches.empty()) wbx += "<pivotCaches>" + pivot_package.caches + "</pivotCaches>";
+    wbx += "</workbook>";
+    wbrels += pivot_package.workbook_rels;
+    if (!wb.vba_project.empty())
+        wbrels +=
+            R"(<Relationship Id="vbaProject" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>)";
+    if (has_dynamic)
+        wbrels +=
+            R"(<Relationship Id="dynamicMetadata" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>)";
     wbrels += "<Relationship Id=\"rId" + std::to_string(names.size() + 1) +
               "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
 
@@ -2246,7 +2867,9 @@ std::vector<uint8_t> deflate_raw(std::span<const uint8_t> in) {
 
 XlsxExportReport export_xlsx_file(const Workbook& wb, const std::string& utf8_path, const XlsxExportOptions& opts) {
     std::vector<uint8_t> bytes;
-    XlsxExportReport rep = export_xlsx(wb, bytes, opts);
+    XlsxExportOptions file_options = opts;
+    file_options.macro_enabled = ascii_lower(utf8_path).ends_with(".xlsm");
+    XlsxExportReport rep = export_xlsx(wb, bytes, file_options);
     if (!rep.ok) return rep;
     std::filesystem::path p(std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()), utf8_path.size()));
     std::filesystem::path tmp = p;

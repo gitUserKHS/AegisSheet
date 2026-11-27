@@ -54,6 +54,7 @@ enum class Opcode : uint8_t {
     Halt,
     Concat,     // Excel '&' text concatenation
     CallFuncEx, // Range-aware built-in function call (see CompiledFormula::call_sites)
+    LoadSpill, FinishIf,
     LoadRange   // Range used as a value -> dynamic array (A1:A5*2, =B2:C9)
 };
 
@@ -96,6 +97,7 @@ struct CompiledFormula {
     std::vector<RangeRefSpec> range_refs;
     std::vector<FuncCallSite> call_sites;
     bool compile_ok = false;
+    bool may_spill = false; // result can resize even if the current evaluation is scalar or an error
     bool volatile_fn = false; // uses TODAY() etc.
     std::string error_msg;
 };
@@ -111,6 +113,7 @@ struct EvalContext {
     std::string current_sheet;
     std::optional<CellCoord> current_cell; // cell being evaluated (for ROW()/COLUMN())
     std::function<CellValue(std::string_view sheet, CellCoord coord)> resolve_cell;
+    std::function<CellValue(std::string_view, CellCoord)> resolve_spill;
     std::function<RangeAggResult(std::string_view sheet, uint32_t col, uint64_t r0, uint64_t r1, AggOp op)> agg_range;
     std::function<CellValue(std::string_view module, std::string_view func, const std::vector<double>& args)> call_wasm;
     std::function<uint64_t(std::string_view sheet)> sheet_rows; // used rows, for whole-column refs
@@ -164,7 +167,7 @@ struct ParsedRef {
 using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)>;
 
 // Rewrites every cell/range reference in a formula (string literals are left untouched).
-[[nodiscard]] std::string rewrite_formula_refs(std::string_view formula, const RefRewriter& fn);
+[[nodiscard]] std::string rewrite_formula_refs(std::string_view formula, const RefRewriter& fn, bool excel_spills = false);
 
 [[nodiscard]] std::string formula_after_row_insert(
     std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,

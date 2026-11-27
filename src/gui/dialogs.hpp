@@ -18,6 +18,8 @@
 #include "core/storage.hpp"
 
 #include <optional>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -46,6 +48,9 @@ bool clipboard_set_text(HWND owner, std::string_view utf8);
     const std::wstring& label,
     const std::string& initial,
     bool password_mode = false);
+
+enum class FilterChoice { Cancel, Apply, Custom };
+FilterChoice filter_checklist(HWND owner, const std::wstring& title, std::map<std::string,bool>& values);
 
 struct ColumnDialogResult {
     bool accepted = false;

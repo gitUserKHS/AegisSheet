@@ -287,6 +287,28 @@ BatchPatchResponse SecurityGatekeeper::propose_batch_patch(
             audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch, resp.error, false);
             return resp;
         }
+        auto input = trim_sv(p.raw_input);
+        if (input.starts_with("=")) {
+            auto formula = FormulaCompiler::compile(input);
+            auto allowed = [&](const std::string& name, uint32_t first, uint32_t last) {
+                const auto& sheet = name.empty() ? p.sheet : name;
+                if (!is_sheet_allowed(tok,sheet)) return false;
+                const auto* sh = wb_.get_sheet(sheet);
+                for (uint32_t c=first; sh && c<sh->columns.size() && c<=last; ++c)
+                    if (sh->columns[c].schema.encrypted) return false;
+                return true;
+            };
+            bool permitted = true;
+            for (const auto& ref:formula->cell_refs) permitted &= allowed(ref.sheet,ref.coord.col,ref.coord.col);
+            for (const auto& ref:formula->range_refs) permitted &= allowed(ref.sheet,ref.start.col,ref.end.col);
+            if (!tok.allow_wasm)
+                for (const auto& op:formula->code) if (op.op==Opcode::CallWasm) permitted=false;
+            if (!permitted) {
+                resp.ok=false; resp.error="Formula uses a restricted dependency or capability";
+                audit_.append("agent:"+tok.session_id,"propose_batch_patch",final_branch,resp.error,false);
+                return resp;
+            }
+        }
         RawCellState st;
         auto [valid, err] = wb_.validate_patch_for_staging(p.sheet, p.coord, p.raw_input, st);
         if (!valid) {
@@ -322,7 +344,18 @@ BatchPatchResponse SecurityGatekeeper::propose_batch_patch(
     }
 
     resp.branch_name = final_branch;
-    resp.diff = wb_.versioning().diff_branch(wb_, final_branch);
+    resp.diff = get_staging_diff(tok, final_branch);
+    if (auto_apply_ && !tok.require_staging) {
+        resp.applied = wb_.versioning().approve_and_merge(wb_, final_branch, "agent:" + tok.session_id, resp.error, true);
+        resp.ok = resp.applied;
+        if (!resp.ok) {
+            std::string ignored;
+            wb_.versioning().reject_branch(final_branch, resp.error, ignored);
+        }
+        audit_.append("agent:" + tok.session_id, "auto_apply", final_branch,
+                      resp.ok ? "Applied under user-selected automatic mode" : resp.error, resp.ok);
+        return resp;
+    }
     audit_.append("agent:" + tok.session_id, "propose_batch_patch", final_branch,
                   "Staged " + std::to_string(patches.size()) + " direct changes (" +
                   std::to_string(resp.diff.cascaded_changes.size()) + " cascaded formula impacts)",

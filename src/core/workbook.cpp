@@ -1,6 +1,7 @@
 #include "core/workbook.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 
@@ -75,15 +76,90 @@ int Sheet::find_column_index(std::string_view col_name) const noexcept {
     return -1;
 }
 
+const CellBlock* Sheet::merge_at(CellCoord coord) const {
+    for (const auto& block : merges)
+        if (block.contains(coord)) return &block;
+    return nullptr;
+}
+
+const DataValidation* Sheet::validation_at(CellCoord coord) const {
+    for (auto it = validations.rbegin(); it != validations.rend(); ++it)
+        if (it->range.contains(coord)) return &*it;
+    return nullptr;
+}
+
+std::optional<DataValidation> parse_validation_spec(std::string_view spec, CellBlock range) {
+    std::string text(trim_sv(spec));
+    if (text.empty()) return std::nullopt;
+    DataValidation v;
+    v.range = range;
+    auto lower = ascii_lower(text);
+    bool whole = false;
+    for (std::string_view prefix : {"정수", "int", "whole"}) {
+        if (lower.starts_with(prefix)) {
+            whole = true;
+            text = std::string(trim_sv(std::string_view(text).substr(prefix.size())));
+            break;
+        }
+    }
+    if (auto tilde = text.find('~'); tilde != std::string::npos) {
+        auto number = [](std::string_view s) -> std::optional<double> {
+            s = trim_sv(s);
+            double out{};
+            auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+            if (s.empty() || ec != std::errc{} || end != s.data() + s.size() || !std::isfinite(out)) return std::nullopt;
+            return out;
+        };
+        auto lo = number(std::string_view(text).substr(0, tilde));
+        auto hi = number(std::string_view(text).substr(tilde + 1));
+        if (lo && hi) {
+            v.kind = whole ? ValidationKind::Whole : ValidationKind::Decimal;
+            v.min = std::min(*lo, *hi);
+            v.max = std::max(*lo, *hi);
+            return v;
+        }
+    }
+    if (whole) return std::nullopt;
+    v.kind = ValidationKind::List;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        auto comma = text.find(',', pos);
+        auto item = trim_sv(std::string_view(text).substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        if (!item.empty() && std::find(v.items.begin(), v.items.end(), item) == v.items.end()) v.items.emplace_back(item);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (v.items.empty() || v.items.size() > 1000) return std::nullopt;
+    return v;
+}
+
+std::string validation_spec(const DataValidation& v) {
+    if (v.kind == ValidationKind::List) {
+        std::string out;
+        for (const auto& item : v.items) out += (out.empty() ? "" : ",") + item;
+        return out;
+    }
+    return std::string(v.kind == ValidationKind::Whole ? "정수 " : "") + format_double_roundtrip(v.min) + "~" +
+           format_double_roundtrip(v.max);
+}
+
 Sheet Sheet::clone() const {
     Sheet s;
     s.name = name;
+    s.code_name = code_name;
     s.max_row = max_row;
     s.styles = styles;
+    s.macros = macros;
+    s.pivots = pivots;
+    s.merges = merges;
     s.cond_rules = cond_rules;
+    s.frozen_rows = frozen_rows;
+    s.frozen_cols = frozen_cols;
     s.filter = filter;
     s.charts = charts;
     s.spills = spills;
+    s.row_heights = row_heights;
+    s.validations = validations;
     s.columns.reserve(columns.size());
     for (const auto& c : columns) s.columns.push_back(c.clone());
     return s;
@@ -196,7 +272,7 @@ RawCellState Workbook::capture_raw_state(std::string_view sheet_name, CellCoord 
         st.exists = true;
         st.is_formula = false;
         st.value = v;
-        st.raw_input = v.to_storage_string(true);
+        st.raw_input = cell_input_text(v);
     }
     return st;
 }
@@ -258,6 +334,20 @@ EvalContext Workbook::make_eval_context(
         return s;
     };
 
+    ctx.resolve_spill = [find_sheet](std::string_view sheet, CellCoord coord) -> CellValue {
+        const auto* sh = find_sheet(sheet);
+        if (!sh) return CellValue::from_error(ErrorCode::Ref);
+        const auto it = sh->spills.find(coord);
+        if (it == sh->spills.end()) return CellValue::from_error(ErrorCode::Ref);
+        const auto& info = it->second;
+        if (info.blocked) return CellValue::from_error(ErrorCode::Spill);
+        std::vector<CellValue> cells;
+        cells.reserve(size_t(info.rows) * info.cols);
+        for (uint32_t r = 0; r < info.rows; ++r)
+            for (uint32_t c = 0; c < info.cols; ++c)
+                cells.push_back(sh->columns[coord.col + c].get_value(coord.row + r));
+        return CellValue::from_array(ArrayValue::make(info.rows, info.cols, std::move(cells)));
+    };
     ctx.resolve_cell = [find_sheet, overlay, overlay_computed](std::string_view sheet, CellCoord coord) -> CellValue {
         const Sheet* sh = find_sheet(sheet);
         if (!sh) {
@@ -468,14 +558,11 @@ void Workbook::apply_formula_result(const FullCellKey& node, const CellValue& va
         sh->columns[a.col].set_computed_value(a.row, CellValue::from_error(ErrorCode::ValueError));
         return;
     }
-    if (av.rows == 1 && av.cols == 1) {
-        if (sh->spills.count(a)) clear_spill(*sh, a, &spill_changes);
-        sh->columns[a.col].set_computed_value(a.row, av.cells[0]);
-        return;
-    }
 
     // Is the target block free? Real cells, encrypted columns and other anchors' spills block it.
-    bool blocked = (static_cast<uint64_t>(a.col) + av.cols > 1024);
+    CellBlock target{a, {a.row + av.rows - 1, a.col + av.cols - 1}};
+    bool blocked = uint64_t(a.col) + av.cols > 1024 ||
+                   std::any_of(sh->merges.begin(), sh->merges.end(), [&](const auto& m) { return m.overlaps(target); });
     for (uint32_t r = 0; r < av.rows && !blocked; ++r) {
         for (uint32_t c = 0; c < av.cols && !blocked; ++c) {
             if (r == 0 && c == 0) continue;
@@ -546,6 +633,17 @@ EditResult Workbook::set_cell(
         return res;
     }
 
+    for (const auto& p : sh->pivots)
+        if (p.output.contains(coord)) {
+            res.ok = false;
+            res.error = "Edit the pivot source and refresh the table";
+            return res;
+        }
+    if (const auto* m = sh->merge_at(coord); m && coord != m->start) {
+        res.ok = false;
+        res.error = "Edit the top-left cell of the merged range";
+        return res;
+    }
     if (coord.col >= sh->columns.size()) {
         if (coord.col >= 1024) {
             res.ok = false;
@@ -651,7 +749,7 @@ EditResult Workbook::set_cell(
         recalc_from(fkey);
         res.value = col.get_value(coord.row);
     } else {
-        auto pr = parse_strict_value(raw_input, col.schema.type, col.schema.unit);
+        auto pr = parse_cell_input(raw_input, col.schema.type, col.schema.unit);
         if (!pr.ok) {
             res.ok = false;
             res.value = pr.value;
@@ -703,6 +801,8 @@ std::pair<bool, std::string> Workbook::validate_patch_for_staging(
     RawCellState& out_state) const {
     const Sheet* sh = get_sheet(sheet_name);
     if (!sh) return {false, "Sheet not found: " + sheet_name};
+    if (auto m=sh->merge_at(coord); m && m->start!=coord) return {false,"Merged cell requires its top-left anchor"};
+    for (const auto& p:sh->pivots) if (p.output.contains(coord)) return {false,"Pivot output is read-only"};
     if (coord.col >= sh->columns.size()) {
         return {false, "Column out of bounds for schema of '" + sh->name + "'"};
     }
@@ -730,7 +830,7 @@ std::pair<bool, std::string> Workbook::validate_patch_for_staging(
         return {true, ""};
     }
 
-    auto pr = parse_strict_value(raw_input, col.schema.type, col.schema.unit);
+    auto pr = parse_cell_input(raw_input, col.schema.type, col.schema.unit);
     if (!pr.ok) {
         return {false, pr.error_message};
     }
@@ -829,6 +929,7 @@ std::map<FullCellKey, CellValue> Workbook::simulate_overlay_recalc(
 // ============================================================================
 void Workbook::rewrite_all_formulas(const std::function<std::string(std::string_view, const std::string&)>& fn) {
     for (auto& sh : sheets_) {
+        for (auto& rule : sh.cond_rules) if (rule.kind == CondKind::Formula) rule.criterion = fn(rule.criterion, sh.name);
         for (auto& col : sh.columns) {
             std::vector<std::pair<uint64_t, std::string>> changed;
             for (const auto& [r, f] : col.formulas_map()) {
@@ -929,6 +1030,7 @@ std::shared_ptr<WorkbookSnapshot> Workbook::capture_snapshot() const {
 
 void Workbook::push_structural_undo(std::shared_ptr<WorkbookSnapshot> before, std::string label) {
     if (!before) {
+        ++revision_;
         clear_undo_history();
         return;
     }
@@ -968,6 +1070,7 @@ bool Workbook::rename_sheet(const std::string& old_name, const std::string& new_
     std::string old_exact = target->name;
     std::string new_exact(trimmed);
     target->name = new_exact;
+    for (auto& sh : sheets_) for (auto& p : sh.pivots) if (iequals(p.source_sheet,old_exact)) p.source_sheet=new_exact;
 
     rewrite_all_formulas([&](std::string_view f, const std::string&) {
         return formula_after_sheet_rename(f, old_exact, new_exact);
@@ -989,6 +1092,7 @@ bool Workbook::delete_sheet(const std::string& name, std::string& out_error) {
             auto snap = capture_snapshot();
             std::string exact = sheets_[i].name;
             sheets_.erase(sheets_.begin() + static_cast<ptrdiff_t>(i));
+            for (auto& other : sheets_) std::erase_if(other.pivots,[&](const PivotTable& p){ return iequals(p.source_sheet,exact); });
             rewrite_all_formulas([&](std::string_view f, const std::string&) {
                 return formula_after_sheet_delete(f, exact);
             });
@@ -1088,7 +1192,13 @@ bool Workbook::update_column_schema(
     return true;
 }
 
-bool Workbook::insert_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error) {
+bool Workbook::insert_rows(const std::string& sheet_name, uint64_t at_row, uint64_t count, std::string& out_error) {
+    if (count == 0) return true;
+    if (count > 10'000) {
+        out_error = "Insert at most 10,000 rows at once";
+        return false;
+    }
+    if (!can_shift_pivots(sheet_name,at_row,true,true,out_error)) return false;
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
         out_error = "Sheet not found: " + sheet_name;
@@ -1104,13 +1214,17 @@ bool Workbook::insert_row(const std::string& sheet_name, uint64_t at_row, std::s
 
     auto snap = capture_snapshot();
     for (auto& col : sh->columns) {
-        if (!col.insert_row(at_row, out_error)) return false;
+        for (uint64_t k = 0; k < count; ++k)
+            if (!col.insert_row(at_row, out_error)) {
+                if (snap) restore_snapshot(std::move(*snap));
+                return false;
+            }
     }
     const std::string target = sh->name;
     rewrite_all_formulas([&](std::string_view f, const std::string& host) {
-        return formula_after_row_insert(f, host, target, at_row, 1);
+        return formula_after_row_insert(f, host, target, at_row, count);
     });
-    shift_annotations_rows(*sh, at_row, true);
+    for (uint64_t k = 0; k < count; ++k) shift_annotations_rows(*sh, at_row, true);
     sh->max_row = 0;
     for (const auto& col : sh->columns) {
         if (col.cell_count() > 0) {
@@ -1118,12 +1232,21 @@ bool Workbook::insert_row(const std::string& sheet_name, uint64_t at_row, std::s
         }
     }
     vc_.reject_pending_touching_sheet(target, "rows inserted; please re-propose");
-    push_structural_undo(std::move(snap), "Insert row " + std::to_string(at_row + 1));
+    push_structural_undo(std::move(snap), count == 1 ? "Insert row " + std::to_string(at_row + 1)
+                                                     : "Insert row " + std::to_string(at_row + 1) + "-" +
+                                                           std::to_string(at_row + count));
     rebuild_dag_and_recalc_all();
     return true;
 }
 
-bool Workbook::delete_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error) {
+bool Workbook::delete_rows(const std::string& sheet_name, std::vector<uint64_t> rows, std::string& out_error) {
+    std::sort(rows.begin(), rows.end(), std::greater<>());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    if (rows.empty()) return true;
+    if (rows.size() > 100'000) {
+        out_error = "Delete at most 100,000 rows at once";
+        return false;
+    }
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
         out_error = "Sheet not found: " + sheet_name;
@@ -1138,14 +1261,25 @@ bool Workbook::delete_row(const std::string& sheet_name, uint64_t at_row, std::s
     if (!prepare_encrypted_columns(sh->name, out_error)) return false;
 
     auto snap = capture_snapshot();
-    for (auto& col : sh->columns) {
-        if (!col.delete_row(at_row, out_error)) return false;
-    }
     const std::string target = sh->name;
-    rewrite_all_formulas([&](std::string_view f, const std::string& host) {
-        return formula_after_row_delete(f, host, target, at_row, 1);
-    });
-    shift_annotations_rows(*sh, at_row, false);
+    // Bottom-up, so the remaining row numbers stay valid; formulas see one row removed at a time
+    for (uint64_t at_row : rows) {
+        if (!can_shift_pivots(sheet_name, at_row, true, false, out_error)) {
+            if (snap) restore_snapshot(std::move(*snap));
+            return false;
+        }
+        sh = get_sheet(target);
+        for (auto& col : sh->columns) {
+            if (!col.delete_row(at_row, out_error)) {
+                if (snap) restore_snapshot(std::move(*snap));
+                return false;
+            }
+        }
+        rewrite_all_formulas([&](std::string_view f, const std::string& host) {
+            return formula_after_row_delete(f, host, target, at_row, 1);
+        });
+        shift_annotations_rows(*sh, at_row, false);
+    }
     sh->max_row = 0;
     for (const auto& col : sh->columns) {
         if (col.cell_count() > 0) {
@@ -1153,7 +1287,9 @@ bool Workbook::delete_row(const std::string& sheet_name, uint64_t at_row, std::s
         }
     }
     vc_.reject_pending_touching_sheet(target, "rows deleted; please re-propose");
-    push_structural_undo(std::move(snap), "Delete row " + std::to_string(at_row + 1));
+    std::string label = "Delete row " + std::to_string(rows.back() + 1);
+    if (rows.size() > 1) label += " (" + std::to_string(rows.size()) + ")";
+    push_structural_undo(std::move(snap), label);
     rebuild_dag_and_recalc_all();
     return true;
 }
@@ -1172,6 +1308,16 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
         out_error = "Cannot sort by a locked encrypted column";
         return false;
     }
+    for (const auto& m : sh->merges)
+        if (m.end.row >= first_row) {
+            out_error = "Unmerge the sort range first";
+            return false;
+        }
+    for (const auto& p : sh->pivots)
+        if (p.output.end.row >= first_row) {
+            out_error = "Sort the pivot source and refresh the table";
+            return false;
+        }
     if (sh->max_row <= first_row) return true;
     if (!prepare_encrypted_columns(sh->name, out_error)) return false;
     std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, CellStyle>>> row_styles;
@@ -1312,9 +1458,9 @@ EditResult Workbook::set_cells_batch(
     const std::string& sheet_name,
     const std::vector<std::pair<CellCoord, std::string>>& edits,
     const std::string& author,
-    const std::string& message) {
+    const std::string& message, const CellStyles& styles, const std::vector<std::pair<uint64_t, uint32_t>>& row_heights) {
     EditResult res;
-    if (edits.empty()) return res;
+    if (edits.empty() && styles.empty() && row_heights.empty()) return res;
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
         res.ok = false;
@@ -1325,6 +1471,17 @@ EditResult Workbook::set_cells_batch(
 
     uint32_t max_col = 0;
     for (const auto& [coord, _] : edits) {
+        for (const auto& p : sh->pivots)
+            if (p.output.contains(coord)) {
+                res.ok = false;
+                res.error = "Edit the pivot source and refresh the table";
+                return res;
+            }
+        if (const auto* m = sh->merge_at(coord); m && coord != m->start) {
+            res.ok = false;
+            res.error = "Edit the top-left cell of the merged range";
+            return res;
+        }
         if (coord.col >= 1024) {
             res.ok = false;
             res.value = CellValue::from_error(ErrorCode::Ref);
@@ -1366,7 +1523,7 @@ EditResult Workbook::set_cells_batch(
                 return res;
             }
         } else if (!trimmed.empty()) {
-            auto pr = parse_strict_value(raw, col.schema.type, col.schema.unit);
+            auto pr = col.schema.encrypted ? parse_strict_value(raw,col.schema.type,col.schema.unit) : parse_cell_input(raw,col.schema.type,col.schema.unit);
             if (!pr.ok) {
                 res.ok = false;
                 res.value = pr.value;
@@ -1405,10 +1562,102 @@ EditResult Workbook::set_cells_batch(
         res.value = er.value;
     }
 
-    undo_stack_.push_back(UndoEntry{std::move(undo_changes), nullptr, message});
+    UndoEntry transaction{std::move(undo_changes), nullptr, message};
+    transaction.sheet = sh->name;
+    for (const auto& [coord, style] : styles) {
+        auto it = sh->styles.find(coord);
+        transaction.styles.push_back({coord, it == sh->styles.end() ? CellStyle{} : it->second, style});
+        if (style.is_default()) sh->styles.erase(coord);
+        else sh->styles[coord] = style;
+    }
+    for (auto [row, height] : row_heights) {
+        if (height == Sheet::kDefaultRowHeight) height = 0;
+        if (height) height = std::clamp<uint32_t>(height, 8, 600);
+        auto it = sh->row_heights.find(row);
+        const uint32_t before = it == sh->row_heights.end() ? 0 : it->second;
+        if (before == height) continue;
+        transaction.heights.push_back({row, before, height});
+        if (height) sh->row_heights[row] = height;
+        else sh->row_heights.erase(row);
+    }
+    ++revision_;
+    undo_stack_.push_back(std::move(transaction));
     redo_stack_.clear();
     res.commit_id = vc_.record_commit("main", author, "human", message, std::move(commit_changes));
     return res;
+}
+
+void Workbook::freeze_panes(const std::string& sheet, CellCoord split) {
+    auto* sh = get_sheet(sheet);
+    if (!sh) return;
+    CellCoord old{sh->frozen_rows, sh->frozen_cols};
+    if (old == split) return;
+    UndoEntry tx{{}, nullptr, "틀 고정 변경"};
+    tx.sheet = sheet;
+    tx.panes = std::pair{old, split};
+    sh->frozen_rows = split.row;
+    sh->frozen_cols = split.col;
+    undo_stack_.push_back(std::move(tx));
+    redo_stack_.clear();
+    ++revision_;
+}
+
+void Workbook::resize_column(const std::string& sheet, uint32_t col, uint32_t width) {
+    auto* sh = get_sheet(sheet);
+    if (!sh || col >= sh->columns.size()) return;
+    auto& current = sh->columns[col].schema.width_px;
+    if (current == width) return;
+    UndoEntry tx{{}, nullptr, "열 너비 변경"};
+    tx.sheet = sheet;
+    tx.width = WidthChange{col, current, width};
+    current = width;
+    undo_stack_.push_back(std::move(tx));
+    redo_stack_.clear();
+    ++revision_;
+}
+
+void Workbook::resize_rows(const std::string& sheet, const std::vector<std::pair<uint64_t, uint32_t>>& heights) {
+    auto* sh = get_sheet(sheet);
+    if (!sh) return;
+    UndoEntry tx{{}, nullptr, "행 높이 변경"};
+    tx.sheet = sheet;
+    for (auto [row, height] : heights) {
+        if (height == Sheet::kDefaultRowHeight) height = 0;
+        if (height) height = std::clamp<uint32_t>(height, 8, 600);
+        auto it = sh->row_heights.find(row);
+        uint32_t before = it == sh->row_heights.end() ? 0 : it->second;
+        if (before == height) continue;
+        tx.heights.push_back({row, before, height});
+        if (height) sh->row_heights[row] = height;
+        else sh->row_heights.erase(row);
+    }
+    if (tx.heights.empty()) return;
+    undo_stack_.push_back(std::move(tx));
+    redo_stack_.clear();
+    ++revision_;
+}
+
+static void replay_formatting(Sheet* sheet, const UndoEntry& tx, bool forward) {
+    if (!sheet) return;
+    if (tx.panes) {
+        auto split = forward ? tx.panes->second : tx.panes->first;
+        sheet->frozen_rows = split.row;
+        sheet->frozen_cols = split.col;
+    }
+    if (tx.width && tx.width->col < sheet->columns.size())
+        sheet->columns[tx.width->col].schema.width_px = forward ? tx.width->after : tx.width->before;
+    for (const auto& h : tx.heights) {
+        auto value = forward ? h.after : h.before;
+        if (value) sheet->row_heights[h.row] = value;
+        else sheet->row_heights.erase(h.row);
+    }
+    for (const auto& change : tx.styles) {
+        const auto& style = forward ? change.after : change.before;
+        if (style.is_default())
+            sheet->styles.erase(change.coord);
+        else
+            sheet->styles[change.coord] = style;
+    }
 }
 
 void Workbook::push_cell_undo(std::vector<CellChange> changes, std::string label) {
@@ -1449,6 +1698,8 @@ bool Workbook::undo(const std::string& author) {
         }
         commit_changes.push_back(CellChange{it->sheet, it->coord, std::move(cb), std::move(ca)});
     }
+    replay_formatting(get_sheet(tx.sheet), tx, false);
+    ++revision_;
     redo_stack_.push_back(std::move(tx));
     vc_.record_commit("main", author, "human_undo", "Undo edit", std::move(commit_changes));
     return true;
@@ -1486,6 +1737,8 @@ bool Workbook::redo(const std::string& author) {
         }
         commit_changes.push_back(CellChange{ch.sheet, ch.coord, std::move(cb), std::move(ca)});
     }
+    replay_formatting(get_sheet(tx.sheet), tx, true);
+    ++revision_;
     undo_stack_.push_back(std::move(tx));
     vc_.record_commit("main", author, "human_redo", "Redo edit", std::move(commit_changes));
     return true;
@@ -1558,7 +1811,46 @@ std::optional<std::pair<uint64_t, uint64_t>> shift_span(uint64_t lo, uint64_t hi
 
 } // namespace
 
+bool Workbook::can_shift_pivots(const std::string& name, uint64_t at, bool row, bool insert, std::string& error) const {
+    for (const auto& sh : sheets_)
+        for (const auto& p : sh.pivots) {
+            auto start = row ? p.output.start.row : p.output.start.col;
+            auto end = row ? p.output.end.row : p.output.end.col;
+            if (iequals(sh.name, name) && at <= end && (at > start || (!insert && at == start))) {
+                error = "Cannot change part of a pivot table";
+                return false;
+            }
+            if (!insert && iequals(p.source_sheet, name) &&
+                (row ? at == p.source.start.row || (p.source.end.row == p.source.start.row + 1 && at == p.source.end.row)
+                     : at == p.group_col || at == p.value_col)) {
+                error = "This row or field is required by a pivot table";
+                return false;
+            }
+        }
+    return true;
+}
+
 void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
+    for (auto& owner : sheets_) {
+        std::erase_if(owner.pivots, [&](PivotTable& p) {
+            if (iequals(p.source_sheet, sh.name)) {
+                auto span = shift_span(p.source.start.row, p.source.end.row, at, insert);
+                if (!span) return true;
+                if (span->first == span->second) return true;
+                p.source.start.row = static_cast<decltype(p.source.start.row)>(span->first);
+                p.source.end.row = static_cast<decltype(p.source.end.row)>(span->second);
+            }
+            if (&owner == &sh) {
+                if (at > p.output.start.row && at <= p.output.end.row) return true;
+                if (!insert && at == p.output.start.row) return true;
+                auto span = shift_span(p.output.start.row, p.output.end.row, at, insert);
+                if (!span) return true;
+                p.output.start.row = static_cast<decltype(p.output.start.row)>(span->first);
+                p.output.end.row = static_cast<decltype(p.output.end.row)>(span->second);
+            }
+            return false;
+        });
+    }
     std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
     for (auto& [cc, st] : sh.styles) {
         if (!insert && cc.row == at) continue;
@@ -1569,6 +1861,13 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
     }
     sh.styles = std::move(moved);
 
+    std::erase_if(sh.merges, [&](CellBlock& m) {
+        auto span = shift_span(m.start.row, m.end.row, at, insert);
+        if (!span) return true;
+        m.start.row = static_cast<decltype(m.start.row)>(span->first);
+        m.end.row = static_cast<decltype(m.end.row)>(span->second);
+        return m.start == m.end;
+    });
     std::vector<CondRule> rules;
     for (auto r : sh.cond_rules) {
         auto span = shift_span(r.start.row, r.end.row, at, insert);
@@ -1584,6 +1883,24 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
         else if (!insert && at == sh.filter.header_row) sh.filter = AutoFilter{};
         else if (!insert && at < sh.filter.header_row) --sh.filter.header_row;
     }
+    // Frozen panes keep covering the same rows (Excel grows/shrinks the pane)
+    if (at < sh.frozen_rows) {
+        if (insert) ++sh.frozen_rows;
+        else --sh.frozen_rows;
+    }
+    std::map<uint64_t, uint32_t> heights;
+    for (auto [r, h] : sh.row_heights) {
+        if (!insert && r == at) continue;
+        heights[insert && r >= at ? r + 1 : !insert && r > at ? r - 1 : r] = h;
+    }
+    sh.row_heights = std::move(heights);
+    std::erase_if(sh.validations, [&](DataValidation& v) {
+        auto span = shift_span(v.range.start.row, v.range.end.row, at, insert);
+        if (!span) return true;
+        v.range.start.row = span->first;
+        v.range.end.row = span->second;
+        return false;
+    });
 
     std::vector<ChartSpec> charts;
     for (auto c : sh.charts) {
@@ -1599,6 +1916,30 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
 }
 
 void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
+    for (auto& owner : sheets_) {
+        std::erase_if(owner.pivots, [&](PivotTable& p) {
+            if (iequals(p.source_sheet, sh.name)) {
+                auto span = shift_span(p.source.start.col, p.source.end.col, at, insert);
+                if (!span) return true;
+                if (!insert && (at == p.group_col || at == p.value_col)) return true;
+                if (insert && at <= p.group_col) ++p.group_col;
+                if (!insert && at < p.group_col) --p.group_col;
+                if (insert && at <= p.value_col) ++p.value_col;
+                if (!insert && at < p.value_col) --p.value_col;
+                p.source.start.col = static_cast<decltype(p.source.start.col)>(span->first);
+                p.source.end.col = static_cast<decltype(p.source.end.col)>(span->second);
+            }
+            if (&owner == &sh) {
+                if (at > p.output.start.col && at <= p.output.end.col) return true;
+                if (!insert && at == p.output.start.col) return true;
+                auto span = shift_span(p.output.start.col, p.output.end.col, at, insert);
+                if (!span) return true;
+                p.output.start.col = static_cast<decltype(p.output.start.col)>(span->first);
+                p.output.end.col = static_cast<decltype(p.output.end.col)>(span->second);
+            }
+            return false;
+        });
+    }
     std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
     for (auto& [cc, st] : sh.styles) {
         if (!insert && cc.col == at) continue;
@@ -1609,6 +1950,13 @@ void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
     }
     sh.styles = std::move(moved);
 
+    std::erase_if(sh.merges, [&](CellBlock& m) {
+        auto span = shift_span(m.start.col, m.end.col, at, insert);
+        if (!span) return true;
+        m.start.col = static_cast<decltype(m.start.col)>(span->first);
+        m.end.col = static_cast<decltype(m.end.col)>(span->second);
+        return m.start == m.end;
+    });
     std::vector<CondRule> rules;
     for (auto r : sh.cond_rules) {
         auto span = shift_span(r.start.col, r.end.col, at, insert);
@@ -1634,9 +1982,30 @@ void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
                 if (!insert && c > at) --nc;
                 crit[nc] = t;
             }
+            std::map<uint32_t, FilterClause> second;
+            for (const auto& [c, t] : sh.filter.second) {
+                if (!insert && c == at) continue;
+                second[insert && c >= at ? c + 1 : !insert && c > at ? c - 1 : c] = t;
+            }
+            decltype(sh.filter.values) values;
+            for (auto& [c, set] : sh.filter.values)
+                if (insert || c != at) values[insert && c>=at ? c+1 : !insert && c>at ? c-1 : c] = std::move(set);
+            sh.filter.values = std::move(values);
+            sh.filter.second = std::move(second);
             sh.filter.criteria = std::move(crit);
         }
     }
+    if (at < sh.frozen_cols) {
+        if (insert) ++sh.frozen_cols;
+        else --sh.frozen_cols;
+    }
+    std::erase_if(sh.validations, [&](DataValidation& v) {
+        auto span = shift_span(v.range.start.col, v.range.end.col, at, insert);
+        if (!span) return true;
+        v.range.start.col = static_cast<uint32_t>(span->first);
+        v.range.end.col = static_cast<uint32_t>(span->second);
+        return false;
+    });
 
     std::vector<ChartSpec> charts;
     for (auto c : sh.charts) {
@@ -1651,13 +2020,15 @@ void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
     sh.charts = std::move(charts);
 }
 
-bool Workbook::insert_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error) {
+bool Workbook::insert_columns(const std::string& sheet_name, uint32_t at_col, uint32_t count, std::string& out_error) {
+    if (count == 0) return true;
+    if (!can_shift_pivots(sheet_name,at_col,false,true,out_error)) return false;
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
         out_error = "Sheet not found: " + sheet_name;
         return false;
     }
-    if (sh->columns.size() >= 1024) {
+    if (sh->columns.size() + count > 1024) {
         out_error = "Column limit (1024) reached";
         return false;
     }
@@ -1665,45 +2036,55 @@ bool Workbook::insert_column(const std::string& sheet_name, uint32_t at_col, std
     at_col = std::min<uint32_t>(at_col, static_cast<uint32_t>(sh->columns.size()));
 
     auto snap = capture_snapshot();
-    sh->columns.insert(sh->columns.begin() + at_col,
-                       Column(ColumnSchema{default_column_label(at_col), StrongType::Any, Unit{}, false, "", 110}));
-    // Columns that were simply named after their letter keep matching their new position
-    for (uint32_t i = at_col + 1; i < sh->columns.size(); ++i) {
-        if (sh->columns[i].schema.name == default_column_label(i - 1)) sh->columns[i].schema.name = default_column_label(i);
-    }
     const std::string target = sh->name;
+    for (uint32_t k = 0; k < count; ++k) {
+        sh->columns.insert(sh->columns.begin() + at_col,
+                           Column(ColumnSchema{default_column_label(at_col), StrongType::Any, Unit{}, false, "", 110}));
+        // Columns that were simply named after their letter keep matching their new position
+        for (uint32_t i = at_col + 1; i < sh->columns.size(); ++i) {
+            if (sh->columns[i].schema.name == default_column_label(i - 1)) sh->columns[i].schema.name = default_column_label(i);
+        }
+        shift_annotations_cols(*sh, at_col, true);
+    }
+    for (uint32_t k = 0; k < count; ++k) sh->columns[at_col + k].schema.name = default_column_label(at_col + k);
     rewrite_all_formulas([&](std::string_view f, const std::string& host) {
-        return formula_after_col_insert(f, host, target, at_col, 1);
+        return formula_after_col_insert(f, host, target, at_col, count);
     });
-    shift_annotations_cols(*sh, at_col, true);
     vc_.reject_pending_touching_sheet(target, "columns inserted; please re-propose");
-    push_structural_undo(std::move(snap), "Insert column " + default_column_label(at_col));
+    push_structural_undo(std::move(snap), count == 1 ? "Insert column " + default_column_label(at_col)
+                                                     : "Insert column " + default_column_label(at_col) + "-" +
+                                                           default_column_label(at_col + count - 1));
     rebuild_dag_and_recalc_all();
     return true;
 }
 
-bool Workbook::delete_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error) {
+bool Workbook::delete_columns(const std::string& sheet_name, uint32_t at_col, uint32_t count, std::string& out_error) {
     Sheet* sh = get_sheet(sheet_name);
-    if (!sh || at_col >= sh->columns.size()) {
+    if (!sh || at_col >= sh->columns.size() || count == 0) {
         out_error = "Invalid sheet or column index";
         return false;
     }
-    if (sh->columns.size() <= 1) {
+    count = std::min<uint32_t>(count, static_cast<uint32_t>(sh->columns.size()) - at_col);
+    if (sh->columns.size() <= count) {
         out_error = "Cannot delete the last column";
         return false;
     }
+    for (uint32_t k = 0; k < count; ++k)
+        if (!can_shift_pivots(sheet_name, at_col + k, false, false, out_error)) return false;
     if (!prepare_encrypted_columns(sh->name, out_error)) return false;
 
     auto snap = capture_snapshot();
-    sh->columns.erase(sh->columns.begin() + at_col);
-    for (uint32_t i = at_col; i < sh->columns.size(); ++i) {
-        if (sh->columns[i].schema.name == default_column_label(i + 1)) sh->columns[i].schema.name = default_column_label(i);
-    }
     const std::string target = sh->name;
-    rewrite_all_formulas([&](std::string_view f, const std::string& host) {
-        return formula_after_col_delete(f, host, target, at_col, 1);
-    });
-    shift_annotations_cols(*sh, at_col, false);
+    for (uint32_t k = 0; k < count; ++k) {
+        sh->columns.erase(sh->columns.begin() + at_col);
+        for (uint32_t i = at_col; i < sh->columns.size(); ++i) {
+            if (sh->columns[i].schema.name == default_column_label(i + 1)) sh->columns[i].schema.name = default_column_label(i);
+        }
+        rewrite_all_formulas([&](std::string_view f, const std::string& host) {
+            return formula_after_col_delete(f, host, target, at_col, 1);
+        });
+        shift_annotations_cols(*sh, at_col, false);
+    }
     sh->max_row = 0;
     for (const auto& col : sh->columns) {
         if (col.cell_count() > 0) sh->max_row = std::max(sh->max_row, col.max_row_index() + 1);
@@ -1755,11 +2136,229 @@ bool Workbook::clear_formatting(const std::string& sheet_name, CellCoord s, Cell
     return apply_style(sheet_name, s, e, [](CellStyle& st) { st = CellStyle{}; }, "Clear formatting", out_error);
 }
 
+bool Workbook::record_cell_macro(const std::string& sheet, CellBlock range, const std::string& name, std::string& error) {
+    Sheet* sh = get_sheet(sheet);
+    if (!sh || name.empty() || range.end.col >= 1024 || range.end.col < range.start.col || range.end.row < range.start.row ||
+        range.end.row - range.start.row >= 10000 || (range.end.row - range.start.row + 1) * (range.end.col - range.start.col + 1) > 10000) {
+        error = "Select up to 10,000 cells and enter a macro name";
+        return false;
+    }
+    CellMacro macro{range.start, range.end.col - range.start.col + 1};
+    for (uint64_t i = 0; i <= range.end.row - range.start.row; ++i) {
+        for (uint32_t c = range.start.col; c <= range.end.col; ++c) {
+            if (c < sh->columns.size() && sh->columns[c].schema.encrypted) {
+                error = "Encrypted inputs cannot be recorded";
+                return false;
+            }
+            auto raw = capture_raw_state(sheet, {range.start.row + i, c});
+            macro.inputs.push_back(raw.exists ? raw.raw_input : "");
+        }
+    }
+    auto snap = capture_snapshot();
+    sh->macros[name] = std::move(macro);
+    push_structural_undo(std::move(snap), "Record cell macro");
+    return true;
+}
+EditResult Workbook::run_cell_macro(const std::string& sheet, const std::string& name, CellCoord target) {
+    auto* sh = get_sheet(sheet);
+    if (!sh || !sh->macros.contains(name)) return {false, {}, "Unknown cell macro"};
+    const auto& macro = sh->macros.at(name);
+    if (!macro.columns || macro.inputs.empty() || macro.inputs.size() > 10000 || target.col >= 1024 || macro.columns > 1024 - target.col ||
+        target.row > kWholeColumnLastRow || macro.inputs.size() / macro.columns > kWholeColumnLastRow - target.row + 1)
+        return {false, {}, "Macro exceeds worksheet limits"};
+    std::vector<std::pair<CellCoord, std::string>> edits;
+    for (size_t i = 0; i < macro.inputs.size(); ++i) {
+        auto input = macro.inputs[i];
+        if (input.starts_with('='))
+            input = offset_formula(input, int64_t(target.row) - int64_t(macro.origin.row), int64_t(target.col) - macro.origin.col);
+        edits.emplace_back(CellCoord{target.row + i / macro.columns, target.col + uint32_t(i % macro.columns)}, std::move(input));
+    }
+    return set_cells_batch(sheet, edits, "human", "Run macro " + name);
+}
+
+CellValue PivotGroup::result(PivotOp op) const {
+    if (op == PivotOp::Count) return CellValue::from_int(static_cast<int64_t>(present));
+    if (op == PivotOp::Average && !numbers) return CellValue::from_error(ErrorCode::DivZero);
+    return CellValue::from_double(op == PivotOp::Average ? total / numbers : total);
+}
+
+bool Workbook::pivot_data(const PivotTable& p, PivotData& data, std::string& error) const {
+    const auto* src = get_sheet(p.source_sheet);
+    if (!src || p.source.start.row >= p.source.end.row || p.source.end.row - p.source.start.row > 1048575 ||
+        p.source.end.col >= (src ? src->columns.size() : 0) || p.group_col == p.value_col ||
+        !p.source.contains({p.source.start.row, p.group_col}) || !p.source.contains({p.source.start.row, p.value_col})) {
+        error = "Invalid pivot source or fields";
+        return false;
+    }
+    for (uint32_t c = p.source.start.col; c <= p.source.end.col; ++c) {
+        if (src->columns[c].schema.encrypted) {
+            error = "Pivot sources must use unencrypted columns";
+            return false;
+        }
+    }
+    if ((p.source.end.row - p.source.start.row) * (uint64_t(p.source.end.col) - p.source.start.col + 1) > 2000000) {
+        error = "Pivot cache exceeds 2,000,000 source cells";
+        return false;
+    }
+    data = {};
+    std::map<std::pair<size_t, std::string>, size_t> index;
+    for (uint64_t r = p.source.start.row + 1; r <= p.source.end.row; ++r) {
+        auto label = src->columns[p.group_col].get_value(r);
+        auto value = src->columns[p.value_col].get_value(r);
+        auto key = label.is_numeric() ? std::make_pair(size_t(0), format_double_roundtrip(*label.as_double()))
+                                      : std::make_pair(label.data.index() + 1, label.to_storage_string(false));
+        auto [it, inserted] = index.emplace(std::move(key), data.groups.size());
+        if (inserted) data.groups.push_back({label});
+        for (auto* group : {&data.groups[it->second], &data.grand}) {
+            if (!value.is_empty()) ++group->present;
+            if (value.is_numeric()) {
+                group->total += *value.as_double();
+                ++group->numbers;
+            }
+        }
+    }
+    return true;
+}
+
+namespace {
+bool write_pivot_output(Sheet& sheet, PivotTable& p, const PivotData& data, std::string& error) {
+    const auto start = p.output.start;
+    if (start.col >= 1023 || start.row > 1048575 || data.groups.size() + 2 > 1048576 - start.row) {
+        error = "Pivot result exceeds worksheet limits";
+        return false;
+    }
+    const CellBlock next{start, {start.row + data.groups.size() + 1, start.col + 1}};
+    for (const auto& m : sheet.merges)
+        if (m.overlaps(next)) {
+            error = "Pivot result overlaps merged cells";
+            return false;
+        }
+    for (uint32_t c = start.col; c <= next.end.col && c < sheet.columns.size(); ++c) {
+        if (sheet.columns[c].schema.encrypted || sheet.columns[c].schema.type != StrongType::Any) {
+            error = "Pivot output needs general, unencrypted columns";
+            return false;
+        }
+        for (uint64_t r = start.row; r <= next.end.row; ++r)
+            if (!p.output.contains({r, c}) && (sheet.columns[c].has_real_cell(r) || sheet.columns[c].has_spill(r))) {
+                error = "Move cells below the pivot before refreshing";
+                return false;
+            }
+    }
+    while (sheet.columns.size() <= next.end.col)
+        sheet.columns.emplace_back(ColumnSchema{default_column_label(static_cast<uint32_t>(sheet.columns.size()))});
+    for (uint32_t c = start.col; c <= next.end.col; ++c)
+        for (uint64_t r = start.row; r <= p.output.end.row; ++r)
+            sheet.columns[c].clear_cell(r);
+    auto& labels = sheet.columns[start.col];
+    auto& values = sheet.columns[start.col + 1];
+    labels.set_value(start.row, CellValue::from_string("행 레이블"));
+    values.set_value(start.row, CellValue::from_string(p.caption));
+    uint64_t r = start.row + 1;
+    for (const auto& g : data.groups) {
+        labels.set_value(r, g.label.is_empty() ? CellValue::from_string("(빈 값)") : g.label);
+        values.set_value(r++, g.result(p.op));
+    }
+    labels.set_value(r, CellValue::from_string("총합계"));
+    values.set_value(r, data.grand.result(p.op));
+    sheet.max_row = std::max(sheet.max_row, r + 1);
+    p.output = next;
+    return true;
+}
+}
+
+bool Workbook::create_pivot(const std::string& output_sheet, PivotTable p, std::string& error) {
+    PivotData data;
+    if (!pivot_data(p, data, error)) return false;
+    auto before = capture_snapshot();
+    if (get_sheet(output_sheet) || !create_sheet(output_sheet)) {
+        error = "Choose a new pivot sheet name";
+        return false;
+    }
+    Sheet& result = *get_sheet(output_sheet);
+    p.output = {};
+    if (!write_pivot_output(result, p, data, error)) {
+        sheets_.pop_back();
+        return false;
+    }
+    result.pivots.push_back(std::move(p));
+    push_structural_undo(std::move(before), "Create PivotTable");
+    return true;
+}
+
+bool Workbook::refresh_pivot(const std::string& sheet, size_t index, std::string& error) {
+    auto* sh = get_sheet(sheet);
+    if (!sh || index >= sh->pivots.size()) {
+        error = "Select a pivot table";
+        return false;
+    }
+    auto& p = sh->pivots[index];
+    PivotData data;
+    if (!pivot_data(p, data, error)) return false;
+    auto before = capture_snapshot();
+    if (!write_pivot_output(*sh, p, data, error)) return false;
+    push_structural_undo(std::move(before), "Refresh PivotTable");
+    rebuild_dag_and_recalc_all();
+    return true;
+}
+
+bool Workbook::merge_cells(const std::string& sheet, CellBlock range, bool unmerge, std::string& error) {
+    auto* sh = get_sheet(sheet);
+    if (!sh || range.end.col >= 1024 || range.start.row > range.end.row || range.start.col > range.end.col) {
+        error = "Invalid merge range";
+        return false;
+    }
+    auto overlaps = [&](const CellBlock& b) { return range.overlaps(b); };
+    if (!unmerge)
+        for (const auto& p : sh->pivots)
+            if (range.overlaps(p.output)) {
+                error = "Cannot merge cells in a pivot table";
+                return false;
+            }
+    if (unmerge) {
+        if (std::none_of(sh->merges.begin(), sh->merges.end(), overlaps)) return true;
+    } else {
+        if (range.start == range.end) {
+            error = "Select two or more cells";
+            return false;
+        }
+        if (std::any_of(sh->merges.begin(), sh->merges.end(), overlaps)) {
+            error = "Unmerge the overlapping range first";
+            return false;
+        }
+        for (const auto& [a, s] : sh->spills)
+            if (range.overlaps({a, {a.row + s.rows - 1, a.col + s.cols - 1}})) {
+                error = "Range overlaps a dynamic array";
+                return false;
+            }
+        for (uint32_t c = range.start.col; c <= range.end.col && c < sh->columns.size(); ++c)
+            for (auto r : sh->columns[c].occupied_rows())
+                if (range.contains({r, c}) && CellCoord{r, c} != range.start) {
+                    error = "Move other cell contents before merging";
+                    return false;
+                }
+    }
+    auto snap = capture_snapshot();
+    if (unmerge)
+        std::erase_if(sh->merges, overlaps);
+    else
+        sh->merges.push_back(range);
+    push_structural_undo(std::move(snap), unmerge ? "Unmerge cells" : "Merge cells");
+    rebuild_dag_and_recalc_all();
+    return true;
+}
+
 bool Workbook::add_cond_rule(const std::string& sheet_name, CondRule rule, std::string& out_error) {
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
         out_error = "Sheet not found: " + sheet_name;
         return false;
+    }
+    if (rule.kind == CondKind::Formula) {
+        auto cf = FormulaCompiler::compile(rule.criterion);
+        if (!cf->compile_ok) {
+            out_error = cf->error_msg;
+            return false;
+        }
     }
     if (trim_sv(rule.criterion).empty() && rule.criterion != "") {
         out_error = "Condition is empty";
@@ -1788,13 +2387,154 @@ bool Workbook::clear_cond_rules(const std::string& sheet_name, CellCoord s, Cell
     return true;
 }
 
-std::optional<CellStyle> Workbook::cond_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const {
+bool Workbook::add_validation(const std::string& sheet_name, DataValidation rule, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    if (rule.kind == ValidationKind::List && rule.items.empty()) {
+        out_error = "The list has no entries";
+        return false;
+    }
+    if (rule.kind != ValidationKind::List && !(rule.min <= rule.max)) {
+        out_error = "Minimum must not exceed maximum";
+        return false;
+    }
+    auto snap = capture_snapshot();
+    // A new rule replaces older ones on the same cells (Excel keeps one rule per cell)
+    std::vector<DataValidation> kept;
+    for (auto& v : sh->validations) {
+        if (!v.range.overlaps(rule.range)) {
+            kept.push_back(std::move(v));
+            continue;
+        }
+        // keep the parts of the old block outside the new one (up to four strips)
+        const auto& a = v.range;
+        const auto& b = rule.range;
+        auto add = [&](CellCoord s, CellCoord e) {
+            if (s.row > e.row || s.col > e.col) return;
+            DataValidation part = v;
+            part.range = {s, e};
+            kept.push_back(std::move(part));
+        };
+        if (a.start.row < b.start.row) add(a.start, {b.start.row - 1, a.end.col});
+        if (a.end.row > b.end.row) add({b.end.row + 1, a.start.col}, a.end);
+        const uint64_t r0 = std::max(a.start.row, b.start.row), r1 = std::min(a.end.row, b.end.row);
+        if (a.start.col < b.start.col) add({r0, a.start.col}, {r1, b.start.col - 1});
+        if (a.end.col > b.end.col) add({r0, b.end.col + 1}, {r1, a.end.col});
+    }
+    kept.push_back(std::move(rule));
+    sh->validations = std::move(kept);
+    push_structural_undo(std::move(snap), "Add data validation");
+    ++revision_;
+    return true;
+}
+
+bool Workbook::clear_validations(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    const CellBlock target{s, e};
+    if (std::none_of(sh->validations.begin(), sh->validations.end(),
+                     [&](const DataValidation& v) { return v.range.overlaps(target); }))
+        return true;
+    auto snap = capture_snapshot();
+    std::erase_if(sh->validations, [&](const DataValidation& v) { return v.range.overlaps(target); });
+    push_structural_undo(std::move(snap), "Clear data validation");
+    ++revision_;
+    return true;
+}
+
+std::optional<std::string> Workbook::check_validation(std::string_view sheet_name, CellCoord coord, std::string_view raw_input) const {
+    const Sheet* sh = get_sheet(sheet_name);
+    if (!sh) return std::nullopt;
+    const DataValidation* v = sh->validation_at(coord);
+    auto text = trim_sv(raw_input);
+    if (!v || text.empty()) return std::nullopt; // blanks are allowed, like Excel's default
+    if (text.front() == '=') return std::nullopt; // formulas are checked by their result type, not here
+    if (v->kind == ValidationKind::List) {
+        for (const auto& item : v->items)
+            if (item == text) return std::nullopt;
+        std::string list;
+        for (size_t i = 0; i < v->items.size() && i < 8; ++i) list += (i ? ", " : "") + v->items[i];
+        if (v->items.size() > 8) list += ", ...";
+        return "목록에 있는 값만 입력할 수 있습니다: " + list;
+    }
+    auto pr = parse_strict_value(text, StrongType::Any, Unit{});
+    auto number = pr.ok ? pr.value.as_double() : std::nullopt;
+    const bool whole = v->kind == ValidationKind::Whole;
+    if (!number || (whole && std::floor(*number) != *number) || *number < v->min || *number > v->max)
+        return std::string(whole ? "정수" : "숫자") + " " + format_double_roundtrip(v->min) + " ~ " +
+               format_double_roundtrip(v->max) + " 사이만 입력할 수 있습니다";
+    return std::nullopt;
+}
+
+std::optional<CellStyle> Workbook::cond_style(std::string_view sheet_name, CellCoord coord, const CellValue& v, std::optional<DataBar>* bar, CondExtentCache* extents) const {
     const Sheet* sh = get_sheet(sheet_name);
     if (!sh || sh->cond_rules.empty()) return std::nullopt;
     std::optional<CellStyle> out;
     for (const auto& r : sh->cond_rules) {
         if (coord.row < r.start.row || coord.row > r.end.row || coord.col < r.start.col || coord.col > r.end.col) continue;
-        if (!criteria_text_matches(r.criterion, v)) continue;
+        if (r.kind == CondKind::Formula) {
+            auto cf = FormulaCompiler::compile(
+                offset_formula(r.criterion, static_cast<int64_t>(coord.row - r.start.row), coord.col - r.start.col));
+            auto ctx = make_eval_context(sh->name, nullptr, nullptr, coord);
+            ctx.call_wasm = {};
+            auto result = FormulaVM::evaluate(*cf, ctx);
+            if (!(result.is_bool() ? std::get<bool>(result.data) : result.as_double().value_or(0) != 0)) continue;
+        } else if (r.kind == CondKind::ColorScale || r.kind == CondKind::DataBar) {
+            if (!v.is_numeric()) continue;
+            CondExtent extent;
+            if (extents && extents->contains(&r))
+                extent = extents->at(&r);
+            else {
+                extent.low = std::numeric_limits<double>::infinity();
+                extent.high = -extent.low;
+                std::vector<double> samples;
+                for (uint32_t c = r.start.col; c <= r.end.col && c < sh->columns.size(); ++c)
+                    sh->columns[c].visit_numbers(r.start.row, r.end.row, [&](double value) {
+                        extent.low = std::min(extent.low, value);
+                        extent.high = std::max(extent.high, value);
+                        if (r.midpoint_color) samples.push_back(value);
+                    });
+                if (!samples.empty()) {
+                    auto mid = samples.begin() + samples.size() / 2;
+                    std::nth_element(samples.begin(), mid, samples.end());
+                    extent.median = samples.size() % 2 ? *mid : *mid / 2 + *std::max_element(samples.begin(), mid) / 2;
+                }
+                if (extents) (*extents)[&r] = extent;
+            }
+            if (extent.high < extent.low) continue;
+            auto color = r.style.fill_color.value_or(0x638EC6);
+            auto low_color = r.low_color;
+            double lo = extent.low, hi = extent.high;
+            if (r.midpoint_color) {
+                if (*v.as_double() <= extent.median) {
+                    hi = extent.median;
+                    color = *r.midpoint_color;
+                } else {
+                    lo = extent.median;
+                    low_color = *r.midpoint_color;
+                }
+            }
+            const double fraction = hi == lo ? 1 : std::clamp((*v.as_double() - lo) / (hi - lo), 0.0, 1.0);
+            if (r.kind == CondKind::DataBar) {
+                if (bar) *bar = DataBar{fraction, color, hi == lo ? 0 : std::clamp(-lo / (hi - lo), 0.0, 1.0)};
+            } else {
+                uint32_t rgb = 0;
+                for (unsigned shift : {0, 8, 16}) {
+                    const double a = (low_color >> shift) & 255, b = (color >> shift) & 255;
+                    rgb |= uint32_t(std::lround(a + (b - a) * fraction)) << shift;
+                }
+                if (!out) out = CellStyle{};
+                out->fill_color = rgb;
+            }
+            continue;
+        } else if (!criteria_text_matches(r.criterion, v))
+            continue;
         if (!out) out = CellStyle{};
         if (r.style.bold) out->bold = true;
         if (r.style.italic) out->italic = true;
@@ -1805,10 +2545,10 @@ std::optional<CellStyle> Workbook::cond_style(std::string_view sheet_name, CellC
     return out;
 }
 
-CellStyle Workbook::effective_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const {
+CellStyle Workbook::effective_style(std::string_view sheet_name, CellCoord coord, const CellValue& v, std::optional<DataBar>* bar, CondExtentCache* extents) const {
     CellStyle st;
     if (const CellStyle* base = cell_style(sheet_name, coord)) st = *base;
-    if (auto cs = cond_style(sheet_name, coord, v)) {
+    if (auto cs = cond_style(sheet_name, coord, v, bar, extents)) {
         st.bold = st.bold || cs->bold;
         st.italic = st.italic || cs->italic;
         st.underline = st.underline || cs->underline;
@@ -1841,7 +2581,7 @@ bool Workbook::set_filter(const std::string& sheet_name, uint64_t header_row, ui
     return true;
 }
 
-bool Workbook::set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error) {
+bool Workbook::set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error, std::optional<FilterClause> second, std::optional<std::set<std::string>> values) {
     Sheet* sh = get_sheet(sheet_name);
     if (!sh || !sh->filter.active) {
         out_error = "Turn on the filter first";
@@ -1852,7 +2592,11 @@ bool Workbook::set_filter_criterion(const std::string& sheet_name, uint32_t col,
         return false;
     }
     auto snap = capture_snapshot();
-    if (criterion.empty()) sh->filter.criteria.erase(col);
+    sh->filter.second.erase(col);
+    if (!criterion.empty() && second) sh->filter.second[col] = std::move(*second);
+    sh->filter.values.erase(col);
+    if (values) { sh->filter.values[col] = std::move(*values); sh->filter.criteria[col] = criterion; }
+    else if (criterion.empty()) sh->filter.criteria.erase(col);
     else sh->filter.criteria[col] = criterion;
     push_structural_undo(std::move(snap), "Filter column " + default_column_label(col));
     return true;
@@ -1875,7 +2619,17 @@ bool Workbook::row_hidden(const Sheet& sh, uint64_t row) const {
     const AutoFilter& f = sh.filter;
     if (!f.active || f.criteria.empty() || row <= f.header_row || row >= sh.max_row) return false;
     for (const auto& [c, crit] : f.criteria) {
-        if (!criteria_text_matches(crit, get_cell_value(sh.name, CellCoord{row, c}, false))) return true;
+        auto value = get_cell_value(sh.name, {row, c}, false);
+        if (auto it = f.values.find(c); it != f.values.end()) {
+            if (!it->second.contains(value.to_raw_string())) return true;
+            continue;
+        }
+        bool match = criteria_text_matches(crit, value);
+        if (auto it = f.second.find(c); it != f.second.end()) {
+            bool other = criteria_text_matches(it->second.criterion, value);
+            match = it->second.conjunction ? match && other : match || other;
+        }
+        if (!match) return true;
     }
     return false;
 }

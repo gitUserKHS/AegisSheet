@@ -224,7 +224,7 @@ bool VersionControl::approve_and_merge(
     Workbook& wb,
     const std::string& branch_name,
     const std::string& human_reviewer,
-    std::string& out_error) {
+    std::string& out_error, bool automatic) {
     StagingBranch* br = find_branch_mut(branch_name);
     if (!br) {
         out_error = "Branch not found: " + branch_name;
@@ -239,6 +239,11 @@ bool VersionControl::approve_and_merge(
         return false;
     }
 
+    for (const auto& [key,state]:br->overlay) {
+        RawCellState validated;
+        auto [valid,error]=wb.validate_patch_for_staging(key.sheet,key.coord,state.raw_input,validated);
+        if (!valid) { out_error=key.label()+": "+error; return false; }
+    }
     std::vector<CellChange> changes;
     for (const auto& [key, after_state] : br->overlay) {
         RawCellState before_state = wb.capture_raw_state(key.sheet, key.coord);
@@ -247,10 +252,12 @@ bool VersionControl::approve_and_merge(
             key.coord,
             after_state.raw_input,
             human_reviewer + " (via " + br->author + ")",
-            "human_approved_merge",
+            automatic ? "agent_auto_merge" : "human_approved_merge",
             "Merge staging branch " + branch_name,
             false);
         if (!er.ok) {
+            for (auto it = changes.rbegin(); it != changes.rend(); ++it)
+                wb.set_cell(it->sheet, it->coord, it->before.raw_input, human_reviewer, "rollback", "", false);
             out_error = "Merge failed on " + key.label() + ": " + er.error;
             return false;
         }
@@ -263,7 +270,7 @@ bool VersionControl::approve_and_merge(
     record_commit(
         "main",
         human_reviewer,
-        "human_approved_agent",
+        automatic ? "agent_auto_applied" : "human_approved_agent",
         "Approved & merged '" + branch_name + "': " + br->description,
         std::move(changes));
     return true;

@@ -235,7 +235,7 @@ JsonValue McpServer::build_tools_list() const {
         p["description"] = make_prop("string", "Human-readable explanation of proposed edits");
         p["patches"] = make_prop("array", "Array of {sheet, cell, value} atomic patch items");
         tools.push_back(make_tool("propose_batch_patch",
-            "Atomically validates and stages cell edits into an isolated draft branch for Human-in-the-Loop approval.",
+            "Validates a batch of edits. The host approval setting determines whether it is staged for review or applied immediately.",
             std::move(p), {"description", "patches"}));
     }
     {
@@ -447,9 +447,17 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             return make_tool_response(obj, true);
         }
         obj["branch_name"] = resp.branch_name;
-        obj["status"] = "pending_human_approval";
+        obj["status"] = resp.applied ? "applied" : "pending_human_approval";
         obj["diff"] = diff_to_json(resp.diff);
-        if (on_change_cb_) on_change_cb_();
+        if (on_change_cb_) on_change_cb_(resp.applied);
+        if (resp.applied && persist_) {
+            std::string error;
+            if (!persist_(error)) {
+                obj["status"] = "applied_in_memory_save_failed";
+                obj["error"] = error;
+                return make_tool_response(obj, true);
+            }
+        }
         return make_tool_response(obj, false);
     }
 
@@ -630,7 +638,8 @@ std::string McpServer::process_json_message(std::string_view json_text) {
     return resp.dump();
 }
 
-void McpServer::run_stdio(std::istream& in, std::ostream& out) {
+static void serve_stdio(std::istream& in, std::ostream& out,
+                        const std::function<std::string(std::string_view)>& process) {
     std::string line;
     while (std::getline(in, line)) {
         // Trim trailing '\r'
@@ -639,7 +648,13 @@ void McpServer::run_stdio(std::istream& in, std::ostream& out) {
 
         // Support Content-Length framed transport as well as newline JSON-RPC
         if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
-            size_t content_len = std::stoull(line.substr(15));
+            size_t content_len = 0;
+            try {
+                content_len = std::stoull(line.substr(15));
+            } catch (...) {
+                return;
+            }
+            if (content_len > 8 * 1024 * 1024) return;
             std::string hdr;
             while (std::getline(in, hdr)) {
                 if (!hdr.empty() && hdr.back() == '\r') hdr.pop_back();
@@ -647,7 +662,7 @@ void McpServer::run_stdio(std::istream& in, std::ostream& out) {
             }
             std::string payload(content_len, '\0');
             if (!in.read(payload.data(), static_cast<std::streamsize>(content_len))) break;
-            std::string resp = process_json_message(payload);
+            std::string resp = process(payload);
             if (!resp.empty()) {
                 out << "Content-Length: " << resp.size() << "\r\n\r\n" << resp;
                 out.flush();
@@ -655,12 +670,33 @@ void McpServer::run_stdio(std::istream& in, std::ostream& out) {
             continue;
         }
 
-        std::string resp = process_json_message(line);
+        std::string resp = process(line);
         if (!resp.empty()) {
             out << resp << '\n';
             out.flush();
         }
     }
+}
+
+void McpServer::run_stdio(std::istream& in, std::ostream& out) {
+    serve_stdio(in, out, [this](std::string_view request) { return process_json_message(request); });
+}
+
+void run_live_stdio(std::istream& in, std::ostream& out, uint32_t expected_pid) {
+    serve_stdio(in, out, [expected_pid](std::string_view request) -> std::string {
+        std::string error, response;
+        auto parsed = JsonValue::parse(request, error);
+        // The live server has no notification handlers. Notifications have no reply.
+        if (parsed && parsed->as_object() && !parsed->get("id")) return {};
+        if (named_pipe_roundtrip("AegisSheet_Live", request, response, error, expected_pid)) return response;
+        JsonValue failure = JsonValue::object(), detail = JsonValue::object();
+        failure["jsonrpc"] = "2.0";
+        failure["id"] = parsed && parsed->get("id") ? *parsed->get("id") : JsonValue{};
+        detail["code"] = int64_t(-32000);
+        detail["message"] = "Start the MCP pipe in the open AegisSheet window. " + error;
+        failure["error"] = std::move(detail);
+        return failure.dump();
+    });
 }
 
 // ============================================================================
@@ -696,18 +732,16 @@ bool NamedPipeMcpServer::start(const std::string& pipe_name, std::string& out_er
     }
     stop_event_ = ev;
     running_.store(true);
-    worker_ = std::thread(&NamedPipeMcpServer::serve_loop, this);
+    std::promise<std::string> ready;
+    auto started=ready.get_future();
+    worker_ = std::thread(&NamedPipeMcpServer::serve_loop, this, std::move(ready));
+    out_error=started.get();
+    if (!out_error.empty()) { stop(); return false; }
     return true;
 }
 
 void NamedPipeMcpServer::stop() {
-    if (!running_.exchange(false)) {
-        if (stop_event_) {
-            CloseHandle(static_cast<HANDLE>(stop_event_));
-            stop_event_ = nullptr;
-        }
-        return;
-    }
+    running_.store(false);
     if (stop_event_) {
         SetEvent(static_cast<HANDLE>(stop_event_));
     }
@@ -720,13 +754,14 @@ void NamedPipeMcpServer::stop() {
     }
 }
 
-void NamedPipeMcpServer::serve_loop() {
+void NamedPipeMcpServer::serve_loop(std::promise<std::string> ready) {
     std::wstring pipe_w = utf8_to_wide(full_pipe_path());
     std::wstring sddl_w = utf8_to_wide(sddl_);
 
     PSECURITY_DESCRIPTOR p_sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl_w.c_str(), SDDL_REVISION_1, &p_sd, nullptr)) {
+        ready.set_value("Could not create pipe security descriptor");
         running_.store(false);
         return;
     }
@@ -750,10 +785,12 @@ void NamedPipeMcpServer::serve_loop() {
         &sa);
     if (h_pipe == INVALID_HANDLE_VALUE) {
         // Name already taken (possibly by an impostor): fail closed instead of sharing it
+        ready.set_value("Cannot open the pipe. Another session may already be using this name.");
         running_.store(false);
         LocalFree(p_sd);
         return;
     }
+    ready.set_value({});
     constexpr size_t kMaxPendingRequestBytes = 8 * 1024 * 1024;
 
     while (running_.load()) {
@@ -843,7 +880,7 @@ bool named_pipe_roundtrip(
     const std::string& pipe_name,
     std::string_view json_line,
     std::string& out_response,
-    std::string& out_error) {
+    std::string& out_error, uint32_t expected_pid) {
     std::wstring path_w = utf8_to_wide("\\\\.\\pipe\\" + pipe_name);
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 20; ++attempt) {
@@ -860,6 +897,12 @@ bool named_pipe_roundtrip(
         return false;
     }
 
+    ULONG actual_pid=0;
+    if (expected_pid && (!GetNamedPipeServerProcessId(h,&actual_pid) || actual_pid!=expected_pid)) {
+        CloseHandle(h);
+        out_error="The copied connection belongs to a different application session";
+        return false;
+    }
     std::string msg(json_line);
     if (msg.empty() || msg.back() != '\n') msg.push_back('\n');
 

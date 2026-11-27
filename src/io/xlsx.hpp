@@ -39,6 +39,7 @@ struct XlsxImportReport {
 struct XlsxExportOptions {
     bool include_decrypted = false;         // write plaintext of unlocked encrypted columns
     bool header_row_for_named_columns = true; // emit schema names as row 1 when customised
+    bool macro_enabled = false;
 };
 
 struct XlsxExportReport {

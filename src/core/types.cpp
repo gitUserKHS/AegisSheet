@@ -1092,6 +1092,27 @@ bool parse_strict_f64(std::string_view s, double& out) noexcept {
 
 } // namespace
 
+std::string cell_input_text(const CellValue& value) {
+    auto raw = value.to_storage_string(true);
+    if (value.is_string()) {
+        auto text = trim_sv(raw);
+        if (raw.empty() || raw.front() == static_cast<char>(39) || text.starts_with("=") || parse_error_literal(text) ||
+            !parse_strict_value(raw, StrongType::Any, {}).value.is_string())
+            raw.insert(raw.begin(), static_cast<char>(39));
+    }
+    return raw;
+}
+
+ParseResult parse_cell_input(std::string_view raw, StrongType type, const Unit& unit) {
+    if (type == StrongType::Any || type == StrongType::String) {
+        if (!raw.empty() && raw.front() == static_cast<char>(39))
+            return {true, CellValue::from_string(std::string(raw.substr(1))), ""};
+        if (type == StrongType::Any)
+            if (auto error = parse_error_literal(raw)) return {true, CellValue::from_error(*error), ""};
+    }
+    return parse_strict_value(raw, type, unit);
+}
+
 ParseResult parse_strict_value(std::string_view raw, StrongType target_type, const Unit& col_unit) {
     std::string_view trimmed = trim_sv(raw);
     if (trimmed.empty()) {

@@ -1,4 +1,5 @@
 #pragma once
+#include <future>
 
 #include "mcp/json.hpp"
 #include "security/gatekeeper.hpp"
@@ -20,7 +21,8 @@ public:
     void set_token(security::CapabilityToken tok) { token_ = std::move(tok); }
     [[nodiscard]] const security::CapabilityToken& token() const noexcept { return token_; }
 
-    void set_on_change_callback(std::function<void()> cb) { on_change_cb_ = std::move(cb); }
+    void set_persist_callback(std::function<bool(std::string&)> cb) { persist_ = std::move(cb); }
+    void set_on_change_callback(std::function<void(bool)> cb) { on_change_cb_ = std::move(cb); }
 
     [[nodiscard]] JsonValue handle_request(const JsonValue& req);
     [[nodiscard]] std::string process_json_message(std::string_view json_text);
@@ -31,7 +33,8 @@ public:
 private:
     security::SecurityGatekeeper& gk_;
     security::CapabilityToken token_;
-    std::function<void()> on_change_cb_;
+    std::function<void(bool)> on_change_cb_;
+    std::function<bool(std::string&)> persist_;
 
     [[nodiscard]] JsonValue build_tools_list() const;
     [[nodiscard]] JsonValue call_tool(const std::string& name, const JsonValue& args);
@@ -64,15 +67,17 @@ private:
     void* stop_event_ = nullptr; // HANDLE
     std::thread worker_;
 
-    void serve_loop();
+    void serve_loop(std::promise<std::string> ready);
 };
+
+void run_live_stdio(std::istream& in, std::ostream& out, uint32_t expected_pid = 0);
 
 // Client helper for testing and verification over \\.\pipe\<name>
 bool named_pipe_roundtrip(
     const std::string& pipe_name,
     std::string_view json_line,
     std::string& out_response,
-    std::string& out_error);
+    std::string& out_error, uint32_t expected_pid = 0);
 
 // Inspects the live kernel DACL SDDL of \\.\pipe\<name>
 bool inspect_pipe_sddl(const std::string& pipe_name, std::string& out_sddl, std::string& out_error);

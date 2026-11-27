@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -146,6 +147,9 @@ public:
     // Fast bulk ingestion (breaks 1M row barrier cleanly in ms)
     void bulk_load_doubles(uint64_t start_row, std::span<const double> values);
     void bulk_load_ints(uint64_t start_row, std::span<const int64_t> values);
+
+    // Visit numeric cells once, including current formula and spill results.
+    void visit_numbers(uint64_t first, uint64_t last, const std::function<void(double)>& visit) const;
 
     // Columnar SIMD aggregation across [r0, r1] inclusive
     [[nodiscard]] RangeAggResult aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2 = true) const;

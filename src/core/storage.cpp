@@ -360,6 +360,27 @@ void Column::bulk_load_ints(uint64_t start_row, std::span<const int64_t> values)
     }
 }
 
+void Column::visit_numbers(uint64_t first, uint64_t last, const std::function<void(double)>& visit) const {
+    if (first > last || schema.encrypted) return;
+    auto add = [&](const CellValue& v) {
+        if (v.is_numeric()) visit(*v.as_double());
+    };
+    if (last - first < CHUNK_ROWS) {
+        for (uint64_t i = 0; i <= last - first; ++i)
+            add(get_value(first + i));
+        return;
+    }
+    for (auto it = chunks_.lower_bound(first / CHUNK_ROWS); it != chunks_.end() && it->first <= last / CHUNK_ROWS; ++it) {
+        const uint64_t start = it->first * CHUNK_ROWS;
+        for (uint64_t i = 0; i < CHUNK_ROWS; ++i)
+            if (it->second->is_present(i) && start + i >= first && start + i <= last) add(get_raw_non_formula_value(start + i));
+    }
+    for (const auto& [r, v] : computed_cache_)
+        if (r >= first && r <= last) add(v);
+    for (const auto& [r, v] : spill_cache_)
+        if (r >= first && r <= last && !has_real_cell(r)) add(v);
+}
+
 RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) const {
     RangeAggResult out{};
     out.unit = schema.unit;

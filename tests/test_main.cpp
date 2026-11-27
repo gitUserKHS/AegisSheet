@@ -1,3 +1,4 @@
+#include "core/autofill.hpp"
 #include "core/dag.hpp"
 #include "core/formula.hpp"
 #include "core/simd_kernels.hpp"
@@ -6,6 +7,7 @@
 #include "core/types.hpp"
 #include "core/versioning.hpp"
 #include "core/workbook.hpp"
+#include "gui/func_signatures.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -702,7 +704,7 @@ bool test_mcp_file_backed_redaction() {
 // ---------------------------------------------------------------------------
 // Upgrade regression suite (bugs found in review + new Excel-parity features)
 // ---------------------------------------------------------------------------
-std::string disp(const aegis::Workbook& wb, const char* sh, uint64_t r, uint32_t c) {
+std::string disp(const aegis::Workbook& wb, std::string_view sh, uint64_t r, uint32_t c) {
     return wb.get_display_value(sh, aegis::CellCoord{r, c}, false);
 }
 
@@ -1266,10 +1268,390 @@ bool test_xlsx_rich_roundtrip() {
     EXPECT_EQ(b->cond_rules[1].criterion, "*울*");
     EXPECT_TRUE(b->filter.active && b->filter.criteria.at(1) == "서울");
     EXPECT_EQ(back.visible_rows("Sheet1").size(), size_t(3));
+    EXPECT_TRUE(b->charts.size() == 1 && b->charts[0].width_px==ch.width_px && b->charts[0].height_px==ch.height_px);
     EXPECT_TRUE(b->charts.size() == 1 && b->charts[0].type == aegis::ChartType::Line && b->charts[0].title == "도시별 매출");
     EXPECT_TRUE(b->charts[0].data_start == aegis::CellCoord(0, 0) && b->charts[0].data_end == aegis::CellCoord(3, 2));
     EXPECT_EQ(*b->columns[4].get_formula(0), "=SORT(C2:C4,1,-1)");
     EXPECT_EQ(disp(back, "Sheet1", 2, 4), "80"); // spill recomputed, cached block not duplicated
+    return true;
+}
+
+bool test_spill_references_and_lazy_if() {
+    auto wb = aegis::create_blank_workbook();
+    const std::string s = "Sheet1";
+    wb.set_cell(s, {0, 0}, "3");
+    wb.set_cell(s, {0, 1}, "=SEQUENCE(A1)");
+    wb.set_cell(s, {0, 2}, "=IF(B1#>1,IF(B1#=3,1/0,B1#*10),0)");
+    wb.set_cell(s, {0, 3}, "=SUM(B1#)");
+    EXPECT_EQ(disp(wb, s, 0, 2), "0");
+    EXPECT_EQ(disp(wb, s, 1, 2), "20");
+    EXPECT_EQ(disp(wb, s, 2, 2), "#DIV/0!");
+    EXPECT_EQ(disp(wb, s, 0, 3), "6");
+    wb.set_cell(s, {0, 0}, "1");
+    EXPECT_EQ(disp(wb, s, 0, 3), "1");
+    EXPECT_EQ(disp(wb, s, 1, 2), "");
+    wb.set_cell(s, {0, 4}, "=IF(TRUE,7,1/0)");
+    EXPECT_EQ(disp(wb, s, 0, 4), "7");
+    wb.set_cell(s, {0, 5}, "=IFERROR(IF(#N/A,2,3),4)");
+    EXPECT_EQ(disp(wb, s, 0, 5), "4");
+    wb.set_cell(s, {0, 6}, "=A1#");
+    EXPECT_EQ(disp(wb, s, 0, 6), "#REF!");
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(aegis::io::export_xlsx(wb, bytes).ok);
+    EXPECT_TRUE(std::string(bytes.begin(), bytes.end()).find("xl/metadata.xml") != std::string::npos);
+    aegis::Workbook back;
+    EXPECT_TRUE(aegis::io::import_xlsx(back, bytes).ok);
+    back.set_cell(s, {0, 0}, "4");
+    EXPECT_EQ(*back.get_sheet(s)->columns[3].get_formula(0), "=SUM(B1#)");
+    EXPECT_EQ(disp(back, s, 0, 3), "10");
+    EXPECT_EQ(disp(back, s, 3, 2), "40");
+    return true;
+}
+
+bool test_extended_workbook_features() {
+    auto wb = aegis::create_blank_workbook();
+    const std::string s = "Sheet1";
+    std::string error;
+    wb.set_cells_batch(s, {{{0, 0}, "Area"},
+                           {{0, 1}, "Amount"},
+                           {{1, 0}, "North"},
+                           {{1, 1}, "10"},
+                           {{2, 0}, "South"},
+                           {{2, 1}, "20"},
+                           {{3, 0}, "North"},
+                           {{3, 1}, "30"}});
+    EXPECT_TRUE(wb.set_filter(s, 0, 0, 1, error));
+    EXPECT_TRUE(wb.set_filter_criterion(s, 1, ">=15", error, aegis::FilterClause{"<30", true}));
+    EXPECT_EQ(wb.visible_rows(s).size(), size_t(2));
+    EXPECT_TRUE(wb.apply_style(s, {0, 2}, {0, 2}, [](auto& st) { st.borders = 15; st.pens[0] = {6,0x123456}; }, "Borders", error));
+    EXPECT_TRUE(wb.merge_cells(s, {{0, 2}, {1, 3}}, false, error));
+    EXPECT_TRUE(!wb.set_cell(s, {1, 3}, "hidden").ok);
+    EXPECT_TRUE(wb.merge_cells(s, {{1, 3}, {1, 3}}, true, error));
+    EXPECT_TRUE(wb.undo());
+    aegis::CondRule rule{{1, 1}, {3, 1}, "=$B2>=20", {}};
+    rule.kind = aegis::CondKind::Formula;
+    rule.style.bold = true;
+    EXPECT_TRUE(wb.add_cond_rule(s, rule, error));
+    rule.kind = aegis::CondKind::DataBar;
+    rule.style = {};
+    rule.style.fill_color = 0xff0000;
+    EXPECT_TRUE(wb.add_cond_rule(s, rule, error));
+    rule.kind = aegis::CondKind::ColorScale;
+    rule.low_color = 0;
+    EXPECT_TRUE(wb.add_cond_rule(s, rule, error));
+    std::optional<aegis::DataBar> bar;
+    auto style = wb.effective_style(s, {2, 1}, wb.get_cell_value(s, {2, 1}), &bar);
+    EXPECT_TRUE(style.bold && style.fill_color == 0x800000U && bar && std::abs(bar->fraction - .5) < 1e-9);
+    aegis::PivotTable pivot{"SalesPivot", s, {{0, 0}, {3, 1}}, {}, 0, 1, aegis::PivotOp::Sum, "Total"};
+    EXPECT_TRUE(wb.create_pivot("Summary", pivot, error));
+    EXPECT_EQ(disp(wb, "Summary", 1, 1), "40");
+    wb.set_cell(s, {1, 1}, "15");
+    EXPECT_TRUE(wb.refresh_pivot("Summary", 0, error));
+    EXPECT_EQ(disp(wb, "Summary", 3, 1), "65");
+    wb.set_cell(s, {0, 5}, "=B2");
+    EXPECT_TRUE(wb.get_sheet(s)->macros.empty());
+    EXPECT_TRUE(wb.record_cell_macro(s, {{0, 5}, {0, 5}}, "copy", error));
+    EXPECT_TRUE(wb.run_cell_macro(s, "copy", {1, 5}).ok);
+    EXPECT_EQ(disp(wb, s, 1, 5), "20");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, s, 1, 5), "");
+    EXPECT_TRUE(wb.set_filter_criterion(s,0,"North",error,aegis::FilterClause{"South",false}));
+    rule.kind=aegis::CondKind::ColorScale;
+    rule.midpoint_color=0xFFEEDD;
+    EXPECT_TRUE(wb.add_cond_rule(s,rule,error));
+    wb.vba_project = {0, 1, 2, 0, 0xff};
+    wb.code_name = "ReportBook";
+    wb.get_sheet(s)->code_name = "ReportData";
+    const auto path = temp_path_u8(L"aegis-upgrade-roundtrip.aegis");
+    aegis::security::CryptoKeyStore keys;
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, keys, path, error));
+    aegis::Workbook restored;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(restored, keys, path, error));
+    std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())));
+    EXPECT_TRUE(restored.run_cell_macro(s, "copy", {1, 5}).ok);
+    EXPECT_EQ(disp(restored, s, 1, 5), "20");
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(!aegis::io::export_xlsx(restored, bytes).ok);
+    aegis::io::XlsxExportOptions opts;
+    opts.macro_enabled = true;
+    EXPECT_TRUE(aegis::io::export_xlsx(restored, bytes, opts).ok);
+    aegis::Workbook back;
+    EXPECT_TRUE(aegis::io::import_xlsx(back, bytes).ok);
+    EXPECT_EQ(back.vba_project, wb.vba_project);
+    EXPECT_EQ(back.code_name, "ReportBook");
+    EXPECT_EQ(back.get_sheet(s)->code_name, "ReportData");
+    EXPECT_TRUE(back.get_sheet(s)->merge_at({1, 3}));
+    EXPECT_TRUE(back.cell_style(s,{0,2})->pens[0].pattern == 6 && back.cell_style(s,{0,2})->pens[0].rgb == 0x123456U);
+    EXPECT_TRUE(back.get_sheet(s)->cond_rules[2].kind == aegis::CondKind::ColorScale);
+    EXPECT_TRUE(back.cell_style(s, {0, 2}) && back.cell_style(s, {0, 2})->borders == 15);
+    EXPECT_TRUE(back.get_sheet(s)->filter.second.at(1).conjunction);
+    EXPECT_EQ(back.get_sheet(s)->cond_rules.size(), size_t(4));
+    EXPECT_TRUE(back.get_sheet(s)->cond_rules[3].midpoint_color==0xFFEEDDU);
+    EXPECT_TRUE(!back.get_sheet(s)->filter.second.at(0).conjunction);
+    EXPECT_TRUE(back.get_sheet(s)->cond_rules[0].kind == aegis::CondKind::Formula);
+    EXPECT_EQ(back.get_sheet("Summary")->pivots.size(), size_t(1));
+    EXPECT_TRUE(back.refresh_pivot("Summary", 0, error));
+    EXPECT_EQ(disp(back, "Summary", 3, 1), "65");
+    return true;
+}
+
+bool test_fill_and_view_edits() {
+    using namespace aegis;
+    auto extrapolate = [](std::vector<std::string> values, int i, FillMode mode = FillMode::Automatic) {
+        std::vector<FillCell> seeds;
+        for (auto& value : values)
+            seeds.push_back({{}, value, value, false, {}});
+        return fill_value(seeds, i, {}, mode);
+    };
+    EXPECT_EQ(extrapolate({"10", "20"}, 3), "40");
+    EXPECT_EQ(extrapolate({"10", "20"}, -1), "0");
+    EXPECT_EQ(extrapolate({"10"}, 2), "10");
+    EXPECT_EQ(extrapolate({"10"}, 2, FillMode::Alternate), "12");
+    EXPECT_EQ(extrapolate({"10", "20"}, 3, FillMode::Alternate), "20");
+    EXPECT_EQ(extrapolate({"항목 009"}, 1), "항목 010");
+    EXPECT_EQ(extrapolate({"2026년 1분기"}, 1), "2026년 2분기");
+    EXPECT_EQ(extrapolate({"2026년 4분기"}, 1), "2027년 1분기");
+    EXPECT_EQ(extrapolate({"2026-01-30", "2026-02-28"}, 2), "2026-03-30");
+    EXPECT_EQ(extrapolate({"12월"}, 1), "1월");
+    EXPECT_EQ(extrapolate({"월요일"}, -1), "일요일");
+    EXPECT_EQ(extrapolate({"2024-02-28"}, 1), "2024-02-29");
+    EXPECT_EQ(extrapolate({"2024-01-31", "2024-02-29"}, 2), "2024-03-31");
+    EXPECT_EQ(extrapolate({"2023-05-01", "2024-05-01"}, 2), "2025-05-01");
+    auto wb = create_blank_workbook();
+    const auto name = wb.sheet_names().front();
+    auto* sh = wb.get_sheet(name);
+    std::string error;
+    wb.set_cell(name, {1, 0}, "a|b");
+    wb.set_cell(name, {2, 0}, "*");
+    wb.set_cell(name, {3, 1}, "keep");
+    auto literal = cell_input_text(CellValue::from_string("=A1"));
+    EXPECT_TRUE(wb.set_cell(name, {3, 2}, literal).value.is_string());
+    EXPECT_EQ(disp(wb, name, 3, 2), "=A1");
+    EXPECT_TRUE(wb.set_cell(name, {4, 2}, cell_input_text(CellValue::from_error(ErrorCode::DivZero))).value.is_error());
+    CellStyle bold;
+    bold.bold = true;
+    EXPECT_TRUE(wb.set_cells_batch(name, {{{1, 1}, "5"}}, "human", "paste", {{{1, 1}, bold}}).ok);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(!wb.cell_style(name, {1, 1}));
+    EXPECT_TRUE(wb.redo());
+    EXPECT_TRUE(wb.cell_style(name, {1, 1})->bold);
+    wb.resize_column(name, 1, 333);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(sh->columns[1].schema.width_px != 333);
+    EXPECT_TRUE(wb.redo());
+    EXPECT_EQ(sh->columns[1].schema.width_px, 333U);
+    EXPECT_TRUE(wb.set_filter(name, 0, 0, 1, error));
+    EXPECT_TRUE(wb.set_filter_criterion(name, 0, "", error, {}, std::set<std::string>{"a|b", ""}));
+    EXPECT_TRUE(!wb.row_hidden(*sh, 1) && wb.row_hidden(*sh, 2) && !wb.row_hidden(*sh, 3));
+    sh->frozen_rows = 1;
+    sh->frozen_cols = 1;
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+    Workbook back;
+    EXPECT_TRUE(io::import_xlsx(back, bytes).ok);
+    auto* loaded = back.get_sheet(name);
+    EXPECT_TRUE(loaded && loaded->frozen_cols == 1 && loaded->frozen_rows == 1);
+    EXPECT_TRUE(loaded->filter.values.at(0).size() == 2 && loaded->filter.values.at(0).contains(""));
+    EXPECT_TRUE(back.row_hidden(*loaded, 2));
+    return true;
+}
+
+bool test_auto_apply_policy() {
+    using namespace aegis;
+    auto wb = create_blank_workbook();
+    auto sheet = wb.sheet_names().front();
+    security::CryptoKeyStore keys;
+    security::WasmSandbox wasm;
+    security::SecurityGatekeeper gk(wb, keys, wasm);
+    security::CapabilityToken tok;
+    tok.allowed_sheets = {sheet};
+    auto submit = [&](std::string value) {
+        return gk.propose_batch_patch(tok, "", "test", {{sheet, {0, 0}, value}, {sheet, {0, 1}, "10"}});
+    };
+    auto staged = submit("1");
+    EXPECT_TRUE(staged.ok && !staged.applied && wb.get_cell_value(sheet, {0, 0}).is_empty());
+    gk.set_auto_apply(true);
+    auto applied = submit("2");
+    EXPECT_TRUE(applied.ok && applied.applied);
+    EXPECT_EQ(disp(wb, sheet, 0, 0), "2");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(wb.get_cell_value(sheet, {0, 0}).is_empty() && wb.get_cell_value(sheet, {0, 1}).is_empty());
+    EXPECT_TRUE(wb.redo());
+    EXPECT_EQ(disp(wb, sheet, 0, 1), "10");
+    tok.read_only = true;
+    EXPECT_TRUE(!submit("3").ok);
+    tok.read_only = false;
+    tok.max_cells_per_tx = 1;
+    EXPECT_TRUE(!submit("4").ok);
+    tok.max_cells_per_tx = 2;
+    EXPECT_TRUE(!submit("=Other!A1").ok);
+    EXPECT_TRUE(!submit("=A1").ok);
+    tok.allow_delete = false;
+    EXPECT_TRUE(!submit("").ok);
+    tok.require_staging = true;
+    EXPECT_TRUE(!submit("4").applied);
+    tok.require_staging = false;
+    gk.set_auto_apply(false);
+    EXPECT_TRUE(!submit("5").applied);
+    EXPECT_EQ(disp(wb, sheet, 0, 0), "2");
+    EXPECT_TRUE(gk.verify_audit_integrity());
+    return true;
+}
+
+bool test_rows_validation_and_editing() {
+    using namespace aegis;
+    auto extrapolate = [](std::vector<std::string> values, int i, FillMode mode = FillMode::Automatic) {
+        std::vector<FillCell> seeds;
+        for (auto& value : values) seeds.push_back({{}, value, value, false, {}});
+        return fill_value(seeds, i, {}, mode);
+    };
+    // Zero-padded codes keep their width and still count up
+    EXPECT_EQ(extrapolate({"00101", "00102"}, 2), "00103");
+    EXPECT_EQ(extrapolate({"00101", "00102"}, 9), "00110");
+    EXPECT_EQ(extrapolate({"00101"}, 1), "00102");
+    EXPECT_EQ(extrapolate({"0.5", "1"}, 2), "1.5"); // a leading "0." is still a number
+    // Decimals with a unit suffix
+    EXPECT_EQ(extrapolate({"1.5 kg", "3.0 kg"}, 2), "4.5 kg");
+    EXPECT_EQ(extrapolate({"1.5 kg", "3.0 kg"}, 3), "6.0 kg");
+    EXPECT_EQ(extrapolate({"0.25L", "0.50L"}, 2), "0.75L");
+    EXPECT_EQ(extrapolate({"1.5 kg", "3.0 m"}, 2), "1.5 kg"); // different units: copy
+
+    auto wb = create_blank_workbook();
+    const auto name = wb.sheet_names().front();
+    std::string error;
+    for (uint64_t r = 0; r < 10; ++r) wb.set_cell(name, {r, 0}, std::to_string(r + 1));
+    wb.set_cell(name, {0, 2}, "=SUM(A1:A10)");
+    wb.set_cell(name, {1, 2}, "=A6");
+    auto S = [&] { return wb.get_sheet(name); }; // re-fetch: structural undo swaps sheets
+    S()->frozen_rows = 2;
+    S()->frozen_cols = 1;
+    // Several rows in one undo step; references and frozen panes follow
+    EXPECT_TRUE(wb.insert_rows(name, 1, 3, error));
+    EXPECT_EQ(S()->frozen_rows, 5u);
+    EXPECT_EQ(wb.capture_raw_state(name, {0, 2}).raw_input, "=SUM(A1:A13)");
+    EXPECT_EQ(wb.capture_raw_state(name, {4, 2}).raw_input, "=A9");
+    EXPECT_EQ(disp(wb, name, 0, 2), "55");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(S()->frozen_rows, 2u);
+    EXPECT_EQ(wb.capture_raw_state(name, {1, 2}).raw_input, "=A6");
+    // Non-contiguous rows (e.g. the visible rows of a filtered selection)
+    EXPECT_TRUE(wb.delete_rows(name, {7, 2, 7}, error)); // values 8 and 3 go away
+    EXPECT_EQ(disp(wb, name, 0, 2), "44");
+    EXPECT_EQ(disp(wb, name, 2, 0), "4");
+    EXPECT_EQ(S()->frozen_rows, 2u);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(disp(wb, name, 0, 2), "55");
+    EXPECT_TRUE(wb.delete_rows(name, {0}, error));
+    EXPECT_EQ(S()->frozen_rows, 1u);
+    EXPECT_TRUE(wb.undo());
+    // Columns
+    wb.set_cell(name, {0, 4}, "=A1+C1");
+    EXPECT_TRUE(wb.insert_columns(name, 1, 2, error));
+    EXPECT_EQ(wb.capture_raw_state(name, {0, 6}).raw_input, "=A1+E1");
+    EXPECT_TRUE(wb.delete_columns(name, 1, 2, error));
+    EXPECT_EQ(wb.capture_raw_state(name, {0, 4}).raw_input, "=A1+C1");
+    EXPECT_TRUE(wb.delete_columns(name, 0, 1, error));
+    EXPECT_EQ(S()->frozen_cols, 0u);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(S()->frozen_cols, 1u);
+
+    // Row heights: undoable, follow row inserts, saved in .aegis and .xlsx
+    wb.resize_rows(name, {{3, 60}, {5, 25}});
+    EXPECT_EQ(S()->row_height(3), 60u);
+    EXPECT_TRUE(!S()->row_heights.contains(5));
+    EXPECT_TRUE(wb.undo());
+    EXPECT_EQ(S()->row_height(3), 25u);
+    EXPECT_TRUE(wb.redo());
+    EXPECT_TRUE(wb.insert_rows(name, 0, 1, error));
+    EXPECT_EQ(S()->row_height(4), 60u);
+    EXPECT_TRUE(wb.undo());
+    // Multi-line text: wrap style + row height in the same undo step
+    CellStyle wrap;
+    wrap.wrap = true;
+    EXPECT_TRUE(wb.set_cells_batch(name, {{{6, 1}, "첫 줄\n둘째 줄"}}, "human", "edit", {{{6, 1}, wrap}}, {{6, 44}}).ok);
+    EXPECT_TRUE(wb.cell_style(name, {6, 1})->wrap && S()->row_height(6) == 44u);
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(!wb.cell_style(name, {6, 1}) && S()->row_height(6) == 25u && wb.get_cell_value(name, {6, 1}).is_empty());
+    EXPECT_TRUE(wb.redo());
+
+    // Data validation
+    auto list = parse_validation_spec(" 서울, 부산 ,인천,서울 ", {{1, 3}, {20, 3}});
+    EXPECT_TRUE(list && list->kind == ValidationKind::List && list->items.size() == 3 && list->items[1] == "부산");
+    auto range = parse_validation_spec("정수 1~100", {{1, 5}, {20, 5}});
+    EXPECT_TRUE(range && range->kind == ValidationKind::Whole && range->min == 1 && range->max == 100);
+    EXPECT_TRUE(parse_validation_spec("0.5~2.5", {}) && parse_validation_spec("0.5~2.5", {})->kind == ValidationKind::Decimal);
+    EXPECT_TRUE(!parse_validation_spec("   ", {}));
+    EXPECT_TRUE(wb.add_validation(name, *list, error));
+    EXPECT_TRUE(wb.add_validation(name, *range, error));
+    EXPECT_TRUE(!wb.check_validation(name, {2, 3}, "부산"));
+    EXPECT_TRUE(wb.check_validation(name, {2, 3}, "대구").has_value());
+    EXPECT_TRUE(!wb.check_validation(name, {2, 3}, ""));       // blank allowed
+    EXPECT_TRUE(!wb.check_validation(name, {0, 3}, "대구"));   // outside the rule
+    EXPECT_TRUE(!wb.check_validation(name, {2, 5}, "42"));
+    EXPECT_TRUE(wb.check_validation(name, {2, 5}, "4.5").has_value());
+    EXPECT_TRUE(wb.check_validation(name, {2, 5}, "101").has_value());
+    // A new rule on part of an old block replaces just that part
+    EXPECT_TRUE(wb.add_validation(name, *parse_validation_spec("A,B", {{5, 3}, {6, 3}}), error));
+    EXPECT_TRUE(!wb.check_validation(name, {5, 3}, "A") && wb.check_validation(name, {5, 3}, "서울"));
+    EXPECT_TRUE(!wb.check_validation(name, {4, 3}, "서울") && !wb.check_validation(name, {7, 3}, "서울"));
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(!wb.check_validation(name, {5, 3}, "서울"));
+    EXPECT_TRUE(wb.insert_rows(name, 0, 2, error)); // rules move with their cells
+    EXPECT_TRUE(wb.check_validation(name, {3, 3}, "대구").has_value() && !wb.check_validation(name, {2, 3}, "대구"));
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(wb.clear_validations(name, {0, 5}, {30, 5}, error));
+    EXPECT_TRUE(!wb.check_validation(name, {2, 5}, "4.5"));
+    EXPECT_TRUE(wb.undo());
+
+    // .aegis round-trip
+    std::filesystem::path tmp = std::filesystem::temp_directory_path() / L"aegis_rows_validation.aegis";
+    const auto tmp_u8 = tmp.u8string();
+    const std::string path(tmp_u8.begin(), tmp_u8.end());
+    security::CryptoKeyStore ks;
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path, error));
+    Workbook file_wb;
+    security::CryptoKeyStore file_ks;
+    EXPECT_TRUE(mcp::load_aegis_file(file_wb, file_ks, path, error));
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    const auto* fs = file_wb.get_sheet(name);
+    EXPECT_TRUE(fs && fs->row_height(3) == 60u && fs->row_height(6) == 44u);
+    EXPECT_TRUE(file_wb.cell_style(name, {6, 1}) && file_wb.cell_style(name, {6, 1})->wrap);
+    EXPECT_EQ(fs->validations.size(), size_t(2));
+    EXPECT_TRUE(file_wb.check_validation(name, {2, 3}, "대구").has_value() && file_wb.check_validation(name, {2, 5}, "0").has_value());
+    EXPECT_EQ(disp(file_wb, name, 6, 1), "첫 줄\n둘째 줄");
+
+    // .xlsx round-trip
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+    Workbook xw;
+    auto rep = io::import_xlsx(xw, bytes);
+    EXPECT_TRUE(rep.ok);
+    const auto* xs = xw.get_sheet(name);
+    EXPECT_TRUE(xs != nullptr);
+    if (!xs) return false;
+    EXPECT_EQ(xs->row_height(3), 60u);
+    EXPECT_TRUE(xw.cell_style(name, {6, 1}) && xw.cell_style(name, {6, 1})->wrap);
+    EXPECT_EQ(xs->validations.size(), size_t(2));
+    EXPECT_TRUE(xw.check_validation(name, {2, 3}, "대구").has_value() && !xw.check_validation(name, {2, 3}, "인천"));
+    EXPECT_TRUE(xw.check_validation(name, {2, 5}, "4.5").has_value() && !xw.check_validation(name, {2, 5}, "100"));
+    EXPECT_TRUE(xs->frozen_rows == 2 && xs->frozen_cols == 1);
+
+    // Formula argument hints
+    auto tip = gui::call_at(L"=VLOOKUP(A1, B:C, ", 18);
+    EXPECT_TRUE(tip && tip->function == "VLOOKUP" && tip->argument == 2);
+    tip = gui::call_at(L"=IF(SUM(A1,A2)>3, \"a,b\", ", 26);
+    EXPECT_TRUE(tip && tip->function == "IF" && tip->argument == 2);
+    tip = gui::call_at(L"=SUM((A1+B1), ", 14);
+    EXPECT_TRUE(tip && tip->function == "SUM" && tip->argument == 1);
+    EXPECT_TRUE(!gui::call_at(L"=SUM(A1)+", 9));
+    EXPECT_TRUE(gui::function_signatures().contains("XLOOKUP"));
+    for (const auto& fn : builtin_function_names()) {
+        if (!gui::function_signatures().contains(fn)) {
+            std::cout << "  missing signature: " << fn << "\n";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1286,7 +1668,7 @@ void run_test(const char* name, bool (*fn)()) {
 } // namespace
 
 int main() {
-    std::cout << "=== AegisSheet Comprehensive Test Suite (27 Pillars) ===\n";
+    std::cout << "=== AegisSheet Comprehensive Test Suite (31 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
     run_test("02. Decimal128 Exact Fixed-Scale Math", test_decimal128_exact_math);
     run_test("03. Physical & Currency Unit Algebra", test_unit_dimensional_analysis);
@@ -1315,6 +1697,11 @@ int main() {
     run_test("26. Dynamic Arrays & Column Insert/Delete", test_dynamic_arrays_and_columns);
     run_test("27. XLSX Rich Round-Trip & Compression", test_xlsx_rich_roundtrip);
 
+    run_test("28. Spill operator, nested IF and modern Excel arrays", test_spill_references_and_lazy_if);
+    run_test("29. Rules, filters, merges, borders, pivots and macros", test_extended_workbook_features);
+    run_test("30. Smart fill, formatting undo, frozen panes and literal filters", test_fill_and_view_edits);
+    run_test("31. Opt-in AI application and permission checks", test_auto_apply_policy);
+    run_test("32. Multi-row ops, row heights, wrap, validation, fill codes", test_rows_validation_and_editing);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

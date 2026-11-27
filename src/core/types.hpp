@@ -319,6 +319,9 @@ struct ParseResult {
     std::string error_message;
 };
 
+[[nodiscard]] ParseResult parse_cell_input(std::string_view raw, StrongType type, const Unit& unit);
+[[nodiscard]] std::string cell_input_text(const CellValue& value);
+
 [[nodiscard]] ParseResult parse_strict_value(
     std::string_view raw,
     StrongType target_type,

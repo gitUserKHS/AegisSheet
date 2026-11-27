@@ -111,7 +111,7 @@ public:
         Workbook& wb,
         const std::string& branch_name,
         const std::string& human_reviewer,
-        std::string& out_error);
+        std::string& out_error, bool automatic = false);
 
     bool reject_branch(const std::string& branch_name, const std::string& reason, std::string& out_error);
 

@@ -15,6 +15,10 @@ namespace aegis {
 std::string_view to_string(Opcode op) noexcept {
     switch (op) {
         case Opcode::PushConst: return "PUSH_CONST";
+        case Opcode::LoadSpill:
+            return "LOAD_SPILL";
+        case Opcode::FinishIf:
+            return "FINISH_IF";
         case Opcode::LoadCell: return "LOAD_CELL";
         case Opcode::LoadRangeAgg: return "LOAD_RANGE_AGG";
         case Opcode::Add: return "ADD";
@@ -109,7 +113,7 @@ enum class TokKind {
     String,
     Ident,
     CellRef,
-    ErrorLit,
+    ErrorLit, Spill,
     Plus,
     Minus,
     Star,
@@ -217,6 +221,11 @@ std::vector<Token> tokenize(std::string_view src) {
             toks.push_back({TokKind::Ident, std::move(s)});
             continue;
         }
+        if (c == '#' && !toks.empty() && toks.back().kind == TokKind::CellRef) {
+            toks.push_back({TokKind::Spill, "#"});
+            ++i;
+            continue;
+        }
         if (c == '#') {
             size_t j = scan_error_literal(src, i);
             std::string lit(src.substr(i, j - i));
@@ -294,6 +303,19 @@ struct AstNode {
     std::string op;
     std::vector<std::unique_ptr<AstNode>> children;
 };
+
+bool may_return_array(const AstNode& node) {
+    using K = AstNode::Kind;
+    if (node.kind == K::Cell) return node.op == "#";
+    if (node.kind == K::Range) return true;
+    if (node.kind == K::Call) {
+        if (node.op == "SEQUENCE" || node.op == "FILTER" || node.op == "UNIQUE" || node.op == "SORT" || node.op == "SORTBY" ||
+            node.op == "TRANSPOSE" || node.op == "ANCHORARRAY")
+            return true;
+        if (node.op != "IF") return false;
+    }
+    return std::any_of(node.children.begin(), node.children.end(), [](const auto& ch) { return may_return_array(*ch); });
+}
 
 class Parser {
 public:
@@ -416,6 +438,10 @@ private:
     std::unique_ptr<AstNode> parse_postfix() {
         auto node = parse_primary();
         if (!node) return nullptr;
+        if (node->kind == AstNode::Kind::Cell && peek().kind == TokKind::Spill) {
+            advance();
+            node->op = "#";
+        }
         while (peek().kind == TokKind::Percent) {
             advance();
             auto hundred = std::make_unique<AstNode>();
@@ -799,7 +825,7 @@ public:
             }
             case AstNode::Kind::Cell: {
                 uint32_t idx = add_cell_ref(node.cell);
-                out.code.push_back({Opcode::LoadCell, idx, 0});
+                out.code.push_back({node.op == "#" ? Opcode::LoadSpill : Opcode::LoadCell, idx, 0});
                 return true;
             }
             case AstNode::Kind::Range: {
@@ -833,6 +859,10 @@ public:
                 return true;
             }
             case AstNode::Kind::Call: {
+                if (node.op == "ANCHORARRAY" && node.children.size() == 1 && node.children[0]->kind == AstNode::Kind::Cell) {
+                    node.children[0]->op = "#";
+                    return emit_node(*node.children[0]);
+                }
                 if (node.op == "IF") {
                     if (node.children.size() < 2 || node.children.size() > 3) {
                         out.error_msg = "IF expects 2 or 3 arguments";
@@ -851,7 +881,10 @@ public:
                         uint32_t fidx = add_const(CellValue::from_bool(false));
                         out.code.push_back({Opcode::PushConst, fidx, 0});
                     }
-                    out.code[jmp_end_pos].arg0 = static_cast<uint32_t>(out.code.size());
+                    const auto finish = static_cast<uint32_t>(out.code.size());
+                    out.code[jmp_false_pos].arg1 = finish;
+                    out.code[jmp_end_pos].arg0 = finish + 1;
+                    out.code.push_back({Opcode::FinishIf, static_cast<uint32_t>(jmp_end_pos), 0});
                     return true;
                 }
 
@@ -900,7 +933,7 @@ public:
                     const AstNode& ch = *node.children[i];
                     if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Range) {
                         site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(ch.range)));
-                    } else if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Cell) {
+                    } else if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Cell && ch.op != "#") {
                         RangeRefSpec one{ch.cell.sheet, ch.cell.coord, ch.cell.coord};
                         site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(one)));
                     } else {
@@ -1973,7 +2006,6 @@ Grid grid_of(const Args& a, size_t i) {
 
 CellValue array_of(Grid g) {
     if (g.empty() || g[0].empty()) return err(ErrorCode::ValueError);
-    if (g.size() == 1 && g[0].size() == 1) return g[0][0];
     const uint32_t nr = static_cast<uint32_t>(g.size());
     const uint32_t nc = static_cast<uint32_t>(g[0].size());
     std::vector<CellValue> cells;
@@ -2873,6 +2905,7 @@ CellValue lift2(const CellValue& a, const CellValue& b, F&& f) {
     const uint32_t br = b.is_array() ? b.array().rows : 1, bc = b.is_array() ? b.array().cols : 1;
     const uint32_t R = (ar == 1) ? br : (br == 1 ? ar : std::max(ar, br));
     const uint32_t C = (ac == 1) ? bc : (bc == 1 ? ac : std::max(ac, bc));
+    if (uint64_t(R)*C > 1000000) return CellValue::from_error(ErrorCode::ValueError);
     auto elem = [](const CellValue& v, uint32_t vr, uint32_t vc, uint32_t r, uint32_t c) -> CellValue {
         if (!v.is_array()) return v;
         uint32_t rr = (vr == 1) ? 0 : r;
@@ -2915,6 +2948,7 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
     std::vector<CellValue> stack;
     stack.reserve(32);
 
+    std::vector<uint32_t> array_branches;
     size_t pc = 0;
     size_t steps = 0;
     constexpr size_t MAX_VM_STEPS = 100'000;
@@ -2935,6 +2969,12 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 const CellValue& c = formula.constants[ins.arg0];
                 stack.push_back(c);
                 if (record_trace) detail = c.to_display_string(true);
+                break;
+            }
+            case Opcode::LoadSpill: {
+                const auto& ref = formula.cell_refs[ins.arg0];
+                stack.push_back(ctx.resolve_spill ? ctx.resolve_spill(ref.sheet.empty() ? ctx.current_sheet : ref.sheet, ref.coord)
+                                                  : CellValue::from_error(ErrorCode::Ref));
                 break;
             }
             case Opcode::LoadCell: {
@@ -3035,8 +3075,7 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 for (uint64_t r = 0; r < nr; ++r) {
                     for (uint32_t c = 0; c < nc; ++c) cells.push_back(ctx.resolve_cell(sh, CellCoord{rng.start.row + r, rng.start.col + c}));
                 }
-                if (cells.size() == 1) stack.push_back(cells[0]);
-                else stack.push_back(CellValue::from_array(ArrayValue::make(static_cast<uint32_t>(nr), nc, std::move(cells))));
+                stack.push_back(CellValue::from_array(ArrayValue::make(static_cast<uint32_t>(nr), nc, std::move(cells))));
                 if (record_trace) detail = rng.start.to_a1() + ":" + rng.end.to_a1() + " -> " + std::to_string(nr) + "x" + std::to_string(nc) + " array";
                 break;
             }
@@ -3121,18 +3160,22 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
             case Opcode::JmpFalse: {
                 if (stack.empty()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue cond = std::move(stack.back()); stack.pop_back();
-                if (cond.is_array()) cond = cond.array().cells.empty() ? CellValue::empty() : cond.array().cells[0];
+                if (cond.is_array()) {
+                    stack.push_back(std::move(cond));
+                    array_branches.push_back(ins.arg0 - 1);
+                    break;
+                }
                 if (cond.is_error()) {
                     stack.push_back(cond);
                     push_trace(cur_pc, ins.op, "Condition error");
-                    res.value = cond;
-                    return res;
+                    pc = ins.arg1 + 1;
+                    break;
                 }
                 auto b = to_bool(cond);
                 if (!b) {
-                    res.value = CellValue::from_error(ErrorCode::ValueError);
-                    push_trace(cur_pc, ins.op, "Condition is not logical");
-                    return res;
+                    stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                    pc = ins.arg1 + 1;
+                    break;
                 }
                 bool truthy = *b;
                 if (!truthy) {
@@ -3141,8 +3184,45 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (record_trace) detail = truthy ? "true (fallthrough)" : "false -> jump";
                 break;
             }
+            case Opcode::FinishIf: {
+                if (array_branches.empty() || array_branches.back() != ins.arg0) break;
+                array_branches.pop_back();
+                CellValue no = std::move(stack.back());
+                stack.pop_back();
+                CellValue yes = std::move(stack.back());
+                stack.pop_back();
+                CellValue cond = std::move(stack.back());
+                stack.pop_back();
+                const uint32_t rows =
+                    std::max({cond.array().rows, yes.is_array() ? yes.array().rows : 1U, no.is_array() ? no.array().rows : 1U});
+                const uint32_t cols =
+                    std::max({cond.array().cols, yes.is_array() ? yes.array().cols : 1U, no.is_array() ? no.array().cols : 1U});
+                if (uint64_t(rows) * cols > 1000000) {
+                    stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                    break;
+                }
+                auto element = [](const CellValue& v, uint32_t r, uint32_t c) {
+                    if (!v.is_array()) return v;
+                    const auto& a = v.array();
+                    if (a.rows == 1) r = 0;
+                    if (a.cols == 1) c = 0;
+                    return r < a.rows && c < a.cols ? a.at(r, c) : CellValue::from_error(ErrorCode::NA);
+                };
+                std::vector<CellValue> result;
+                result.reserve(size_t(rows) * cols);
+                for (uint32_t r = 0; r < rows; ++r)
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        auto test = element(cond, r, c);
+                        auto flag = to_bool(test);
+                        result.push_back(test.is_error() ? test
+                                         : flag          ? element(*flag ? yes : no, r, c)
+                                                         : CellValue::from_error(ErrorCode::ValueError));
+                    }
+                stack.push_back(CellValue::from_array(ArrayValue::make(rows, cols, std::move(result))));
+                break;
+            }
             case Opcode::Jmp: {
-                pc = ins.arg0;
+                if (array_branches.empty() || array_branches.back() != cur_pc) pc = ins.arg0;
                 break;
             }
             case Opcode::CallFunc: {
@@ -3319,7 +3399,7 @@ std::string quote_sheet_name_if_needed(std::string_view name) {
     return out;
 }
 
-std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn) {
+std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn, bool excel_spills) {
     std::string out;
     out.reserve(f.size() + 8);
     size_t i = 0;
@@ -3359,11 +3439,14 @@ std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn) {
         } else {
             return false;
         }
+        const bool spill = !ref.is_range && end < n && f[end] == '#';
         auto replaced = fn(ref);
+        if (spill && replaced && excel_spills) out += "_xlfn.ANCHORARRAY(";
         if (!replaced) out += "#REF!";
         else if (*replaced == ref) out.append(f.substr(start, end - start));
         else out += format_parsed_ref(*replaced);
-        i = end;
+        if (spill && replaced) out += excel_spills ? ")" : "#";
+        i = end + spill;
         return true;
     };
 
@@ -3553,6 +3636,7 @@ std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view
 
     CompilerCtx ctx;
     ctx.out.raw_formula = res->raw_formula;
+    ctx.out.may_spill = may_return_array(*ast);
     if (!ctx.emit_node(*ast)) {
         res->error_msg = ctx.out.error_msg;
         return res;

@@ -1,3 +1,4 @@
+#include "cli/utf8_args.hpp"
 #include "core/simd_kernels.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
@@ -162,26 +163,6 @@ int run_benchmark_and_showcase() {
     return 0;
 }
 
-std::vector<std::string> utf8_args(int argc, char** argv) {
-    std::vector<std::string> out;
-#ifdef _WIN32
-    int n = 0;
-    LPWSTR* wargs = CommandLineToArgvW(GetCommandLineW(), &n);
-    if (wargs) {
-        for (int i = 0; i < n; ++i) {
-            int len = WideCharToMultiByte(CP_UTF8, 0, wargs[i], -1, nullptr, 0, nullptr, nullptr);
-            std::string s(static_cast<size_t>(std::max(0, len - 1)), '\0');
-            if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargs[i], -1, s.data(), len, nullptr, nullptr);
-            out.push_back(std::move(s));
-        }
-        LocalFree(wargs);
-        return out;
-    }
-#endif
-    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
-    return out;
-}
-
 bool ends_with_ci(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && aegis::ascii_lower(s.substr(s.size() - suffix.size())) == suffix;
 }
@@ -267,7 +248,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    const auto args = utf8_args(argc, argv);
+    const auto args = aegis::cli::utf8_args(argc, argv);
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "--bench" || a == "--demo") return run_benchmark_and_showcase();
@@ -275,7 +256,7 @@ int main(int argc, char** argv) {
         if (a == "--to-xlsx" && i + 2 < args.size()) return cmd_to_xlsx(args[i + 1], args[i + 2]);
         if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        if (ends_with_ci(a, ".xlsx")) return cmd_xlsx_info(a);
+        if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }
     if (args.size() > 1) {
         print_usage();

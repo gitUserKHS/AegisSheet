@@ -28,6 +28,13 @@ std::wstring utf8_to_wide_path(std::string_view s) {
 
 JsonValue style_to_json(const CellStyle& st) {
     JsonValue o = JsonValue::object();
+    if (st.borders) {
+        o["borders"] = int64_t(st.borders);
+        JsonArray pens;
+        for (const auto& p : st.pens)
+            pens.emplace_back(JsonArray{int64_t(p.pattern), p.rgb ? JsonValue(int64_t(*p.rgb)) : JsonValue{}});
+        o["border_pens"] = std::move(pens);
+    }
     if (st.bold) o["b"] = true;
     if (st.italic) o["i"] = true;
     if (st.underline) o["u"] = true;
@@ -35,11 +42,21 @@ JsonValue style_to_json(const CellStyle& st) {
     if (st.fill_color) o["bg"] = static_cast<int64_t>(*st.fill_color);
     if (st.align != HAlign::General) o["al"] = static_cast<int64_t>(st.align);
     if (!st.num_format.empty()) o["nf"] = st.num_format;
+    if (st.wrap) o["wrap"] = true;
     return o;
 }
 
 CellStyle style_from_json(const JsonValue& o) {
     CellStyle st;
+    if (const auto* v = o.get("borders"); v && v->as_int()) st.borders = uint8_t(*v->as_int() & 15);
+    if (auto v = o.get("border_pens"); v && v->as_array() && v->as_array()->size() == 4) {
+        for (size_t i = 0; i < 4; ++i) {
+            auto pen = (*v->as_array())[i].as_array();
+            if (!pen || pen->size() != 2 || !(*pen)[0].as_int()) continue;
+            st.pens[i].pattern = uint8_t(std::clamp<int64_t>(*(*pen)[0].as_int(), 1, 13));
+            if (auto rgb = (*pen)[1].as_int()) st.pens[i].rgb = uint32_t(*rgb) & 0xffffff;
+        }
+    }
     if (const auto* v = o.get("b"); v && v->as_bool()) st.bold = *v->as_bool();
     if (const auto* v = o.get("i"); v && v->as_bool()) st.italic = *v->as_bool();
     if (const auto* v = o.get("u"); v && v->as_bool()) st.underline = *v->as_bool();
@@ -47,6 +64,7 @@ CellStyle style_from_json(const JsonValue& o) {
     if (const auto* v = o.get("bg"); v && v->as_int()) st.fill_color = static_cast<uint32_t>(*v->as_int() & 0xFFFFFF);
     if (const auto* v = o.get("al"); v && v->as_int()) st.align = static_cast<HAlign>(std::clamp<int64_t>(*v->as_int(), 0, 3));
     if (const auto* v = o.get("nf"); v && v->as_string()) st.num_format = *v->as_string();
+    if (const auto* v = o.get("wrap"); v && v->as_bool()) st.wrap = *v->as_bool();
     return st;
 }
 
@@ -65,11 +83,13 @@ bool save_aegis_file(
     const Workbook& wb,
     const security::CryptoKeyStore& keystore,
     const std::string& utf8_path,
-    std::string& out_error) {
+    std::string& out_error, std::filesystem::file_time_type* expected_version) {
     JsonValue root = JsonValue::object();
     root["format"] = "AegisSheet-v1";
     root["version"] = 2; // v2: lossless numbers + per-column encryption IDs (AAD v2)
 
+    if (!wb.vba_project.empty()) root["vba_project"] = security::to_hex(wb.vba_project);
+    if (!wb.code_name.empty()) root["code_name"] = wb.code_name;
     // 1. Key metadata (salts, PBKDF2 iterations, GCM verifiers)
     JsonArray kmeta_arr;
     for (const auto& [kid, meta] : keystore.all_key_metadata()) {
@@ -93,6 +113,9 @@ bool save_aegis_file(
         if (!sh) continue;
         JsonValue sh_obj = JsonValue::object();
         sh_obj["name"] = sh->name;
+        sh_obj["frozen_rows"] = int64_t(sh->frozen_rows);
+        sh_obj["frozen_cols"] = int64_t(sh->frozen_cols);
+        if (!sh->code_name.empty()) sh_obj["code_name"] = sh->code_name;
         sh_obj["max_row"] = static_cast<int64_t>(sh->max_row);
 
         JsonArray cols_arr;
@@ -129,6 +152,8 @@ bool save_aegis_file(
                         JsonArray entry;
                         entry.emplace_back(static_cast<int64_t>(r));
                         entry.emplace_back(v.to_storage_string(true));
+                        if (v.is_string() && !parse_strict_value(v.to_raw_string(),col.schema.type,col.schema.unit).value.is_string()) entry.emplace_back("text");
+                        else if (v.is_error()) entry.emplace_back("error");
                         vals_arr.push_back(std::move(entry));
                     }
                 }
@@ -151,16 +176,65 @@ bool save_aegis_file(
             styles_arr.push_back(std::move(e));
         }
         sh_obj["styles"] = std::move(styles_arr);
+        JsonArray macros;
+        for (const auto& [name, m] : sh->macros) {
+            JsonValue t = JsonValue::object();
+            t["name"] = name;
+            t["origin"] = coord_json(m.origin);
+            t["columns"] = int64_t(m.columns);
+            JsonArray inputs;
+            for (const auto& s : m.inputs)
+                inputs.emplace_back(s);
+            t["inputs"] = std::move(inputs);
+            macros.push_back(std::move(t));
+        }
+        sh_obj["cell_macros"] = std::move(macros);
+        JsonArray pivots;
+        for (const auto& p : sh->pivots) {
+            JsonValue t = JsonValue::object();
+            t["name"] = p.name;
+            t["sheet"] = p.source_sheet;
+            t["caption"] = p.caption;
+            t["from"] = coord_json(p.source.start);
+            t["to"] = coord_json(p.source.end);
+            t["out_from"] = coord_json(p.output.start);
+            t["out_to"] = coord_json(p.output.end);
+            t["group"] = int64_t(p.group_col);
+            t["value"] = int64_t(p.value_col);
+            t["op"] = int64_t(p.op);
+            pivots.push_back(std::move(t));
+        }
+        sh_obj["pivots"] = std::move(pivots);
+        JsonArray merges;
+        for (const auto& m : sh->merges)
+            merges.emplace_back(JsonArray{coord_json(m.start), coord_json(m.end)});
+        sh_obj["merges"] = std::move(merges);
         JsonArray rules_arr;
         for (const auto& r : sh->cond_rules) {
             JsonValue o = JsonValue::object();
             o["from"] = coord_json(r.start);
             o["to"] = coord_json(r.end);
+            o["kind"] = static_cast<int64_t>(r.kind);
+            if (r.midpoint_color) o["mid_color"] = int64_t(*r.midpoint_color);
+            o["low_color"] = static_cast<int64_t>(r.low_color);
             o["criterion"] = r.criterion;
             o["style"] = style_to_json(r.style);
             rules_arr.push_back(std::move(o));
         }
         sh_obj["cond_rules"] = std::move(rules_arr);
+        JsonArray heights_arr;
+        for (const auto& [r, h] : sh->row_heights)
+            heights_arr.emplace_back(JsonArray{static_cast<int64_t>(r), static_cast<int64_t>(h)});
+        sh_obj["row_heights"] = std::move(heights_arr);
+        JsonArray validations_arr;
+        for (const auto& v : sh->validations) {
+            JsonValue o = JsonValue::object();
+            o["from"] = coord_json(v.range.start);
+            o["to"] = coord_json(v.range.end);
+            o["spec"] = validation_spec(v);
+            validations_arr.push_back(std::move(o));
+        }
+        sh_obj["validations"] = std::move(validations_arr);
         if (sh->filter.active) {
             JsonValue f = JsonValue::object();
             f["header_row"] = static_cast<int64_t>(sh->filter.header_row);
@@ -171,6 +245,15 @@ bool save_aegis_file(
                 JsonArray e;
                 e.emplace_back(static_cast<int64_t>(c));
                 e.emplace_back(t);
+                if (auto it = sh->filter.second.find(c); it != sh->filter.second.end()) {
+                    e.emplace_back(it->second.criterion);
+                    e.emplace_back(it->second.conjunction);
+                }
+                if (auto it = sh->filter.values.find(c); it != sh->filter.values.end()) {
+                    JsonArray values;
+                    for (const auto& val : it->second) values.emplace_back(val);
+                    e.emplace_back(std::move(values));
+                }
                 crit.push_back(std::move(e));
             }
             f["criteria"] = std::move(crit);
@@ -229,6 +312,27 @@ bool save_aegis_file(
 
     std::filesystem::path tmp_p(utf8_to_wide_path(tmp_utf8));
     std::filesystem::path dst_p(utf8_to_wide_path(utf8_path));
+#ifdef _WIN32
+    // Serialize the version check and replacement across GUI and MCP processes.
+    // CREATE_NEW preserves an existing lock. Windows removes this one on close or process exit.
+    struct WriteLock {
+        HANDLE handle;
+        ~WriteLock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    } lock{CreateFileW((dst_p.wstring() + L".aegis-writelock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
+                       CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+    if (lock.handle == INVALID_HANDLE_VALUE) {
+        out_error = "Could not acquire the workbook write lock (Win32 error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+#endif
+    if (expected_version) {
+        std::error_code error;
+        auto current = std::filesystem::last_write_time(dst_p, error);
+        if (error || current != *expected_version) {
+            out_error = "Workbook changed on disk. Reopen the current file before retrying.";
+            return false;
+        }
+    }
     {
         std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -256,6 +360,11 @@ bool save_aegis_file(
         return false;
     }
 #endif
+    if (expected_version) {
+        std::error_code error;
+        *expected_version = std::filesystem::last_write_time(dst_p, error);
+        if (error) { out_error = "Workbook saved, but its new timestamp could not be read"; return false; }
+    }
     return true;
 }
 
@@ -296,6 +405,15 @@ bool load_aegis_file(
     }
 
     Workbook wb;
+    if (auto v = root.get("vba_project"); v && v->as_string()) {
+        auto bytes = security::from_hex(*v->as_string());
+        if (!bytes) {
+            out_error = "Invalid embedded VBA project";
+            return false;
+        }
+        wb.vba_project = std::move(*bytes);
+    }
+    if (auto v = root.get("code_name"); v && v->as_string()) wb.code_name = *v->as_string();
     out_keystore.lock_all();
     out_keystore.clear_all_metadata();
 
@@ -358,7 +476,7 @@ bool load_aegis_file(
             if (const auto* k = cv.get("key_id"); k && k->as_string()) cs.key_id = *k->as_string();
             if (const auto* u2 = cv.get("enc_uid"); u2 && u2->as_string()) cs.enc_uid = *u2->as_string();
             if (const auto* w = cv.get("width_px"); w && w->as_int()) {
-                cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 48, 800));
+                cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 40, 1790));
             }
             schemas.push_back(std::move(cs));
         }
@@ -368,6 +486,9 @@ bool load_aegis_file(
         if (!wb.create_sheet(*sname_v->as_string(), std::move(schemas))) continue;
         Sheet* sh = wb.get_sheet(*sname_v->as_string());
         if (!sh) continue;
+        if (auto* v = sh_v.get("frozen_rows"); v && v->as_int()) sh->frozen_rows = std::clamp<int64_t>(*v->as_int(),0,2000000);
+        if (auto* v = sh_v.get("frozen_cols"); v && v->as_int()) sh->frozen_cols = uint32_t(std::clamp<int64_t>(*v->as_int(),0,1024));
+        if (auto v = sh_v.get("code_name"); v && v->as_string()) sh->code_name = *v->as_string();
         // Keep the stored encryption identity exactly (empty = legacy v1 AAD, upgraded on unlock)
         for (size_t ci = 0; ci < sh->columns.size() && ci < file_uids.size(); ++ci) {
             if (sh->columns[ci].schema.encrypted) sh->columns[ci].schema.enc_uid = file_uids[ci];
@@ -388,7 +509,13 @@ bool load_aegis_file(
                     if (*(*ea)[0].as_int() < 0 || *(*ea)[0].as_int() > static_cast<int64_t>(kWholeColumnLastRow)) continue;
                     uint64_t r = static_cast<uint64_t>(*(*ea)[0].as_int());
                     auto pr = parse_strict_value(*(*ea)[1].as_string(), col.schema.type, col.schema.unit);
-                    col.set_value(r, pr.ok ? pr.value : CellValue::from_string(*(*ea)[1].as_string()));
+                    const auto& stored_text=*(*ea)[1].as_string();
+                    if (ea->size()>=3 && (*ea)[2].as_string() && *(*ea)[2].as_string()=="text" &&
+                        (col.schema.type==StrongType::Any || col.schema.type==StrongType::String))
+                        col.set_value(r,CellValue::from_string(stored_text));
+                    else if (ea->size()>=3 && (*ea)[2].as_string() && *(*ea)[2].as_string()=="error" && parse_error_literal(stored_text))
+                        col.set_value(r,CellValue::from_error(*parse_error_literal(stored_text)));
+                    else col.set_value(r, pr.ok ? pr.value : CellValue::from_string(stored_text));
                     sh->max_row = std::max(sh->max_row, r + 1);
                 }
             }
@@ -434,6 +561,52 @@ bool load_aegis_file(
                 }
             }
         }
+        if (auto list = sh_v.get("cell_macros"); list && list->as_array())
+            for (const auto& t : *list->as_array()) {
+                auto a = coord_from(t.get("origin"));
+                auto c = t.get("columns"), n = t.get("name"), cells = t.get("inputs");
+                if (!a || !c || !c->as_int() || *c->as_int() < 1 || *c->as_int() > 1024 || !n || !n->as_string() || !cells ||
+                    !cells->as_array() || cells->as_array()->empty() || cells->as_array()->size() > 10000)
+                    continue;
+                CellMacro m{*a, uint32_t(*c->as_int())};
+                for (const auto& v : *cells->as_array())
+                    if (v.as_string()) m.inputs.push_back(*v.as_string());
+                if (m.inputs.size() == cells->as_array()->size() && m.inputs.size() % m.columns == 0)
+                    sh->macros[*n->as_string()] = std::move(m);
+            }
+        if (auto list = sh_v.get("pivots"); list && list->as_array())
+            for (const auto& t : *list->as_array()) {
+                auto a = coord_from(t.get("from")), b = coord_from(t.get("to")), x = coord_from(t.get("out_from")),
+                     y = coord_from(t.get("out_to"));
+                auto str = [&](const char* k) {
+                    auto v = t.get(k);
+                    return v && v->as_string() ? *v->as_string() : std::string{};
+                };
+                auto num = [&](const char* k) {
+                    auto v = t.get(k);
+                    return v && v->as_int() ? *v->as_int() : -1LL;
+                };
+                if (!a || !b || !x || !y || a->row >= b->row || b->row >= 1048576 || b->col >= 1024 || x->col >= 1023 ||
+                    y->col != x->col + 1 || y->row < x->row || y->row >= 1048576 || num("group") < a->col || num("group") > b->col ||
+                    num("value") < a->col || num("value") > b->col || num("op") < 0 || num("op") > 2)
+                    continue;
+                sh->pivots.push_back({str("name"),
+                                      str("sheet"),
+                                      {*a, *b},
+                                      {*x, *y},
+                                      uint32_t(num("group")),
+                                      uint32_t(num("value")),
+                                      PivotOp(num("op")),
+                                      str("caption")});
+            }
+        if (const auto* ranges = sh_v.get("merges"); ranges && ranges->as_array()) {
+            for (const auto& item : *ranges->as_array()) {
+                auto pair = item.as_array();
+                if (!pair || pair->size() != 2) continue;
+                auto a = coord_from(&pair->front()), b = coord_from(&pair->back());
+                if (a && b && a->row <= b->row && a->col <= b->col && b->col < 1024) sh->merges.push_back({*a, *b});
+            }
+        }
         if (const auto* rv = sh_v.get("cond_rules"); rv && rv->as_array()) {
             for (const auto& o : *rv->as_array()) {
                 auto a = coord_from(o.get("from"));
@@ -443,9 +616,30 @@ bool load_aegis_file(
                 CondRule r;
                 r.start = *a;
                 r.end = *b;
+                if (auto v = o.get("kind"); v && v->as_int()) r.kind = static_cast<CondKind>(std::clamp<int64_t>(*v->as_int(), 0, 3));
+                if (auto v = o.get("mid_color"); v && v->as_int()) r.midpoint_color = uint32_t(*v->as_int()) & 0xffffff;
+                if (auto v = o.get("low_color"); v && v->as_int()) r.low_color = uint32_t(*v->as_int()) & 0xffffff;
                 r.criterion = *crit->as_string();
                 if (const auto* stv = o.get("style")) r.style = style_from_json(*stv);
                 sh->cond_rules.push_back(std::move(r));
+            }
+        }
+        if (const auto* hv = sh_v.get("row_heights"); hv && hv->as_array()) {
+            for (const auto& e : *hv->as_array()) {
+                const auto* ea = e.as_array();
+                if (!ea || ea->size() != 2 || !(*ea)[0].as_int() || !(*ea)[1].as_int()) continue;
+                const int64_t r = *(*ea)[0].as_int(), h = *(*ea)[1].as_int();
+                if (r < 0 || r > static_cast<int64_t>(kWholeColumnLastRow) || h < 8 || h > 600) continue;
+                sh->row_heights[static_cast<uint64_t>(r)] = static_cast<uint32_t>(h);
+            }
+        }
+        if (const auto* vv = sh_v.get("validations"); vv && vv->as_array()) {
+            for (const auto& o : *vv->as_array()) {
+                auto a = coord_from(o.get("from"));
+                auto b = coord_from(o.get("to"));
+                const auto* spec = o.get("spec");
+                if (!a || !b || a->row > b->row || a->col > b->col || b->col >= 1024 || !spec || !spec->as_string()) continue;
+                if (auto v = parse_validation_spec(*spec->as_string(), {*a, *b})) sh->validations.push_back(std::move(*v));
             }
         }
         if (const auto* fv = sh_v.get("filter"); fv && fv->as_object()) {
@@ -458,7 +652,14 @@ bool load_aegis_file(
                 for (const auto& e : *cv2->as_array()) {
                     const auto* ea = e.as_array();
                     if (ea && ea->size() >= 2 && (*ea)[0].as_int() && (*ea)[1].as_string()) {
-                        f.criteria[static_cast<uint32_t>(std::clamp<int64_t>(*(*ea)[0].as_int(), 0, 1023))] = *(*ea)[1].as_string();
+                        auto c = static_cast<uint32_t>(std::clamp<int64_t>(*(*ea)[0].as_int(), 0, 1023));
+                        f.criteria[c] = *(*ea)[1].as_string();
+                        if (ea->size() == 3 && (*ea)[2].as_array()) {
+                            auto& values = f.values[c];
+                            for (auto& val : *(*ea)[2].as_array()) if (val.as_string()) values.insert(*val.as_string());
+                        }
+                        if (ea->size() >= 4 && (*ea)[2].as_string() && (*ea)[3].as_bool())
+                            f.second[c] = {*(*ea)[2].as_string(), *(*ea)[3].as_bool()};
                     }
                 }
             }

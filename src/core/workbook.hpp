@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 
 #include "core/dag.hpp"
 #include "core/formula.hpp"
@@ -22,7 +23,17 @@ namespace aegis {
 // ============================================================================
 enum class HAlign : uint8_t { General = 0, Left, Center, Right };
 
-struct CellStyle {
+struct BorderPen {
+    uint8_t pattern = 1; // SpreadsheetML border style, 1 = thin
+    std::optional<uint32_t> rgb;
+    auto operator<=>(const BorderPen&) const = default;
+};
+struct BorderFormat {
+    uint8_t borders = 0; // left, right, top, bottom (bits 0..3)
+    std::array<BorderPen, 4> pens{};
+    auto operator<=>(const BorderFormat&) const = default;
+};
+struct CellStyle : BorderFormat {
     bool bold = false;
     bool italic = false;
     bool underline = false;
@@ -30,21 +41,32 @@ struct CellStyle {
     std::optional<uint32_t> fill_color; // 0xRRGGBB, nullopt = no fill
     HAlign align = HAlign::General;
     std::string num_format;             // Excel-style pattern ("#,##0", "0.0%", "yyyy-mm-dd"), empty = General
+    bool wrap = false;                  // wrap text inside the cell (Excel "Wrap Text")
 
     [[nodiscard]] bool is_default() const noexcept {
-        return !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General && num_format.empty();
+        return !borders && !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General &&
+               num_format.empty() && !wrap;
     }
     bool operator==(const CellStyle&) const = default;
 };
 
 // "Highlight cells where value <criterion>": criterion uses COUNTIF syntax
 // (">=1000", "<0", "서울", "*역*", "<>", "서울|부산" = any of)
+enum class CondKind : uint8_t { Highlight, Formula, DataBar, ColorScale };
 struct CondRule {
     CellCoord start{};
     CellCoord end{};
     std::string criterion;
     CellStyle style; // bold / font colour / fill applied on match
+    CondKind kind = CondKind::Highlight;
+    uint32_t low_color = 0xFFFFFF;
+    std::optional<uint32_t> midpoint_color; // three-color scale, 50th percentile
     bool operator==(const CondRule&) const = default;
+};
+
+struct FilterClause {
+    std::string criterion;
+    bool conjunction = true;
 };
 
 struct AutoFilter {
@@ -52,7 +74,9 @@ struct AutoFilter {
     uint64_t header_row = 0; // row holding the column titles; data starts below it
     uint32_t c0 = 0;
     uint32_t c1 = 0;
-    std::map<uint32_t, std::string> criteria; // column -> criterion (COUNTIF syntax, '|' = OR)
+    std::map<uint32_t, std::string> criteria; // column -> first condition
+    std::map<uint32_t, FilterClause> second;
+    std::map<uint32_t, std::set<std::string>> values;
 };
 
 enum class ChartType : uint8_t { Column = 0, Bar, Line, Pie };
@@ -88,15 +112,83 @@ struct SpillInfo {
     bool blocked = false; // #SPILL!: something occupies the target block
 };
 
+struct CellBlock {
+    CellCoord start{}, end{};
+    bool contains(CellCoord c) const { return start.row <= c.row && c.row <= end.row && start.col <= c.col && c.col <= end.col; }
+    bool overlaps(const CellBlock& b) const {
+        return start.row <= b.end.row && b.start.row <= end.row && start.col <= b.end.col && b.start.col <= end.col;
+    }
+    bool operator==(const CellBlock&) const = default;
+};
+enum class PivotOp { Sum, Count, Average };
+struct PivotTable {
+    std::string name, source_sheet;
+    CellBlock source, output;
+    uint32_t group_col = 0, value_col = 1; // absolute source columns
+    PivotOp op = PivotOp::Sum;
+    std::string caption;
+};
+struct PivotGroup {
+    CellValue label;
+    double total = 0;
+    uint64_t numbers = 0, present = 0;
+    CellValue result(PivotOp op) const;
+};
+struct PivotData {
+    std::vector<PivotGroup> groups;
+    PivotGroup grand;
+};
+// Data validation (Excel "Data Validation"): a dropdown list or a numeric range
+enum class ValidationKind : uint8_t { List = 0, Whole, Decimal };
+struct DataValidation {
+    CellBlock range;
+    ValidationKind kind = ValidationKind::List;
+    std::vector<std::string> items; // List: allowed entries (shown as an in-cell dropdown)
+    double min = 0, max = 0;        // Whole / Decimal: inclusive bounds
+    bool operator==(const DataValidation&) const = default;
+};
+// Parses "서울,부산,인천" (list), "1~100" (decimal range) or "정수 1~100" / "int 1~100" (whole range)
+[[nodiscard]] std::optional<DataValidation> parse_validation_spec(std::string_view spec, CellBlock range);
+[[nodiscard]] std::string validation_spec(const DataValidation& v);
+struct CellMacro {
+    CellCoord origin;
+    uint32_t columns = 1;
+    std::vector<std::string> inputs; // row-major; formulas relative to origin
+};
+struct DataBar {
+    double fraction = 0;
+    uint32_t color = 0;
+    double axis = 0;
+};
+struct CondExtent {
+    double low = 0, high = 0, median = 0;
+};
+using CondExtentCache = std::map<const CondRule*, CondExtent>; // scoped to a single paint
 struct Sheet {
     std::string name;
     std::vector<Column> columns;
     uint64_t max_row = 0;
     std::unordered_map<CellCoord, CellStyle, CellCoordHash> styles;
+    std::string code_name;
+    std::map<std::string, CellMacro> macros;
+    std::vector<PivotTable> pivots;
+    std::vector<CellBlock> merges;
+    const CellBlock* merge_at(CellCoord coord) const;
     std::vector<CondRule> cond_rules;
+    uint64_t frozen_rows = 0;
+    uint32_t frozen_cols = 0;
     AutoFilter filter;
     std::vector<ChartSpec> charts;
     std::map<CellCoord, SpillInfo> spills;
+    std::map<uint64_t, uint32_t> row_heights; // row -> height in px (absent = default 25 px)
+    std::vector<DataValidation> validations;
+
+    static constexpr uint32_t kDefaultRowHeight = 25;
+    [[nodiscard]] uint32_t row_height(uint64_t row) const {
+        auto it = row_heights.find(row);
+        return it == row_heights.end() ? kDefaultRowHeight : it->second;
+    }
+    [[nodiscard]] const DataValidation* validation_at(CellCoord coord) const;
 
     Sheet() = default;
     Sheet(const Sheet&) = delete;
@@ -114,10 +206,19 @@ struct WorkbookSnapshot {
     std::vector<Sheet> sheets;
 };
 
+struct StyleChange { CellCoord coord; CellStyle before, after; };
+struct WidthChange { uint32_t col, before, after; };
+struct HeightChange { uint64_t row; uint32_t before, after; }; // 0 = default height
+using CellStyles = std::map<CellCoord, CellStyle>;
 struct UndoEntry {
     std::vector<CellChange> changes;            // cell-level edit (replayed through set_cell)
     std::shared_ptr<WorkbookSnapshot> snapshot; // structural edit (whole-state swap)
     std::string label;
+    std::string sheet;
+    std::vector<StyleChange> styles;
+    std::optional<WidthChange> width;
+    std::vector<HeightChange> heights;
+    std::optional<std::pair<CellCoord, CellCoord>> panes;
 };
 
 struct EditResult {
@@ -147,6 +248,9 @@ using WasmHook = std::function<CellValue(std::string_view module, std::string_vi
 
 class Workbook {
 public:
+    // Opaque workbook-level VBA project. Only macro-enabled Excel exports include it.
+    std::vector<uint8_t> vba_project;
+    std::string code_name;
     Workbook();
     ~Workbook() = default;
     Workbook(const Workbook&) = delete;
@@ -165,8 +269,16 @@ public:
         uint32_t col_idx,
         const ColumnSchema& new_schema,
         std::string& out_error);
-    bool insert_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error);
-    bool delete_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error);
+    bool insert_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error) {
+        return insert_rows(sheet_name, at_row, 1, out_error);
+    }
+    bool delete_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error) {
+        return delete_rows(sheet_name, {at_row}, out_error);
+    }
+    // Inserts `count` blank rows above at_row as one undo step
+    bool insert_rows(const std::string& sheet_name, uint64_t at_row, uint64_t count, std::string& out_error);
+    // Deletes the listed rows (any order, duplicates ignored) as one undo step
+    bool delete_rows(const std::string& sheet_name, std::vector<uint64_t> rows, std::string& out_error);
     // first_row: rows above it (e.g. a filter header) stay in place
     bool sort_sheet_by_column(const std::string& sheet_name, uint32_t col_idx, bool ascending, std::string& out_error, uint64_t first_row = 0);
     [[nodiscard]] std::vector<CellCoord> find_cells(
@@ -193,7 +305,18 @@ public:
         const std::string& sheet_name,
         const std::vector<std::pair<CellCoord, std::string>>& edits,
         const std::string& author = "human",
-        const std::string& message = "Batch edit");
+        const std::string& message = "Batch edit", const CellStyles& styles = {},
+        const std::vector<std::pair<uint64_t, uint32_t>>& row_heights = {});
+    void freeze_panes(const std::string& sheet, CellCoord split);
+    void resize_column(const std::string& sheet, uint32_t col, uint32_t width);
+    // Sets row heights in px (0 = back to default) as one undo step
+    void resize_rows(const std::string& sheet, const std::vector<std::pair<uint64_t, uint32_t>>& heights);
+
+    // ---- Data validation ----
+    bool add_validation(const std::string& sheet_name, DataValidation rule, std::string& out_error);
+    bool clear_validations(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error);
+    // nullopt when raw input is allowed for the cell; otherwise a user-facing reason
+    [[nodiscard]] std::optional<std::string> check_validation(std::string_view sheet_name, CellCoord coord, std::string_view raw_input) const;
 
     [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }
     [[nodiscard]] bool can_redo() const noexcept { return !redo_stack_.empty(); }
@@ -219,8 +342,14 @@ public:
     [[nodiscard]] bool has_locked_legacy_encryption(std::string_view sheet_name) const;
 
     // ---- Columns ----
-    bool insert_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error);
-    bool delete_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error);
+    bool insert_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error) {
+        return insert_columns(sheet_name, at_col, 1, out_error);
+    }
+    bool delete_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error) {
+        return delete_columns(sheet_name, at_col, 1, out_error);
+    }
+    bool insert_columns(const std::string& sheet_name, uint32_t at_col, uint32_t count, std::string& out_error);
+    bool delete_columns(const std::string& sheet_name, uint32_t at_col, uint32_t count, std::string& out_error);
 
     // ---- Formatting (all undoable) ----
     [[nodiscard]] const CellStyle* cell_style(std::string_view sheet_name, CellCoord coord) const;
@@ -228,19 +357,26 @@ public:
                      const std::function<void(CellStyle&)>& mutate, const std::string& label, std::string& out_error);
     bool clear_formatting(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error);
 
+    bool record_cell_macro(const std::string& sheet, CellBlock range, const std::string& name, std::string& error);
+    EditResult run_cell_macro(const std::string& sheet, const std::string& name, CellCoord target);
+    bool pivot_data(const PivotTable& table, PivotData& data, std::string& error) const;
+    bool create_pivot(const std::string& output_sheet, PivotTable table, std::string& error);
+    bool refresh_pivot(const std::string& sheet, size_t index, std::string& error);
+    bool merge_cells(const std::string& sheet, CellBlock range, bool unmerge, std::string& error);
+
     // ---- Conditional formatting ----
     bool add_cond_rule(const std::string& sheet_name, CondRule rule, std::string& out_error);
     bool clear_cond_rules(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error);
     // Style contributed by matching rules (later rules win), nullopt when none matches
-    [[nodiscard]] std::optional<CellStyle> cond_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const;
+    [[nodiscard]] std::optional<CellStyle> cond_style(std::string_view sheet_name, CellCoord coord, const CellValue& v, std::optional<DataBar>* bar = nullptr, CondExtentCache* extents = nullptr) const;
     // Final style used for display: explicit style overlaid with conditional formatting
-    [[nodiscard]] CellStyle effective_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const;
+    [[nodiscard]] CellStyle effective_style(std::string_view sheet_name, CellCoord coord, const CellValue& v, std::optional<DataBar>* bar = nullptr, CondExtentCache* extents = nullptr) const;
     // Value as text after applying the cell's number format
     [[nodiscard]] std::string formatted_display(std::string_view sheet_name, CellCoord coord) const;
 
     // ---- AutoFilter ----
     bool set_filter(const std::string& sheet_name, uint64_t header_row, uint32_t c0, uint32_t c1, std::string& out_error);
-    bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error);
+    bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error, std::optional<FilterClause> second = {}, std::optional<std::set<std::string>> values = {});
     bool clear_filter(const std::string& sheet_name, std::string& out_error);
     [[nodiscard]] bool row_hidden(const Sheet& sh, uint64_t row) const;
     [[nodiscard]] std::vector<uint64_t> visible_rows(std::string_view sheet_name) const; // rows < max_row that pass
@@ -331,8 +467,9 @@ private:
     // Anchors (spilled or #SPILL!-blocked) whose target block contains coord, excluding coord itself
     [[nodiscard]] std::vector<CellCoord> anchors_covering(const Sheet& sh, CellCoord coord) const;
     // Row/column structural shifts of styles, rules, filter, charts
-    static void shift_annotations_rows(Sheet& sh, uint64_t at, bool insert);
-    static void shift_annotations_cols(Sheet& sh, uint32_t at, bool insert);
+    bool can_shift_pivots(const std::string& sheet, uint64_t at, bool row, bool insert, std::string& error) const;
+    void shift_annotations_rows(Sheet& sh, uint64_t at, bool insert);
+    void shift_annotations_cols(Sheet& sh, uint32_t at, bool insert);
 };
 
 // Creates a clean blank workbook ready for daily spreadsheet authoring
