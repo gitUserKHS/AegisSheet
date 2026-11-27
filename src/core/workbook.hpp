@@ -12,14 +12,91 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace aegis {
+
+// ============================================================================
+// Presentation layer: cell formatting, conditional formatting, AutoFilter, charts
+// ============================================================================
+enum class HAlign : uint8_t { General = 0, Left, Center, Right };
+
+struct CellStyle {
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    std::optional<uint32_t> font_color; // 0xRRGGBB, nullopt = automatic
+    std::optional<uint32_t> fill_color; // 0xRRGGBB, nullopt = no fill
+    HAlign align = HAlign::General;
+    std::string num_format;             // Excel-style pattern ("#,##0", "0.0%", "yyyy-mm-dd"), empty = General
+
+    [[nodiscard]] bool is_default() const noexcept {
+        return !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General && num_format.empty();
+    }
+    bool operator==(const CellStyle&) const = default;
+};
+
+// "Highlight cells where value <criterion>": criterion uses COUNTIF syntax
+// (">=1000", "<0", "서울", "*역*", "<>", "서울|부산" = any of)
+struct CondRule {
+    CellCoord start{};
+    CellCoord end{};
+    std::string criterion;
+    CellStyle style; // bold / font colour / fill applied on match
+    bool operator==(const CondRule&) const = default;
+};
+
+struct AutoFilter {
+    bool active = false;
+    uint64_t header_row = 0; // row holding the column titles; data starts below it
+    uint32_t c0 = 0;
+    uint32_t c1 = 0;
+    std::map<uint32_t, std::string> criteria; // column -> criterion (COUNTIF syntax, '|' = OR)
+};
+
+enum class ChartType : uint8_t { Column = 0, Bar, Line, Pie };
+
+struct ChartSpec {
+    ChartType type = ChartType::Column;
+    std::string title;
+    CellCoord data_start{}; // block whose first row may hold series names and
+    CellCoord data_end{};   // whose first column may hold category labels
+    CellCoord anchor{};     // top-left cell the chart is drawn over
+    uint32_t width_px = 480;
+    uint32_t height_px = 300;
+};
+
+// How a chart's data block is read: optional header row (series names) and optional
+// first column (category labels); every other column is one numeric series.
+struct ChartSeries {
+    std::string name;
+    uint32_t col = 0;
+    std::vector<std::optional<double>> values;
+};
+struct ChartData {
+    bool header_row = false;
+    bool category_col = false;
+    std::vector<std::string> categories;
+    std::vector<ChartSeries> series;
+};
+
+// A dynamic-array formula (anchor) and the block it spills into
+struct SpillInfo {
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+    bool blocked = false; // #SPILL!: something occupies the target block
+};
 
 struct Sheet {
     std::string name;
     std::vector<Column> columns;
     uint64_t max_row = 0;
+    std::unordered_map<CellCoord, CellStyle, CellCoordHash> styles;
+    std::vector<CondRule> cond_rules;
+    AutoFilter filter;
+    std::vector<ChartSpec> charts;
+    std::map<CellCoord, SpillInfo> spills;
 
     Sheet() = default;
     Sheet(const Sheet&) = delete;
@@ -90,7 +167,8 @@ public:
         std::string& out_error);
     bool insert_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error);
     bool delete_row(const std::string& sheet_name, uint64_t at_row, std::string& out_error);
-    bool sort_sheet_by_column(const std::string& sheet_name, uint32_t col_idx, bool ascending, std::string& out_error);
+    // first_row: rows above it (e.g. a filter header) stay in place
+    bool sort_sheet_by_column(const std::string& sheet_name, uint32_t col_idx, bool ascending, std::string& out_error, uint64_t first_row = 0);
     [[nodiscard]] std::vector<CellCoord> find_cells(
         std::string_view sheet_name,
         std::string_view query,
@@ -139,6 +217,46 @@ public:
     // key is locked are left untouched. only_sheet limits the scope (empty = all).
     bool upgrade_legacy_encryption(std::string& out_error, std::string_view only_sheet = {});
     [[nodiscard]] bool has_locked_legacy_encryption(std::string_view sheet_name) const;
+
+    // ---- Columns ----
+    bool insert_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error);
+    bool delete_column(const std::string& sheet_name, uint32_t at_col, std::string& out_error);
+
+    // ---- Formatting (all undoable) ----
+    [[nodiscard]] const CellStyle* cell_style(std::string_view sheet_name, CellCoord coord) const;
+    bool apply_style(const std::string& sheet_name, CellCoord s, CellCoord e,
+                     const std::function<void(CellStyle&)>& mutate, const std::string& label, std::string& out_error);
+    bool clear_formatting(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error);
+
+    // ---- Conditional formatting ----
+    bool add_cond_rule(const std::string& sheet_name, CondRule rule, std::string& out_error);
+    bool clear_cond_rules(const std::string& sheet_name, CellCoord s, CellCoord e, std::string& out_error);
+    // Style contributed by matching rules (later rules win), nullopt when none matches
+    [[nodiscard]] std::optional<CellStyle> cond_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const;
+    // Final style used for display: explicit style overlaid with conditional formatting
+    [[nodiscard]] CellStyle effective_style(std::string_view sheet_name, CellCoord coord, const CellValue& v) const;
+    // Value as text after applying the cell's number format
+    [[nodiscard]] std::string formatted_display(std::string_view sheet_name, CellCoord coord) const;
+
+    // ---- AutoFilter ----
+    bool set_filter(const std::string& sheet_name, uint64_t header_row, uint32_t c0, uint32_t c1, std::string& out_error);
+    bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error);
+    bool clear_filter(const std::string& sheet_name, std::string& out_error);
+    [[nodiscard]] bool row_hidden(const Sheet& sh, uint64_t row) const;
+    [[nodiscard]] std::vector<uint64_t> visible_rows(std::string_view sheet_name) const; // rows < max_row that pass
+
+    // ---- Charts ----
+    bool add_chart(const std::string& sheet_name, ChartSpec chart, std::string& out_error);
+    bool update_chart(const std::string& sheet_name, size_t idx, ChartSpec chart, std::string& out_error, bool record_undo = true);
+    bool remove_chart(const std::string& sheet_name, size_t idx, std::string& out_error);
+    [[nodiscard]] ChartData chart_data(std::string_view sheet_name, const ChartSpec& chart) const;
+
+    // ---- Dynamic arrays ----
+    // Anchor whose spill covers coord (coord itself may be the anchor)
+    [[nodiscard]] std::optional<CellCoord> spill_anchor_of(std::string_view sheet_name, CellCoord coord) const;
+
+    // Monotonic counter bumped on every content change (lets views cache filter results)
+    [[nodiscard]] uint64_t revision() const noexcept { return revision_; }
 
     // Validates a batch of edits without modifying main (used by AI Gatekeeper)
     [[nodiscard]] std::pair<bool, std::string> validate_patch_for_staging(
@@ -202,6 +320,19 @@ private:
     void ensure_column_uid(Column& col) const;
     void restore_snapshot(WorkbookSnapshot&& snap);
     CellValue evaluate_node(const FullCellKey& node) const;
+
+    uint64_t revision_ = 1;
+    // Stores a formula result; arrays spill into neighbours. Spill cells whose value changed
+    // are appended to spill_changes so their dependents can be recalculated.
+    void apply_formula_result(const FullCellKey& node, const CellValue& val, std::vector<FullCellKey>& spill_changes);
+    void clear_spill(Sheet& sh, CellCoord anchor, std::vector<FullCellKey>* changes);
+    // Recalculates from `changed`, then keeps propagating spill-cell changes to their dependents
+    void recalc_with_spills(std::vector<FullCellKey> changed);
+    // Anchors (spilled or #SPILL!-blocked) whose target block contains coord, excluding coord itself
+    [[nodiscard]] std::vector<CellCoord> anchors_covering(const Sheet& sh, CellCoord coord) const;
+    // Row/column structural shifts of styles, rules, filter, charts
+    static void shift_annotations_rows(Sheet& sh, uint64_t at, bool insert);
+    static void shift_annotations_cols(Sheet& sh, uint32_t at, bool insert);
 };
 
 // Creates a clean blank workbook ready for daily spreadsheet authoring

@@ -57,6 +57,7 @@ XlsxExportReport export_xlsx_file(const Workbook& wb, const std::string& utf8_pa
 
 // Exposed for tests
 [[nodiscard]] uint32_t crc32(std::span<const uint8_t> data);
+[[nodiscard]] std::vector<uint8_t> deflate_raw(std::span<const uint8_t> in);
 [[nodiscard]] std::optional<std::vector<uint8_t>> inflate_raw(std::span<const uint8_t> in, size_t max_out, std::string* err = nullptr);
 // Excel requires the "_xlfn." prefix for post-2007 functions inside the file format
 [[nodiscard]] std::string formula_to_ooxml(std::string_view formula_without_eq);

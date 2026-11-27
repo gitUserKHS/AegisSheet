@@ -52,8 +52,9 @@ enum class Opcode : uint8_t {
     CallFunc,
     CallWasm,
     Halt,
-    Concat,    // Excel '&' text concatenation
-    CallFuncEx // Range-aware built-in function call (see CompiledFormula::call_sites)
+    Concat,     // Excel '&' text concatenation
+    CallFuncEx, // Range-aware built-in function call (see CompiledFormula::call_sites)
+    LoadRange   // Range used as a value -> dynamic array (A1:A5*2, =B2:C9)
 };
 
 [[nodiscard]] std::string_view to_string(Opcode op) noexcept;
@@ -127,7 +128,10 @@ public:
 
 class FormulaVM {
 public:
+    // Scalar result (a dynamic array collapses to its top-left element)
     [[nodiscard]] static CellValue evaluate(const CompiledFormula& formula, const EvalContext& ctx);
+    // May return an array value (CellValue::is_array) that the caller spills
+    [[nodiscard]] static CellValue evaluate_array(const CompiledFormula& formula, const EvalContext& ctx);
     [[nodiscard]] static DebugEvalResult evaluate_with_trace(const CompiledFormula& formula, const EvalContext& ctx);
 };
 
@@ -168,6 +172,12 @@ using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)
 [[nodiscard]] std::string formula_after_row_delete(
     std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
     uint64_t at_row, uint64_t count = 1);
+[[nodiscard]] std::string formula_after_col_insert(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint32_t at_col, uint32_t count = 1);
+[[nodiscard]] std::string formula_after_col_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint32_t at_col, uint32_t count = 1);
 [[nodiscard]] std::string formula_after_sheet_rename(
     std::string_view formula, std::string_view old_name, std::string_view new_name);
 [[nodiscard]] std::string formula_after_sheet_delete(std::string_view formula, std::string_view deleted_sheet);
@@ -177,5 +187,11 @@ using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)
 [[nodiscard]] std::string offset_formula(std::string_view formula, int64_t drow, int64_t dcol);
 
 [[nodiscard]] std::string quote_sheet_name_if_needed(std::string_view name);
+
+// COUNTIF-style criterion test (">=10", "서울", "*역*", "<>", "") with '|' meaning OR
+[[nodiscard]] bool criteria_text_matches(std::string_view criterion, const CellValue& v);
+
+// Applies an Excel number/date format pattern ("#,##0", "0.0%", "yyyy-mm-dd") like TEXT()
+[[nodiscard]] std::string format_with_pattern(const CellValue& v, std::string_view pattern);
 
 } // namespace aegis

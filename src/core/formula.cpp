@@ -36,6 +36,7 @@ std::string_view to_string(Opcode op) noexcept {
         case Opcode::Halt: return "HALT";
         case Opcode::Concat: return "CONCAT";
         case Opcode::CallFuncEx: return "CALL_FN";
+        case Opcode::LoadRange: return "LOAD_RANGE";
     }
     return "HALT";
 }
@@ -631,7 +632,8 @@ enum class Fn : uint32_t {
     Rept, Exact, Value, Text,
     SumIf, CountIf, AverageIf, SumIfs, CountIfs, AverageIfs, MaxIfs, MinIfs,
     VLookup, HLookup, XLookup, Match, Index, Row, Column, Rows, Columns,
-    Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days
+    Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days,
+    Sequence, Sort, SortBy, Filter, Unique, Transpose
 };
 
 constexpr uint8_t kVar = 255;
@@ -757,6 +759,14 @@ const FnSpec kFunctions[] = {
     {"EOMONTH", Fn::EoMonth, 2, 2, RangeMode::None, true},
     {"DATEDIF", Fn::DateDif, 3, 3, RangeMode::None, true},
     {"DAYS", Fn::Days, 2, 2, RangeMode::None, true},
+
+    // Dynamic arrays (results spill into neighbouring cells)
+    {"SEQUENCE", Fn::Sequence, 1, 4, RangeMode::None, true},
+    {"SORT", Fn::Sort, 1, 4, RangeMode::All, true},
+    {"SORTBY", Fn::SortBy, 2, kVar, RangeMode::All, true},
+    {"FILTER", Fn::Filter, 2, 3, RangeMode::All, false},
+    {"UNIQUE", Fn::Unique, 1, 3, RangeMode::All, true},
+    {"TRANSPOSE", Fn::Transpose, 1, 1, RangeMode::All, true},
 };
 
 const FnSpec* find_function(std::string_view upper_name) {
@@ -793,9 +803,9 @@ public:
                 return true;
             }
             case AstNode::Kind::Range: {
-                // Standalone range without aggregator defaults to SUM
+                // A range used as a value is a dynamic array (=A1:A5*2 spills five results)
                 uint32_t ridx = add_range_ref(node.range);
-                out.code.push_back({Opcode::LoadRangeAgg, ridx, static_cast<uint32_t>(AggOp::Sum)});
+                out.code.push_back({Opcode::LoadRange, ridx, 0});
                 return true;
             }
             case AstNode::Kind::Unary: {
@@ -1185,11 +1195,19 @@ public:
 
     [[nodiscard]] size_t size() const { return a_.size(); }
     [[nodiscard]] bool is_range(size_t i) const { return a_[i].is_range; }
+    [[nodiscard]] bool is_arr(size_t i) const { return !a_[i].is_range && a_[i].value.is_array(); }
 
-    [[nodiscard]] uint64_t rows(size_t i) const { return a_[i].is_range ? (a_[i].r1 - a_[i].r0 + 1) : 1; }
-    [[nodiscard]] uint32_t cols(size_t i) const { return a_[i].is_range ? (a_[i].c1 - a_[i].c0 + 1) : 1; }
+    [[nodiscard]] uint64_t rows(size_t i) const {
+        if (is_arr(i)) return a_[i].value.array().rows;
+        return a_[i].is_range ? (a_[i].r1 - a_[i].r0 + 1) : 1;
+    }
+    [[nodiscard]] uint32_t cols(size_t i) const {
+        if (is_arr(i)) return a_[i].value.array().cols;
+        return a_[i].is_range ? (a_[i].c1 - a_[i].c0 + 1) : 1;
+    }
     // Rows that can contain data (beyond these every cell is empty)
     [[nodiscard]] uint64_t scan_rows(size_t i) const {
+        if (is_arr(i)) return a_[i].value.array().rows;
         if (!a_[i].is_range) return 1;
         if (a_[i].scan_none || a_[i].scan_r1 < a_[i].r0) return 0;
         return a_[i].scan_r1 - a_[i].r0 + 1;
@@ -1197,14 +1215,18 @@ public:
 
     [[nodiscard]] CellValue cell(size_t i, uint64_t r, uint32_t c) const {
         const FnArg& f = a_[i];
+        if (is_arr(i)) {
+            const ArrayValue& av = f.value.array();
+            return (r < av.rows && c < av.cols) ? av.at(static_cast<uint32_t>(r), c) : CellValue::empty();
+        }
         if (!f.is_range) return (r == 0 && c == 0) ? f.value : CellValue::empty();
         if (!ctx_.resolve_cell) return CellValue::from_error(ErrorCode::Ref);
         return ctx_.resolve_cell(f.sheet, CellCoord{f.r0 + r, f.c0 + c});
     }
 
-    // Scalar view: a range collapses to its top-left cell
+    // Scalar view: a range or array collapses to its top-left element
     [[nodiscard]] CellValue v(size_t i) const {
-        return a_[i].is_range ? cell(i, 0, 0) : a_[i].value;
+        return (a_[i].is_range || is_arr(i)) ? cell(i, 0, 0) : a_[i].value;
     }
 
     [[nodiscard]] const FnArg& raw(size_t i) const { return a_[i]; }
@@ -1213,6 +1235,12 @@ public:
     // Callback returns false to stop early.
     template <class F>
     bool each(size_t i, F&& f) const {
+        if (is_arr(i)) {
+            for (const auto& cv : a_[i].value.array().cells) {
+                if (!f(cv, true)) return false;
+            }
+            return true;
+        }
         if (!a_[i].is_range) return f(a_[i].value, false);
         const uint64_t nr = scan_rows(i);
         const uint32_t nc = cols(i);
@@ -1930,9 +1958,182 @@ std::optional<uint64_t> sorted_lookup(const Args& a, size_t idx, const CellValue
     return best;
 }
 
+// ---- Dynamic-array helpers ----------------------------------------------------
+using Grid = std::vector<std::vector<CellValue>>;
+
+Grid grid_of(const Args& a, size_t i) {
+    const uint64_t nr = std::min<uint64_t>(a.rows(i), a.scan_rows(i));
+    const uint32_t nc = a.cols(i);
+    Grid g(static_cast<size_t>(nr), std::vector<CellValue>(nc));
+    for (uint64_t r = 0; r < nr; ++r) {
+        for (uint32_t c = 0; c < nc; ++c) g[static_cast<size_t>(r)][c] = a.cell(i, r, c);
+    }
+    return g;
+}
+
+CellValue array_of(Grid g) {
+    if (g.empty() || g[0].empty()) return err(ErrorCode::ValueError);
+    if (g.size() == 1 && g[0].size() == 1) return g[0][0];
+    const uint32_t nr = static_cast<uint32_t>(g.size());
+    const uint32_t nc = static_cast<uint32_t>(g[0].size());
+    std::vector<CellValue> cells;
+    cells.reserve(static_cast<size_t>(nr) * nc);
+    for (auto& row : g) {
+        for (uint32_t c = 0; c < nc; ++c) cells.push_back(c < row.size() ? std::move(row[c]) : CellValue::empty());
+    }
+    return CellValue::from_array(ArrayValue::make(nr, nc, std::move(cells)));
+}
+
+// Total order used by SORT/SORTBY: numbers < text < logical < errors < blanks
+int sort_compare(const CellValue& a, const CellValue& b) {
+    const int ra = a.is_empty() ? 5 : type_rank(a);
+    const int rb = b.is_empty() ? 5 : type_rank(b);
+    if (ra != rb) return ra < rb ? -1 : 1;
+    auto c = lookup_cmp(a, b);
+    return c.value_or(0);
+}
+
+bool same_value(const CellValue& a, const CellValue& b) {
+    if (a.is_empty() && b.is_empty()) return true;
+    auto c = lookup_cmp(a, b);
+    return c && *c == 0;
+}
+
+Grid transpose_grid(const Grid& g) {
+    if (g.empty()) return g;
+    Grid t(g[0].size(), std::vector<CellValue>(g.size()));
+    for (size_t r = 0; r < g.size(); ++r) {
+        for (size_t c = 0; c < g[r].size(); ++c) t[c][r] = g[r][c];
+    }
+    return t;
+}
+
 CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
     const size_t n = a.size();
     switch (id) {
+        // ---------------- Dynamic arrays ----------------
+        case Fn::Sequence: {
+            int64_t rows = 1, cols = 1;
+            if (auto e = int_arg(a, 0, rows); e.is_error()) return e;
+            if (n >= 2 && !a.v(1).is_empty()) { if (auto e = int_arg(a, 1, cols); e.is_error()) return e; }
+            double start = 1.0, step = 1.0;
+            if (n >= 3 && !a.v(2).is_empty()) { auto d = to_num(a.v(2)); if (!d) return err(ErrorCode::ValueError); start = *d; }
+            if (n >= 4 && !a.v(3).is_empty()) { auto d = to_num(a.v(3)); if (!d) return err(ErrorCode::ValueError); step = *d; }
+            if (rows < 1 || cols < 1) return err(ErrorCode::ValueError);
+            if (rows * cols > 1'000'000) return err(ErrorCode::Num);
+            Grid g(static_cast<size_t>(rows), std::vector<CellValue>(static_cast<size_t>(cols)));
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t c = 0; c < cols; ++c) {
+                    double v = start + step * static_cast<double>(r * cols + c);
+                    g[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                        (std::floor(v) == v && std::abs(v) < 9e15) ? CellValue::from_int(static_cast<int64_t>(v)) : CellValue::from_double(v);
+                }
+            }
+            return array_of(std::move(g));
+        }
+        case Fn::Transpose: return array_of(transpose_grid(grid_of(a, 0)));
+        case Fn::Sort: {
+            Grid g = grid_of(a, 0);
+            int64_t idx = 1, order = 1;
+            bool by_col = false;
+            if (n >= 2 && !a.v(1).is_empty()) { if (auto e = int_arg(a, 1, idx); e.is_error()) return e; }
+            if (n >= 3 && !a.v(2).is_empty()) { if (auto e = int_arg(a, 2, order); e.is_error()) return e; }
+            if (n >= 4 && !a.v(3).is_empty()) { auto b = to_bool(a.v(3)); if (!b) return err(ErrorCode::ValueError); by_col = *b; }
+            if (order != 1 && order != -1) return err(ErrorCode::ValueError);
+            if (by_col) g = transpose_grid(g);
+            if (g.empty()) return err(ErrorCode::ValueError);
+            if (idx < 1 || static_cast<size_t>(idx) > g[0].size()) return err(ErrorCode::ValueError);
+            const size_t k = static_cast<size_t>(idx - 1);
+            std::stable_sort(g.begin(), g.end(), [&](const auto& x, const auto& y) {
+                int c = sort_compare(x[k], y[k]);
+                if (x[k].is_empty() || y[k].is_empty()) return c < 0; // blanks last either way
+                return order == 1 ? c < 0 : c > 0;
+            });
+            if (by_col) g = transpose_grid(g);
+            return array_of(std::move(g));
+        }
+        case Fn::SortBy: {
+            Grid g = grid_of(a, 0);
+            // pairs: by_array, [order], by_array, [order] ...
+            std::vector<std::pair<Grid, int>> keys;
+            for (size_t i = 1; i < n; i += 2) {
+                Grid kg = grid_of(a, i);
+                int64_t order = 1;
+                if (i + 1 < n && !a.v(i + 1).is_empty()) { if (auto e = int_arg(a, i + 1, order); e.is_error()) return e; }
+                if (kg.size() != g.size()) return err(ErrorCode::ValueError);
+                keys.emplace_back(std::move(kg), static_cast<int>(order));
+            }
+            std::vector<size_t> perm(g.size());
+            for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+            std::stable_sort(perm.begin(), perm.end(), [&](size_t x, size_t y) {
+                for (const auto& [kg, order] : keys) {
+                    int c = sort_compare(kg[x][0], kg[y][0]);
+                    if (c != 0) return order >= 0 ? c < 0 : c > 0;
+                }
+                return false;
+            });
+            Grid out;
+            out.reserve(g.size());
+            for (size_t i : perm) out.push_back(g[i]);
+            return array_of(std::move(out));
+        }
+        case Fn::Filter: {
+            Grid g = grid_of(a, 0);
+            for (const auto& row : g) for (const auto& cv : row) if (cv.is_error()) return cv;
+            Grid inc = grid_of(a, 1);
+            const bool by_rows = !inc.empty() && inc.size() == g.size() && inc[0].size() == 1;
+            const bool by_cols = !by_rows && inc.size() == 1 && !g.empty() && inc[0].size() == g[0].size();
+            if (!by_rows && !by_cols) return err(ErrorCode::ValueError);
+            Grid out;
+            if (by_rows) {
+                for (size_t r = 0; r < g.size(); ++r) {
+                    const CellValue& f = inc[r][0];
+                    if (f.is_error()) return f;
+                    auto b = to_bool(f);
+                    if (!b) return err(ErrorCode::ValueError);
+                    if (*b) out.push_back(g[r]);
+                }
+            } else {
+                out.assign(g.size(), {});
+                for (size_t c = 0; c < g[0].size(); ++c) {
+                    auto b = to_bool(inc[0][c]);
+                    if (!b) return err(ErrorCode::ValueError);
+                    if (*b) for (size_t r = 0; r < g.size(); ++r) out[r].push_back(g[r][c]);
+                }
+                if (!out.empty() && out[0].empty()) out.clear();
+            }
+            if (out.empty()) return n >= 3 ? a.v(2) : err(ErrorCode::NA);
+            return array_of(std::move(out));
+        }
+        case Fn::Unique: {
+            Grid g = grid_of(a, 0);
+            bool by_col = false, exactly_once = false;
+            if (n >= 2 && !a.v(1).is_empty()) { auto b = to_bool(a.v(1)); if (!b) return err(ErrorCode::ValueError); by_col = *b; }
+            if (n >= 3 && !a.v(2).is_empty()) { auto b = to_bool(a.v(2)); if (!b) return err(ErrorCode::ValueError); exactly_once = *b; }
+            if (by_col) g = transpose_grid(g);
+            auto row_eq = [](const std::vector<CellValue>& x, const std::vector<CellValue>& y) {
+                for (size_t c = 0; c < x.size(); ++c) if (!same_value(x[c], y[c])) return false;
+                return true;
+            };
+            Grid out;
+            std::vector<int> counts;
+            for (auto& row : g) {
+                bool found = false;
+                for (size_t k = 0; k < out.size(); ++k) {
+                    if (row_eq(out[k], row)) { ++counts[k]; found = true; break; }
+                }
+                if (!found) { out.push_back(row); counts.push_back(1); }
+            }
+            if (exactly_once) {
+                Grid once;
+                for (size_t k = 0; k < out.size(); ++k) if (counts[k] == 1) once.push_back(out[k]);
+                out = std::move(once);
+            }
+            if (out.empty()) return err(ErrorCode::NA);
+            if (by_col) out = transpose_grid(out);
+            return array_of(std::move(out));
+        }
+
         // ---------------- Aggregates ----------------
         case Fn::Sum: return aggregate_sum(a, false);
         case Fn::Average: return aggregate_sum(a, true);
@@ -2664,6 +2865,46 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
     return err(ErrorCode::NameError);
 }
 
+// Element-wise application with Excel broadcasting (a 1-wide side repeats; mismatches give #N/A)
+template <class F>
+CellValue lift2(const CellValue& a, const CellValue& b, F&& f) {
+    if (!a.is_array() && !b.is_array()) return f(a, b);
+    const uint32_t ar = a.is_array() ? a.array().rows : 1, ac = a.is_array() ? a.array().cols : 1;
+    const uint32_t br = b.is_array() ? b.array().rows : 1, bc = b.is_array() ? b.array().cols : 1;
+    const uint32_t R = (ar == 1) ? br : (br == 1 ? ar : std::max(ar, br));
+    const uint32_t C = (ac == 1) ? bc : (bc == 1 ? ac : std::max(ac, bc));
+    auto elem = [](const CellValue& v, uint32_t vr, uint32_t vc, uint32_t r, uint32_t c) -> CellValue {
+        if (!v.is_array()) return v;
+        uint32_t rr = (vr == 1) ? 0 : r;
+        uint32_t cc = (vc == 1) ? 0 : c;
+        if (rr >= vr || cc >= vc) return CellValue::from_error(ErrorCode::NA);
+        return v.array().at(rr, cc);
+    };
+    std::vector<CellValue> out;
+    out.reserve(static_cast<size_t>(R) * C);
+    for (uint32_t r = 0; r < R; ++r) {
+        for (uint32_t c = 0; c < C; ++c) out.push_back(f(elem(a, ar, ac, r, c), elem(b, br, bc, r, c)));
+    }
+    return CellValue::from_array(ArrayValue::make(R, C, std::move(out)));
+}
+
+template <class F>
+CellValue lift1(const CellValue& a, F&& f) {
+    if (!a.is_array()) return f(a);
+    const ArrayValue& av = a.array();
+    std::vector<CellValue> out;
+    out.reserve(av.cells.size());
+    for (const auto& v : av.cells) out.push_back(f(v));
+    return CellValue::from_array(ArrayValue::make(av.rows, av.cols, std::move(out)));
+}
+
+CellValue coerce_numeric_text(CellValue v) {
+    if (v.is_string()) {
+        if (auto d = parse_number_text(std::get<std::string>(v.data))) return CellValue::from_double(*d);
+    }
+    return v;
+}
+
 DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, bool record_trace) {
     DebugEvalResult res;
     if (!formula.compile_ok) {
@@ -2775,15 +3016,40 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 }
                 break;
             }
+            case Opcode::LoadRange: {
+                const RangeRefSpec& rng = formula.range_refs[ins.arg0];
+                std::string sh = rng.sheet.empty() ? ctx.current_sheet : rng.sheet;
+                uint64_t r1 = rng.end.row;
+                if (r1 >= kWholeColumnLastRow) {
+                    const uint64_t used = ctx.sheet_rows ? ctx.sheet_rows(sh) : 0;
+                    r1 = std::max<uint64_t>(rng.start.row, used == 0 ? 0 : used - 1);
+                }
+                const uint64_t nr = r1 - rng.start.row + 1;
+                const uint32_t nc = rng.end.col - rng.start.col + 1;
+                if (nr * nc > 4'000'000 || !ctx.resolve_cell) {
+                    stack.push_back(CellValue::from_error(ctx.resolve_cell ? ErrorCode::Num : ErrorCode::Ref));
+                    break;
+                }
+                std::vector<CellValue> cells;
+                cells.reserve(static_cast<size_t>(nr * nc));
+                for (uint64_t r = 0; r < nr; ++r) {
+                    for (uint32_t c = 0; c < nc; ++c) cells.push_back(ctx.resolve_cell(sh, CellCoord{rng.start.row + r, rng.start.col + c}));
+                }
+                if (cells.size() == 1) stack.push_back(cells[0]);
+                else stack.push_back(CellValue::from_array(ArrayValue::make(static_cast<uint32_t>(nr), nc, std::move(cells))));
+                if (record_trace) detail = rng.start.to_a1() + ":" + rng.end.to_a1() + " -> " + std::to_string(nr) + "x" + std::to_string(nc) + " array";
+                break;
+            }
             case Opcode::Add:
             case Opcode::Sub: {
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
                 // Text that looks like a number participates in arithmetic like in Excel
-                if (a.is_string()) { if (auto d = parse_number_text(std::get<std::string>(a.data))) a = CellValue::from_double(*d); }
-                if (b.is_string()) { if (auto d = parse_number_text(std::get<std::string>(b.data))) b = CellValue::from_double(*d); }
-                stack.push_back(eval_add_sub(a, b, ins.op == Opcode::Sub));
+                const bool is_sub = ins.op == Opcode::Sub;
+                stack.push_back(lift2(a, b, [is_sub](const CellValue& x, const CellValue& y) {
+                    return eval_add_sub(coerce_numeric_text(x), coerce_numeric_text(y), is_sub);
+                }));
                 if (record_trace) detail = a.to_display_string() + (ins.op == Opcode::Sub ? " - " : " + ") + b.to_display_string();
                 break;
             }
@@ -2792,9 +3058,10 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
-                if (a.is_string()) { if (auto d = parse_number_text(std::get<std::string>(a.data))) a = CellValue::from_double(*d); }
-                if (b.is_string()) { if (auto d = parse_number_text(std::get<std::string>(b.data))) b = CellValue::from_double(*d); }
-                stack.push_back(eval_mul_div(a, b, ins.op == Opcode::Div));
+                const bool is_div = ins.op == Opcode::Div;
+                stack.push_back(lift2(a, b, [is_div](const CellValue& x, const CellValue& y) {
+                    return eval_mul_div(coerce_numeric_text(x), coerce_numeric_text(y), is_div);
+                }));
                 if (record_trace) detail = a.to_display_string() + (ins.op == Opcode::Div ? " / " : " * ") + b.to_display_string();
                 break;
             }
@@ -2802,37 +3069,40 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
-                if (a.is_error()) { stack.push_back(a); break; }
-                if (b.is_error()) { stack.push_back(b); break; }
-                auto da = to_num(a);
-                auto db = to_num(b);
-                if (!da || !db) stack.push_back(CellValue::from_error(ErrorCode::ValueError));
-                else {
-                    double r = std::pow(*da, *db);
-                    if (!std::isfinite(r)) stack.push_back(CellValue::from_error(ErrorCode::Num));
-                    else stack.push_back(CellValue::from_double(r, a.unit));
-                }
+                stack.push_back(lift2(a, b, [](const CellValue& x, const CellValue& y) -> CellValue {
+                    if (x.is_error()) return x;
+                    if (y.is_error()) return y;
+                    auto dx = to_num(x);
+                    auto dy = to_num(y);
+                    if (!dx || !dy) return CellValue::from_error(ErrorCode::ValueError);
+                    double r = std::pow(*dx, *dy);
+                    if (!std::isfinite(r)) return CellValue::from_error(ErrorCode::Num);
+                    return CellValue::from_double(r, x.unit);
+                }));
                 break;
             }
             case Opcode::Neg: {
                 if (stack.empty()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue a = std::move(stack.back()); stack.pop_back();
-                if (a.is_error()) stack.push_back(a);
-                else if (a.is_decimal()) stack.push_back(CellValue::from_decimal(-std::get<Decimal128>(a.data), a.unit));
-                else if (a.is_int()) stack.push_back(CellValue::from_int(-std::get<int64_t>(a.data), a.unit));
-                else if (a.is_empty()) stack.push_back(CellValue::from_int(0));
-                else if (auto da = to_num(a)) stack.push_back(CellValue::from_double(-*da, a.unit));
-                else stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                stack.push_back(lift1(a, [](const CellValue& x) -> CellValue {
+                    if (x.is_error()) return x;
+                    if (x.is_decimal()) return CellValue::from_decimal(-std::get<Decimal128>(x.data), x.unit);
+                    if (x.is_int()) return CellValue::from_int(-std::get<int64_t>(x.data), x.unit);
+                    if (x.is_empty()) return CellValue::from_int(0);
+                    if (auto dx = to_num(x)) return CellValue::from_double(-*dx, x.unit);
+                    return CellValue::from_error(ErrorCode::ValueError);
+                }));
                 break;
             }
             case Opcode::Concat: {
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
-                if (a.is_error()) { stack.push_back(a); break; }
-                if (b.is_error()) { stack.push_back(b); break; }
-                stack.push_back(CellValue::from_string(a.to_text_value() + b.to_text_value()));
-                if (record_trace) detail = "\"" + a.to_text_value() + "\" & \"" + b.to_text_value() + "\"";
+                stack.push_back(lift2(a, b, [](const CellValue& x, const CellValue& y) -> CellValue {
+                    if (x.is_error()) return x;
+                    if (y.is_error()) return y;
+                    return CellValue::from_string(x.to_text_value() + y.to_text_value());
+                }));
                 break;
             }
             case Opcode::Eq:
@@ -2844,12 +3114,14 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 if (stack.size() < 2) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue b = std::move(stack.back()); stack.pop_back();
                 CellValue a = std::move(stack.back()); stack.pop_back();
-                stack.push_back(eval_cmp(a, b, ins.op));
+                const Opcode cmp_op = ins.op;
+                stack.push_back(lift2(a, b, [cmp_op](const CellValue& x, const CellValue& y) { return eval_cmp(x, y, cmp_op); }));
                 break;
             }
             case Opcode::JmpFalse: {
                 if (stack.empty()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
                 CellValue cond = std::move(stack.back()); stack.pop_back();
+                if (cond.is_array()) cond = cond.array().cells.empty() ? CellValue::empty() : cond.array().cells[0];
                 if (cond.is_error()) {
                     stack.push_back(cond);
                     push_trace(cur_pc, ins.op, "Condition error");
@@ -3291,12 +3563,91 @@ std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view
     return res;
 }
 
+namespace {
+CellValue top_left(CellValue v) {
+    if (!v.is_array()) return v;
+    const ArrayValue& av = v.array();
+    return av.cells.empty() ? CellValue::empty() : av.cells[0];
+}
+} // namespace
+
 CellValue FormulaVM::evaluate(const CompiledFormula& formula, const EvalContext& ctx) {
+    return top_left(run_vm(formula, ctx, false).value);
+}
+
+CellValue FormulaVM::evaluate_array(const CompiledFormula& formula, const EvalContext& ctx) {
     return run_vm(formula, ctx, false).value;
 }
 
 DebugEvalResult FormulaVM::evaluate_with_trace(const CompiledFormula& formula, const EvalContext& ctx) {
-    return run_vm(formula, ctx, true);
+    DebugEvalResult r = run_vm(formula, ctx, true);
+    r.value = top_left(std::move(r.value));
+    return r;
+}
+
+std::string formula_after_col_insert(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint32_t at_col, uint32_t count) {
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        std::string_view eff = r.sheet ? std::string_view(*r.sheet) : host_sheet;
+        if (!iequals(eff, target_sheet)) return r;
+        ParsedRef o = r;
+        if (o.a.col >= at_col) o.a.col += count;
+        if (o.is_range && o.b.col >= at_col) o.b.col += count;
+        return o;
+    });
+}
+
+std::string formula_after_col_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    uint32_t at_col, uint32_t count) {
+    const uint32_t d = at_col;
+    const uint32_t e = at_col + count;
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        std::string_view eff = r.sheet ? std::string_view(*r.sheet) : host_sheet;
+        if (!iequals(eff, target_sheet)) return r;
+        ParsedRef o = r;
+        if (!o.is_range) {
+            if (o.a.col >= d && o.a.col < e) return std::nullopt;
+            if (o.a.col >= e) o.a.col -= count;
+            return o;
+        }
+        RefPart lo = o.a, hi = o.b;
+        if (lo.col > hi.col) std::swap(lo.col, hi.col), std::swap(lo.col_abs, hi.col_abs);
+        const bool lo_in = lo.col >= d && lo.col < e;
+        const bool hi_in = hi.col >= d && hi.col < e;
+        if (lo_in && hi_in) return std::nullopt;
+        uint32_t new_lo = lo.col < d ? lo.col : (lo.col >= e ? lo.col - count : d);
+        uint32_t new_hi = hi.col < d ? hi.col : (hi.col >= e ? hi.col - count : d - 1);
+        if (new_hi < new_lo) return std::nullopt;
+        lo.col = new_lo;
+        hi.col = new_hi;
+        o.a = lo;
+        o.b = hi;
+        return o;
+    });
+}
+
+bool criteria_text_matches(std::string_view criterion, const CellValue& v) {
+    size_t start = 0;
+    while (true) {
+        size_t bar = criterion.find('|', start);
+        std::string_view part = criterion.substr(start, bar == std::string_view::npos ? std::string_view::npos : bar - start);
+        Criterion cr = build_criterion(CellValue::from_string(std::string(trim_sv(part))));
+        if (criterion_matches(cr, v)) return true;
+        if (bar == std::string_view::npos) return false;
+        start = bar + 1;
+    }
+}
+
+std::string format_with_pattern(const CellValue& v, std::string_view pattern) {
+    if (pattern.empty() || v.is_error() || v.is_string() || v.is_empty() || v.is_bool()) return v.to_display_string(true);
+    CellValue r = fn_text(v, std::string(pattern));
+    if (!r.is_string()) return v.to_display_string(true);
+    std::string out = std::get<std::string>(r.data);
+    std::string u = v.unit.to_string();
+    if (!u.empty() && v.is_numeric() && pattern.find('%') == std::string_view::npos) out += " " + u;
+    return out;
 }
 
 } // namespace aegis

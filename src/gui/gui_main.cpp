@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #ifdef DrawText
 #undef DrawText
 #endif
@@ -39,6 +40,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -118,7 +122,38 @@ enum MenuCmd {
 
     CMD_HELP_FUNCTIONS = 1701,
     CMD_HELP_SHORTCUTS,
-    CMD_HELP_ABOUT
+    CMD_HELP_ABOUT,
+
+    CMD_FMT_BOLD = 1801,
+    CMD_FMT_ITALIC,
+    CMD_FMT_UNDERLINE,
+    CMD_FMT_FONT_COLOR,
+    CMD_FMT_FILL,
+    CMD_FMT_CLEAR,
+    CMD_NF_GENERAL,
+    CMD_NF_THOUSANDS,
+    CMD_NF_DEC2,
+    CMD_NF_PERCENT,
+    CMD_NF_WON,
+    CMD_NF_DATE,
+    CMD_NF_CUSTOM,
+    CMD_AL_LEFT,
+    CMD_AL_CENTER,
+    CMD_AL_RIGHT,
+    CMD_CF_ADD,
+    CMD_CF_CLEAR_SEL,
+    CMD_CF_CLEAR_ALL,
+    CMD_FILTER_TOGGLE,
+    CMD_FILTER_COLUMN,
+    CMD_FILTER_CLEAR_CRITERIA,
+    CMD_CHART_COLUMN,
+    CMD_CHART_BAR,
+    CMD_CHART_LINE,
+    CMD_CHART_PIE,
+    CMD_CHART_DELETE,
+    CMD_CHART_TITLE,
+    CMD_COL_INSERT,
+    CMD_COL_DELETE
 };
 
 enum HitId {
@@ -153,7 +188,30 @@ enum HitId {
     HIT_COPY_MCP_CFG,
 
     HIT_SHEET_ADD = 50,
-    HIT_SHEET_BASE = 200
+
+    HIT_FMT_BOLD = 60,
+    HIT_FMT_ITALIC,
+    HIT_FMT_UNDERLINE,
+    HIT_FMT_FONT_COLOR,
+    HIT_FMT_FILL,
+    HIT_FMT_CLEAR,
+    HIT_NF_GENERAL,
+    HIT_NF_THOUSANDS,
+    HIT_NF_DEC2,
+    HIT_NF_PERCENT,
+    HIT_NF_WON,
+    HIT_NF_DATE,
+    HIT_AL_LEFT,
+    HIT_AL_CENTER,
+    HIT_AL_RIGHT,
+    HIT_CF,
+    HIT_FILTER_TOGGLE,
+    HIT_CHART,
+    HIT_COL_INSERT,
+    HIT_COL_DELETE,
+
+    HIT_SHEET_BASE = 200,
+    HIT_FILTER_BASE = 5000 // + column index: AutoFilter dropdown buttons
 };
 
 enum class InspectorTab {
@@ -201,6 +259,8 @@ public:
         safe_release(txt_mono_);
         safe_release(txt_bold_);
         safe_release(txt_small_right_);
+        for (auto& [_, f] : fmt_cache_) safe_release(f);
+        safe_release(dash_stroke_);
         safe_release(dw_factory_);
         safe_release(d2d_factory_);
     }
@@ -245,6 +305,13 @@ public:
             return false;
         }
         txt_small_right_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); // numbers align right like Excel
+        {
+            float dashes[] = {3.0f, 2.0f};
+            d2d_factory_->CreateStrokeStyle(
+                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                            D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
+                dashes, 2, &dash_stroke_);
+        }
         dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
         if (dpi_ <= 0.0f) dpi_ = 96.0f;
 
@@ -318,7 +385,8 @@ public:
         br_muted_ = mk(0x94A3B8);
         br_btn_ = mk(0x334155);
         br_input_ = mk(0x0B1220);
-        return br_bg_ && br_text_ && br_accent_;
+        br_dyn_ = mk(0xFFFFFF);
+        return br_bg_ && br_text_ && br_accent_ && br_dyn_;
     }
 
     void discard_device_resources() {
@@ -336,12 +404,78 @@ public:
         safe_release(br_muted_);
         safe_release(br_btn_);
         safe_release(br_input_);
+        safe_release(br_dyn_);
         safe_release(rt_);
     }
 
     void resize(UINT w, UINT h) {
         if (rt_ && w > 0 && h > 0) rt_->Resize(D2D1::SizeU(w, h));
         layout_child_controls();
+    }
+
+    static constexpr float kToolbarH = 76.0f; // two rows: file/edit tools + formatting tools
+
+    // ---- Cell-text formats keyed by (bold, italic, alignment) ----
+    IDWriteTextFormat* cell_format(bool bold, bool italic, int align /*0 left,1 center,2 right*/) {
+        const int key = (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2);
+        if (auto it = fmt_cache_.find(key); it != fmt_cache_.end()) return it->second;
+        IDWriteTextFormat* f = nullptr;
+        if (FAILED(dw_factory_->CreateTextFormat(L"Segoe UI", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                                                 italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+                                                 DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"ko-kr", &f)) || !f) {
+            return txt_small_;
+        }
+        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        f->SetTrimming(&trim, nullptr);
+        f->SetTextAlignment(align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : (align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING));
+        fmt_cache_[key] = f;
+        return f;
+    }
+
+    ID2D1SolidColorBrush* dyn_brush(uint32_t rgb) {
+        br_dyn_->SetColor(D2D1::ColorF(rgb));
+        return br_dyn_;
+    }
+
+    static float luminance(uint32_t rgb) {
+        return (0.299f * ((rgb >> 16) & 0xFF) + 0.587f * ((rgb >> 8) & 0xFF) + 0.114f * (rgb & 0xFF)) / 255.0f;
+    }
+
+    // ---- AutoFilter view: scroll positions are indices into the visible-row list ----
+    void refresh_filter_view() {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        const bool on = sh && sh->filter.active && !sh->filter.criteria.empty();
+        if (!on) {
+            filt_on_ = false;
+            filt_rows_.clear();
+            return;
+        }
+        if (!filt_on_ || filt_rev_ != wb_.revision() || filt_sheet_ != active_sheet_) {
+            filt_rows_ = wb_.visible_rows(active_sheet_);
+            filt_rev_ = wb_.revision();
+            filt_sheet_ = active_sheet_;
+        }
+        filt_on_ = true;
+    }
+    [[nodiscard]] uint64_t view_to_row(uint64_t v) const {
+        if (!filt_on_) return v;
+        if (v < filt_rows_.size()) return filt_rows_[static_cast<size_t>(v)];
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        return (sh ? sh->max_row : 0) + (v - filt_rows_.size());
+    }
+    [[nodiscard]] uint64_t row_to_view(uint64_t r) const {
+        if (!filt_on_) return r;
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        const uint64_t mr = sh ? sh->max_row : 0;
+        if (r >= mr) return filt_rows_.size() + (r - mr);
+        auto it = std::lower_bound(filt_rows_.begin(), filt_rows_.end(), r);
+        return static_cast<uint64_t>(it - filt_rows_.begin());
+    }
+    [[nodiscard]] uint64_t view_total() const {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (filt_on_) return filt_rows_.size() + 50;
+        return sh ? std::max<uint64_t>(sh->max_row + 50, 1000) : 1000;
     }
 
     // ---- DPI helpers: layout constants are in 96-DPI units (DIPs) ----
@@ -378,11 +512,11 @@ public:
         const float split_x = inspector_open_ ? std::max(460.0f, W * 0.62f) : W;
 
         if (formula_edit_) {
-            MoveWindow(formula_edit_, px(146), px(48), std::max(px(120), px(split_x - 160)), px(22), TRUE);
+            MoveWindow(formula_edit_, px(146), px(kToolbarH + 6), std::max(px(120), px(split_x - 160)), px(22), TRUE);
         }
         if (sql_edit_) {
             if (inspector_open_ && tab_ == InspectorTab::Sql) {
-                MoveWindow(sql_edit_, px(split_x + 14), px(108), std::max(px(120), px(W - split_x - 28)), px(24), TRUE);
+                MoveWindow(sql_edit_, px(split_x + 14), px(kToolbarH + 66), std::max(px(120), px(W - split_x - 28)), px(24), TRUE);
                 ShowWindow(sql_edit_, SW_SHOW);
             } else {
                 ShowWindow(sql_edit_, SW_HIDE);
@@ -422,6 +556,11 @@ public:
                 // Raw lossless input (never the rounded display string) so editing cannot drop digits
                 auto st = wb_.capture_raw_state(active_sheet_, active_);
                 text = st.exists ? st.raw_input : "";
+                if (!st.exists) {
+                    if (auto anchor = wb_.spill_anchor_of(active_sheet_, active_); anchor && !(*anchor == active_)) {
+                        status_msg_ = "동적 배열 결과입니다 - 원본 수식은 " + anchor->to_a1() + " 셀에 있습니다";
+                    }
+                }
             }
         }
         if (formula_edit_) {
@@ -781,19 +920,23 @@ public:
         uint64_t max_r = sh ? std::max<uint64_t>(sh->max_row + 100, 1000) : 1000;
         uint32_t max_c = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
 
-        int64_t nr = static_cast<int64_t>(active_.row) + dr;
+        refresh_filter_view();
+        if (filt_on_) max_r = view_total();
+        int64_t nr = static_cast<int64_t>(row_to_view(active_.row)) + dr; // rows hidden by a filter are skipped
         int64_t nc = static_cast<int64_t>(active_.col) + dc;
         if (nr < 0) nr = 0;
         if (nc < 0) nc = 0;
         if (static_cast<uint64_t>(nr) >= max_r) nr = static_cast<int64_t>(max_r - 1);
         if (static_cast<uint32_t>(nc) >= max_c) nc = static_cast<int64_t>(max_c - 1);
 
-        active_ = {static_cast<uint64_t>(nr), static_cast<uint32_t>(nc)};
+        active_ = {view_to_row(static_cast<uint64_t>(nr)), static_cast<uint32_t>(nc)};
         if (!extend_sel) anchor_ = active_;
+        selected_chart_ = -1;
 
         uint64_t vis_r = std::max<uint64_t>(1, last_vis_rows_);
-        if (active_.row < scroll_row_) scroll_row_ = active_.row;
-        if (active_.row >= scroll_row_ + vis_r) scroll_row_ = active_.row - vis_r + 1;
+        const uint64_t av = static_cast<uint64_t>(nr);
+        if (av < scroll_row_) scroll_row_ = av;
+        if (av >= scroll_row_ + vis_r) scroll_row_ = av - vis_r + 1;
         if (active_.col < scroll_col_) scroll_col_ = active_.col;
         if (active_.col >= scroll_col_ + std::max<uint32_t>(1, last_vis_cols_ - 1)) {
             scroll_col_ = active_.col - std::max<uint32_t>(1, last_vis_cols_ - 1) + 1;
@@ -968,6 +1111,21 @@ public:
         if (!wb_.get_sheet(active_sheet_)) reset_view_to_first_sheet();
     }
 
+    // Engine undo labels are English identifiers; show them in Korean
+    static std::string label_ko(const std::string& label) {
+        static const std::vector<std::pair<std::string, std::string>> kMap = {
+            {"Filter column", "필터 조건"}, {"Turn on filter", "필터 켜기"}, {"Turn off filter", "필터 끄기"},
+            {"Insert row", "행 삽입"}, {"Delete row", "행 삭제"}, {"Insert column", "열 삽입"}, {"Delete column", "열 삭제"},
+            {"Sort by", "정렬"}, {"Rename sheet", "시트 이름 바꾸기"}, {"Delete sheet", "시트 삭제"}, {"Add column", "열 추가"},
+            {"Change column", "열 설정"}, {"Insert chart", "차트 삽입"}, {"Edit chart", "차트 편집"}, {"Delete chart", "차트 삭제"},
+            {"Add conditional format", "조건부 서식 추가"}, {"Clear conditional formats", "조건부 서식 지우기"},
+            {"Clear formatting", "서식 지우기"}, {"Merge AI draft", "AI 제안 반영"}, {"Edit ", "셀 편집 "}};
+        for (const auto& [en, ko] : kMap) {
+            if (label.rfind(en, 0) == 0) return ko + label.substr(en.size());
+        }
+        return label;
+    }
+
     void do_undo() {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         std::string label = wb_.undo_label();
@@ -976,7 +1134,7 @@ public:
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "실행 취소: " + label;
+            status_msg_ = "실행 취소: " + label_ko(label);
         } else {
             status_msg_ = "실행 취소할 작업이 없습니다";
         }
@@ -990,7 +1148,7 @@ public:
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "다시 실행: " + label;
+            status_msg_ = "다시 실행: " + label_ko(label);
         } else {
             status_msg_ = "다시 실행할 작업이 없습니다";
         }
@@ -1254,7 +1412,7 @@ public:
     void sort_current_col(bool asc) {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.sort_sheet_by_column(active_sheet_, active_.col, asc, err)) {
+        if (!wb_.sort_sheet_by_column(active_sheet_, active_.col, asc, err, header_rows_for_sort())) {
             status_msg_ = "정렬할 수 없습니다: " + err;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"정렬", MB_ICONWARNING);
             return;
@@ -1447,7 +1605,7 @@ public:
         const D2D1_SIZE_F sz = rt_->GetSize();
         const float W = sz.width;
         const float H = sz.height;
-        constexpr float TOOLBAR_H = 42.0f;
+        constexpr float TOOLBAR_H = kToolbarH;
         constexpr float FORMULA_H = 32.0f;
         constexpr float STATUS_H = 26.0f;
         constexpr float SHEET_TAB_H = 28.0f;
@@ -1502,6 +1660,53 @@ public:
                pipe_server_.is_running() ? br_green_ : br_btn_);
         add_tb(HIT_BTN_INSP_TOGGLE, 84, inspector_open_ ? L"검사기 숨기기" : L"검사기", br_btn_);
 
+        // Formatting row
+        rt_->DrawLine(D2D1::Point2F(0, 39.5f), D2D1::Point2F(W, 39.5f), br_grid_line_, 1.0f);
+        const aegis::CellStyle* act_style = wb_.cell_style(active_sheet_, active_);
+        const aegis::Sheet* act_sheet = wb_.get_sheet(active_sheet_);
+        float fx = 8.0f;
+        auto add_fmt = [&](int id, float bw, const std::wstring& lbl, bool on, IDWriteTextFormat* tf = nullptr) {
+            if (fx + bw >= W - 4.0f) return;
+            D2D1_RECT_F rc = D2D1::RectF(fx, 44.0f, fx + bw, 71.0f);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), on ? br_accent_ : br_btn_);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), br_grid_line_, 1.0f);
+            rt_->DrawText(lbl.c_str(), static_cast<UINT32>(lbl.size()), tf ? tf : cell_format(false, false, 1),
+                          D2D1::RectF(fx + 2.0f, 49.0f, fx + bw - 2.0f, 70.0f), br_text_);
+            hits_.push_back({rc, id});
+            fx += bw + 4.0f;
+        };
+        auto sep = [&]() { fx += 8.0f; };
+        add_fmt(HIT_FMT_BOLD, 28, L"B", act_style && act_style->bold, cell_format(true, false, 1));
+        add_fmt(HIT_FMT_ITALIC, 28, L"I", act_style && act_style->italic, cell_format(false, true, 1));
+        add_fmt(HIT_FMT_UNDERLINE, 28, L"U", act_style && act_style->underline);
+        {
+            add_fmt(HIT_FMT_FONT_COLOR, 54, L"글자색", false);
+            rt_->FillRectangle(D2D1::RectF(fx - 50.0f, 66.0f, fx - 8.0f, 69.0f), dyn_brush(last_font_color_));
+            add_fmt(HIT_FMT_FILL, 54, L"채우기", false);
+            rt_->FillRectangle(D2D1::RectF(fx - 50.0f, 66.0f, fx - 8.0f, 69.0f), dyn_brush(last_fill_color_));
+        }
+        add_fmt(HIT_FMT_CLEAR, 72, L"서식 지우기", false);
+        sep();
+        const std::string nf = act_style ? act_style->num_format : std::string();
+        add_fmt(HIT_NF_GENERAL, 40, L"일반", nf.empty());
+        add_fmt(HIT_NF_THOUSANDS, 52, L"#,##0", nf == "#,##0");
+        add_fmt(HIT_NF_DEC2, 40, L"0.00", nf == "#,##0.00");
+        add_fmt(HIT_NF_PERCENT, 30, L"%", nf == "0.0%");
+        add_fmt(HIT_NF_WON, 30, L"₩", nf == "₩#,##0");
+        add_fmt(HIT_NF_DATE, 40, L"날짜", nf == "yyyy-mm-dd");
+        sep();
+        const aegis::HAlign al = act_style ? act_style->align : aegis::HAlign::General;
+        add_fmt(HIT_AL_LEFT, 40, L"왼쪽", al == aegis::HAlign::Left);
+        add_fmt(HIT_AL_CENTER, 50, L"가운데", al == aegis::HAlign::Center);
+        add_fmt(HIT_AL_RIGHT, 50, L"오른쪽", al == aegis::HAlign::Right);
+        sep();
+        add_fmt(HIT_CF, 84, L"조건부 서식 ▾", false);
+        add_fmt(HIT_FILTER_TOGGLE, 50, L"필터", act_sheet && act_sheet->filter.active);
+        add_fmt(HIT_CHART, 60, L"차트 ▾", false);
+        sep();
+        add_fmt(HIT_COL_INSERT, 62, L"열 삽입", false);
+        add_fmt(HIT_COL_DELETE, 62, L"열 삭제", false);
+
         // 2. Formula Bar Background (native EDIT sits at x=146..split_x-14)
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
         std::string coord_lbl = active_sheet_ + "!" + active_.to_a1();
@@ -1512,8 +1717,9 @@ public:
 
         // 3. Virtualized Grid
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        refresh_filter_view();
         uint32_t ncols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
-        uint64_t total_rows = sh ? std::max<uint64_t>(sh->max_row + 50, 1000) : 1000;
+        uint64_t total_rows = view_total();
         auto [sel_s, sel_e] = selection_bounds();
 
         grid_rect_ = D2D1::RectF(0, grid_top, grid_right, grid_bottom);
@@ -1523,6 +1729,20 @@ public:
         auto get_col_w = [&](uint32_t c) -> float {
             if (sh && c < sh->columns.size()) return static_cast<float>(sh->columns[c].schema.width_px);
             return 132.0f;
+        };
+        // x of a column's left edge (may be negative / off-screen)
+        auto col_left = [&](uint32_t c) -> float {
+            float x = ROW_HDR_W;
+            if (c >= scroll_col_) {
+                for (uint32_t k = scroll_col_; k < c; ++k) x += get_col_w(k);
+            } else {
+                for (uint32_t k = c; k < scroll_col_; ++k) x -= get_col_w(k);
+            }
+            return x;
+        };
+        auto row_top = [&](uint64_t r) -> float {
+            const double v = static_cast<double>(row_to_view(r)) - static_cast<double>(scroll_row_);
+            return grid_top + COL_HDR_H + static_cast<float>(v) * ROW_H;
         };
 
         std::vector<std::pair<uint32_t, std::pair<float, float>>> vis_col_spans;
@@ -1558,46 +1778,117 @@ public:
 
         uint64_t vis_rows = static_cast<uint64_t>(std::max(1.0f, std::ceil((grid_bottom - (grid_top + COL_HDR_H)) / ROW_H)));
         last_vis_rows_ = vis_rows;
+        const bool has_rules = sh && !sh->cond_rules.empty();
 
         for (uint64_t vr = 0; vr < vis_rows; ++vr) {
-            uint64_t r = scroll_row_ + vr;
-            if (r >= total_rows) break;
+            const uint64_t view = scroll_row_ + vr;
+            if (view >= total_rows) break;
+            const uint64_t r = view_to_row(view);
             float y0 = grid_top + COL_HDR_H + static_cast<float>(vr) * ROW_H;
             float y1 = y0 + ROW_H;
 
             bool row_sel = (r >= sel_s.row && r <= sel_e.row);
             rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
-            draw_txt(std::to_wstring(r + 1), D2D1::RectF(6, y0 + 5, ROW_HDR_W - 4, y1 - 2), br_muted_, txt_small_);
+            const bool filtered_row = filt_on_ && sh && r > sh->filter.header_row && r < sh->max_row;
+            draw_txt(std::to_wstring(r + 1), D2D1::RectF(6, y0 + 5, ROW_HDR_W - 4, y1 - 2), filtered_row ? br_sel_border_ : br_muted_, txt_small_);
             rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
 
             for (const auto& [c, span] : vis_col_spans) {
                 float x0 = span.first;
                 float x1 = span.second;
+                aegis::CellValue cv;
+                aegis::CellStyle st;
+                const bool in_sheet = sh && c < sh->columns.size();
+                if (in_sheet) {
+                    cv = wb_.get_cell_value(active_sheet_, {r, c}, false);
+                    if (const aegis::CellStyle* base = wb_.cell_style(active_sheet_, {r, c})) st = *base;
+                    if (has_rules) st = wb_.effective_style(active_sheet_, {r, c}, cv);
+                }
+                if (st.fill_color) rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(*st.fill_color));
                 if (r >= sel_s.row && r <= sel_e.row && c >= sel_s.col && c <= sel_e.col) {
                     rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
                 }
                 if (r == active_.row && c == active_.col) {
                     rt_->DrawRectangle(D2D1::RectF(x0 + 1, y0 + 1, x1 - 1, y1 - 1), br_sel_border_, 1.8f);
                 }
-                if (sh && c < sh->columns.size()) {
-                    aegis::CellValue cv = wb_.get_cell_value(active_sheet_, {r, c}, false);
-                    std::string disp = cv.to_display_string(true);
-                    if (!disp.empty()) {
-                        ID2D1SolidColorBrush* tbr = cv.is_error() ? br_red_ : br_text_;
-                        // Numbers and dates align right, text left - same reading rhythm as Excel
-                        IDWriteTextFormat* fmt = (cv.is_numeric() || cv.is_date()) ? txt_small_right_ : txt_small_;
-                        // Right-align against the visible edge so a partly scrolled-in column still shows its numbers
-                        const float text_right = std::min(x1, grid_right) - 6.0f;
-                        draw_txt(utf8_to_wide(disp), D2D1::RectF(x0 + 6, y0 + 4, std::max(x0 + 8.0f, text_right), y1 - 2), tbr, fmt);
+                if (!in_sheet) continue;
+                const std::string disp = st.num_format.empty() ? cv.to_display_string(true) : aegis::format_with_pattern(cv, st.num_format);
+                float text_right = std::min(x1, grid_right) - 6.0f;
+                const bool filter_hdr = sh->filter.active && r == sh->filter.header_row && c >= sh->filter.c0 && c <= sh->filter.c1;
+                if (filter_hdr) {
+                    // AutoFilter dropdown button (highlighted when the column has a criterion)
+                    const bool on = sh->filter.criteria.count(c) > 0;
+                    D2D1_RECT_F b = D2D1::RectF(x1 - 18.0f, y0 + 4.0f, x1 - 3.0f, y1 - 4.0f);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b, 2, 2), on ? br_accent_ : br_btn_);
+                    draw_txt(L"▾", D2D1::RectF(b.left + 2, b.top - 1, b.right, b.bottom), br_text_, txt_small_);
+                    hits_.push_back({b, HIT_FILTER_BASE + static_cast<int>(c)});
+                    text_right = std::min(text_right, x1 - 22.0f);
+                }
+                if (disp.empty()) continue;
+                // Text colour: explicit colour > contrast against fill > errors red > theme default
+                ID2D1SolidColorBrush* tbr = br_text_;
+                if (st.font_color && !(luminance(*st.font_color) < 0.25f && !st.fill_color)) tbr = dyn_brush(*st.font_color);
+                else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.6f ? 0x111827 : 0xF8FAFC);
+                else if (cv.is_error()) tbr = br_red_;
+                int align = 0;
+                if (st.align == aegis::HAlign::Center) align = 1;
+                else if (st.align == aegis::HAlign::Right) align = 2;
+                else if (st.align == aegis::HAlign::General && (cv.is_numeric() || cv.is_date())) align = 2;
+                IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align);
+                const std::wstring wtxt = utf8_to_wide(disp);
+                const D2D1_RECT_F trc = D2D1::RectF(x0 + 6, y0 + 4, std::max(x0 + 8.0f, text_right), y1 - 2);
+                if (st.underline) {
+                    IDWriteTextLayout* layout = nullptr;
+                    if (SUCCEEDED(dw_factory_->CreateTextLayout(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt,
+                                                                 trc.right - trc.left, trc.bottom - trc.top, &layout)) && layout) {
+                        layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(wtxt.size())});
+                        rt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), layout, tbr);
+                        layout->Release();
                     }
+                } else {
+                    rt_->DrawText(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt, trc, tbr);
                 }
             }
         }
         rt_->DrawLine(D2D1::Point2F(ROW_HDR_W, grid_top), D2D1::Point2F(ROW_HDR_W, grid_bottom), br_grid_line_, 1.2f);
+
+        // Dynamic-array spill outline around the active cell's block (like Excel's blue frame)
+        if (sh) {
+            if (auto anchor = wb_.spill_anchor_of(active_sheet_, active_)) {
+                if (auto it = sh->spills.find(*anchor); it != sh->spills.end() && !it->second.blocked) {
+                    float sx0 = col_left(anchor->col);
+                    float sx1 = col_left(anchor->col + it->second.cols);
+                    float sy0 = row_top(anchor->row);
+                    float sy1 = row_top(anchor->row + it->second.rows);
+                    rt_->DrawRectangle(D2D1::RectF(sx0 + 1, sy0 + 1, sx1 - 1, sy1 - 1), br_sel_border_, 1.5f, dash_stroke_);
+                }
+            }
+        }
+
+        // Charts float over the grid
+        chart_rects_.clear();
+        if (sh) {
+            for (size_t i = 0; i < sh->charts.size(); ++i) {
+                const aegis::ChartSpec& ch = sh->charts[i];
+                float x0 = col_left(ch.anchor.col) + 4.0f;
+                float y0 = row_top(ch.anchor.row) + 4.0f;
+                float w = static_cast<float>(ch.width_px);
+                float h = static_cast<float>(ch.height_px);
+                if (static_cast<int>(i) == selected_chart_ && (dragging_chart_ || resizing_chart_)) {
+                    if (dragging_chart_) { x0 += chart_drag_dx_; y0 += chart_drag_dy_; }
+                    else { w = std::max(200.0f, w + chart_drag_dx_); h = std::max(140.0f, h + chart_drag_dy_); }
+                }
+                D2D1_RECT_F rc = D2D1::RectF(x0, y0, x0 + w, y0 + h);
+                if (rc.right < ROW_HDR_W || rc.bottom < grid_top || rc.left > grid_right || rc.top > grid_bottom) continue;
+                draw_chart(ch, wb_.chart_data(active_sheet_, ch), rc, static_cast<int>(i) == selected_chart_);
+                chart_rects_.push_back({i, rc});
+            }
+        }
         rt_->PopAxisAlignedClip();
 
         // 4. Draggable Vertical & Horizontal Virtualized Scrollbars
         vscroll_track_ = D2D1::RectF(grid_right, grid_top + COL_HDR_H, split_x, grid_bottom);
+        (void)total_rows;
         rt_->FillRectangle(vscroll_track_, br_input_);
         float vsb_h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top);
         float vthumb_h = std::max(26.0f, vsb_h * std::min(1.0f, static_cast<float>(vis_rows) / static_cast<float>(total_rows)));
@@ -1676,6 +1967,11 @@ public:
             }
             agg_hud = buf;
         }
+        if (filt_on_ && sh) {
+            const uint64_t data_rows = sh->max_row > sh->filter.header_row + 1 ? sh->max_row - sh->filter.header_row - 1 : 0;
+            const uint64_t shown = filt_rows_.size() > sh->filter.header_row + 1 ? filt_rows_.size() - (sh->filter.header_row + 1) : 0;
+            agg_hud += "   |   필터: " + std::to_string(data_rows) + "행 중 " + std::to_string(shown) + "행 표시";
+        }
         std::string status_line = status_msg_ + agg_hud;
         draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 5, W - 200, H - 2), br_text_, txt_small_);
 
@@ -1716,7 +2012,7 @@ public:
         }
         if (!found_c) return false;
         uint64_t vr = static_cast<uint64_t>((my - (grid_rect_.top + 32.0f)) / 25.0f);
-        out_coord = {scroll_row_ + vr, hit_c};
+        out_coord = {view_to_row(scroll_row_ + vr), hit_c};
         return true;
     }
 
@@ -1760,6 +2056,23 @@ public:
             }
         }
 
+        // 3b. Charts: select, drag to move, drag the bottom-right corner to resize
+        for (auto it = chart_rects_.rbegin(); it != chart_rects_.rend(); ++it) {
+            const D2D1_RECT_F& rc = it->second;
+            if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
+                selected_chart_ = static_cast<int>(it->first);
+                resizing_chart_ = (mx >= rc.right - 14.0f && my >= rc.bottom - 14.0f);
+                dragging_chart_ = !resizing_chart_;
+                chart_drag_start_x_ = mx;
+                chart_drag_start_y_ = my;
+                chart_drag_dx_ = chart_drag_dy_ = 0.0f;
+                SetCapture(hwnd_);
+                status_msg_ = "차트 선택됨 - 끌어서 이동, 오른쪽 아래 모서리로 크기 조절, Delete로 삭제, 오른쪽 클릭으로 편집";
+                return;
+            }
+        }
+        selected_chart_ = -1;
+
         // 4. Click inside grid -> start selection
         aegis::CellCoord hit{};
         if (hit_grid_cell(mx, my, hit)) {
@@ -1776,6 +2089,13 @@ public:
         for (const auto& ch : col_headers_) {
             if (mx >= ch.second.left && mx <= ch.second.right && my >= ch.second.top && my <= ch.second.bottom) {
                 edit_column_schema_dialog(ch.first);
+                return;
+            }
+        }
+        for (const auto& [idx, rc] : chart_rects_) {
+            if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
+                selected_chart_ = static_cast<int>(idx);
+                retitle_chart();
                 return;
             }
         }
@@ -1803,6 +2123,11 @@ public:
         }
         if (dragging_vscroll_) { drag_vscroll_to(my); return; }
         if (dragging_hscroll_) { drag_hscroll_to(mx); return; }
+        if (dragging_chart_ || resizing_chart_) {
+            chart_drag_dx_ = mx - chart_drag_start_x_;
+            chart_drag_dy_ = my - chart_drag_start_y_;
+            return;
+        }
         if (dragging_sel_) {
             aegis::CellCoord hit{};
             if (hit_grid_cell(mx, my, hit)) {
@@ -1823,6 +2148,10 @@ public:
     }
 
     void on_lbutton_up() {
+        if (dragging_chart_ || resizing_chart_) {
+            ReleaseCapture();
+            finish_chart_drag();
+        }
         if (resizing_col_ >= 0 || dragging_vscroll_ || dragging_hscroll_ || dragging_sel_) {
             ReleaseCapture();
         }
@@ -1833,9 +2162,28 @@ public:
     }
 
     void on_rbutton_down(float mx, float my, int screen_x, int screen_y) {
+        // Right-click on a chart?
+        for (auto it = chart_rects_.rbegin(); it != chart_rects_.rend(); ++it) {
+            const D2D1_RECT_F& rc = it->second;
+            if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
+                selected_chart_ = static_cast<int>(it->first);
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, CMD_CHART_TITLE, L"차트 제목 바꾸기...");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_CHART_COLUMN, L"세로 막대형으로");
+                AppendMenuW(m, MF_STRING, CMD_CHART_BAR, L"가로 막대형으로");
+                AppendMenuW(m, MF_STRING, CMD_CHART_LINE, L"꺾은선형으로");
+                AppendMenuW(m, MF_STRING, CMD_CHART_PIE, L"원형으로");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_CHART_DELETE, L"차트 삭제\tDel");
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
+                DestroyMenu(m);
+                return;
+            }
+        }
         // Right-click on sheet tab?
         for (const auto& h : hits_) {
-            if (h.id >= HIT_SHEET_BASE && mx >= h.rect.left && mx <= h.rect.right && my >= h.rect.top && my <= h.rect.bottom) {
+            if (h.id >= HIT_SHEET_BASE && h.id < HIT_FILTER_BASE && mx >= h.rect.left && mx <= h.rect.right && my >= h.rect.top && my <= h.rect.bottom) {
                 dispatch_hit(h.id);
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_SHEET_ADD, L"시트 추가...");
@@ -1855,9 +2203,12 @@ public:
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
                 AppendMenuW(m, MF_STRING, CMD_COL_ADD, L"열 추가...");
+                AppendMenuW(m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
+                AppendMenuW(m, MF_STRING, CMD_COL_DELETE, L"열 삭제");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬 (가→하, 0→9)");
                 AppendMenuW(m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
+                AppendMenuW(m, MF_STRING, CMD_FILTER_COLUMN, L"이 열 필터 조건...");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
                 DestroyMenu(m);
                 return;
@@ -1882,6 +2233,13 @@ public:
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_ROW_INSERT, L"위에 행 삽입");
             AppendMenuW(m, MF_STRING, CMD_ROW_DELETE, L"행 삭제");
+            AppendMenuW(m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
+            AppendMenuW(m, MF_STRING, CMD_COL_DELETE, L"열 삭제");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, CMD_FMT_BOLD, L"굵게\tCtrl+B");
+            AppendMenuW(m, MF_STRING, CMD_FMT_FILL, L"채우기 색...");
+            AppendMenuW(m, MF_STRING, CMD_FMT_CLEAR, L"서식 지우기");
+            AppendMenuW(m, MF_STRING, CMD_CF_ADD, L"조건부 서식 - 셀 강조 규칙...");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
             AppendMenuW(m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록 보기");
@@ -1901,8 +2259,8 @@ public:
         if (step < 0 && scroll_row_ < static_cast<uint64_t>(-step)) scroll_row_ = 0;
         else scroll_row_ = static_cast<uint64_t>(static_cast<int64_t>(scroll_row_) + step);
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        uint64_t max_r = sh ? std::max<uint64_t>(sh->max_row + 50, 1000) : 1000;
+        refresh_filter_view();
+        uint64_t max_r = view_total();
         if (scroll_row_ >= max_r) scroll_row_ = max_r - 1;
     }
 
@@ -1923,6 +2281,23 @@ public:
             if (vk == 'G') { goto_dialog(); return; }
             if (vk == 'D') { fill_selection(true); return; }
             if (vk == 'R') { fill_selection(false); return; }
+            if (vk == 'B') { on_command(CMD_FMT_BOLD); return; }
+            if (vk == 'I') { on_command(CMD_FMT_ITALIC); return; }
+            if (vk == 'U') { on_command(CMD_FMT_UNDERLINE); return; }
+            if (vk == 'L' && shift) { on_command(CMD_FILTER_TOGGLE); return; }
+            if (vk == VK_NEXT || vk == VK_PRIOR) { // Ctrl+PgDn / Ctrl+PgUp: next / previous sheet
+                auto names = wb_.sheet_names();
+                auto it = std::find(names.begin(), names.end(), active_sheet_);
+                size_t idx = (it == names.end()) ? 0 : static_cast<size_t>(it - names.begin());
+                idx = (vk == VK_NEXT) ? (idx + 1) % names.size() : (idx + names.size() - 1) % names.size();
+                active_sheet_ = names[idx];
+                anchor_ = active_ = {0, 0};
+                scroll_row_ = 0;
+                scroll_col_ = 0;
+                selected_chart_ = -1;
+                sync_formula_bar();
+                return;
+            }
             if (vk == 'A') { select_all(); return; }
             if (vk == VK_HOME) {
                 anchor_ = active_ = {0, 0};
@@ -1934,7 +2309,11 @@ public:
         }
         if (vk == VK_F1) { show_shortcuts(); return; }
 
-        if (vk == VK_DELETE) { clear_selection(); return; }
+        if (vk == VK_DELETE) {
+            if (selected_chart_ >= 0) on_command(CMD_CHART_DELETE);
+            else clear_selection();
+            return;
+        }
         if (vk == VK_UP) { move_selection(-1, 0, shift); return; }
         if (vk == VK_DOWN) { move_selection(1, 0, shift); return; }
         if (vk == VK_LEFT) { move_selection(0, -1, shift); return; }
@@ -1999,6 +2378,36 @@ public:
             case CMD_EDIT_CLEAR: clear_selection(); break;
             case CMD_EDIT_FIND: find_dialog(); break;
             case CMD_EDIT_GOTO: goto_dialog(); break;
+            case CMD_FMT_BOLD: toggle_font_flag(0); break;
+            case CMD_FMT_ITALIC: toggle_font_flag(1); break;
+            case CMD_FMT_UNDERLINE: toggle_font_flag(2); break;
+            case CMD_FMT_FONT_COLOR: pick_color(true); break;
+            case CMD_FMT_FILL: pick_color(false); break;
+            case CMD_FMT_CLEAR: clear_formats(); break;
+            case CMD_NF_GENERAL: set_number_format(""); break;
+            case CMD_NF_THOUSANDS: set_number_format("#,##0"); break;
+            case CMD_NF_DEC2: set_number_format("#,##0.00"); break;
+            case CMD_NF_PERCENT: set_number_format("0.0%"); break;
+            case CMD_NF_WON: set_number_format("₩#,##0"); break;
+            case CMD_NF_DATE: set_number_format("yyyy-mm-dd"); break;
+            case CMD_NF_CUSTOM: custom_number_format(); break;
+            case CMD_AL_LEFT: set_alignment(aegis::HAlign::Left); break;
+            case CMD_AL_CENTER: set_alignment(aegis::HAlign::Center); break;
+            case CMD_AL_RIGHT: set_alignment(aegis::HAlign::Right); break;
+            case CMD_CF_ADD: add_conditional_format(); break;
+            case CMD_CF_CLEAR_SEL: clear_conditional_formats(false); break;
+            case CMD_CF_CLEAR_ALL: clear_conditional_formats(true); break;
+            case CMD_FILTER_TOGGLE: toggle_filter(); break;
+            case CMD_FILTER_COLUMN: filter_column_dialog(active_.col); break;
+            case CMD_FILTER_CLEAR_CRITERIA: clear_filter_criteria(); break;
+            case CMD_CHART_COLUMN: chart_command(aegis::ChartType::Column); break;
+            case CMD_CHART_BAR: chart_command(aegis::ChartType::Bar); break;
+            case CMD_CHART_LINE: chart_command(aegis::ChartType::Line); break;
+            case CMD_CHART_PIE: chart_command(aegis::ChartType::Pie); break;
+            case CMD_CHART_DELETE: delete_selected_chart(); break;
+            case CMD_CHART_TITLE: retitle_chart(); break;
+            case CMD_COL_INSERT: insert_column_left(); break;
+            case CMD_COL_DELETE: delete_current_column(); break;
             case CMD_EDIT_FILL_DOWN: fill_selection(true); break;
             case CMD_EDIT_FILL_RIGHT: fill_selection(false); break;
             case CMD_EDIT_SELECT_ALL: select_all(); break;
@@ -2045,6 +2454,530 @@ public:
 
     HBRUSH edit_bg_brush() const noexcept { return edit_bg_brush_; }
 
+    // ------------------------------------------------------------------------
+    // Formatting
+    // ------------------------------------------------------------------------
+    void format_selection(const std::function<void(aegis::CellStyle&)>& mutate, const std::string& label) {
+        auto [s, e] = selection_bounds();
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.apply_style(active_sheet_, s, e, mutate, label, err)) {
+            status_msg_ = "서식 적용 실패: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = label + " (" + s.to_a1() + ":" + e.to_a1() + ")";
+    }
+
+    void toggle_font_flag(int which) {
+        const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, active_);
+        const bool on = cur && (which == 0 ? cur->bold : which == 1 ? cur->italic : cur->underline);
+        static const char* kNames[] = {"굵게", "기울임꼴", "밑줄"};
+        format_selection([which, on](aegis::CellStyle& st) {
+            if (which == 0) st.bold = !on;
+            else if (which == 1) st.italic = !on;
+            else st.underline = !on;
+        }, std::string(kNames[which]) + (on ? " 해제" : " 적용"));
+    }
+
+    std::optional<uint32_t> choose_color(uint32_t initial) {
+        CHOOSECOLORW cc{};
+        cc.lStructSize = sizeof(cc);
+        cc.hwndOwner = hwnd_;
+        cc.lpCustColors = custom_colors_;
+        cc.rgbResult = RGB((initial >> 16) & 0xFF, (initial >> 8) & 0xFF, initial & 0xFF);
+        cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if (!ChooseColorW(&cc)) return std::nullopt;
+        return (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 16) | (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 8) |
+               GetBValue(cc.rgbResult);
+    }
+
+    void pick_color(bool font) {
+        auto c = choose_color(font ? last_font_color_ : last_fill_color_);
+        if (!c) return;
+        if (font) {
+            last_font_color_ = *c;
+            format_selection([c](aegis::CellStyle& st) { st.font_color = *c; }, "글꼴 색 적용");
+        } else {
+            last_fill_color_ = *c;
+            format_selection([c](aegis::CellStyle& st) { st.fill_color = *c; }, "채우기 색 적용");
+        }
+    }
+
+    void clear_formats() {
+        auto [s, e] = selection_bounds();
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.clear_formatting(active_sheet_, s, e, err)) {
+            status_msg_ = "서식 지우기 실패: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = "서식을 지웠습니다 (" + s.to_a1() + ":" + e.to_a1() + ")";
+    }
+
+    void set_number_format(const std::string& fmt) {
+        format_selection([fmt](aegis::CellStyle& st) { st.num_format = fmt; }, fmt.empty() ? "표시 형식: 일반" : "표시 형식: " + fmt);
+    }
+
+    void custom_number_format() {
+        const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, active_);
+        auto f = aegis::gui::prompt_text_dialog(hwnd_, L"사용자 지정 표시 형식",
+                                                L"형식 (예: #,##0\"원\"   0.000   yyyy년 m월 d일 (aaa)   #,##0;[빨강]-#,##0):",
+                                                cur ? cur->num_format : std::string("#,##0"), false);
+        if (!f) return;
+        set_number_format(std::string(aegis::trim_sv(*f)));
+    }
+
+    void set_alignment(aegis::HAlign al) {
+        format_selection([al](aegis::CellStyle& st) { st.align = al; }, "맞춤 변경");
+    }
+
+    void add_conditional_format() {
+        auto [s, e] = selection_bounds();
+        auto crit = aegis::gui::prompt_text_dialog(
+            hwnd_, L"조건부 서식 - 셀 강조 규칙",
+            L"강조할 조건 (>=1000, <0, 서울, *역*, 서울|부산, <>):", ">=1000", false);
+        if (!crit) return;
+        auto color = choose_color(0xFFC7CE);
+        if (!color) return;
+        aegis::CondRule rule{s, e, std::string(aegis::trim_sv(*crit)), {}};
+        rule.style.fill_color = *color;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.add_cond_rule(active_sheet_, rule, err)) {
+            status_msg_ = "조건부 서식 실패: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = "조건부 서식 추가: " + s.to_a1() + ":" + e.to_a1() + " 에서 '" + rule.criterion + "'인 셀 강조";
+    }
+
+    void clear_conditional_formats(bool whole_sheet) {
+        auto [s, e] = selection_bounds();
+        if (whole_sheet) {
+            s = {0, 0};
+            e = {aegis::kWholeColumnLastRow, 16383};
+        }
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        wb_.clear_cond_rules(active_sheet_, s, e, err);
+        dirty_ = true;
+        update_title();
+        status_msg_ = whole_sheet ? "시트의 조건부 서식 규칙을 모두 지웠습니다" : "선택 영역의 조건부 서식 규칙을 지웠습니다";
+    }
+
+    // ------------------------------------------------------------------------
+    // AutoFilter
+    // ------------------------------------------------------------------------
+    // Contiguous non-empty block around the active cell (Excel's "current region")
+    std::pair<aegis::CellCoord, aegis::CellCoord> current_region() const {
+        auto [s, e] = selection_bounds();
+        if (!(s == e)) return {s, e};
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return {s, e};
+        auto filled = [&](uint64_t r, uint32_t c) {
+            return c < sh->columns.size() && !wb_.get_cell_value(active_sheet_, {r, c}, false).is_empty();
+        };
+        uint64_t r0 = s.row, r1 = s.row;
+        uint32_t c0 = s.col, c1 = s.col;
+        for (bool grew = true; grew;) {
+            grew = false;
+            auto row_has = [&](uint64_t r) { for (uint32_t c = c0; c <= c1; ++c) if (filled(r, c)) return true; return false; };
+            auto col_has = [&](uint32_t c) { for (uint64_t r = r0; r <= r1; ++r) if (filled(r, c)) return true; return false; };
+            if (r0 > 0 && row_has(r0 - 1)) { --r0; grew = true; }
+            if (r1 + 1 < sh->max_row && r1 - r0 < 100'000 && row_has(r1 + 1)) { ++r1; grew = true; }
+            if (c0 > 0 && col_has(c0 - 1)) { --c0; grew = true; }
+            if (c1 + 1 < sh->columns.size() && c1 - c0 < 200 && col_has(c1 + 1)) { ++c1; grew = true; }
+        }
+        return {aegis::CellCoord{r0, c0}, aegis::CellCoord{r1, c1}};
+    }
+
+    uint64_t header_rows_for_sort() const {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return 0;
+        if (sh->filter.active) return sh->filter.header_row + 1;
+        // Excel's "my data has headers" guess: a bold first row, or a text-only first row above numbers
+        bool any = false, all_text = true, bold = false, numbers_below = false;
+        for (uint32_t c = 0; c < sh->columns.size(); ++c) {
+            aegis::CellValue v = wb_.get_cell_value(active_sheet_, {0, c}, false);
+            if (const aegis::CellStyle* st = wb_.cell_style(active_sheet_, {0, c}); st && st->bold) bold = true;
+            if (v.is_empty()) continue;
+            any = true;
+            if (!v.is_string()) all_text = false;
+            aegis::CellValue below = wb_.get_cell_value(active_sheet_, {1, c}, false);
+            if (below.is_numeric() || below.is_date()) numbers_below = true;
+        }
+        return (any && (bold || (all_text && numbers_below))) ? 1 : 0;
+    }
+
+    void toggle_filter() {
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        if (sh->filter.active) {
+            wb_.clear_filter(active_sheet_, err);
+            status_msg_ = "필터를 껐습니다";
+        } else {
+            auto [s, e] = current_region();
+            if (s == e) {
+                status_msg_ = "필터를 적용할 데이터(머리글 행 포함)를 선택하세요";
+                return;
+            }
+            wb_.set_filter(active_sheet_, s.row, s.col, e.col, err);
+            status_msg_ = std::to_string(s.row + 1) + "행을 머리글로 필터를 켰습니다 - 머리글의 ▾ 단추로 조건을 지정하세요";
+        }
+        scroll_row_ = 0;
+        dirty_ = true;
+        update_title();
+    }
+
+    void filter_column_dialog(uint32_t col) {
+        std::string err;
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || !sh->filter.active) {
+            status_msg_ = "먼저 필터를 켜세요 (Ctrl+Shift+L)";
+            return;
+        }
+        if (col < sh->filter.c0 || col > sh->filter.c1) {
+            status_msg_ = "필터 범위 밖의 열입니다";
+            return;
+        }
+        // Offer a few distinct values as a hint, like Excel's checklist
+        std::vector<std::string> samples;
+        for (uint64_t r = sh->filter.header_row + 1; r < sh->max_row && samples.size() < 8; ++r) {
+            std::string v = wb_.get_display_value(active_sheet_, {r, col}, false);
+            if (!v.empty() && std::find(samples.begin(), samples.end(), v) == samples.end()) samples.push_back(v);
+        }
+        std::string hint;
+        for (size_t i = 0; i < samples.size(); ++i) hint += (i ? ", " : "") + samples[i];
+        std::string current;
+        if (auto it = sh->filter.criteria.find(col); it != sh->filter.criteria.end()) current = it->second;
+        std::wstring label = L"표시할 조건 (비우면 모두 표시). 예: 서울|부산, >=1000, *역*\\n값: " + utf8_to_wide(hint);
+        auto crit = aegis::gui::prompt_text_dialog(hwnd_, L"필터 - " + utf8_to_wide(sh->columns[col].schema.name), label, current, false);
+        if (!crit) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.set_filter_criterion(active_sheet_, col, std::string(aegis::trim_sv(*crit)), err)) {
+            status_msg_ = "필터 실패: " + err;
+            return;
+        }
+        scroll_row_ = 0;
+        refresh_filter_view();
+        if (!active_.row || wb_.row_hidden(*wb_.get_sheet(active_sheet_), active_.row)) anchor_ = active_ = {sh->filter.header_row, col};
+        dirty_ = true;
+        update_title();
+        status_msg_ = aegis::trim_sv(*crit).empty() ? "필터 조건을 지웠습니다" : "필터 적용: " + std::string(aegis::trim_sv(*crit));
+    }
+
+    void clear_filter_criteria() {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || !sh->filter.active) return;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const auto header = sh->filter.header_row;
+        const auto c0 = sh->filter.c0, c1 = sh->filter.c1;
+        wb_.set_filter(active_sheet_, header, c0, c1, err);
+        dirty_ = true;
+        status_msg_ = "필터 조건을 모두 지웠습니다";
+    }
+
+    // ------------------------------------------------------------------------
+    // Charts
+    // ------------------------------------------------------------------------
+    void chart_command(aegis::ChartType type) {
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        if (selected_chart_ >= 0 && static_cast<size_t>(selected_chart_) < sh->charts.size()) {
+            aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
+            ch.type = type;
+            wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
+            dirty_ = true;
+            status_msg_ = "차트 종류를 바꿨습니다";
+            return;
+        }
+        auto [s, e] = current_region();
+        if (s == e && wb_.get_cell_value(active_sheet_, s, false).is_empty()) {
+            status_msg_ = "차트로 만들 데이터를 선택하세요 (첫 행: 계열 이름, 첫 열: 항목)";
+            return;
+        }
+        aegis::ChartSpec ch;
+        ch.type = type;
+        ch.data_start = s;
+        ch.data_end = e;
+        ch.anchor = {s.row, e.col + 2};
+        auto cd = wb_.chart_data(active_sheet_, ch);
+        if (cd.series.size() == 1) ch.title = cd.series[0].name;
+        if (!wb_.add_chart(active_sheet_, ch, err)) {
+            status_msg_ = "차트 삽입 실패: " + err;
+            return;
+        }
+        selected_chart_ = static_cast<int>(sh->charts.size() - 1);
+        dirty_ = true;
+        update_title();
+        status_msg_ = "차트를 삽입했습니다 (" + s.to_a1() + ":" + e.to_a1() + ") - 데이터를 바꾸면 차트도 바로 바뀝니다";
+    }
+
+    void delete_selected_chart() {
+        if (selected_chart_ < 0) return;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (wb_.remove_chart(active_sheet_, static_cast<size_t>(selected_chart_), err)) {
+            status_msg_ = "차트를 삭제했습니다 (Ctrl+Z로 되돌리기)";
+            dirty_ = true;
+            update_title();
+        }
+        selected_chart_ = -1;
+    }
+
+    void retitle_chart() {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
+        aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        auto t = aegis::gui::prompt_text_dialog(hwnd_, L"차트 제목", L"차트 제목:", ch.title, false);
+        if (!t) return;
+        ch.title = *t;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
+        dirty_ = true;
+        update_title();
+    }
+
+    void finish_chart_drag() {
+        const bool moved = dragging_chart_;
+        const bool resized = resizing_chart_;
+        dragging_chart_ = resizing_chart_ = false;
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
+        if (std::abs(chart_drag_dx_) < 3.0f && std::abs(chart_drag_dy_) < 3.0f) return;
+        aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        if (moved) {
+            for (const auto& [idx, rc] : chart_rects_) {
+                if (static_cast<int>(idx) != selected_chart_) continue;
+                aegis::CellCoord hit{};
+                if (hit_grid_cell(std::max(rc.left + 2.0f, grid_rect_.left + 66.0f), std::max(rc.top + 2.0f, grid_rect_.top + 34.0f), hit)) {
+                    ch.anchor = hit;
+                }
+            }
+        } else if (resized) {
+            ch.width_px = static_cast<uint32_t>(std::max(200.0f, static_cast<float>(ch.width_px) + chart_drag_dx_));
+            ch.height_px = static_cast<uint32_t>(std::max(140.0f, static_cast<float>(ch.height_px) + chart_drag_dy_));
+        }
+        chart_drag_dx_ = chart_drag_dy_ = 0.0f;
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
+        dirty_ = true;
+        update_title();
+    }
+
+    void draw_chart(const aegis::ChartSpec& ch, const aegis::ChartData& cd, D2D1_RECT_F rc, bool selected) {
+        static const uint32_t kPalette[] = {0x4E79A7, 0xF28E2B, 0xE15759, 0x76B7B2, 0x59A14F, 0xEDC948, 0xB07AA1, 0xFF9DA7};
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), dyn_brush(0x1B2537));
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), selected ? br_sel_border_ : br_grid_line_, selected ? 2.0f : 1.0f);
+        float top = rc.top + 8.0f;
+        if (!ch.title.empty()) {
+            draw_text_c(utf8_to_wide(ch.title), D2D1::RectF(rc.left + 8, top, rc.right - 8, top + 20), br_text_, cell_format(true, false, 1));
+            top += 24.0f;
+        }
+        const bool pie = ch.type == aegis::ChartType::Pie;
+        const size_t nser = pie ? std::min<size_t>(cd.series.size(), 1) : cd.series.size();
+        const size_t ncat = cd.categories.size();
+        // Legend
+        float legend_h = 20.0f;
+        {
+            float lx = rc.left + 12.0f;
+            const float ly = rc.bottom - legend_h;
+            const size_t items = pie ? std::min<size_t>(ncat, 8) : nser;
+            for (size_t i = 0; i < items; ++i) {
+                std::wstring name = utf8_to_wide(pie ? cd.categories[i] : cd.series[i].name);
+                rt_->FillRectangle(D2D1::RectF(lx, ly + 5, lx + 10, ly + 15), dyn_brush(kPalette[i % 8]));
+                const float tw = std::min(140.0f, 12.0f + static_cast<float>(name.size()) * 8.0f);
+                draw_text_c(name, D2D1::RectF(lx + 14, ly + 1, lx + 14 + tw, ly + 19), br_muted_, txt_small_);
+                lx += tw + 22.0f;
+                if (lx > rc.right - 40.0f) break;
+            }
+        }
+        if (selected) rt_->FillRectangle(D2D1::RectF(rc.right - 10, rc.bottom - 10, rc.right - 2, rc.bottom - 2), br_sel_border_);
+        const D2D1_RECT_F plot = D2D1::RectF(rc.left + (pie ? 12.0f : 58.0f), top + 4.0f, rc.right - 14.0f, rc.bottom - legend_h - (pie ? 6.0f : 26.0f));
+        if (plot.right - plot.left < 40 || plot.bottom - plot.top < 30 || nser == 0 || ncat == 0) return;
+
+        if (pie) {
+            double total = 0.0;
+            for (const auto& v : cd.series[0].values) if (v && *v > 0) total += *v;
+            if (total <= 0.0) return;
+            const float r = std::min(plot.right - plot.left, plot.bottom - plot.top) / 2.0f - 4.0f;
+            const D2D1_POINT_2F c = D2D1::Point2F((plot.left + plot.right) / 2.0f, (plot.top + plot.bottom) / 2.0f);
+            double angle = -90.0;
+            for (size_t i = 0; i < cd.series[0].values.size(); ++i) {
+                const auto& v = cd.series[0].values[i];
+                if (!v || *v <= 0) continue;
+                const double sweep = *v / total * 360.0;
+                const double a0 = angle * 3.14159265358979 / 180.0;
+                const double a1 = (angle + sweep) * 3.14159265358979 / 180.0;
+                ID2D1PathGeometry* geo = nullptr;
+                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&geo)) && geo) {
+                    ID2D1GeometrySink* sink = nullptr;
+                    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                        sink->BeginFigure(c, D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(a0)), c.y + r * static_cast<float>(std::sin(a0))));
+                        if (sweep >= 359.99) {
+                            const double am = a0 + 3.14159265358979;
+                            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(am)), c.y + r * static_cast<float>(std::sin(am))),
+                                                          D2D1::SizeF(r, r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        }
+                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(a1)), c.y + r * static_cast<float>(std::sin(a1))),
+                                                      D2D1::SizeF(r, r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                                      (sweep > 180.0 && sweep < 359.99) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        sink->Release();
+                    }
+                    rt_->FillGeometry(geo, dyn_brush(kPalette[i % 8]));
+                    rt_->DrawGeometry(geo, dyn_brush(0x1B2537), 1.5f);
+                    geo->Release();
+                }
+                if (sweep > 18.0) {
+                    const double am = (angle + sweep / 2.0) * 3.14159265358979 / 180.0;
+                    const float lx = c.x + r * 0.62f * static_cast<float>(std::cos(am));
+                    const float ly = c.y + r * 0.62f * static_cast<float>(std::sin(am));
+                    wchar_t pct[16];
+                    swprintf(pct, 16, L"%.0f%%", sweep / 3.6);
+                    draw_text_c(pct, D2D1::RectF(lx - 24, ly - 9, lx + 24, ly + 9), dyn_brush(0xFFFFFF), cell_format(true, false, 1));
+                }
+                angle += sweep;
+            }
+            return;
+        }
+
+        // Value axis with "nice" ticks
+        double vmin = 0.0, vmax = 0.0;
+        bool any = false;
+        for (size_t s = 0; s < nser; ++s) {
+            for (const auto& v : cd.series[s].values) {
+                if (!v) continue;
+                vmin = any ? std::min(vmin, *v) : std::min(0.0, *v);
+                vmax = any ? std::max(vmax, *v) : std::max(0.0, *v);
+                any = true;
+            }
+        }
+        if (!any) return;
+        if (vmax == vmin) vmax = vmin + 1.0;
+        const double raw_step = (vmax - vmin) / 5.0;
+        const double mag = std::pow(10.0, std::floor(std::log10(raw_step)));
+        const double norm = raw_step / mag;
+        const double step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+        vmin = std::floor(vmin / step) * step;
+        vmax = std::ceil(vmax / step) * step;
+        const bool horiz = ch.type == aegis::ChartType::Bar;
+        auto vpos = [&](double v) -> float {
+            const double t = (v - vmin) / (vmax - vmin);
+            return horiz ? plot.left + static_cast<float>(t) * (plot.right - plot.left)
+                         : plot.bottom - static_cast<float>(t) * (plot.bottom - plot.top);
+        };
+        auto label_of = [&](double v) {
+            const double a = std::abs(v);
+            wchar_t b[32];
+            if (a >= 1e8) swprintf(b, 32, L"%.3g억", v / 1e8);
+            else if (a >= 1e4) swprintf(b, 32, L"%.3g만", v / 1e4);
+            else swprintf(b, 32, L"%.6g", v);
+            return std::wstring(b);
+        };
+        for (double t = vmin; t <= vmax + step * 0.5; t += step) {
+            const float p = vpos(t);
+            if (horiz) {
+                rt_->DrawLine(D2D1::Point2F(p, plot.top), D2D1::Point2F(p, plot.bottom), br_grid_line_, 0.8f);
+                draw_text_c(label_of(t), D2D1::RectF(p - 30, plot.bottom + 3, p + 30, plot.bottom + 19), br_muted_, cell_format(false, false, 1));
+            } else {
+                rt_->DrawLine(D2D1::Point2F(plot.left, p), D2D1::Point2F(plot.right, p), br_grid_line_, 0.8f);
+                draw_text_c(label_of(t), D2D1::RectF(rc.left + 2, p - 8, plot.left - 4, p + 8), br_muted_, cell_format(false, false, 2));
+            }
+        }
+        const float span = horiz ? (plot.bottom - plot.top) : (plot.right - plot.left);
+        const float group = span / static_cast<float>(ncat);
+        // Category labels
+        for (size_t i = 0; i < ncat; ++i) {
+            const float c0 = (horiz ? plot.top : plot.left) + group * static_cast<float>(i);
+            std::wstring lbl = utf8_to_wide(cd.categories[i]);
+            if (horiz) draw_text_c(lbl, D2D1::RectF(rc.left + 2, c0 + group / 2 - 8, plot.left - 4, c0 + group / 2 + 8), br_muted_, cell_format(false, false, 2));
+            else if (group > 18.0f) draw_text_c(lbl, D2D1::RectF(c0, plot.bottom + 3, c0 + group, plot.bottom + 19), br_muted_, cell_format(false, false, 1));
+        }
+        const float zero = vpos(0.0);
+        if (ch.type == aegis::ChartType::Line) {
+            for (size_t s = 0; s < nser; ++s) {
+                ID2D1SolidColorBrush* b = dyn_brush(kPalette[s % 8]);
+                bool have_prev = false;
+                D2D1_POINT_2F prev{};
+                for (size_t i = 0; i < ncat; ++i) {
+                    const auto& v = cd.series[s].values[i];
+                    if (!v) { have_prev = false; continue; }
+                    D2D1_POINT_2F p = D2D1::Point2F(plot.left + group * (static_cast<float>(i) + 0.5f), vpos(*v));
+                    if (have_prev) rt_->DrawLine(prev, p, b, 2.2f);
+                    rt_->FillEllipse(D2D1::Ellipse(p, 3.5f, 3.5f), b);
+                    prev = p;
+                    have_prev = true;
+                }
+            }
+        } else {
+            const float bar = group * 0.75f / static_cast<float>(nser);
+            for (size_t s = 0; s < nser; ++s) {
+                ID2D1SolidColorBrush* b = dyn_brush(kPalette[s % 8]);
+                for (size_t i = 0; i < ncat; ++i) {
+                    const auto& v = cd.series[s].values[i];
+                    if (!v) continue;
+                    const float c0 = (horiz ? plot.top : plot.left) + group * static_cast<float>(i) + group * 0.125f + bar * static_cast<float>(s);
+                    const float p = vpos(*v);
+                    D2D1_RECT_F br = horiz ? D2D1::RectF(std::min(zero, p), c0, std::max(zero, p), c0 + bar - 1.0f)
+                                           : D2D1::RectF(c0, std::min(zero, p), c0 + bar - 1.0f, std::max(zero, p));
+                    rt_->FillRectangle(br, b);
+                }
+            }
+        }
+        rt_->DrawLine(horiz ? D2D1::Point2F(zero, plot.top) : D2D1::Point2F(plot.left, zero),
+                      horiz ? D2D1::Point2F(zero, plot.bottom) : D2D1::Point2F(plot.right, zero), br_muted_, 1.2f);
+    }
+
+    void draw_text_c(const std::wstring& w, D2D1_RECT_F rc, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt) {
+        rt_->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt, rc, br);
+    }
+
+    // ------------------------------------------------------------------------
+    // Columns
+    // ------------------------------------------------------------------------
+    void insert_column_left() {
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.insert_column(active_sheet_, active_.col, err)) {
+            status_msg_ = "열 삽입 실패: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 삽입", MB_ICONWARNING);
+            return;
+        }
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "열을 삽입했습니다 (수식 참조 자동 조정, Ctrl+Z로 되돌리기)";
+    }
+
+    void delete_current_column() {
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.delete_column(active_sheet_, active_.col, err)) {
+            status_msg_ = "열 삭제 실패: " + err;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 삭제", MB_ICONWARNING);
+            return;
+        }
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "열을 삭제했습니다 (이 열을 가리키던 수식은 #REF!, Ctrl+Z로 되돌리기)";
+    }
+
     void show_function_list() {
         auto names = aegis::builtin_function_names();
         std::wstring msg = L"사용 가능한 함수 " + std::to_wstring(names.size()) + L"개:\n\n";
@@ -2064,6 +2997,7 @@ public:
             L"Ctrl+Z 실행 취소   Ctrl+Y 다시 실행   (정렬·행 삽입/삭제·시트 작업도 되돌릴 수 있습니다)\n"
             L"Ctrl+C / X / V 복사·잘라내기·붙여넣기 (Excel과 호환, 수식 참조 자동 이동)\n"
             L"Ctrl+D 아래로 채우기   Ctrl+R 오른쪽으로 채우기   Ctrl+A 전체 선택\n"
+            L"Ctrl+B / I / U 굵게·기울임·밑줄   Ctrl+Shift+L 필터 켜기/끄기   Delete(차트 선택 시) 차트 삭제\n"
             L"Ctrl+F 찾기   Ctrl+G 이동   Ctrl+Home 맨 처음   End 마지막 행\n"
             L"F2 / Enter 셀 편집   Esc 편집 취소   Tab 오른쪽 셀   Shift+화살표 범위 선택   Del 지우기\n"
             L"열 머리글 더블클릭: 이름·형식·단위·AES-256 암호화 설정\n"
@@ -2099,6 +3033,24 @@ private:
     IDWriteTextFormat* txt_mono_ = nullptr;
     IDWriteTextFormat* txt_bold_ = nullptr;
     IDWriteTextFormat* txt_small_right_ = nullptr;
+    std::map<int, IDWriteTextFormat*> fmt_cache_;
+    ID2D1SolidColorBrush* br_dyn_ = nullptr;
+    ID2D1StrokeStyle* dash_stroke_ = nullptr;
+    uint32_t last_font_color_ = 0xC00000;
+    uint32_t last_fill_color_ = 0xFFF2CC;
+    COLORREF custom_colors_[16] = {};
+    bool filt_on_ = false;
+    std::vector<uint64_t> filt_rows_;
+    uint64_t filt_rev_ = 0;
+    std::string filt_sheet_;
+    std::vector<std::pair<size_t, D2D1_RECT_F>> chart_rects_;
+    int selected_chart_ = -1;
+    bool dragging_chart_ = false;
+    bool resizing_chart_ = false;
+    float chart_drag_start_x_ = 0.0f;
+    float chart_drag_start_y_ = 0.0f;
+    float chart_drag_dx_ = 0.0f;
+    float chart_drag_dy_ = 0.0f;
     float dpi_ = 96.0f;
     std::string clip_text_;
     aegis::CellCoord clip_origin_{0, 0};
@@ -2202,8 +3154,8 @@ private:
 
     void drag_vscroll_to(float my) {
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        uint64_t total = sh ? std::max<uint64_t>(sh->max_row + 50, 1000) : 1000;
+        refresh_filter_view();
+        uint64_t total = view_total();
         uint64_t max_scroll = (total > last_vis_rows_) ? (total - last_vis_rows_) : 0;
         float h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top);
         float frac = std::clamp((my - vscroll_track_.top) / h, 0.0f, 1.0f);
@@ -2227,6 +3179,47 @@ private:
             case HIT_BTN_SAVE: save_current(); break;
             case HIT_BTN_CSV: import_csv_interactive(); break;
             case HIT_BTN_XLSX: export_xlsx_interactive(); break;
+            case HIT_FMT_BOLD: on_command(CMD_FMT_BOLD); break;
+            case HIT_FMT_ITALIC: on_command(CMD_FMT_ITALIC); break;
+            case HIT_FMT_UNDERLINE: on_command(CMD_FMT_UNDERLINE); break;
+            case HIT_FMT_FONT_COLOR: on_command(CMD_FMT_FONT_COLOR); break;
+            case HIT_FMT_FILL: on_command(CMD_FMT_FILL); break;
+            case HIT_FMT_CLEAR: on_command(CMD_FMT_CLEAR); break;
+            case HIT_NF_GENERAL: on_command(CMD_NF_GENERAL); break;
+            case HIT_NF_THOUSANDS: on_command(CMD_NF_THOUSANDS); break;
+            case HIT_NF_DEC2: on_command(CMD_NF_DEC2); break;
+            case HIT_NF_PERCENT: on_command(CMD_NF_PERCENT); break;
+            case HIT_NF_WON: on_command(CMD_NF_WON); break;
+            case HIT_NF_DATE: on_command(CMD_NF_DATE); break;
+            case HIT_AL_LEFT: on_command(CMD_AL_LEFT); break;
+            case HIT_AL_CENTER: on_command(CMD_AL_CENTER); break;
+            case HIT_AL_RIGHT: on_command(CMD_AL_RIGHT); break;
+            case HIT_FILTER_TOGGLE: on_command(CMD_FILTER_TOGGLE); break;
+            case HIT_COL_INSERT: on_command(CMD_COL_INSERT); break;
+            case HIT_COL_DELETE: on_command(CMD_COL_DELETE); break;
+            case HIT_CF: {
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, CMD_CF_ADD, L"셀 강조 규칙 추가 (예: >=1000, 서울, *역*)...");
+                AppendMenuW(m, MF_STRING, CMD_CF_CLEAR_SEL, L"선택 영역의 규칙 지우기");
+                AppendMenuW(m, MF_STRING, CMD_CF_CLEAR_ALL, L"시트의 모든 규칙 지우기");
+                POINT pt{};
+                GetCursorPos(&pt);
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+                DestroyMenu(m);
+                break;
+            }
+            case HIT_CHART: {
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, CMD_CHART_COLUMN, L"세로 막대형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_BAR, L"가로 막대형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_LINE, L"꺾은선형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_PIE, L"원형 차트");
+                POINT pt{};
+                GetCursorPos(&pt);
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+                DestroyMenu(m);
+                break;
+            }
             case HIT_BTN_ADD_COL: add_column_dialog(); break;
             case HIT_BTN_SCHEMA: edit_column_schema_dialog(active_.col); break;
             case HIT_BTN_LOCK_TOGGLE: {
@@ -2297,6 +3290,10 @@ private:
             case HIT_COPY_MCP_CFG: copy_mcp_config_json(); break;
             case HIT_SHEET_ADD: add_sheet_dialog(); break;
             default:
+                if (id >= HIT_FILTER_BASE && id < HIT_FILTER_BASE + 1024) {
+                    filter_column_dialog(static_cast<uint32_t>(id - HIT_FILTER_BASE));
+                    break;
+                }
                 if (id >= HIT_SHEET_BASE) {
                     auto names = wb_.sheet_names();
                     size_t idx = static_cast<size_t>(id - HIT_SHEET_BASE);
@@ -2628,6 +3625,52 @@ HMENU build_main_menu() {
     AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_2M_ROWS, L"200만 행 SIMD 벤치마크 시트 만들기(&2)");
     AppendMenuW(samp_m, MF_STRING, CMD_SAMPLE_AI_PATCH, L"AI 제안 시뮬레이션(&A)");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(samp_m), L"예제(&M)");
+
+    HMENU fmt_m = CreatePopupMenu();
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_BOLD, L"굵게(&B)\tCtrl+B");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_ITALIC, L"기울임꼴(&I)\tCtrl+I");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_UNDERLINE, L"밑줄(&U)\tCtrl+U");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_FONT_COLOR, L"글꼴 색...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_FILL, L"채우기 색...");
+    AppendMenuW(fmt_m, MF_SEPARATOR, 0, nullptr);
+    HMENU nf_m = CreatePopupMenu();
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_GENERAL, L"일반");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_THOUSANDS, L"숫자 (#,##0)");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_DEC2, L"소수 둘째 자리 (#,##0.00)");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_PERCENT, L"백분율 (0.0%)");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_WON, L"통화 (₩#,##0)");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_DATE, L"날짜 (yyyy-mm-dd)");
+    AppendMenuW(nf_m, MF_STRING, CMD_NF_CUSTOM, L"사용자 지정...");
+    AppendMenuW(fmt_m, MF_POPUP, reinterpret_cast<UINT_PTR>(nf_m), L"표시 형식(&N)");
+    HMENU al_m = CreatePopupMenu();
+    AppendMenuW(al_m, MF_STRING, CMD_AL_LEFT, L"왼쪽");
+    AppendMenuW(al_m, MF_STRING, CMD_AL_CENTER, L"가운데");
+    AppendMenuW(al_m, MF_STRING, CMD_AL_RIGHT, L"오른쪽");
+    AppendMenuW(fmt_m, MF_POPUP, reinterpret_cast<UINT_PTR>(al_m), L"맞춤(&A)");
+    AppendMenuW(fmt_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_ADD, L"조건부 서식 - 셀 강조 규칙...");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_CLEAR_SEL, L"조건부 서식 - 선택 영역 규칙 지우기");
+    AppendMenuW(fmt_m, MF_STRING, CMD_CF_CLEAR_ALL, L"조건부 서식 - 시트 규칙 모두 지우기");
+    AppendMenuW(fmt_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(fmt_m, MF_STRING, CMD_FMT_CLEAR, L"서식 지우기");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(fmt_m), L"서식(&O)");
+
+    HMENU data_m = CreatePopupMenu();
+    AppendMenuW(data_m, MF_STRING, CMD_FILTER_TOGGLE, L"필터 켜기/끄기(&F)\tCtrl+Shift+L");
+    AppendMenuW(data_m, MF_STRING, CMD_FILTER_COLUMN, L"현재 열 필터 조건...");
+    AppendMenuW(data_m, MF_STRING, CMD_FILTER_CLEAR_CRITERIA, L"필터 조건 모두 지우기");
+    AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(data_m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬");
+    AppendMenuW(data_m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
+    AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_COLUMN, L"차트 삽입 - 세로 막대형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_BAR, L"차트 삽입 - 가로 막대형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_LINE, L"차트 삽입 - 꺾은선형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_PIE, L"차트 삽입 - 원형");
+    AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(data_m, MF_STRING, CMD_COL_INSERT, L"왼쪽에 열 삽입");
+    AppendMenuW(data_m, MF_STRING, CMD_COL_DELETE, L"현재 열 삭제");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(data_m), L"데이터(&D)");
 
     HMENU help_m = CreatePopupMenu();
     AppendMenuW(help_m, MF_STRING, CMD_HELP_FUNCTIONS, L"함수 목록(&F)");

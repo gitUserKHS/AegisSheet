@@ -342,6 +342,112 @@ private:
     std::map<std::string, ZipEntry> entries_;
 };
 
+class BitSink {
+public:
+    std::vector<uint8_t> out;
+    void bits(uint32_t v, int n) {
+        acc_ |= static_cast<uint64_t>(v) << cnt_;
+        cnt_ += n;
+        while (cnt_ >= 8) {
+            out.push_back(static_cast<uint8_t>(acc_));
+            acc_ >>= 8;
+            cnt_ -= 8;
+        }
+    }
+    void huff(uint32_t code, int len) { // Huffman codes are packed most-significant bit first
+        uint32_t r = 0;
+        for (int i = 0; i < len; ++i) r = (r << 1) | ((code >> i) & 1U);
+        bits(r, len);
+    }
+    void flush() {
+        if (cnt_ > 0) out.push_back(static_cast<uint8_t>(acc_));
+        acc_ = 0;
+        cnt_ = 0;
+    }
+
+private:
+    uint64_t acc_ = 0;
+    int cnt_ = 0;
+};
+
+void put_literal(BitSink& bs, uint32_t sym) {
+    if (sym < 144) bs.huff(0x30 + sym, 8);
+    else if (sym < 256) bs.huff(0x190 + (sym - 144), 9);
+    else if (sym < 280) bs.huff(sym - 256, 7);
+    else bs.huff(0xC0 + (sym - 280), 8);
+}
+
+std::vector<uint8_t> deflate_impl(std::span<const uint8_t> in) {
+    static constexpr uint16_t lbase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                           35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static constexpr uint8_t lext[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static constexpr uint16_t dbase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                                           257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static constexpr uint8_t dext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    constexpr int kHashBits = 15;
+    constexpr size_t kWindow = 32768;
+    BitSink bs;
+    bs.out.reserve(in.size() / 3 + 64);
+    bs.bits(1, 1); // BFINAL
+    bs.bits(1, 2); // BTYPE = fixed Huffman
+    const size_t n = in.size();
+    std::vector<int64_t> head(1U << kHashBits, -1);
+    std::vector<int64_t> prev(kWindow, -1);
+    auto hash = [&](size_t i) {
+        return ((static_cast<uint32_t>(in[i]) << 10) ^ (static_cast<uint32_t>(in[i + 1]) << 5) ^ in[i + 2]) & ((1U << kHashBits) - 1);
+    };
+    auto insert = [&](size_t p) {
+        if (p + 2 >= n) return;
+        const uint32_t h = hash(p);
+        prev[p & (kWindow - 1)] = head[h];
+        head[h] = static_cast<int64_t>(p);
+    };
+    size_t i = 0;
+    while (i < n) {
+        size_t best_len = 0, best_dist = 0;
+        if (i + 2 < n) {
+            const size_t maxlen = std::min<size_t>(258, n - i);
+            int64_t cand = head[hash(i)];
+            for (int chain = 0; cand >= 0 && chain < 48; ++chain) {
+                const size_t c = static_cast<size_t>(cand);
+                const size_t dist = i - c;
+                if (dist == 0 || dist > kWindow) break;
+                if (in[c + best_len] == in[i + best_len]) {
+                    size_t l = 0;
+                    while (l < maxlen && in[c + l] == in[i + l]) ++l;
+                    if (l > best_len) {
+                        best_len = l;
+                        best_dist = dist;
+                        if (l == maxlen) break;
+                    }
+                }
+                const int64_t next = prev[c & (kWindow - 1)];
+                if (next >= cand) break; // stale ring entry
+                cand = next;
+            }
+        }
+        if (best_len >= 3) {
+            int li = 28;
+            while (lbase[li] > best_len) --li;
+            put_literal(bs, 257 + static_cast<uint32_t>(li));
+            if (lext[li]) bs.bits(static_cast<uint32_t>(best_len - lbase[li]), lext[li]);
+            int di = 29;
+            while (dbase[di] > best_dist) --di;
+            bs.huff(static_cast<uint32_t>(di), 5);
+            if (dext[di]) bs.bits(static_cast<uint32_t>(best_dist - dbase[di]), dext[di]);
+            for (size_t k = 0; k < best_len; ++k) insert(i + k);
+            i += best_len;
+        } else {
+            put_literal(bs, in[i]);
+            insert(i);
+            ++i;
+        }
+    }
+    put_literal(bs, 256);
+    bs.flush();
+    return std::move(bs.out);
+}
+
 class ZipWriter {
 public:
     void add(const std::string& name, const std::string& content) {
@@ -351,13 +457,18 @@ public:
         std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(content.data()), content.size());
         e.crc = crc32(bytes);
         e.size = static_cast<uint32_t>(content.size());
+        std::vector<uint8_t> packed = deflate_impl(bytes);
+        const bool deflated = packed.size() < content.size();
+        e.method = deflated ? 8 : 0;
+        e.comp_size = deflated ? static_cast<uint32_t>(packed.size()) : e.size;
         put32(0x04034B50U);
-        put16(20); put16(0x0800); put16(0); // version, flags (UTF-8 names), method: stored
-        put16(0); put16(0x21);                // time/date (1980-01-01)
-        put32(e.crc); put32(e.size); put32(e.size);
+        put16(20); put16(0x0800); put16(e.method); // version, flags (UTF-8 names), method
+        put16(0); put16(0x21);                       // time/date (1980-01-01)
+        put32(e.crc); put32(e.comp_size); put32(e.size);
         put16(static_cast<uint16_t>(name.size())); put16(0);
         buf_.insert(buf_.end(), name.begin(), name.end());
-        buf_.insert(buf_.end(), content.begin(), content.end());
+        if (deflated) buf_.insert(buf_.end(), packed.begin(), packed.end());
+        else buf_.insert(buf_.end(), content.begin(), content.end());
         entries_.push_back(std::move(e));
     }
 
@@ -365,9 +476,9 @@ public:
         const size_t cd_start = buf_.size();
         for (const auto& e : entries_) {
             put32(0x02014B50U);
-            put16(20); put16(20); put16(0x0800); put16(0);
+            put16(20); put16(20); put16(0x0800); put16(e.method);
             put16(0); put16(0x21);
-            put32(e.crc); put32(e.size); put32(e.size);
+            put32(e.crc); put32(e.comp_size); put32(e.size);
             put16(static_cast<uint16_t>(e.name.size())); put16(0); put16(0);
             put16(0); put16(0); put32(0);
             put32(static_cast<uint32_t>(e.offset));
@@ -390,6 +501,8 @@ private:
         size_t offset = 0;
         uint32_t crc = 0;
         uint32_t size = 0;
+        uint32_t comp_size = 0;
+        uint16_t method = 0;
     };
     std::vector<uint8_t> buf_;
     std::vector<Entry> entries_;
@@ -823,16 +936,58 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     // 3. Styles -> which cell formats are dates
     std::vector<bool> xf_is_date;
     std::vector<std::optional<Unit>> xf_unit;
+    std::vector<CellStyle> xf_style; // presentation part of each cellXfs entry
+    std::vector<CellStyle> dxf_style; // differential formats used by conditional formatting
     if (!styles_path.empty()) {
         if (auto xml = read_part(styles_path)) {
             std::map<int, std::string> custom;
-            bool in_cell_xfs = false;
+            struct FontInfo { bool b = false, i = false, u = false; std::optional<uint32_t> color; };
+            std::vector<FontInfo> fonts;
+            std::vector<std::optional<uint32_t>> fills;
+            bool in_cell_xfs = false, in_fonts = false, in_fills = false, in_dxfs = false, in_font = false, in_fill = false;
+            bool in_xf = false;
+            FontInfo cur_font;
+            std::optional<uint32_t> cur_fill;
+            CellStyle cur_dxf;
+            auto rgb_of = [](const XmlAttrs& a) -> std::optional<uint32_t> {
+                const std::string* v = attr(a, "rgb");
+                if (!v || v->size() < 6) return std::nullopt;
+                uint32_t x = static_cast<uint32_t>(std::strtoul(v->c_str(), nullptr, 16)) & 0xFFFFFF;
+                return x;
+            };
+            static const std::map<int, std::string> kBuiltinNumFmt = {
+                {3, "#,##0"}, {4, "#,##0.00"}, {9, "0%"}, {10, "0.00%"}, {11, "0.00E+00"}};
             SaxHandler h;
-            h.on_start = [&](std::string_view name, const XmlAttrs& a, bool) {
+            h.on_start = [&](std::string_view name, const XmlAttrs& a, bool self_closing) {
                 if (name == "numFmt") {
                     const std::string* id = attr(a, "numFmtId");
                     const std::string* code = attr(a, "formatCode");
                     if (id && code) custom[std::atoi(id->c_str())] = *code;
+                } else if (name == "fonts") {
+                    in_fonts = true;
+                } else if (name == "fills") {
+                    in_fills = true;
+                } else if (name == "dxfs") {
+                    in_dxfs = true;
+                } else if (name == "dxf" && in_dxfs) {
+                    cur_dxf = CellStyle{};
+                } else if (name == "font" && (in_fonts || in_dxfs)) {
+                    in_font = true;
+                    cur_font = FontInfo{};
+                    if (self_closing) { in_font = false; if (in_fonts) fonts.push_back(cur_font); }
+                } else if (in_font && (name == "b" || name == "i" || name == "u")) {
+                    const std::string* v = attr(a, "val");
+                    bool on = !v || (*v != "0" && *v != "false" && *v != "none");
+                    if (name == "b") cur_font.b = on;
+                    else if (name == "i") cur_font.i = on;
+                    else cur_font.u = on;
+                } else if (in_font && name == "color") {
+                    cur_font.color = rgb_of(a);
+                } else if (name == "fill" && (in_fills || in_dxfs)) {
+                    in_fill = true;
+                    cur_fill.reset();
+                } else if (in_fill && (name == "fgColor" || name == "bgColor")) {
+                    if (auto c = rgb_of(a); c && (!cur_fill || name == "fgColor")) cur_fill = c;
                 } else if (name == "cellXfs") {
                     in_cell_xfs = true;
                 } else if (name == "xf" && in_cell_xfs) {
@@ -840,16 +995,69 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     if (const std::string* v = attr(a, "numFmtId")) id = std::atoi(v->c_str());
                     bool is_date = is_builtin_date_numfmt(id);
                     std::optional<Unit> unit;
+                    CellStyle st;
                     if (auto it = custom.find(id); it != custom.end()) {
                         is_date = is_date_format_code(it->second);
                         if (!is_date) unit = unit_from_format_code(it->second);
+                        if (!is_date && !unit) {
+                            std::string code;
+                            int depth = 0;
+                            for (char ch : it->second) { // drop [$-412] / [Red] tags we do not render
+                                if (ch == '[') { ++depth; continue; }
+                                if (ch == ']') { if (depth) --depth; continue; }
+                                if (!depth) code.push_back(ch);
+                            }
+                            if (ascii_upper(code) != "GENERAL" && code != "@") st.num_format = code;
+                        }
+                    } else if (auto bt = kBuiltinNumFmt.find(id); bt != kBuiltinNumFmt.end()) {
+                        st.num_format = bt->second;
                     }
+                    int font_id = 0, fill_id = 0;
+                    if (const std::string* v = attr(a, "fontId")) font_id = std::atoi(v->c_str());
+                    if (const std::string* v = attr(a, "fillId")) fill_id = std::atoi(v->c_str());
+                    if (font_id >= 0 && static_cast<size_t>(font_id) < fonts.size()) {
+                        const auto& f = fonts[static_cast<size_t>(font_id)];
+                        st.bold = f.b;
+                        st.italic = f.i;
+                        st.underline = f.u;
+                        if (f.color && *f.color != 0) st.font_color = f.color; // black = automatic
+                    }
+                    if (fill_id >= 2 && static_cast<size_t>(fill_id) < fills.size()) st.fill_color = fills[static_cast<size_t>(fill_id)];
                     xf_is_date.push_back(is_date);
                     xf_unit.push_back(std::move(unit));
+                    xf_style.push_back(std::move(st));
+                    in_xf = !self_closing;
+                } else if (in_xf && name == "alignment") {
+                    if (const std::string* hz = attr(a, "horizontal")) {
+                        if (*hz == "left") xf_style.back().align = HAlign::Left;
+                        else if (*hz == "center" || *hz == "centerContinuous") xf_style.back().align = HAlign::Center;
+                        else if (*hz == "right") xf_style.back().align = HAlign::Right;
+                    }
                 }
             };
             h.on_end = [&](std::string_view name) {
                 if (name == "cellXfs") in_cell_xfs = false;
+                else if (name == "xf") in_xf = false;
+                else if (name == "fonts") in_fonts = false;
+                else if (name == "fills") in_fills = false;
+                else if (name == "dxfs") in_dxfs = false;
+                else if (name == "font" && in_font) {
+                    in_font = false;
+                    if (in_dxfs) {
+                        cur_dxf.bold = cur_font.b;
+                        cur_dxf.italic = cur_font.i;
+                        cur_dxf.underline = cur_font.u;
+                        if (cur_font.color) cur_dxf.font_color = cur_font.color;
+                    } else {
+                        fonts.push_back(cur_font);
+                    }
+                } else if (name == "fill" && in_fill) {
+                    in_fill = false;
+                    if (in_dxfs) cur_dxf.fill_color = cur_fill;
+                    else fills.push_back(cur_fill);
+                } else if (name == "dxf" && in_dxfs) {
+                    dxf_style.push_back(cur_dxf);
+                }
             };
             sax_parse(*xml, h, err);
         }
@@ -894,7 +1102,35 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         uint64_t row_cursor = 0;
         uint32_t col_cursor = 0;
         std::string c_type, v_text, f_text, is_text;
-        std::string f_kind, f_si;
+        std::string f_kind, f_si, f_ref;
+        std::vector<std::pair<CellCoord, CellCoord>> array_blocks; // spill blocks of array formulas
+        std::string drawing_rid;
+        // conditional formatting / autofilter parsing state
+        std::vector<std::pair<CellCoord, CellCoord>> cf_ranges;
+        std::string cf_type, cf_op, cf_text, cf_formula;
+        int cf_dxf = -1;
+        bool in_cf_rule = false, in_cf_formula = false, in_filter_col = false;
+        uint32_t filter_col = 0;
+        std::vector<std::string> filter_vals;
+        std::vector<std::string> custom_filters;
+        auto apply_style_of = [&](int st_idx) {
+            if (st_idx > 0 && static_cast<size_t>(st_idx) < xf_style.size() && !xf_style[static_cast<size_t>(st_idx)].is_default()) {
+                sh->styles[cur] = xf_style[static_cast<size_t>(st_idx)];
+            }
+        };
+        auto parse_range = [](std::string_view ref) -> std::optional<std::pair<CellCoord, CellCoord>> {
+            size_t bang = ref.rfind('!');
+            if (bang != std::string_view::npos) ref = ref.substr(bang + 1);
+            std::string clean;
+            for (char ch : ref) if (ch != '$') clean.push_back(ch);
+            size_t colon = clean.find(':');
+            auto a = CellCoord::from_a1(clean.substr(0, colon));
+            if (!a) return std::nullopt;
+            auto b = colon == std::string::npos ? a : CellCoord::from_a1(clean.substr(colon + 1));
+            if (!b) return std::nullopt;
+            return std::make_pair(CellCoord{std::min(a->row, b->row), std::min(a->col, b->col)},
+                                  CellCoord{std::max(a->row, b->row), std::max(a->col, b->col)});
+        };
         int style = 0;
         bool has_f = false, in_v = false, in_f = false, in_is = false, in_is_t = false, in_c = false;
         int rph_depth = 0;
@@ -909,12 +1145,23 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             }
             ensure_cols(cur.col);
             Column& col = sh->columns[cur.col];
+            apply_style_of(style);
+
+            // Cached results inside an array formula's block are recomputed by the spill
+            if (!has_f) {
+                for (const auto& [ba, bb] : array_blocks) {
+                    if (cur.row >= ba.row && cur.row <= bb.row && cur.col >= ba.col && cur.col <= bb.col && !(cur == ba)) return;
+                }
+            }
 
             std::string formula;
             if (has_f && opts.keep_formulas) {
                 if (!f_text.empty()) {
                     formula = xml_unescape(f_text);
                     if (f_kind == "shared" && !f_si.empty()) shared[f_si] = SharedFormula{formula, cur};
+                    if (f_kind == "array" && !f_ref.empty()) {
+                        if (auto blk = parse_range(f_ref)) array_blocks.push_back(*blk);
+                    }
                 } else if (f_kind == "shared" && !f_si.empty()) {
                     if (auto it = shared.find(f_si); it != shared.end()) {
                         formula = offset_formula(it->second.text,
@@ -987,7 +1234,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 col_cursor = 0;
             } else if (name == "c") {
                 in_c = true;
-                c_type.clear(); v_text.clear(); f_text.clear(); is_text.clear(); f_kind.clear(); f_si.clear();
+                c_type.clear(); v_text.clear(); f_text.clear(); is_text.clear(); f_kind.clear(); f_si.clear(); f_ref.clear();
                 has_f = false;
                 style = 0;
                 if (const auto* r = attr(a, "r")) {
@@ -998,7 +1245,11 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 col_cursor = cur.col + 1;
                 if (const auto* t = attr(a, "t")) c_type = *t;
                 if (const auto* s = attr(a, "s")) style = std::atoi(s->c_str());
-                if (self_closing) in_c = false; // empty styled cell: nothing to store
+                if (self_closing) {
+                    in_c = false; // empty cell that only carries formatting
+                    ensure_cols(cur.col);
+                    apply_style_of(style);
+                }
             } else if (in_c && name == "v") {
                 in_v = !self_closing;
             } else if (in_c && name == "f") {
@@ -1006,12 +1257,53 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 in_f = !self_closing;
                 if (const auto* t = attr(a, "t")) f_kind = *t;
                 if (const auto* si = attr(a, "si")) f_si = *si;
+                if (const auto* rf = attr(a, "ref")) f_ref = *rf;
             } else if (in_c && name == "is") {
                 in_is = true;
             } else if (in_is && name == "rPh") {
                 ++rph_depth;
             } else if (in_is && name == "t" && rph_depth == 0) {
                 in_is_t = !self_closing;
+            } else if (name == "drawing") {
+                if (const auto* id = attr(a, "id")) drawing_rid = *id;
+            } else if (name == "autoFilter") {
+                if (const auto* rf = attr(a, "ref")) {
+                    if (auto blk = parse_range(*rf)) sh->filter = AutoFilter{true, blk->first.row, blk->first.col, blk->second.col, {}};
+                }
+            } else if (name == "filterColumn" && sh->filter.active) {
+                in_filter_col = true;
+                filter_col = sh->filter.c0 + static_cast<uint32_t>(std::atoi(attr(a, "colId") ? attr(a, "colId")->c_str() : "0"));
+                filter_vals.clear();
+                custom_filters.clear();
+            } else if (in_filter_col && name == "filter") {
+                if (const auto* v = attr(a, "val")) filter_vals.push_back(*v);
+            } else if (in_filter_col && name == "customFilter") {
+                static const std::map<std::string, std::string> kOps = {
+                    {"equal", ""}, {"notEqual", "<>"}, {"greaterThan", ">"}, {"greaterThanOrEqual", ">="},
+                    {"lessThan", "<"}, {"lessThanOrEqual", "<="}};
+                std::string op = attr(a, "operator") ? *attr(a, "operator") : "equal";
+                std::string val = attr(a, "val") ? *attr(a, "val") : "";
+                if (auto it = kOps.find(op); it != kOps.end()) custom_filters.push_back(it->second + val);
+            } else if (name == "conditionalFormatting") {
+                cf_ranges.clear();
+                if (const auto* sq = attr(a, "sqref")) {
+                    std::string_view rest = *sq;
+                    while (!rest.empty()) {
+                        size_t sp = rest.find(' ');
+                        if (auto blk = parse_range(rest.substr(0, sp))) cf_ranges.push_back(*blk);
+                        if (sp == std::string_view::npos) break;
+                        rest.remove_prefix(sp + 1);
+                    }
+                }
+            } else if (name == "cfRule") {
+                in_cf_rule = true;
+                cf_type = attr(a, "type") ? *attr(a, "type") : "";
+                cf_op = attr(a, "operator") ? *attr(a, "operator") : "";
+                cf_text = attr(a, "text") ? *attr(a, "text") : "";
+                cf_dxf = attr(a, "dxfId") ? std::atoi(attr(a, "dxfId")->c_str()) : -1;
+                cf_formula.clear();
+            } else if (in_cf_rule && name == "formula") {
+                in_cf_formula = !self_closing;
             } else if (name == "col") {
                 const auto* mn = attr(a, "min");
                 const auto* mx = attr(a, "max");
@@ -1032,11 +1324,65 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             else if (name == "is") in_is = false;
             else if (name == "rPh") --rph_depth;
             else if (name == "t") in_is_t = false;
+            else if (name == "formula") in_cf_formula = false;
+            else if (name == "filterColumn" && in_filter_col) {
+                in_filter_col = false;
+                std::string crit;
+                if (!filter_vals.empty()) {
+                    for (size_t k = 0; k < filter_vals.size(); ++k) crit += (k ? "|" : "") + filter_vals[k];
+                } else if (custom_filters.size() == 1) {
+                    crit = custom_filters[0];
+                } else if (!custom_filters.empty()) {
+                    crit = custom_filters[0]; // AND of two conditions cannot be expressed: keep the first
+                    rep.warnings.push_back(sheet_name + ": filter on column " + default_label(filter_col) + " simplified to its first condition");
+                }
+                if (!crit.empty()) sh->filter.criteria[filter_col] = crit;
+            } else if (name == "cfRule" && in_cf_rule) {
+                in_cf_rule = false;
+                std::string crit;
+                bool ok = true;
+                std::string f = xml_unescape(cf_formula);
+                std::string operand = f;
+                if (operand.size() >= 2 && operand.front() == '"' && operand.back() == '"') operand = operand.substr(1, operand.size() - 2);
+                if (cf_type == "cellIs") {
+                    static const std::map<std::string, std::string> kOps = {
+                        {"equal", ""}, {"notEqual", "<>"}, {"greaterThan", ">"}, {"greaterThanOrEqual", ">="},
+                        {"lessThan", "<"}, {"lessThanOrEqual", "<="}};
+                    auto it = kOps.find(cf_op);
+                    if (it == kOps.end() || f.empty()) ok = false;
+                    else crit = it->second + operand;
+                } else if (cf_type == "containsText" && !cf_text.empty()) {
+                    crit = "*" + cf_text + "*";
+                } else if (cf_type == "containsBlanks") {
+                    crit = "";
+                } else if (cf_type == "notContainsBlanks") {
+                    crit = "<>";
+                } else if (cf_type == "expression" && ascii_upper(f).rfind("COUNTIF(", 0) == 0 &&
+                           f.size() > 4 && f.compare(f.size() - 4, 4, "\")>0") == 0 && f.find('"') != std::string::npos) {
+                    // COUNTIF(<cell>,"<criterion>")>0 - the form AegisSheet writes for wildcard rules
+                    const size_t q1 = f.find('"');
+                    std::string inner = f.substr(q1 + 1, f.size() - 4 - (q1 + 1));
+                    for (size_t k = 0; k < inner.size(); ++k) {
+                        crit.push_back(inner[k]);
+                        if (inner[k] == '"' && k + 1 < inner.size() && inner[k + 1] == '"') ++k;
+                    }
+                } else {
+                    ok = false;
+                }
+                if (!ok) {
+                    rep.warnings.push_back(sheet_name + ": conditional format rule '" + cf_type + "' is not supported and was skipped");
+                } else {
+                    CellStyle st = (cf_dxf >= 0 && static_cast<size_t>(cf_dxf) < dxf_style.size()) ? dxf_style[static_cast<size_t>(cf_dxf)] : CellStyle{};
+                    if (st.is_default()) st.fill_color = 0xFFC7CE;
+                    for (const auto& [ra, rb] : cf_ranges) sh->cond_rules.push_back(CondRule{ra, rb, crit, st});
+                }
+            }
         };
         h.on_text = [&](std::string_view text) {
             if (in_v) v_text.append(text);
             else if (in_f) f_text.append(text);
             else if (in_is_t) is_text += xml_unescape(text);
+            else if (in_cf_formula) cf_formula.append(text);
         };
         if (!sax_parse(*xml, h, err)) return fail(sheet_name + ": " + err);
         if (limit_hit) {
@@ -1054,6 +1400,119 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             }
         }
         if (sref.hidden) rep.warnings.push_back("Sheet '" + sheet_name + "' was hidden in Excel");
+
+        // Charts: worksheet -> drawing -> chart parts
+        if (!drawing_rid.empty()) {
+            const std::string& sheet_path = rt->second;
+            const std::string sheet_dir = sheet_path.substr(0, sheet_path.rfind('/') + 1);
+            const std::string sheet_file = sheet_path.substr(sheet_dir.size());
+            auto rels_of = [&](const std::string& dir, const std::string& file) {
+                std::map<std::string, std::string> m;
+                std::string rp = dir + "_rels/" + file + ".rels";
+                if (!zip.has(rp)) return m;
+                if (auto rx = read_part(rp)) {
+                    SaxHandler rh;
+                    rh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                        if (nm != "Relationship") return;
+                        const std::string* id = attr(a, "Id");
+                        const std::string* tg = attr(a, "Target");
+                        if (id && tg) m[*id] = resolve_part(dir, *tg);
+                    };
+                    std::string e2;
+                    sax_parse(*rx, rh, e2);
+                }
+                return m;
+            };
+            auto srels = rels_of(sheet_dir, sheet_file);
+            if (auto dit = srels.find(drawing_rid); dit != srels.end() && zip.has(dit->second)) {
+                const std::string ddir = dit->second.substr(0, dit->second.rfind('/') + 1);
+                auto drels = rels_of(ddir, dit->second.substr(ddir.size()));
+                if (auto dx = read_part(dit->second)) {
+                    struct Anchor { CellCoord from{}, to{}; std::string rid; };
+                    std::vector<Anchor> anchors;
+                    Anchor cur_a;
+                    int in_from = 0, in_to = 0;
+                    std::string field, txt;
+                    SaxHandler dh;
+                    dh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                        if (nm == "twoCellAnchor" || nm == "oneCellAnchor") cur_a = Anchor{};
+                        else if (nm == "from") in_from = 1;
+                        else if (nm == "to") in_to = 1;
+                        else if ((in_from || in_to) && (nm == "col" || nm == "row")) { field = std::string(nm); txt.clear(); }
+                        else if (nm == "chart") { if (const auto* id = attr(a, "id")) cur_a.rid = *id; }
+                    };
+                    dh.on_text = [&](std::string_view t) { if (!field.empty()) txt.append(t); };
+                    dh.on_end = [&](std::string_view nm) {
+                        if (!field.empty() && nm == field) {
+                            uint64_t v = std::strtoull(txt.c_str(), nullptr, 10);
+                            CellCoord& tgt = in_from ? cur_a.from : cur_a.to;
+                            if (field == "col") tgt.col = static_cast<uint32_t>(std::min<uint64_t>(v, 1023));
+                            else tgt.row = v;
+                            field.clear();
+                        } else if (nm == "from") in_from = 0;
+                        else if (nm == "to") in_to = 0;
+                        else if ((nm == "twoCellAnchor" || nm == "oneCellAnchor") && !cur_a.rid.empty()) anchors.push_back(cur_a);
+                    };
+                    std::string e3;
+                    sax_parse(*dx, dh, e3);
+                    for (const auto& an : anchors) {
+                        auto cit = drels.find(an.rid);
+                        if (cit == drels.end()) continue;
+                        auto cx = read_part(cit->second);
+                        if (!cx) continue;
+                        ChartSpec ch;
+                        ch.anchor = an.from;
+                        ch.width_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.col > an.from.col ? an.to.col - an.from.col : 5) * 110), 240, 1600));
+                        ch.height_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.row > an.from.row ? an.to.row - an.from.row : 14) * 20), 160, 1200));
+                        bool found_type = false;
+                        std::string cur_f, title, cur_ref_kind;
+                        bool in_title = false, in_f_el = false;
+                        std::vector<std::pair<std::string, std::string>> refs; // (kind tx/cat/val, ref)
+                        SaxHandler chh;
+                        chh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                            if (!found_type) {
+                                if (nm == "barChart" || nm == "bar3DChart") { ch.type = ChartType::Column; found_type = true; }
+                                else if (nm == "lineChart" || nm == "line3DChart") { ch.type = ChartType::Line; found_type = true; }
+                                else if (nm == "pieChart" || nm == "pie3DChart" || nm == "doughnutChart") { ch.type = ChartType::Pie; found_type = true; }
+                            }
+                            if (nm == "barDir") { if (const auto* v = attr(a, "val"); v && *v == "bar") ch.type = ChartType::Bar; }
+                            else if (nm == "title") in_title = true;
+                            else if (nm == "tx" || nm == "cat" || nm == "val") cur_ref_kind = std::string(nm);
+                            else if (nm == "f") { in_f_el = true; cur_f.clear(); }
+                        };
+                        chh.on_text = [&](std::string_view t) {
+                            if (in_f_el) cur_f.append(t);
+                            else if (in_title) title += xml_unescape(t);
+                        };
+                        chh.on_end = [&](std::string_view nm) {
+                            if (nm == "title") in_title = false;
+                            else if (nm == "f") {
+                                in_f_el = false;
+                                if (!in_title) refs.emplace_back(cur_ref_kind, xml_unescape(cur_f));
+                            }
+                        };
+                        std::string e4;
+                        sax_parse(*cx, chh, e4);
+                        ch.title = std::string(trim_sv(title));
+                        std::optional<std::pair<CellCoord, CellCoord>> block;
+                        auto widen = [&](const std::pair<CellCoord, CellCoord>& r) {
+                            if (!block) { block = r; return; }
+                            block->first.row = std::min(block->first.row, r.first.row);
+                            block->first.col = std::min(block->first.col, r.first.col);
+                            block->second.row = std::max(block->second.row, r.second.row);
+                            block->second.col = std::max(block->second.col, r.second.col);
+                        };
+                        for (const auto& [kind, ref] : refs) {
+                            if (auto r = parse_range(ref)) widen(*r);
+                        }
+                        if (!block) continue;
+                        ch.data_start = block->first;
+                        ch.data_end = block->second;
+                        sh->charts.push_back(std::move(ch));
+                    }
+                }
+            }
+        }
     }
 
     if (rep.formulas_as_values > 5) {
@@ -1088,9 +1547,13 @@ XlsxImportReport import_xlsx_file(Workbook& wb, const std::string& utf8_path, co
 // Export
 // ============================================================================
 std::string formula_to_ooxml(std::string_view f) {
-    static const std::set<std::string> kFuture = {
-        "XLOOKUP", "IFS", "SWITCH", "CONCAT", "TEXTJOIN", "MAXIFS", "MINIFS", "IFNA", "XOR", "DAYS",
-        "STDEV.S", "STDEV.P", "VAR.S", "VAR.P", "CEILING.MATH", "FLOOR.MATH"};
+    static const std::map<std::string, std::string> kFuture = {
+        {"XLOOKUP", "_xlfn.XLOOKUP"}, {"IFS", "_xlfn.IFS"}, {"SWITCH", "_xlfn.SWITCH"}, {"CONCAT", "_xlfn.CONCAT"},
+        {"TEXTJOIN", "_xlfn.TEXTJOIN"}, {"MAXIFS", "_xlfn.MAXIFS"}, {"MINIFS", "_xlfn.MINIFS"}, {"IFNA", "_xlfn.IFNA"},
+        {"XOR", "_xlfn.XOR"}, {"DAYS", "_xlfn.DAYS"}, {"STDEV.S", "_xlfn.STDEV.S"}, {"STDEV.P", "_xlfn.STDEV.P"},
+        {"VAR.S", "_xlfn.VAR.S"}, {"VAR.P", "_xlfn.VAR.P"}, {"CEILING.MATH", "_xlfn.CEILING.MATH"},
+        {"FLOOR.MATH", "_xlfn.FLOOR.MATH"}, {"SORT", "_xlfn._xlws.SORT"}, {"FILTER", "_xlfn._xlws.FILTER"},
+        {"SORTBY", "_xlfn.SORTBY"}, {"UNIQUE", "_xlfn.UNIQUE"}, {"SEQUENCE", "_xlfn.SEQUENCE"}};
     std::string out;
     out.reserve(f.size() + 16);
     size_t i = 0;
@@ -1114,7 +1577,7 @@ std::string formula_to_ooxml(std::string_view f) {
             std::string up = ascii_upper(word);
             if (j < f.size() && f[j] == '(') {
                 if (up == "AVG") word = "AVERAGE";
-                else if (kFuture.count(up)) word = "_xlfn." + up;
+                else if (auto fit = kFuture.find(up); fit != kFuture.end()) word = fit->second;
             }
             out += word;
             i = j;
@@ -1128,8 +1591,348 @@ std::string formula_to_ooxml(std::string_view f) {
 
 namespace {
 
-std::string number_text(double d) {
-    return format_double_roundtrip(d);
+// ---- Excel style registry: number formats, fonts, fills, cell formats, differential formats ----
+class StyleBook {
+public:
+    StyleBook() {
+        fonts_.push_back(Font{}); // 0 default
+        fills_.push_back(std::nullopt); // 0 none
+        fills_.push_back(std::nullopt); // 1 gray125 (required placeholder)
+        xfs_.push_back(Xf{});
+    }
+
+    int numfmt(const std::string& code) {
+        static const std::map<std::string, int> kBuiltin = {
+            {"0", 1}, {"0.00", 2}, {"#,##0", 3}, {"#,##0.00", 4}, {"0%", 9}, {"0.00%", 10}, {"0.00E+00", 11}};
+        if (code.empty()) return 0;
+        if (auto it = kBuiltin.find(code); it != kBuiltin.end()) return it->second;
+        if (auto it = custom_ids_.find(code); it != custom_ids_.end()) return it->second;
+        int id = 164 + static_cast<int>(custom_.size());
+        custom_.push_back(code);
+        custom_ids_[code] = id;
+        return id;
+    }
+
+    int font(bool b, bool i, bool u, std::optional<uint32_t> color) {
+        Font f{b, i, u, color};
+        for (size_t k = 0; k < fonts_.size(); ++k) if (fonts_[k] == f) return static_cast<int>(k);
+        fonts_.push_back(f);
+        return static_cast<int>(fonts_.size() - 1);
+    }
+
+    int fill(std::optional<uint32_t> color) {
+        if (!color) return 0;
+        for (size_t k = 2; k < fills_.size(); ++k) if (fills_[k] == color) return static_cast<int>(k);
+        fills_.push_back(color);
+        return static_cast<int>(fills_.size() - 1);
+    }
+
+    int xf(int nf, int fo, int fi, HAlign al) {
+        Xf x{nf, fo, fi, al};
+        if (auto it = xf_ids_.find(x.key()); it != xf_ids_.end()) return it->second;
+        xfs_.push_back(x);
+        int id = static_cast<int>(xfs_.size() - 1);
+        xf_ids_[x.key()] = id;
+        return id;
+    }
+
+    // Cell format for a value with an optional explicit style
+    int for_cell(const CellStyle* st, const CellValue& v, bool header = false) {
+        int nf = 0;
+        if (st && !st->num_format.empty()) nf = numfmt(st->num_format);
+        else if (v.is_date()) nf = numfmt("yyyy\\-mm\\-dd");
+        else if (v.is_numeric() && !v.unit.to_string().empty()) {
+            std::string esc;
+            for (char ch : v.unit.to_string()) esc += (ch == '"') ? std::string("\\\"") : std::string(1, ch);
+            nf = numfmt("General\" " + esc + "\"");
+        }
+        int fo = 0, fi = 0;
+        HAlign al = HAlign::General;
+        if (st) {
+            fo = font(st->bold || header, st->italic, st->underline, st->font_color);
+            fi = fill(st->fill_color);
+            al = st->align;
+        } else if (header) {
+            fo = font(true, false, false, std::nullopt);
+        }
+        return xf(nf, fo, fi, al);
+    }
+
+    int dxf(const CellStyle& st) {
+        for (size_t k = 0; k < dxfs_.size(); ++k) if (dxfs_[k] == st) return static_cast<int>(k);
+        dxfs_.push_back(st);
+        return static_cast<int>(dxfs_.size() - 1);
+    }
+
+    [[nodiscard]] std::string xml() const {
+        auto hex = [](uint32_t c) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "FF%06X", c & 0xFFFFFF);
+            return std::string(b);
+        };
+        std::string s = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
+        if (!custom_.empty()) {
+            s += "<numFmts count=\"" + std::to_string(custom_.size()) + "\">";
+            for (size_t i = 0; i < custom_.size(); ++i) {
+                s += "<numFmt numFmtId=\"" + std::to_string(164 + i) + "\" formatCode=\"" + xml_escape(custom_[i], true) + "\"/>";
+            }
+            s += "</numFmts>";
+        }
+        auto font_xml = [&](const Font& f, bool with_name) {
+            std::string x = "<font>";
+            if (f.b) x += "<b/>";
+            if (f.i) x += "<i/>";
+            if (f.u) x += "<u/>";
+            if (with_name) x += "<sz val=\"11\"/>";
+            if (f.color) x += "<color rgb=\"" + hex(*f.color) + "\"/>";
+            if (with_name) x += "<name val=\"Malgun Gothic\"/><family val=\"2\"/>";
+            return x + "</font>";
+        };
+        s += "<fonts count=\"" + std::to_string(fonts_.size()) + "\">";
+        for (const auto& f : fonts_) s += font_xml(f, true);
+        s += "</fonts><fills count=\"" + std::to_string(fills_.size()) + "\">"
+             "<fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>";
+        for (size_t k = 2; k < fills_.size(); ++k) {
+            s += "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"" + hex(*fills_[k]) + "\"/><bgColor indexed=\"64\"/></patternFill></fill>";
+        }
+        s += "</fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+             "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>";
+        s += "<cellXfs count=\"" + std::to_string(xfs_.size()) + "\">";
+        static const char* kAlign[] = {"", "left", "center", "right"};
+        for (const auto& x : xfs_) {
+            s += "<xf numFmtId=\"" + std::to_string(x.nf) + "\" fontId=\"" + std::to_string(x.fo) + "\" fillId=\"" +
+                 std::to_string(x.fi) + "\" borderId=\"0\" xfId=\"0\"";
+            if (x.nf) s += " applyNumberFormat=\"1\"";
+            if (x.fo) s += " applyFont=\"1\"";
+            if (x.fi) s += " applyFill=\"1\"";
+            if (x.al != HAlign::General) {
+                s += " applyAlignment=\"1\"><alignment horizontal=\"" + std::string(kAlign[static_cast<int>(x.al)]) + "\"/></xf>";
+            } else {
+                s += "/>";
+            }
+        }
+        s += "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>";
+        if (!dxfs_.empty()) {
+            s += "<dxfs count=\"" + std::to_string(dxfs_.size()) + "\">";
+            for (const auto& d : dxfs_) {
+                s += "<dxf>";
+                if (d.bold || d.italic || d.underline || d.font_color) s += font_xml(Font{d.bold, d.italic, d.underline, d.font_color}, false);
+                if (d.fill_color) s += "<fill><patternFill patternType=\"solid\"><bgColor rgb=\"" + hex(*d.fill_color) + "\"/></patternFill></fill>";
+                s += "</dxf>";
+            }
+            s += "</dxfs>";
+        }
+        return s + "</styleSheet>";
+    }
+
+private:
+    struct Font {
+        bool b = false, i = false, u = false;
+        std::optional<uint32_t> color;
+        bool operator==(const Font&) const = default;
+    };
+    struct Xf {
+        int nf = 0, fo = 0, fi = 0;
+        HAlign al = HAlign::General;
+        [[nodiscard]] uint64_t key() const {
+            return (static_cast<uint64_t>(nf) << 40) | (static_cast<uint64_t>(fo) << 22) | (static_cast<uint64_t>(fi) << 4) | static_cast<uint64_t>(al);
+        }
+    };
+    std::vector<std::string> custom_;
+    std::map<std::string, int> custom_ids_;
+    std::vector<Font> fonts_;
+    std::vector<std::optional<uint32_t>> fills_;
+    std::vector<Xf> xfs_;
+    std::map<uint64_t, int> xf_ids_;
+    std::vector<CellStyle> dxfs_;
+};
+
+std::string abs_ref(CellCoord c) {
+    std::string a = CellCoord{0, c.col}.to_a1();
+    while (!a.empty() && std::isdigit(static_cast<unsigned char>(a.back()))) a.pop_back();
+    return "$" + a + "$" + std::to_string(c.row + 1);
+}
+
+std::string sheet_ref(const std::string& sheet, CellCoord a, CellCoord b) {
+    std::string q = "'";
+    for (char ch : sheet) q += (ch == '\'') ? std::string("''") : std::string(1, ch);
+    q += "'!" + abs_ref(a);
+    if (!(a == b)) q += ":" + abs_ref(b);
+    return q;
+}
+
+std::string criterion_operand_formula(const std::string& operand) {
+    if (auto d = [&]() -> std::optional<double> {
+            double v = 0.0;
+            auto [p, ec] = std::from_chars(operand.data(), operand.data() + operand.size(), v);
+            if (ec == std::errc{} && p == operand.data() + operand.size()) return v;
+            return std::nullopt;
+        }()) {
+        return operand;
+    }
+    std::string q = "\"";
+    for (char ch : operand) q += (ch == '"') ? std::string("\"\"") : std::string(1, ch);
+    return q + "\"";
+}
+
+// One AegisSheet criterion -> one or more Excel cfRule elements
+std::string cf_rules_xml(const std::string& criterion, int dxf_id, int& priority, CellCoord top_left) {
+    std::string out;
+    std::string_view rest = criterion;
+    const std::string cell = CellCoord{top_left.row, top_left.col}.to_a1();
+    while (true) {
+        size_t bar = rest.find('|');
+        std::string part(trim_sv(rest.substr(0, bar)));
+        std::string op, operand = part;
+        for (const char* p : {"<>", ">=", "<=", ">", "<", "="}) {
+            if (part.rfind(p, 0) == 0) {
+                op = p;
+                operand = part.substr(std::strlen(p));
+                break;
+            }
+        }
+        const std::string pr = std::to_string(priority++);
+        const std::string head = "<cfRule dxfId=\"" + std::to_string(dxf_id) + "\" priority=\"" + pr + "\" ";
+        const bool wild = operand.find_first_of("*?") != std::string::npos;
+        static const std::map<std::string, std::string> kOps = {
+            {"", "equal"}, {"=", "equal"}, {"<>", "notEqual"}, {">", "greaterThan"}, {">=", "greaterThanOrEqual"},
+            {"<", "lessThan"}, {"<=", "lessThanOrEqual"}};
+        if (part.empty()) {
+            out += head + "type=\"containsBlanks\"><formula>LEN(TRIM(" + cell + "))=0</formula></cfRule>";
+        } else if (part == "<>") {
+            out += head + "type=\"notContainsBlanks\"><formula>LEN(TRIM(" + cell + "))&gt;0</formula></cfRule>";
+        } else if (!wild) {
+            out += head + "type=\"cellIs\" operator=\"" + kOps.at(op) + "\"><formula>" +
+                   xml_escape(criterion_operand_formula(operand)) + "</formula></cfRule>";
+        } else {
+            // Wildcards: COUNTIF on the cell itself has exactly AegisSheet's criterion semantics
+            std::string q;
+            for (char ch : part) q += (ch == '"') ? std::string("\"\"") : std::string(1, ch);
+            out += head + "type=\"expression\"><formula>" + xml_escape("COUNTIF(" + cell + ",\"" + q + "\")>0") + "</formula></cfRule>";
+        }
+        if (bar == std::string_view::npos) break;
+        rest.remove_prefix(bar + 1);
+    }
+    return out;
+}
+
+std::string filter_column_xml(uint32_t col_id, const std::string& criterion) {
+    std::string x = "<filterColumn colId=\"" + std::to_string(col_id) + "\">";
+    const bool has_op = criterion.find_first_of("<>=") == 0;
+    if (!has_op) {
+        x += "<filters>";
+        std::string_view rest = criterion;
+        while (true) {
+            size_t bar = rest.find('|');
+            x += "<filter val=\"" + xml_escape(std::string(trim_sv(rest.substr(0, bar))), true) + "\"/>";
+            if (bar == std::string_view::npos) break;
+            rest.remove_prefix(bar + 1);
+        }
+        x += "</filters>";
+    } else {
+        static const std::vector<std::pair<std::string, std::string>> kOps = {
+            {"<>", "notEqual"}, {">=", "greaterThanOrEqual"}, {"<=", "lessThanOrEqual"}, {">", "greaterThan"},
+            {"<", "lessThan"}, {"=", "equal"}};
+        for (const auto& [p, name] : kOps) {
+            if (criterion.rfind(p, 0) == 0) {
+                x += "<customFilters><customFilter operator=\"" + name + "\" val=\"" +
+                     xml_escape(criterion.substr(p.size()), true) + "\"/></customFilters>";
+                break;
+            }
+        }
+    }
+    return x + "</filterColumn>";
+}
+
+std::string chart_xml(const Workbook& wb, const std::string& sheet, const ChartSpec& ch, uint64_t shift) {
+    const ChartData cd = wb.chart_data(sheet, ch);
+    const uint64_t r0 = ch.data_start.row + shift;
+    const uint64_t first = r0 + (cd.header_row ? 1 : 0);
+    const uint64_t last = ch.data_end.row + shift;
+    std::string sers;
+    for (size_t i = 0; i < cd.series.size(); ++i) {
+        const auto& s = cd.series[i];
+        std::string ser = "<c:ser><c:idx val=\"" + std::to_string(i) + "\"/><c:order val=\"" + std::to_string(i) + "\"/>";
+        if (cd.header_row) ser += "<c:tx><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {r0, s.col}, {r0, s.col})) + "</c:f></c:strRef></c:tx>";
+        else ser += "<c:tx><c:v>" + xml_escape(s.name) + "</c:v></c:tx>";
+        if (ch.type == ChartType::Line) ser += "<c:marker><c:symbol val=\"circle\"/></c:marker>";
+        if (cd.category_col) {
+            ser += "<c:cat><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {first, ch.data_start.col}, {last, ch.data_start.col})) + "</c:f></c:strRef></c:cat>";
+        }
+        ser += "<c:val><c:numRef><c:f>" + xml_escape(sheet_ref(sheet, {first, s.col}, {last, s.col})) + "</c:f></c:numRef></c:val>";
+        if (ch.type == ChartType::Line) ser += "<c:smooth val=\"0\"/>";
+        sers += ser + "</c:ser>";
+        if (ch.type == ChartType::Pie) break; // a pie shows one series
+    }
+    std::string plot;
+    const std::string axes_ids = "<c:axId val=\"500000001\"/><c:axId val=\"500000002\"/>";
+    const std::string axes =
+        "<c:catAx><c:axId val=\"500000001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
+        "<c:axPos val=\"" + std::string(ch.type == ChartType::Bar ? "l" : "b") + "\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>"
+        "<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/>"
+        "<c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/></c:catAx>"
+        "<c:valAx><c:axId val=\"500000002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
+        "<c:axPos val=\"" + std::string(ch.type == ChartType::Bar ? "b" : "l") + "\"/><c:majorGridlines/>"
+        "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000001\"/>"
+        "<c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>";
+    switch (ch.type) {
+        case ChartType::Column:
+        case ChartType::Bar:
+            plot = "<c:barChart><c:barDir val=\"" + std::string(ch.type == ChartType::Bar ? "bar" : "col") +
+                   "\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>" + sers + "<c:gapWidth val=\"150\"/>" + axes_ids +
+                   "</c:barChart>" + axes;
+            break;
+        case ChartType::Line:
+            plot = "<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>" + sers +
+                   "<c:marker val=\"1\"/>" + axes_ids + "</c:lineChart>" + axes;
+            break;
+        case ChartType::Pie:
+            plot = "<c:pieChart><c:varyColors val=\"1\"/>" + sers + "<c:firstSliceAng val=\"0\"/></c:pieChart>";
+            break;
+    }
+    std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
+                    "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                    "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:chart>";
+    if (!ch.title.empty()) {
+        x += "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>" + xml_escape(ch.title) +
+             "</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>";
+    } else {
+        x += "<c:autoTitleDeleted val=\"1\"/>";
+    }
+    x += "<c:plotArea><c:layout/>" + plot + "</c:plotArea><c:legend><c:legendPos val=\"" +
+         std::string(ch.type == ChartType::Pie ? "r" : "b") + "\"/><c:overlay val=\"0\"/></c:legend><c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>";
+    return x;
+}
+
+std::string drawing_xml(const Sheet& sh, uint64_t shift) {
+    std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" "
+                    "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">";
+    for (size_t i = 0; i < sh.charts.size(); ++i) {
+        const auto& ch = sh.charts[i];
+        const uint64_t fr = ch.anchor.row + shift;
+        const uint32_t fc = ch.anchor.col;
+        // Convert the pixel size into a cell span using the sheet's column widths (rows ~20 px)
+        uint32_t tc = fc;
+        uint32_t acc = 0;
+        while (acc < ch.width_px && tc < 16383) {
+            acc += (tc < sh.columns.size()) ? sh.columns[tc].schema.width_px : 110;
+            ++tc;
+        }
+        const uint64_t tr = fr + std::max<uint64_t>(1, ch.height_px / 20);
+        x += "<xdr:twoCellAnchor editAs=\"oneCell\"><xdr:from><xdr:col>" + std::to_string(fc) + "</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>" +
+             std::to_string(fr) + "</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>" + std::to_string(tc) +
+             "</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>" + std::to_string(tr) + "</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+             "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"" + std::to_string(i + 2) + "\" name=\"Chart " +
+             std::to_string(i + 1) + "\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/>"
+             "<a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
+             "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
+             "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId" + std::to_string(i + 1) +
+             "\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>";
+    }
+    return x + "</xdr:wsDr>";
 }
 
 } // namespace
@@ -1143,23 +1946,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         return rep;
     }
 
-    // Unit symbols become custom number formats so Excel still shows "12.5 kg"
-    std::map<std::string, int> unit_xf; // unit symbol -> cellXfs index
-    std::vector<std::string> unit_codes;
-    auto xf_for_unit = [&](const std::string& sym) -> int {
-        if (sym.empty()) return 0;
-        auto it = unit_xf.find(sym);
-        if (it != unit_xf.end()) return it->second;
-        int idx = 3 + static_cast<int>(unit_codes.size());
-        std::string esc;
-        for (char ch : sym) {
-            if (ch == '"') esc += "\\\"";
-            else esc.push_back(ch);
-        }
-        unit_codes.push_back("General\" " + esc + "\"");
-        unit_xf[sym] = idx;
-        return idx;
-    };
+    StyleBook styles;
 
     // Sheets whose columns carry custom names get a header row; references shift accordingly
     std::vector<std::string> header_sheets;
@@ -1175,97 +1962,136 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     auto has_header = [&](const std::string& n) {
         return std::find(header_sheets.begin(), header_sheets.end(), n) != header_sheets.end();
     };
+    auto export_formula = [&](const std::string& host, std::string text) {
+        for (const auto& hs : header_sheets) text = formula_after_row_insert(text, host, hs, 0, 1);
+        std::string body = text.size() > 1 && text[0] == '=' ? text.substr(1) : text;
+        return formula_to_ooxml(body);
+    };
 
     ZipWriter zip;
     std::vector<std::string> sheet_xml(names.size());
+    std::vector<std::string> defined_names;
+    std::vector<int> drawing_of_sheet(names.size(), -1);
+    int drawing_count = 0;
+    int chart_count = 0;
+    std::vector<std::pair<std::string, std::string>> extra_parts; // path -> content
+    std::vector<std::string> drawing_paths, chart_paths;
     constexpr uint64_t kExcelMaxRows = 1'048'576;
 
     for (size_t si = 0; si < names.size(); ++si) {
         const Sheet* sh = wb.get_sheet(names[si]);
         const uint64_t shift = has_header(sh->name) ? 1 : 0;
-        std::map<uint64_t, std::string> rows;
-        auto add_cell = [&](uint64_t r, std::string xml) { rows[r] += xml; };
+        std::map<uint64_t, std::map<uint32_t, std::string>> grid;
+        bool truncated = false;
+        bool redacted = false;
 
         if (shift) {
             for (uint32_t c = 0; c < sh->columns.size(); ++c) {
                 std::string ref = CellCoord{0, c}.to_a1();
-                add_cell(0, "<c r=\"" + ref + "\" t=\"inlineStr\" s=\"2\"><is><t xml:space=\"preserve\">" +
-                                xml_escape(sh->columns[c].schema.name) + "</t></is></c>");
+                grid[0][c] = "<c r=\"" + ref + "\" t=\"inlineStr\" s=\"" + std::to_string(styles.for_cell(nullptr, CellValue{}, true)) +
+                             "\"><is><t xml:space=\"preserve\">" + xml_escape(sh->columns[c].schema.name) + "</t></is></c>";
             }
         }
 
-        bool truncated = false;
-        bool redacted = false;
-        // Emit cells in column-major order then rely on per-row concatenation sorted by column below
-        std::map<uint64_t, std::map<uint32_t, std::string>> grid;
+        auto emit_value = [&](uint64_t r, uint32_t c, const CellValue& v, const std::string& f_xml) -> bool {
+            const uint64_t xr = r + shift;
+            if (xr >= kExcelMaxRows) { truncated = true; return false; }
+            const std::string ref = CellCoord{xr, c}.to_a1();
+            auto it = sh->styles.find(CellCoord{r, c});
+            const CellStyle* st = (it == sh->styles.end()) ? nullptr : &it->second;
+            const int s = styles.for_cell(st, v);
+            auto open = [&](const char* t) {
+                std::string o = "<c r=\"" + ref + "\"";
+                if (t) o += std::string(" t=\"") + t + "\"";
+                if (s) o += " s=\"" + std::to_string(s) + "\"";
+                return o + ">";
+            };
+            std::string cell;
+            if (v.is_numeric()) {
+                cell = open(nullptr) + f_xml + "<v>" + format_double_roundtrip(*v.as_double()) + "</v></c>";
+            } else if (v.is_date()) {
+                cell = open(nullptr) + f_xml + "<v>" + format_double_roundtrip(std::get<IsoDate>(v.data).to_excel_serial()) + "</v></c>";
+            } else if (v.is_bool()) {
+                cell = open("b") + f_xml + "<v>" + (std::get<bool>(v.data) ? "1" : "0") + "</v></c>";
+            } else if (v.is_error()) {
+                std::string e(to_string(v.error()));
+                if (!parse_error_literal(e) || e == "#UNIT!" || e == "#CYCLE!" || e == "#TYPE!" || e == "#SEC!" || e == "#WASM!") e = "#VALUE!";
+                cell = open("e") + f_xml + "<v>" + e + "</v></c>";
+            } else if (v.is_string()) {
+                const std::string& sv = std::get<std::string>(v.data);
+                if (!f_xml.empty()) cell = open("str") + f_xml + "<v>" + xml_escape(sv) + "</v></c>";
+                else cell = open("inlineStr") + "<is><t xml:space=\"preserve\">" + xml_escape(sv) + "</t></is></c>";
+            } else if (!f_xml.empty()) {
+                cell = open(nullptr) + f_xml + "</c>";
+            } else if (s) {
+                cell = open(nullptr) + "</c>";
+                cell = cell.substr(0, cell.size() - 5) + "/>"; // <c r=".." s=".."/>
+            } else {
+                return false;
+            }
+            grid[xr][c] = std::move(cell);
+            ++rep.cells;
+            return true;
+        };
+
         for (uint32_t c = 0; c < sh->columns.size(); ++c) {
             const Column& col = sh->columns[c];
             const bool enc = col.schema.encrypted;
             const bool reveal = enc && opts.include_decrypted && wb.is_key_unlocked(col.schema.key_id);
             for (uint64_t r : col.occupied_rows()) {
-                const uint64_t xr = r + shift;
-                if (xr >= kExcelMaxRows) { truncated = true; continue; }
-                const std::string ref = CellCoord{xr, c}.to_a1();
-                std::string cell;
                 if (enc && !reveal) {
                     redacted = true;
-                    cell = "<c r=\"" + ref + "\" t=\"inlineStr\"><is><t>[ENCRYPTED]</t></is></c>";
-                    grid[xr][c] = std::move(cell);
-                    ++rep.cells;
+                    emit_value(r, c, CellValue::from_string("[ENCRYPTED]"), "");
                     continue;
                 }
                 CellValue v = wb.get_cell_value(sh->name, CellCoord{r, c}, false);
                 std::string f_xml;
                 if (!enc) {
                     if (auto f = col.get_formula(r)) {
-                        std::string text = *f;
-                        for (const auto& hs : header_sheets) text = formula_after_row_insert(text, sh->name, hs, 0, 1);
-                        std::string body = text.size() > 1 && text[0] == '=' ? text.substr(1) : text;
-                        if (ascii_upper(body).find("WASM(") == std::string::npos) {
-                            f_xml = "<f>" + xml_escape(formula_to_ooxml(body)) + "</f>";
+                        if (ascii_upper(*f).find("WASM(") == std::string::npos) {
+                            std::string attrs;
+                            if (auto sp = sh->spills.find(CellCoord{r, c}); sp != sh->spills.end() && !sp->second.blocked) {
+                                // Dynamic array: legacy array-formula form keeps the whole block in every Excel version
+                                attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + ":" +
+                                        CellCoord{r + shift + sp->second.rows - 1, c + sp->second.cols - 1}.to_a1() + "\"";
+                            }
+                            f_xml = "<f" + attrs + ">" + xml_escape(export_formula(sh->name, *f)) + "</f>";
                         }
                     }
                 }
-                auto open = [&](const char* t, int s) {
-                    std::string o = "<c r=\"" + ref + "\"";
-                    if (t) o += std::string(" t=\"") + t + "\"";
-                    if (s) o += " s=\"" + std::to_string(s) + "\"";
-                    return o + ">";
-                };
-                if (v.is_numeric()) {
-                    cell = open(nullptr, xf_for_unit(v.unit.to_string())) + f_xml + "<v>" + number_text(*v.as_double()) + "</v></c>";
-                } else if (v.is_date()) {
-                    cell = open(nullptr, 1) + f_xml + "<v>" + number_text(std::get<IsoDate>(v.data).to_excel_serial()) + "</v></c>";
-                } else if (v.is_bool()) {
-                    cell = open("b", 0) + f_xml + "<v>" + (std::get<bool>(v.data) ? "1" : "0") + "</v></c>";
-                } else if (v.is_error()) {
-                    std::string e(to_string(v.error()));
-                    if (!parse_error_literal(e) || e == "#UNIT!" || e == "#CYCLE!" || e == "#TYPE!" || e == "#SEC!" || e == "#WASM!") e = "#VALUE!";
-                    cell = open("e", 0) + f_xml + "<v>" + e + "</v></c>";
-                } else if (v.is_string()) {
-                    const std::string& s = std::get<std::string>(v.data);
-                    if (!f_xml.empty()) {
-                        cell = open("str", 0) + f_xml + "<v>" + xml_escape(s) + "</v></c>";
-                    } else {
-                        cell = open("inlineStr", 0) + "<is><t xml:space=\"preserve\">" + xml_escape(s) + "</t></is></c>";
-                    }
-                } else if (!f_xml.empty()) {
-                    cell = open(nullptr, 0) + f_xml + "</c>";
-                } else {
-                    continue;
-                }
-                grid[xr][c] = std::move(cell);
-                ++rep.cells;
+                emit_value(r, c, v, f_xml);
             }
         }
-        for (auto& [r, cols] : grid) {
-            for (auto& [c, xml] : cols) rows[r] += xml;
+        // Spilled results (cached values for the array formulas above)
+        for (const auto& [a, info] : sh->spills) {
+            if (info.blocked) continue;
+            for (uint32_t r = 0; r < info.rows; ++r) {
+                for (uint32_t c = 0; c < info.cols; ++c) {
+                    if (r == 0 && c == 0) continue;
+                    CellCoord cc{a.row + r, a.col + c};
+                    if (cc.col >= sh->columns.size()) continue;
+                    emit_value(cc.row, cc.col, sh->columns[cc.col].get_value(cc.row), "");
+                }
+            }
+        }
+        // Formatting on otherwise empty cells
+        for (const auto& [cc, st] : sh->styles) {
+            const uint64_t xr = cc.row + shift;
+            if (xr < kExcelMaxRows && (!grid.count(xr) || !grid[xr].count(cc.col))) emit_value(cc.row, cc.col, CellValue{}, "");
         }
         if (truncated) rep.warnings.push_back("Sheet '" + sh->name + "' exceeds Excel's 1,048,576-row limit; extra rows were not exported");
         if (redacted) rep.warnings.push_back("Encrypted columns in '" + sh->name + "' were exported as [ENCRYPTED]");
 
+        // Rows hidden by the AutoFilter
+        std::set<uint64_t> hidden;
+        if (sh->filter.active && !sh->filter.criteria.empty()) {
+            for (uint64_t r = sh->filter.header_row + 1; r < sh->max_row && r + shift < kExcelMaxRows; ++r) {
+                if (wb.row_hidden(*sh, r)) hidden.insert(r + shift);
+            }
+        }
+
         std::string x;
-        x.reserve(1024 + rows.size() * 64);
+        x.reserve(1024 + grid.size() * 64);
         x += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
         x += "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
              "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">";
@@ -1284,10 +2110,63 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             x += "</cols>";
         }
         x += "<sheetData>";
-        for (const auto& [r, cells] : rows) {
-            x += "<row r=\"" + std::to_string(r + 1) + "\">" + cells + "</row>";
+        std::set<uint64_t> row_ids;
+        for (const auto& [r, _] : grid) row_ids.insert(r);
+        row_ids.insert(hidden.begin(), hidden.end());
+        for (uint64_t r : row_ids) {
+            x += "<row r=\"" + std::to_string(r + 1) + "\"" + (hidden.count(r) ? " hidden=\"1\"" : "") + ">";
+            if (auto it = grid.find(r); it != grid.end()) {
+                for (auto& [c, cell] : it->second) x += cell;
+            }
+            x += "</row>";
         }
-        x += "</sheetData></worksheet>";
+        x += "</sheetData>";
+
+        if (sh->filter.active) {
+            const uint64_t hr = sh->filter.header_row + shift;
+            const uint64_t lr = std::max<uint64_t>(hr, (sh->max_row > 0 ? sh->max_row - 1 : 0) + shift);
+            const std::string ref = CellCoord{hr, sh->filter.c0}.to_a1() + ":" + CellCoord{lr, sh->filter.c1}.to_a1();
+            x += "<autoFilter ref=\"" + ref + "\">";
+            for (const auto& [c, crit] : sh->filter.criteria) x += filter_column_xml(c - sh->filter.c0, crit);
+            x += "</autoFilter>";
+            defined_names.push_back("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"" + std::to_string(si) +
+                                    "\" hidden=\"1\">" + xml_escape(sheet_ref(sh->name.substr(0, 31), {hr, sh->filter.c0}, {lr, sh->filter.c1})) +
+                                    "</definedName>");
+        }
+        int priority = 1;
+        for (const auto& rule : sh->cond_rules) {
+            CellCoord a{rule.start.row + shift, rule.start.col};
+            CellCoord b{rule.end.row + shift, rule.end.col};
+            const std::string sqref = (a == b) ? a.to_a1() : a.to_a1() + ":" + b.to_a1();
+            x += "<conditionalFormatting sqref=\"" + sqref + "\">" + cf_rules_xml(rule.criterion, styles.dxf(rule.style), priority, a) +
+                 "</conditionalFormatting>";
+        }
+        if (!sh->charts.empty()) {
+            const int d = ++drawing_count;
+            drawing_of_sheet[si] = d;
+            x += "<drawing r:id=\"rId1\"/>";
+            const std::string dpath = "xl/drawings/drawing" + std::to_string(d) + ".xml";
+            extra_parts.emplace_back(dpath, drawing_xml(*sh, shift));
+            drawing_paths.push_back("/" + dpath);
+            std::string drels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
+            for (size_t k = 0; k < sh->charts.size(); ++k) {
+                const int cn = ++chart_count;
+                const std::string cpath = "xl/charts/chart" + std::to_string(cn) + ".xml";
+                extra_parts.emplace_back(cpath, chart_xml(wb, sh->name.substr(0, 31), sh->charts[k], shift));
+                chart_paths.push_back("/" + cpath);
+                drels += "<Relationship Id=\"rId" + std::to_string(k + 1) +
+                         "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart" +
+                         std::to_string(cn) + ".xml\"/>";
+            }
+            extra_parts.emplace_back("xl/drawings/_rels/drawing" + std::to_string(d) + ".xml.rels", drels + "</Relationships>");
+            extra_parts.emplace_back("xl/worksheets/_rels/sheet" + std::to_string(si + 1) + ".xml.rels",
+                                     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                                     "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                                     "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" "
+                                     "Target=\"../drawings/drawing" + std::to_string(d) + ".xml\"/></Relationships>");
+        }
+        x += "</worksheet>";
         sheet_xml[si] = std::move(x);
     }
 
@@ -1303,6 +2182,8 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         ct += "<Override PartName=\"/xl/worksheets/sheet" + std::to_string(i + 1) +
               ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
     }
+    for (const auto& p : drawing_paths) ct += "<Override PartName=\"" + p + "\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>";
+    for (const auto& p : chart_paths) ct += "<Override PartName=\"" + p + "\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>";
     ct += "</Types>";
 
     const std::string root_rels =
@@ -1330,37 +2211,22 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                   std::to_string(i + 1) + ".xml\"/>";
         if (names[i].size() > 31) rep.warnings.push_back("Sheet name '" + names[i] + "' truncated to 31 characters for Excel");
     }
-    wbx += "</sheets><calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>";
+    wbx += "</sheets>";
+    if (!defined_names.empty()) {
+        wbx += "<definedNames>";
+        for (const auto& d : defined_names) wbx += d;
+        wbx += "</definedNames>";
+    }
+    wbx += "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>";
     wbrels += "<Relationship Id=\"rId" + std::to_string(names.size() + 1) +
               "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
-
-    std::string styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-                         "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
-    styles += "<numFmts count=\"" + std::to_string(1 + unit_codes.size()) + "\"><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/>";
-    for (size_t i = 0; i < unit_codes.size(); ++i) {
-        styles += "<numFmt numFmtId=\"" + std::to_string(165 + i) + "\" formatCode=\"" + xml_escape(unit_codes[i], true) + "\"/>";
-    }
-    styles += "</numFmts>";
-    styles += "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Malgun Gothic\"/><family val=\"2\"/></font>"
-              "<font><b/><sz val=\"11\"/><name val=\"Malgun Gothic\"/><family val=\"2\"/></font></fonts>"
-              "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>"
-              "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
-              "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>";
-    styles += "<cellXfs count=\"" + std::to_string(3 + unit_codes.size()) + "\">"
-              "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
-              "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
-              "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>";
-    for (size_t i = 0; i < unit_codes.size(); ++i) {
-        styles += "<xf numFmtId=\"" + std::to_string(165 + i) + "\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>";
-    }
-    styles += "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>";
 
     zip.add("[Content_Types].xml", ct);
     zip.add("_rels/.rels", root_rels);
     zip.add("docProps/app.xml", app_xml);
     zip.add("xl/workbook.xml", wbx);
     zip.add("xl/_rels/workbook.xml.rels", wbrels);
-    zip.add("xl/styles.xml", styles);
+    zip.add("xl/styles.xml", styles.xml());
     for (size_t i = 0; i < names.size(); ++i) {
         zip.add("xl/worksheets/sheet" + std::to_string(i + 1) + ".xml", sheet_xml[i]);
         if (zip.size() > 0xF0000000ULL) {
@@ -1369,8 +2235,13 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             return rep;
         }
     }
+    for (const auto& [path, content] : extra_parts) zip.add(path, content);
     out = zip.finish();
     return rep;
+}
+
+std::vector<uint8_t> deflate_raw(std::span<const uint8_t> in) {
+    return deflate_impl(in);
 }
 
 XlsxExportReport export_xlsx_file(const Workbook& wb, const std::string& utf8_path, const XlsxExportOptions& opts) {

@@ -128,6 +128,15 @@ public:
     [[nodiscard]] CellValue get_value(uint64_t row) const;
     [[nodiscard]] CellValue get_raw_non_formula_value(uint64_t row) const;
 
+    // Dynamic-array spill values written by an anchor formula into neighbouring empty cells.
+    // get_value() falls back to them; they are never persisted and never count as "occupied".
+    void set_spill_value(uint64_t row, const CellValue& v) { spill_cache_[row] = v; }
+    void clear_spill_value(uint64_t row) { spill_cache_.erase(row); }
+    void clear_all_spills() { spill_cache_.clear(); }
+    [[nodiscard]] bool has_spill(uint64_t row) const noexcept { return spill_cache_.count(row) > 0; }
+    // True when a real cell (value, formula or ciphertext) exists - such a cell blocks a spill
+    [[nodiscard]] bool has_real_cell(uint64_t row) const noexcept;
+
     // Encrypted cell storage
     void set_encrypted_blob(uint64_t row, EncryptedCellBlob blob);
     [[nodiscard]] const EncryptedCellBlob* get_encrypted_blob(uint64_t row) const noexcept;
@@ -161,6 +170,7 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<const CompiledFormula>> compiled_formulas_;
     std::unordered_map<uint64_t, CellValue> computed_cache_;
     std::unordered_map<uint64_t, EncryptedCellBlob> encrypted_blobs_;
+    std::unordered_map<uint64_t, CellValue> spill_cache_;
 
     ColumnChunk& get_or_create_chunk(uint64_t chunk_id);
     [[nodiscard]] const ColumnChunk* find_chunk(uint64_t chunk_id) const noexcept;

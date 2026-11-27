@@ -32,7 +32,14 @@ Column Column::clone() const {
     c.compiled_formulas_ = compiled_formulas_;
     c.computed_cache_ = computed_cache_;
     c.encrypted_blobs_ = encrypted_blobs_;
+    c.spill_cache_ = spill_cache_;
     return c;
+}
+
+bool Column::has_real_cell(uint64_t row) const noexcept {
+    if (formulas_.count(row) || encrypted_blobs_.count(row)) return true;
+    const ColumnChunk* ch = find_chunk(row / CHUNK_ROWS);
+    return ch && ch->is_present(static_cast<size_t>(row % CHUNK_ROWS));
 }
 
 uint64_t Column::cell_count() const noexcept {
@@ -244,7 +251,11 @@ CellValue Column::get_value(uint64_t row) const {
         }
         return CellValue::empty();
     }
-    return get_raw_non_formula_value(row);
+    CellValue raw = get_raw_non_formula_value(row);
+    if (raw.is_empty() && !spill_cache_.empty()) {
+        if (auto sit = spill_cache_.find(row); sit != spill_cache_.end()) return sit->second;
+    }
+    return raw;
 }
 
 void Column::set_encrypted_blob(uint64_t row, EncryptedCellBlob blob) {
@@ -439,7 +450,7 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
             for (size_t i = s; i < e; ++i) {
                 if (!ch.is_present(i)) continue;
                 const CellValue& v = ch.any[i];
-                if (auto dv = v.as_double(); dv.has_value()) {
+                if (auto dv = v.as_double(); dv.has_value() && v.is_numeric()) {
                     sum += *dv;
                     mn = std::min(mn, *dv);
                     mx = std::max(mx, *dv);
@@ -449,8 +460,14 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
         }
     }
 
-    // Include any formula computed results whose row lies inside [r0, r1]
-    for (const auto& [row, val] : computed_cache_) {
+    // Include formula results and dynamic-array spill values whose row lies inside [r0, r1]
+    std::vector<std::pair<uint64_t, const CellValue*>> extra;
+    for (const auto& [row, val] : computed_cache_) extra.emplace_back(row, &val);
+    for (const auto& [row, val] : spill_cache_) {
+        if (!has_real_cell(row)) extra.emplace_back(row, &val);
+    }
+    for (const auto& [row, valp] : extra) {
+        const CellValue& val = *valp;
         if (row < r0 || row > r1) continue;
         if (val.is_error()) {
             out.error = val.error();
@@ -469,7 +486,7 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
                 if (dv > dec_mx) dec_mx = dv;
             }
             ++count;
-        } else if (auto dv = val.as_double(); dv.has_value()) {
+        } else if (auto dv = val.as_double(); dv.has_value() && val.is_numeric()) {
             sum += *dv;
             mn = std::min(mn, *dv);
             mx = std::max(mx, *dv);

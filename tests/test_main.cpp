@@ -1046,12 +1046,11 @@ bool test_xlsx_roundtrip() {
     EXPECT_TRUE(bytes.size() > 1000);
     std::string all(bytes.begin(), bytes.end());
     EXPECT_TRUE(all.find("58000000") == std::string::npos); // locked-by-policy export redacts
-    EXPECT_TRUE(all.find("_xlfn.XLOOKUP") != std::string::npos);
 
     aegis::Workbook back;
     auto im = aegis::io::import_xlsx(back, bytes);
     EXPECT_TRUE(im.ok);
-    EXPECT_EQ(im.sheets.size(), size_t(4));
+    EXPECT_EQ(im.sheets.size(), size_t(5));
     EXPECT_EQ(im.formulas_as_values, uint64_t(0));
     // Sales has named columns -> header row was added, data shifted by one, formulas adjusted
     EXPECT_EQ(disp(back, "Sales", 0, 0), "OrderCode");
@@ -1071,6 +1070,209 @@ bool test_xlsx_roundtrip() {
     return true;
 }
 
+// 25. Formatting, conditional formats, filter & charts follow edits and persist
+bool test_presentation_layer() {
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    std::string err;
+    const char* rows[][3] = {{"지점", "도시", "매출"}, {"A", "서울", "1234"}, {"B", "부산", "80"}, {"C", "대구", "560"}, {"D", "서울", "90"}};
+    for (uint64_t r = 0; r < 5; ++r) {
+        for (uint32_t c = 0; c < 3; ++c) wb.set_cell("Sheet1", {r, c}, rows[r][c]);
+    }
+    EXPECT_TRUE(wb.apply_style("Sheet1", {1, 2}, {4, 2}, [](aegis::CellStyle& s) { s.num_format = "#,##0"; }, "fmt", err));
+    EXPECT_TRUE(wb.apply_style("Sheet1", {1, 1}, {1, 1}, [](aegis::CellStyle& s) { s.bold = true; s.fill_color = 0xFFFF00; }, "bold", err));
+    EXPECT_EQ(wb.formatted_display("Sheet1", {1, 2}), "1,234");
+    aegis::CondRule rule{{1, 2}, {4, 2}, ">=500", {}};
+    rule.style.fill_color = 0xFF0000;
+    EXPECT_TRUE(wb.add_cond_rule("Sheet1", rule, err));
+    EXPECT_TRUE(wb.effective_style("Sheet1", {1, 2}, wb.get_cell_value("Sheet1", {1, 2})).fill_color == 0xFF0000u);
+    EXPECT_TRUE(!wb.effective_style("Sheet1", {2, 2}, wb.get_cell_value("Sheet1", {2, 2})).fill_color);
+
+    EXPECT_TRUE(wb.set_filter("Sheet1", 0, 0, 2, err));
+    EXPECT_TRUE(wb.set_filter_criterion("Sheet1", 1, "서울|대구", err));
+    EXPECT_EQ(wb.visible_rows("Sheet1").size(), size_t(4)); // header + 서울 x2 + 대구
+    EXPECT_TRUE(wb.set_filter_criterion("Sheet1", 2, ">100", err));
+    EXPECT_EQ(wb.visible_rows("Sheet1").size(), size_t(3));
+
+    aegis::ChartSpec ch;
+    ch.type = aegis::ChartType::Column;
+    ch.title = "매출";
+    ch.data_start = {0, 1};
+    ch.data_end = {4, 2};
+    ch.anchor = {0, 5};
+    EXPECT_TRUE(wb.add_chart("Sheet1", ch, err));
+    auto cd = wb.chart_data("Sheet1", wb.get_sheet("Sheet1")->charts[0]);
+    EXPECT_TRUE(cd.header_row && cd.category_col);
+    EXPECT_EQ(cd.series.size(), size_t(1));
+    EXPECT_EQ(cd.series[0].name, "매출");
+    EXPECT_TRUE(cd.series[0].values[0] && *cd.series[0].values[0] == 1234.0);
+
+    // Structural edits carry everything along
+    EXPECT_TRUE(wb.insert_row("Sheet1", 0, err));
+    const aegis::Sheet* sh = wb.get_sheet("Sheet1");
+    EXPECT_TRUE(wb.cell_style("Sheet1", {2, 1}) && wb.cell_style("Sheet1", {2, 1})->bold);
+    EXPECT_EQ(sh->cond_rules[0].start.row, uint64_t(2));
+    EXPECT_EQ(sh->filter.header_row, uint64_t(1));
+    EXPECT_EQ(sh->charts[0].data_start.row, uint64_t(1));
+    EXPECT_TRUE(wb.delete_column("Sheet1", 0, err));
+    EXPECT_TRUE(wb.cell_style("Sheet1", {2, 0}) && wb.cell_style("Sheet1", {2, 0})->bold);
+    EXPECT_EQ(sh->filter.criteria.count(0), size_t(1)); // 도시 column moved from B to A
+    EXPECT_EQ(sh->charts[0].data_start.col, uint32_t(0));
+    EXPECT_EQ(wb.formatted_display("Sheet1", {2, 1}), "1,234");
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(wb.cell_style("Sheet1", {2, 1}) && wb.cell_style("Sheet1", {2, 1})->bold);
+
+    // Sorting moves formatting with its row (header row stays put)
+    EXPECT_TRUE(wb.clear_filter("Sheet1", err));
+    EXPECT_TRUE(wb.sort_sheet_by_column("Sheet1", 2, true, err, 2));
+    EXPECT_EQ(disp(wb, "Sheet1", 1, 0), "지점");
+    EXPECT_EQ(disp(wb, "Sheet1", 2, 2), "80");
+    EXPECT_TRUE(wb.cell_style("Sheet1", {5, 1}) && wb.cell_style("Sheet1", {5, 1})->bold); // 서울/1234 row sorted last
+
+    // .aegis round trip
+    aegis::security::CryptoKeyStore ks;
+    std::string path = temp_path_u8(L"aegis_presentation_test.aegis");
+    EXPECT_TRUE(wb.set_filter("Sheet1", 1, 0, 3, err));
+    EXPECT_TRUE(wb.set_filter_criterion("Sheet1", 1, "서울", err));
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, path, err));
+    aegis::Workbook back;
+    aegis::security::CryptoKeyStore ks2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(back, ks2, path, err));
+    std::filesystem::remove(std::filesystem::u8path(path));
+    const aegis::Sheet* b = back.get_sheet("Sheet1");
+    EXPECT_EQ(b->styles.size(), wb.get_sheet("Sheet1")->styles.size());
+    EXPECT_TRUE(b->cond_rules.size() == 1 && b->cond_rules[0].criterion == ">=500");
+    EXPECT_TRUE(b->filter.active && b->filter.criteria.at(1) == "서울");
+    EXPECT_TRUE(b->charts.size() == 1 && b->charts[0].title == "매출");
+    return true;
+}
+
+// 26. Dynamic arrays: spill, #SPILL!, array math, array functions, column insert/delete refs
+bool test_dynamic_arrays_and_columns() {
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    std::string err;
+    const char* vals[] = {"30", "10", "50", "20", "10"};
+    for (uint64_t r = 0; r < 5; ++r) wb.set_cell("Sheet1", {r, 0}, vals[r]);
+    wb.set_cell("Sheet1", {0, 1}, "=SORT(A1:A5)");
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 1), "10");
+    EXPECT_EQ(disp(wb, "Sheet1", 4, 1), "50");
+    wb.set_cell("Sheet1", {0, 2}, "=SUM(B1:B5)");
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 2), "120");      // aggregates see spilled cells
+    wb.set_cell("Sheet1", {1, 2}, "=B5*2");
+    EXPECT_EQ(disp(wb, "Sheet1", 1, 2), "100");      // point references see spilled cells
+    wb.set_cell("Sheet1", {2, 0}, "5");              // source change re-spills and propagates
+    EXPECT_EQ(disp(wb, "Sheet1", 4, 1), "30");
+    EXPECT_EQ(disp(wb, "Sheet1", 1, 2), "60");
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 2), "75");
+    EXPECT_TRUE(wb.spill_anchor_of("Sheet1", {3, 1}).value() == aegis::CellCoord(0, 1));
+
+    wb.set_cell("Sheet1", {2, 1}, "blocker");
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 1), "#SPILL!");
+    EXPECT_EQ(disp(wb, "Sheet1", 3, 1), "");
+    wb.set_cell("Sheet1", {2, 1}, "");
+    EXPECT_EQ(disp(wb, "Sheet1", 0, 1), "5");
+    EXPECT_EQ(disp(wb, "Sheet1", 2, 1), "10");
+
+    aegis::Workbook b = aegis::create_blank_workbook();
+    for (uint64_t r = 0; r < 5; ++r) b.set_cell("Sheet1", {r, 0}, vals[r]);
+    b.set_cell("Sheet1", {0, 4}, "=A1:A3*10");
+    EXPECT_EQ(disp(b, "Sheet1", 2, 4), "500");
+    b.set_cell("Sheet1", {0, 5}, "=FILTER(A1:A5,A1:A5>15)");
+    EXPECT_EQ(disp(b, "Sheet1", 2, 5), "20");
+    EXPECT_EQ(disp(b, "Sheet1", 3, 5), "");
+    b.set_cell("Sheet1", {0, 6}, "=UNIQUE(A1:A5)");
+    EXPECT_EQ(disp(b, "Sheet1", 3, 6), "20");
+    EXPECT_EQ(disp(b, "Sheet1", 4, 6), "");
+    b.set_cell("Sheet1", {6, 0}, "=SEQUENCE(2,3,1,5)");
+    EXPECT_EQ(disp(b, "Sheet1", 7, 2), "26");
+    b.set_cell("Sheet1", {9, 0}, "=TRANSPOSE(A1:A3)");
+    EXPECT_EQ(disp(b, "Sheet1", 9, 2), "50");
+    b.set_cell("Sheet1", {0, 8}, "=SUMPRODUCT((A1:A5>15)*A1:A5)");
+    EXPECT_EQ(disp(b, "Sheet1", 0, 8), "100");
+    b.set_cell("Sheet1", {1, 8}, "=SUM(A1:A5*2)");
+    EXPECT_EQ(disp(b, "Sheet1", 1, 8), "240");
+    b.set_cell("Sheet1", {2, 8}, "=SORTBY(A1:A3,A1:A3,-1)");
+    EXPECT_EQ(disp(b, "Sheet1", 2, 8), "50");
+    b.set_cell("Sheet1", {12, 0}, "=\"#\"&A1:A2");
+    EXPECT_EQ(disp(b, "Sheet1", 13, 0), "#10");
+
+    // Column insert/delete rewrite references like Excel
+    aegis::Workbook c = aegis::create_blank_workbook();
+    c.set_cell("Sheet1", {0, 0}, "1");
+    c.set_cell("Sheet1", {0, 1}, "2");
+    c.set_cell("Sheet1", {0, 2}, "3");
+    c.set_cell("Sheet1", {1, 0}, "=SUM(A1:C1)+C1");
+    EXPECT_TRUE(c.insert_column("Sheet1", 1, err));
+    EXPECT_EQ(*c.get_sheet("Sheet1")->columns[0].get_formula(1), "=SUM(A1:D1)+D1");
+    EXPECT_EQ(disp(c, "Sheet1", 1, 0), "9");
+    EXPECT_TRUE(c.delete_column("Sheet1", 3, err));
+    EXPECT_EQ(*c.get_sheet("Sheet1")->columns[0].get_formula(1), "=SUM(A1:C1)+#REF!");
+    EXPECT_TRUE(c.undo());
+    EXPECT_EQ(disp(c, "Sheet1", 1, 0), "9");
+    EXPECT_EQ(aegis::formula_after_col_delete("=SUM(B:D)", "S", "S", 2, 1), "=SUM(B:C)");
+    return true;
+}
+
+// 27. XLSX: compression, formatting, conditional formats, filter, charts, dynamic arrays round trip
+bool test_xlsx_rich_roundtrip() {
+    // DEFLATE compressor <-> decoder on mixed data
+    std::string big;
+    for (int i = 0; i < 20000; ++i) big += "<c r=\"A" + std::to_string(i) + "\"><v>" + std::to_string(i * 7919 % 1000) + "</v></c>";
+    std::vector<uint8_t> raw(big.begin(), big.end());
+    for (int i = 0; i < 5000; ++i) raw.push_back(static_cast<uint8_t>((i * 2654435761u) >> 24));
+    auto packed = aegis::io::deflate_raw(raw);
+    EXPECT_TRUE(packed.size() < raw.size() / 3);
+    auto unpacked = aegis::io::inflate_raw(packed, raw.size() + 16);
+    EXPECT_TRUE(unpacked && *unpacked == raw);
+
+    aegis::Workbook wb = aegis::create_blank_workbook();
+    std::string err;
+    const char* rows[][3] = {{"품목", "도시", "매출"}, {"사과", "서울", "1234.5"}, {"배", "부산", "80"}, {"감", "서울", "560"}};
+    for (uint64_t r = 0; r < 4; ++r) {
+        for (uint32_t c = 0; c < 3; ++c) wb.set_cell("Sheet1", {r, c}, rows[r][c]);
+    }
+    wb.apply_style("Sheet1", {0, 0}, {0, 2}, [](aegis::CellStyle& s) { s.bold = true; s.fill_color = 0xDDEBF7; s.align = aegis::HAlign::Center; }, "h", err);
+    wb.apply_style("Sheet1", {1, 2}, {3, 2}, [](aegis::CellStyle& s) { s.num_format = "#,##0.0"; s.font_color = 0x1F4E79; }, "n", err);
+    aegis::CondRule big_rule{{1, 2}, {3, 2}, ">=500", {}};
+    big_rule.style.fill_color = 0xFFC7CE;
+    big_rule.style.bold = true;
+    wb.add_cond_rule("Sheet1", big_rule, err);
+    wb.add_cond_rule("Sheet1", aegis::CondRule{{1, 1}, {3, 1}, "*울*", {false, true}}, err);
+    wb.set_filter("Sheet1", 0, 0, 2, err);
+    wb.set_filter_criterion("Sheet1", 1, "서울", err);
+    aegis::ChartSpec ch;
+    ch.type = aegis::ChartType::Line;
+    ch.title = "도시별 매출";
+    ch.data_start = {0, 0};
+    ch.data_end = {3, 2};
+    ch.anchor = {6, 4};
+    wb.add_chart("Sheet1", ch, err);
+    wb.set_cell("Sheet1", {0, 4}, "=SORT(C2:C4,1,-1)");
+    EXPECT_EQ(disp(wb, "Sheet1", 2, 4), "80");
+
+    std::vector<uint8_t> bytes;
+    auto ex = aegis::io::export_xlsx(wb, bytes);
+    EXPECT_TRUE(ex.ok);
+    aegis::Workbook back;
+    auto im = aegis::io::import_xlsx(back, bytes);
+    EXPECT_TRUE(im.ok);
+    const aegis::Sheet* b = back.get_sheet("Sheet1");
+    const aegis::CellStyle* h = back.cell_style("Sheet1", {0, 1});
+    EXPECT_TRUE(h && h->bold && h->fill_color == 0xDDEBF7u && h->align == aegis::HAlign::Center);
+    const aegis::CellStyle* n = back.cell_style("Sheet1", {1, 2});
+    EXPECT_TRUE(n && n->num_format == "#,##0.0" && n->font_color == 0x1F4E79u);
+    EXPECT_EQ(back.formatted_display("Sheet1", {1, 2}), "1,234.5");
+    EXPECT_EQ(b->cond_rules.size(), size_t(2));
+    EXPECT_TRUE(b->cond_rules[0].criterion == ">=500" && b->cond_rules[0].style.bold && b->cond_rules[0].style.fill_color == 0xFFC7CEu);
+    EXPECT_EQ(b->cond_rules[1].criterion, "*울*");
+    EXPECT_TRUE(b->filter.active && b->filter.criteria.at(1) == "서울");
+    EXPECT_EQ(back.visible_rows("Sheet1").size(), size_t(3));
+    EXPECT_TRUE(b->charts.size() == 1 && b->charts[0].type == aegis::ChartType::Line && b->charts[0].title == "도시별 매출");
+    EXPECT_TRUE(b->charts[0].data_start == aegis::CellCoord(0, 0) && b->charts[0].data_end == aegis::CellCoord(3, 2));
+    EXPECT_EQ(*b->columns[4].get_formula(0), "=SORT(C2:C4,1,-1)");
+    EXPECT_EQ(disp(back, "Sheet1", 2, 4), "80"); // spill recomputed, cached block not duplicated
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << "\n";
     if (fn()) {
@@ -1084,7 +1286,7 @@ void run_test(const char* name, bool (*fn)()) {
 } // namespace
 
 int main() {
-    std::cout << "=== AegisSheet Comprehensive Test Suite (24 Pillars) ===\n";
+    std::cout << "=== AegisSheet Comprehensive Test Suite (27 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
     run_test("02. Decimal128 Exact Fixed-Scale Math", test_decimal128_exact_math);
     run_test("03. Physical & Currency Unit Algebra", test_unit_dimensional_analysis);
@@ -1109,6 +1311,9 @@ int main() {
     run_test("22. Lossless Numbers (Save/Undo/Schema)", test_lossless_numbers);
     run_test("23. DEFLATE Decoder & Bomb Guard", test_deflate_decoder);
     run_test("24. XLSX Export/Import Round-Trip", test_xlsx_roundtrip);
+    run_test("25. Formatting / Cond. Format / Filter / Charts", test_presentation_layer);
+    run_test("26. Dynamic Arrays & Column Insert/Delete", test_dynamic_arrays_and_columns);
+    run_test("27. XLSX Rich Round-Trip & Compression", test_xlsx_rich_roundtrip);
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

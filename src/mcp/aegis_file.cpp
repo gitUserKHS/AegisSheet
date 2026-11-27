@@ -26,6 +26,39 @@ std::wstring utf8_to_wide_path(std::string_view s) {
 #endif
 }
 
+JsonValue style_to_json(const CellStyle& st) {
+    JsonValue o = JsonValue::object();
+    if (st.bold) o["b"] = true;
+    if (st.italic) o["i"] = true;
+    if (st.underline) o["u"] = true;
+    if (st.font_color) o["fc"] = static_cast<int64_t>(*st.font_color);
+    if (st.fill_color) o["bg"] = static_cast<int64_t>(*st.fill_color);
+    if (st.align != HAlign::General) o["al"] = static_cast<int64_t>(st.align);
+    if (!st.num_format.empty()) o["nf"] = st.num_format;
+    return o;
+}
+
+CellStyle style_from_json(const JsonValue& o) {
+    CellStyle st;
+    if (const auto* v = o.get("b"); v && v->as_bool()) st.bold = *v->as_bool();
+    if (const auto* v = o.get("i"); v && v->as_bool()) st.italic = *v->as_bool();
+    if (const auto* v = o.get("u"); v && v->as_bool()) st.underline = *v->as_bool();
+    if (const auto* v = o.get("fc"); v && v->as_int()) st.font_color = static_cast<uint32_t>(*v->as_int() & 0xFFFFFF);
+    if (const auto* v = o.get("bg"); v && v->as_int()) st.fill_color = static_cast<uint32_t>(*v->as_int() & 0xFFFFFF);
+    if (const auto* v = o.get("al"); v && v->as_int()) st.align = static_cast<HAlign>(std::clamp<int64_t>(*v->as_int(), 0, 3));
+    if (const auto* v = o.get("nf"); v && v->as_string()) st.num_format = *v->as_string();
+    return st;
+}
+
+JsonValue coord_json(CellCoord c) {
+    return JsonValue(c.to_a1());
+}
+
+std::optional<CellCoord> coord_from(const JsonValue* v) {
+    if (!v || !v->as_string()) return std::nullopt;
+    return CellCoord::from_a1(*v->as_string());
+}
+
 } // namespace
 
 bool save_aegis_file(
@@ -107,6 +140,55 @@ bool save_aegis_file(
             cols_arr.push_back(std::move(co));
         }
         sh_obj["columns"] = std::move(cols_arr);
+
+        // Presentation layer: formatting, conditional formats, filter, charts
+        JsonArray styles_arr;
+        for (const auto& [cc, st] : sh->styles) {
+            JsonArray e;
+            e.emplace_back(static_cast<int64_t>(cc.row));
+            e.emplace_back(static_cast<int64_t>(cc.col));
+            e.push_back(style_to_json(st));
+            styles_arr.push_back(std::move(e));
+        }
+        sh_obj["styles"] = std::move(styles_arr);
+        JsonArray rules_arr;
+        for (const auto& r : sh->cond_rules) {
+            JsonValue o = JsonValue::object();
+            o["from"] = coord_json(r.start);
+            o["to"] = coord_json(r.end);
+            o["criterion"] = r.criterion;
+            o["style"] = style_to_json(r.style);
+            rules_arr.push_back(std::move(o));
+        }
+        sh_obj["cond_rules"] = std::move(rules_arr);
+        if (sh->filter.active) {
+            JsonValue f = JsonValue::object();
+            f["header_row"] = static_cast<int64_t>(sh->filter.header_row);
+            f["c0"] = static_cast<int64_t>(sh->filter.c0);
+            f["c1"] = static_cast<int64_t>(sh->filter.c1);
+            JsonArray crit;
+            for (const auto& [c, t] : sh->filter.criteria) {
+                JsonArray e;
+                e.emplace_back(static_cast<int64_t>(c));
+                e.emplace_back(t);
+                crit.push_back(std::move(e));
+            }
+            f["criteria"] = std::move(crit);
+            sh_obj["filter"] = std::move(f);
+        }
+        JsonArray charts_arr;
+        for (const auto& ch : sh->charts) {
+            JsonValue o = JsonValue::object();
+            o["type"] = static_cast<int64_t>(ch.type);
+            o["title"] = ch.title;
+            o["from"] = coord_json(ch.data_start);
+            o["to"] = coord_json(ch.data_end);
+            o["anchor"] = coord_json(ch.anchor);
+            o["w"] = static_cast<int64_t>(ch.width_px);
+            o["h"] = static_cast<int64_t>(ch.height_px);
+            charts_arr.push_back(std::move(o));
+        }
+        sh_obj["charts"] = std::move(charts_arr);
         sheets_arr.push_back(std::move(sh_obj));
     }
     root["sheets"] = std::move(sheets_arr);
@@ -338,6 +420,65 @@ bool load_aegis_file(
                         sh->max_row = std::max(sh->max_row, r + 1);
                     }
                 }
+            }
+        }
+
+        if (const auto* sv = sh_v.get("styles"); sv && sv->as_array()) {
+            for (const auto& e : *sv->as_array()) {
+                const auto* ea = e.as_array();
+                if (!ea || ea->size() < 3 || !(*ea)[0].as_int() || !(*ea)[1].as_int()) continue;
+                if (*(*ea)[0].as_int() < 0 || *(*ea)[1].as_int() < 0 || *(*ea)[1].as_int() >= 1024) continue;
+                CellStyle st = style_from_json((*ea)[2]);
+                if (!st.is_default()) {
+                    sh->styles[CellCoord{static_cast<uint64_t>(*(*ea)[0].as_int()), static_cast<uint32_t>(*(*ea)[1].as_int())}] = st;
+                }
+            }
+        }
+        if (const auto* rv = sh_v.get("cond_rules"); rv && rv->as_array()) {
+            for (const auto& o : *rv->as_array()) {
+                auto a = coord_from(o.get("from"));
+                auto b = coord_from(o.get("to"));
+                const auto* crit = o.get("criterion");
+                if (!a || !b || !crit || !crit->as_string()) continue;
+                CondRule r;
+                r.start = *a;
+                r.end = *b;
+                r.criterion = *crit->as_string();
+                if (const auto* stv = o.get("style")) r.style = style_from_json(*stv);
+                sh->cond_rules.push_back(std::move(r));
+            }
+        }
+        if (const auto* fv = sh_v.get("filter"); fv && fv->as_object()) {
+            AutoFilter f;
+            f.active = true;
+            if (const auto* v = fv->get("header_row"); v && v->as_int()) f.header_row = static_cast<uint64_t>(std::max<int64_t>(0, *v->as_int()));
+            if (const auto* v = fv->get("c0"); v && v->as_int()) f.c0 = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 0, 1023));
+            if (const auto* v = fv->get("c1"); v && v->as_int()) f.c1 = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 0, 1023));
+            if (const auto* cv2 = fv->get("criteria"); cv2 && cv2->as_array()) {
+                for (const auto& e : *cv2->as_array()) {
+                    const auto* ea = e.as_array();
+                    if (ea && ea->size() >= 2 && (*ea)[0].as_int() && (*ea)[1].as_string()) {
+                        f.criteria[static_cast<uint32_t>(std::clamp<int64_t>(*(*ea)[0].as_int(), 0, 1023))] = *(*ea)[1].as_string();
+                    }
+                }
+            }
+            sh->filter = std::move(f);
+        }
+        if (const auto* chv = sh_v.get("charts"); chv && chv->as_array()) {
+            for (const auto& o : *chv->as_array()) {
+                auto a = coord_from(o.get("from"));
+                auto b = coord_from(o.get("to"));
+                auto an = coord_from(o.get("anchor"));
+                if (!a || !b || !an) continue;
+                ChartSpec ch;
+                ch.data_start = *a;
+                ch.data_end = *b;
+                ch.anchor = *an;
+                if (const auto* v = o.get("type"); v && v->as_int()) ch.type = static_cast<ChartType>(std::clamp<int64_t>(*v->as_int(), 0, 3));
+                if (const auto* v = o.get("title"); v && v->as_string()) ch.title = *v->as_string();
+                if (const auto* v = o.get("w"); v && v->as_int()) ch.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 160, 2000));
+                if (const auto* v = o.get("h"); v && v->as_int()) ch.height_px = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 120, 1500));
+                sh->charts.push_back(std::move(ch));
             }
         }
     }

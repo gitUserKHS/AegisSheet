@@ -8,7 +8,7 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 ## 빠른 시작
 
 1. `AegisSheet.bat`을 실행하거나 `build\aegis_gui.exe [파일.aegis | 파일.xlsx | 파일.csv]`를 실행합니다.
-2. **예제(M) → 예제 통합 문서 불러오기**를 눌러 `Functions` 시트에서 VLOOKUP·SUMIFS·TEXT 등 실무 함수 예시를 확인하세요.
+2. **예제(M) → 예제 통합 문서 불러오기**를 눌러 `Functions` 시트(VLOOKUP·SUMIFS·TEXT 등)와 `대시보드` 시트(서식·조건부 서식·필터·동적 배열·차트)를 확인하세요.
 3. **F1**로 단축키를, **도움말 → 함수 목록**으로 사용 가능한 함수 전체를 볼 수 있습니다.
 
 ### 엑셀처럼 쓰기
@@ -23,9 +23,17 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y` — **정렬, 행 삽입/삭제, 시트 추가/삭제/이름 변경, 열 설정, 가져오기도 모두 되돌릴 수 있습니다** |
 | 행 삽입/삭제, 정렬 | 셀/열 머리글 오른쪽 클릭 — 이 시트를 가리키는 **모든 수식의 참조가 엑셀처럼 자동 조정**됩니다 |
 | 형식·단위·암호화 지정 | 열 머리글 더블클릭 |
+| 셀 서식 | 두 번째 도구 모음: 굵게/기울임/밑줄(`Ctrl+B/I/U`), 글자색·채우기, 표시 형식(`#,##0`, `0.00`, `%`, `₩`, 날짜, 사용자 지정), 맞춤 |
+| 조건부 서식 | **조건부 서식 ▾** → `>=1000`, `<0`, `서울`, `*역*`, `서울\|부산` 같은 조건으로 셀 강조 |
+| 필터 | **필터**(`Ctrl+Shift+L`) → 머리글의 ▾ 단추로 열마다 조건 지정. 숨겨진 행은 건너뛰고 상태 표시줄에 "N행 중 M행 표시" |
+| 차트 | 데이터를 선택하고 **차트 ▾** → 세로/가로 막대, 꺾은선, 원형. 끌어서 이동, 모서리로 크기 조절, 오른쪽 클릭으로 제목·종류 변경, `Delete`로 삭제 |
+| 열 삽입/삭제 | **열 삽입/열 삭제** 단추 또는 열 머리글 오른쪽 클릭 — 수식 참조·서식·필터·차트가 함께 이동 |
+| 시트 이동 | `Ctrl+PgDn` / `Ctrl+PgUp` |
 | 선택 영역 합계 | 범위를 드래그하면 하단 상태 표시줄에 개수/합계/평균 표시 |
 
-### 지원 함수 (90여 개)
+### 지원 함수 (약 100개)
+
+- **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`
 
 - **집계**: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, PRODUCT, MEDIAN, SUMPRODUCT, LARGE, SMALL, STDEV(.S/.P), VAR(.S/.P)
 - **조건부**: SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS, MINIFS — `">=2000"`, `"<>서울"`, `"*과일*"` 같은 조건과 와일드카드 지원
@@ -44,6 +52,10 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 - **200만 행 이상**: 희소 열 저장 + AVX2 SIMD 집계 (`SUM(A1:A2000000)` 0.2 ms 수준).
 - **열 단위 AES-256-GCM 암호화**: 잠긴 열은 `****`로 보이며 AI(MCP)에는 항상 가려집니다.
 - **변경 기록·AI 제안 검토**: 셀별 기록과 되돌리기, AI가 제안한 수정은 사람이 승인해야 반영됩니다.
+
+### Excel 파일 호환 범위
+
+값·수식(공유 수식, 동적 배열 포함)·날짜·열 너비·**셀 서식(글꼴·색·채우기·맞춤·표시 형식)·조건부 서식·자동 필터·차트(막대·꺾은선·원형)**를 읽고 씁니다. 저장하는 파일은 DEFLATE로 압축됩니다. 병합 셀, 테두리, 피벗 테이블, 매크로는 아직 지원하지 않습니다.
 
 ---
 
@@ -66,7 +78,7 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 ```
 
-Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 24개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 디코더, xlsx 왕복 포함)입니다.
+Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 27개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제 포함)입니다.
 
 ### 실행 파일 (`build\`)
 

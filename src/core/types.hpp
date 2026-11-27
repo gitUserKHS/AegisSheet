@@ -3,10 +3,12 @@
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace aegis {
 
@@ -87,7 +89,8 @@ enum class ErrorCode : uint8_t {
     WasmTrap,
     SecurityBlocked,
     NA,
-    Num
+    Num,
+    Spill
 };
 
 [[nodiscard]] std::optional<ErrorCode> parse_error_literal(std::string_view s) noexcept;
@@ -197,6 +200,8 @@ struct CellCoordHash {
 // ============================================================================
 // Tagged CellValue Variant + Unit
 // ============================================================================
+struct ArrayValue;
+
 struct CellValue {
     using Storage = std::variant<
         std::monostate,
@@ -206,7 +211,8 @@ struct CellValue {
         std::string,
         IsoDate,
         bool,
-        ErrorCode
+        ErrorCode,
+        std::shared_ptr<const ArrayValue> // dynamic-array intermediate (never stored in cells)
     >;
 
     Storage data{};
@@ -277,8 +283,32 @@ struct CellValue {
     // Excel-style text coercion used by & / CONCAT / TEXT (15 significant digits, no unit)
     [[nodiscard]] std::string to_text_value() const;
 
+    [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<std::shared_ptr<const ArrayValue>>(data); }
+    [[nodiscard]] const ArrayValue& array() const { return *std::get<std::shared_ptr<const ArrayValue>>(data); }
+    static CellValue from_array(std::shared_ptr<const ArrayValue> a) {
+        CellValue c;
+        c.data = std::move(a);
+        return c;
+    }
+
     bool operator==(const CellValue& rhs) const noexcept {
         return data == rhs.data && unit == rhs.unit;
+    }
+};
+
+// Row-major 2-D result of a dynamic-array expression (SORT, FILTER, A1:A5*2 ...)
+struct ArrayValue {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    std::vector<CellValue> cells;
+
+    [[nodiscard]] const CellValue& at(uint32_t r, uint32_t c) const { return cells[static_cast<size_t>(r) * cols + c]; }
+    static std::shared_ptr<const ArrayValue> make(uint32_t r, uint32_t c, std::vector<CellValue> v) {
+        auto a = std::make_shared<ArrayValue>();
+        a->rows = r;
+        a->cols = c;
+        a->cells = std::move(v);
+        return a;
     }
 };
 

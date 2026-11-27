@@ -444,6 +444,7 @@ std::string_view to_string(ErrorCode e) noexcept {
         case ErrorCode::SecurityBlocked: return "#SEC!";
         case ErrorCode::NA: return "#N/A";
         case ErrorCode::Num: return "#NUM!";
+        case ErrorCode::Spill: return "#SPILL!";
     }
     return "#VALUE!";
 }
@@ -461,6 +462,7 @@ std::optional<ErrorCode> parse_error_literal(std::string_view s) noexcept {
     if (u == "#SEC!") return ErrorCode::SecurityBlocked;
     if (u == "#N/A") return ErrorCode::NA;
     if (u == "#NUM!") return ErrorCode::Num;
+    if (u == "#SPILL!") return ErrorCode::Spill;
     if (u == "#NULL!") return ErrorCode::Ref;
     return std::nullopt;
 }
