@@ -95,4 +95,9 @@ struct ProposalReviewResult {
     const Workbook& wb,
     const StagingBranch& branch);
 
+// Interactive 3-Way Scenario Merge conflict resolution dialog (Ours / Theirs / Manual)
+[[nodiscard]] std::optional<std::map<FullCellKey, MergeResolution>> merge_conflicts_dialog(
+    HWND owner,
+    const ThreeWayDiffReport& diff);
+
 } // namespace aegis::gui

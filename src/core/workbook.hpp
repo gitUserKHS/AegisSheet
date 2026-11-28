@@ -21,36 +21,8 @@
 namespace aegis {
 
 // ============================================================================
-// Presentation layer: cell formatting, conditional formatting, AutoFilter, charts
+// Presentation layer: conditional formatting, AutoFilter, charts (CellStyle in types.hpp)
 // ============================================================================
-enum class HAlign : uint8_t { General = 0, Left, Center, Right };
-
-struct BorderPen {
-    uint8_t pattern = 1; // SpreadsheetML border style, 1 = thin
-    std::optional<uint32_t> rgb;
-    auto operator<=>(const BorderPen&) const = default;
-};
-struct BorderFormat {
-    uint8_t borders = 0; // left, right, top, bottom (bits 0..3)
-    std::array<BorderPen, 4> pens{};
-    auto operator<=>(const BorderFormat&) const = default;
-};
-struct CellStyle : BorderFormat {
-    bool bold = false;
-    bool italic = false;
-    bool underline = false;
-    std::optional<uint32_t> font_color; // 0xRRGGBB, nullopt = automatic
-    std::optional<uint32_t> fill_color; // 0xRRGGBB, nullopt = no fill
-    HAlign align = HAlign::General;
-    std::string num_format;             // Excel-style pattern ("#,##0", "0.0%", "yyyy-mm-dd"), empty = General
-    bool wrap = false;                  // wrap text inside the cell (Excel "Wrap Text")
-
-    [[nodiscard]] bool is_default() const noexcept {
-        return !borders && !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General &&
-               num_format.empty() && !wrap;
-    }
-    bool operator==(const CellStyle&) const = default;
-};
 
 // "Highlight cells where value <criterion>": criterion uses COUNTIF syntax
 // (">=1000", "<0", "서울", "*역*", "<>", "서울|부산" = any of)

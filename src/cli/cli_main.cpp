@@ -9,12 +9,12 @@
 #include "mcp/json.hpp"
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
+#include "security/platform_io.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
-#include <shellapi.h>
 #endif
 
 #include <algorithm>
@@ -189,19 +189,17 @@ void print_usage() {
                  "                                          clean ghost styles/bloat and optimize bottleneck formulas\n"
                  "  aegis_cli import-jsonl <in.jsonl|.ndjson> [--output <out.aegis>] [--sheet NAME]\n"
                  "            [--no-flatten] [--sql \"SELECT ...\"] [--sql-sheet NAME]\n"
-                 "                                          stream-import JSONL/NDJSON and optionally bind a SQL view\n";
+                 "                                          stream-import JSONL/NDJSON and optionally bind a SQL view\n"
+                 "  aegis_cli branch <file.aegis> [list | create <name> [desc] | checkout <name> | delete <name>]\n"
+                 "                                          manage Git-style local scenario branches inside a workbook\n"
+                 "  aegis_cli diff <left.aegis> <right.aegis>\n"
+                 "                                          structural diff (values, formulas, styles) of two .aegis files\n"
+                 "  aegis_cli merge <base.aegis> <ours.aegis> <theirs.aegis> --output <out.aegis> [--strategy ours|theirs]\n"
+                 "                                          3-way merge of .aegis files (exit 2 if unresolved conflicts)\n";
 }
 
-std::wstring cli_wide(const std::string& s) {
-#ifdef _WIN32
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-#else
-    return std::wstring(s.begin(), s.end());
-#endif
+std::filesystem::path cli_path(const std::string& s) {
+    return aegis::security::utf8_to_fs_path(s);
 }
 
 int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
@@ -240,7 +238,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         if (!contract->sheet.empty()) {
             sheet = contract->sheet;
         } else {
-            const auto stem = std::filesystem::path(cli_wide(data_path)).stem().u8string();
+            const auto stem = cli_path(data_path).stem().u8string();
             sheet.assign(stem.begin(), stem.end());
         }
         if (sheet.empty()) sheet = "Data";
@@ -330,7 +328,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         aegis::mcp::JsonArray warns;
         for (const auto& w : rep.warnings) warns.emplace_back(w);
         root["warnings"] = std::move(warns);
-        std::ofstream out(std::filesystem::path(cli_wide(report_path)), std::ios::binary);
+        std::ofstream out(cli_path(report_path), std::ios::binary);
         out << root.dump(2) << "\n";
         if (!out) {
             std::cout << "Cannot write report: " << report_path << "\n";
@@ -473,7 +471,7 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
         std::cout << payload << (payload.empty() || payload.back() == '\n' ? "" : "\n");
         return 0;
     }
-    std::ofstream out(std::filesystem::path(cli_wide(output)), std::ios::binary | std::ios::trunc);
+    std::ofstream out(cli_path(output), std::ios::binary | std::ios::trunc);
     out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     if (payload.empty() || payload.back() != '\n') out.put('\n');
     if (!out) {
@@ -591,7 +589,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
         }
     }
     if (sheet_name.empty()) {
-        const auto stem = std::filesystem::path(cli_wide(in_path)).stem().u8string();
+        const auto stem = cli_path(in_path).stem().u8string();
         sheet_name.assign(stem.begin(), stem.end());
         if (sheet_name.empty()) sheet_name = "JsonlData";
     }
@@ -634,6 +632,168 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
     return 0;
 }
 
+int cmd_branch(const std::vector<std::string>& args, size_t first) {
+    if (first >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string path = args[first];
+    const std::string sub = (first + 1 < args.size()) ? aegis::ascii_lower(args[first + 1]) : "list";
+
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    aegis::security::WasmSandbox wasm;
+    std::string err;
+    if (!aegis::mcp::load_aegis_file(wb, ks, path, err, &wasm)) {
+        std::cout << "Load failed: " << err << "\n";
+        return 1;
+    }
+
+    if (sub == "list") {
+        const auto& active = wb.versioning().active_scenario_branch();
+        const auto list = wb.versioning().list_scenario_branches();
+        std::cout << "Active scenario branch: " << active << "\n";
+        if (list.empty()) {
+            std::cout << "  * " << active << " (default)\n";
+        } else {
+            for (const auto& b : list) {
+                std::cout << (b.name == active ? "  * " : "    ") << b.name;
+                if (!b.parent_branch.empty()) std::cout << " (from " << b.parent_branch << ")";
+                if (!b.description.empty()) std::cout << " - " << b.description;
+                std::cout << "\n";
+            }
+        }
+        return 0;
+    }
+
+    if (first + 2 >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string bname = args[first + 2];
+    if (sub == "create") {
+        const std::string desc = (first + 3 < args.size()) ? args[first + 3] : "";
+        if (!wb.versioning().create_scenario_branch(wb, bname, desc, err)) {
+            std::cout << "Branch create failed: " << err << "\n";
+            return 1;
+        }
+    } else if (sub == "checkout") {
+        if (!wb.versioning().checkout_scenario_branch(wb, bname, err)) {
+            std::cout << "Branch checkout failed: " << err << "\n";
+            return 1;
+        }
+    } else if (sub == "delete") {
+        if (!wb.versioning().delete_scenario_branch(bname, err)) {
+            std::cout << "Branch delete failed: " << err << "\n";
+            return 1;
+        }
+    } else {
+        std::cout << "Unknown branch subcommand: " << sub << "\n";
+        return 1;
+    }
+
+    if (!aegis::mcp::save_aegis_file(wb, ks, path, err, nullptr, &wasm)) {
+        std::cout << "Save failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "Updated scenario branches in " << path
+              << " (active: " << wb.versioning().active_scenario_branch() << ")\n";
+    return 0;
+}
+
+int cmd_diff(const std::string& left_path, const std::string& right_path) {
+    aegis::Workbook wl, wr;
+    aegis::security::CryptoKeyStore ksl, ksr;
+    std::string err;
+    if (!aegis::mcp::load_aegis_file(wl, ksl, left_path, err)) {
+        std::cout << "Load failed (" << left_path << "): " << err << "\n";
+        return 1;
+    }
+    if (!aegis::mcp::load_aegis_file(wr, ksr, right_path, err)) {
+        std::cout << "Load failed (" << right_path << "): " << err << "\n";
+        return 1;
+    }
+    auto rep = aegis::VersionControl::diff_workbooks_2way(wl, wr, left_path, right_path);
+    std::cout << "Structural Diff: " << left_path << " -> " << right_path << "\n"
+              << "  changed cells: " << rep.entries.size() << "\n";
+    for (const auto& e : rep.entries) {
+        const bool content_chg = !e.ours.content_equals(e.theirs);
+        const bool style_chg = !e.ours.style_equals(e.theirs);
+        std::cout << "  " << e.sheet << "!" << e.coord.to_a1() << ": "
+                  << e.ours.summary_text() << " -> " << e.theirs.summary_text();
+        if (content_chg && style_chg) std::cout << " [value+style]";
+        else if (style_chg) std::cout << " [style]";
+        std::cout << "\n";
+    }
+    return 0;
+}
+
+int cmd_merge(const std::vector<std::string>& args, size_t first) {
+    if (first + 2 >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string base_path = args[first];
+    const std::string ours_path = args[first + 1];
+    const std::string theirs_path = args[first + 2];
+    std::string output;
+    std::optional<aegis::MergeChoice> strategy;
+    for (size_t i = first + 3; i < args.size(); ++i) {
+        if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
+        else if (args[i] == "--strategy" && i + 1 < args.size()) {
+            std::string s = aegis::ascii_lower(args[++i]);
+            if (s == "ours") strategy = aegis::MergeChoice::Ours;
+            else if (s == "theirs") strategy = aegis::MergeChoice::Theirs;
+            else {
+                std::cout << "Unknown merge strategy (use ours or theirs): " << s << "\n";
+                return 1;
+            }
+        } else {
+            std::cout << "Unknown option: " << args[i] << "\n";
+            return 1;
+        }
+    }
+
+    aegis::Workbook wb_base, wb_ours, wb_theirs;
+    aegis::security::CryptoKeyStore ksb, kso, kst;
+    aegis::security::WasmSandbox wasm_ours;
+    std::string err;
+    if (!aegis::mcp::load_aegis_file(wb_base, ksb, base_path, err)) {
+        std::cout << "Load failed (" << base_path << "): " << err << "\n";
+        return 1;
+    }
+    if (!aegis::mcp::load_aegis_file(wb_ours, kso, ours_path, err, &wasm_ours)) {
+        std::cout << "Load failed (" << ours_path << "): " << err << "\n";
+        return 1;
+    }
+    if (!aegis::mcp::load_aegis_file(wb_theirs, kst, theirs_path, err)) {
+        std::cout << "Load failed (" << theirs_path << "): " << err << "\n";
+        return 1;
+    }
+
+    auto mres = aegis::VersionControl::merge_workbooks_3way(wb_base, wb_ours, wb_theirs, {}, "cli_merge", strategy);
+    if (!mres.ok) {
+        std::cout << "Merge failed: " << mres.error << "\n";
+        for (const auto& c : mres.unresolved_conflicts) {
+            std::cout << "  CONFLICT " << c.sheet << "!" << c.coord.to_a1()
+                      << " | base=" << c.base.summary_text()
+                      << " | ours=" << c.ours.summary_text()
+                      << " | theirs=" << c.theirs.summary_text() << "\n";
+        }
+        return mres.unresolved_conflicts.empty() ? 1 : 2;
+    }
+    std::cout << "3-Way Merge OK: auto-merged=" << mres.auto_merged_count
+              << ", resolved-conflicts=" << mres.resolved_conflict_count << "\n";
+    if (!output.empty()) {
+        if (!aegis::mcp::save_aegis_file(wb_ours, kso, output, err, nullptr, &wasm_ours)) {
+            std::cout << "Save failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "Wrote merged workbook: " << output << "\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -651,6 +811,9 @@ int main(int argc, char** argv) {
         if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, i + 1);
         if (a == "optimize" || a == "--optimize") return cmd_optimize(args, i + 1);
         if (a == "import-jsonl" || a == "--from-jsonl") return cmd_import_jsonl(args, i + 1);
+        if (a == "branch") return cmd_branch(args, i + 1);
+        if (a == "diff" && i + 2 < args.size()) return cmd_diff(args[i + 1], args[i + 2]);
+        if (a == "merge") return cmd_merge(args, i + 1);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }

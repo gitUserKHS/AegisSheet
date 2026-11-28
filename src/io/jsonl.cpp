@@ -1,8 +1,5 @@
 #include "io/jsonl.hpp"
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "security/platform_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -18,19 +15,6 @@
 namespace aegis::io {
 
 namespace {
-
-std::wstring utf8_to_wide_path(std::string_view s) {
-#ifdef _WIN32
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring w(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
-    return w;
-#else
-    return std::wstring(s.begin(), s.end());
-#endif
-}
 
 constexpr uint8_t kTypeInt     = 1 << 0;
 constexpr uint8_t kTypeDouble  = 1 << 1;
@@ -652,7 +636,7 @@ JsonlImportReport import_jsonl_file(
     JsonlImportReport rep;
     rep.sheet = sheet_name;
 
-    std::filesystem::path p(utf8_to_wide_path(utf8_path));
+    std::filesystem::path p = aegis::security::utf8_to_fs_path(utf8_path);
     // Declare io_buf BEFORE ifs so ifs closes and detaches from the buffer before io_buf is freed
     std::vector<char> io_buf(256 * 1024);
     std::ifstream ifs;

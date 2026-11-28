@@ -23,6 +23,7 @@
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
 #include "security/pii_scanner.hpp"
+#include "security/platform_io.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
@@ -3791,6 +3792,223 @@ bool test_phase4_review_fixes() {
     return true;
 }
 
+// 49. Phase 5.1: Local Scenario Branches, Structural 3-Way Diff/Merge (Values/Formulas/Styles) & .aegis Persistence
+bool test_scenario_branches_and_three_way_merge() {
+    namespace fs = std::filesystem;
+    const fs::path aegis_path = fs::temp_directory_path() / "aegis_test_scenario_branches.aegis";
+    const std::string aegis_u8 = aegis::security::fs_path_to_utf8(aegis_path);
+
+    aegis::Workbook wb;
+    wb.create_sheet("Budget", {
+        aegis::ColumnSchema{"Item", aegis::StrongType::String, {}, false, ""},
+        aegis::ColumnSchema{"Amount", aegis::StrongType::Decimal128, {}, false, ""}
+    });
+    wb.set_cell("Budget", {0, 0}, "Ops");
+    wb.set_cell("Budget", {0, 1}, "100");
+    wb.set_cell("Budget", {1, 0}, "R&D");
+    wb.set_cell("Budget", {1, 1}, "200");
+    wb.set_cell("Budget", {2, 0}, "Total");
+    wb.set_cell("Budget", {2, 1}, "=SUM(B1:B2)");
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("300"));
+
+    // 1. Fork scenario_optimistic, checkout, modify B2 + style of A2
+    std::string err;
+    EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "scenario_optimistic", "Optimistic Q4 forecast", err));
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "scenario_optimistic", err));
+    EXPECT_EQ(wb.versioning().active_scenario_branch(), std::string("scenario_optimistic"));
+
+    wb.set_cell("Budget", {1, 1}, "350");
+    aegis::CellStyle bold_st;
+    bold_st.bold = true;
+    wb.get_sheet("Budget")->styles[{1, 0}] = bold_st;
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("450"));
+
+    // 2. Switch back to main -> verify scenario edits are isolated, then edit different cell B1
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+    EXPECT_EQ(wb.versioning().active_scenario_branch(), std::string("main"));
+    EXPECT_EQ(wb.get_display_value("Budget", {1, 1}), std::string("200"));
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("300"));
+    EXPECT_TRUE(wb.get_sheet("Budget")->styles.find({1, 0}) == wb.get_sheet("Budget")->styles.end());
+
+    wb.set_cell("Budget", {0, 1}, "120");
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("320"));
+
+    // 3. Conflict-free 3-way auto-merge
+    auto m_auto = wb.versioning().merge_scenario_branch(wb, "scenario_optimistic", {}, "alice");
+    EXPECT_TRUE(m_auto.ok);
+    EXPECT_EQ(m_auto.unresolved_conflicts.size(), 0U);
+    EXPECT_TRUE(m_auto.auto_merged_count >= 2U);
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 1}), std::string("120"));
+    EXPECT_EQ(wb.get_display_value("Budget", {1, 1}), std::string("350"));
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("470"));
+    EXPECT_TRUE(wb.get_sheet("Budget")->styles.count({1, 0}) == 1 && wb.get_sheet("Budget")->styles.at({1, 0}).bold);
+
+    // 4. Non-overlapping value edit on main + style-only edit on branch -> AutoCombined with zero conflicts
+    EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "scenario_style_split", "Style only", err));
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "scenario_style_split", err));
+    aegis::CellStyle fill_st;
+    fill_st.fill_color = 0xDDEEFFU;
+    wb.get_sheet("Budget")->styles[{0, 1}] = fill_st;
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+    wb.set_cell("Budget", {0, 1}, "130");
+
+    auto m_comb = wb.versioning().merge_scenario_branch(wb, "scenario_style_split", {}, "alice");
+    EXPECT_TRUE(m_comb.ok);
+    EXPECT_EQ(m_comb.unresolved_conflicts.size(), 0U);
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 1}), std::string("130"));
+    EXPECT_TRUE(wb.get_sheet("Budget")->styles.count({0, 1}) == 1 &&
+                wb.get_sheet("Budget")->styles.at({0, 1}).fill_color == std::optional<uint32_t>(0xDDEEFFU));
+
+    // 5. Same-cell conflicts: report exact conflict list & leave main untouched until resolved (Ours / Theirs / Manual)
+    EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "scenario_pessimistic", "Downside case", err));
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "scenario_pessimistic", err));
+    wb.set_cell("Budget", {0, 1}, "90");
+    wb.set_cell("Budget", {1, 1}, "250");
+    wb.set_cell("Budget", {0, 0}, "Ops-Low");
+
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+    wb.set_cell("Budget", {0, 1}, "150");
+    wb.set_cell("Budget", {1, 1}, "400");
+    wb.set_cell("Budget", {0, 0}, "Ops-High");
+
+    auto m_blocked = wb.versioning().merge_scenario_branch(wb, "scenario_pessimistic", {}, "alice");
+    EXPECT_TRUE(!m_blocked.ok);
+    EXPECT_EQ(m_blocked.unresolved_conflicts.size(), 3U);
+    // Main untouched byte-for-byte
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 1}), std::string("150"));
+    EXPECT_EQ(wb.get_display_value("Budget", {1, 1}), std::string("400"));
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 0}), std::string("Ops-High"));
+
+    // Resolve conflicts: B1 -> Ours (150), B2 -> Theirs (250), A1 -> Manual ("00777" anti-mangling preserved)
+    std::map<aegis::FullCellKey, aegis::MergeResolution> res_map;
+    res_map[{"Budget", {0, 1}}] = aegis::MergeResolution{aegis::MergeChoice::Ours, std::nullopt, std::nullopt};
+    res_map[{"Budget", {1, 1}}] = aegis::MergeResolution{aegis::MergeChoice::Theirs, std::nullopt, std::nullopt};
+    res_map[{"Budget", {0, 0}}] = aegis::MergeResolution{aegis::MergeChoice::Manual, std::string("00777"), std::nullopt};
+
+    auto m_resolved = wb.versioning().merge_scenario_branch(wb, "scenario_pessimistic", res_map, "alice");
+    EXPECT_TRUE(m_resolved.ok);
+    EXPECT_EQ(m_resolved.resolved_conflict_count, 3U);
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 1}), std::string("150"));
+    EXPECT_EQ(wb.get_display_value("Budget", {1, 1}), std::string("250"));
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("400"));
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 0}), std::string("00777"));
+
+    // 6. .aegis round-trip persistence of scenario branches & checkout after reload
+    aegis::security::CryptoKeyStore ks;
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, aegis_u8, err));
+    aegis::Workbook reloaded;
+    aegis::security::CryptoKeyStore ks2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(reloaded, ks2, aegis_u8, err));
+    EXPECT_EQ(reloaded.versioning().active_scenario_branch(), std::string("main"));
+    EXPECT_TRUE(reloaded.versioning().find_scenario_branch("scenario_pessimistic") != nullptr);
+    EXPECT_TRUE(reloaded.versioning().checkout_scenario_branch(reloaded, "scenario_pessimistic", err));
+    EXPECT_EQ(reloaded.get_display_value("Budget", {0, 1}), std::string("90"));
+    EXPECT_EQ(reloaded.get_display_value("Budget", {0, 0}), std::string("Ops-Low"));
+
+    // 7. Standalone 2-way & 3-way diff/merge across separate Workbook instances (two/three .aegis files)
+    aegis::Workbook wb_base, wb_ours, wb_theirs;
+    for (auto* w : {&wb_base, &wb_ours, &wb_theirs}) {
+        w->create_sheet("S", {aegis::ColumnSchema{"V", aegis::StrongType::Any, {}, false, ""}});
+        w->set_cell("S", {0, 0}, "10");
+        w->set_cell("S", {1, 0}, "20");
+    }
+    wb_ours.set_cell("S", {0, 0}, "15");
+    wb_theirs.set_cell("S", {1, 0}, "25");
+    aegis::CellStyle st_red; st_red.font_color = 0xCC0000U;
+    wb_theirs.get_sheet("S")->styles[{1, 0}] = st_red;
+
+    auto diff2 = aegis::VersionControl::diff_workbooks_2way(wb_ours, wb_theirs);
+    EXPECT_EQ(diff2.entries.size(), 2U);
+
+    auto m3 = aegis::VersionControl::merge_workbooks_3way(wb_base, wb_ours, wb_theirs);
+    EXPECT_TRUE(m3.ok);
+    EXPECT_EQ(wb_ours.get_display_value("S", {0, 0}), std::string("15"));
+    EXPECT_EQ(wb_ours.get_display_value("S", {1, 0}), std::string("25"));
+    EXPECT_TRUE(wb_ours.get_sheet("S")->styles.at({1, 0}).font_color == std::optional<uint32_t>(0xCC0000U));
+
+    std::error_code ec;
+    fs::remove(aegis_path, ec);
+    return true;
+}
+
+// 50. Phase 5.2: Platform Crypto/IO Abstraction & Fail-Closed Encrypted Scenario Branch Safety
+bool test_platform_abstraction_and_encrypted_branch_safety() {
+    namespace fs = std::filesystem;
+    // 1. Platform crypto primitives (secure_zero_memory, random_bytes, sha256_hex)
+    std::array<uint8_t, 32> secret{};
+    EXPECT_TRUE(aegis::security::random_bytes(secret));
+    bool any_nonzero = false;
+    for (uint8_t b : secret) if (b != 0) any_nonzero = true;
+    EXPECT_TRUE(any_nonzero);
+    aegis::security::secure_zero_memory(secret.data(), secret.size());
+    for (uint8_t b : secret) EXPECT_EQ(b, 0U);
+
+    // 2. Platform atomic write with optimistic concurrency check
+    const fs::path p = fs::temp_directory_path() / "aegis_test_atomic_io.txt";
+    const std::string p_u8 = aegis::security::fs_path_to_utf8(p);
+    std::string err;
+    EXPECT_TRUE(aegis::security::atomic_write_file_utf8(p_u8, "v1", err));
+    std::error_code ec;
+    auto ver = fs::last_write_time(p, ec);
+    EXPECT_TRUE(!ec);
+    EXPECT_TRUE(aegis::security::atomic_write_file_utf8(p_u8, "v2", err, &ver));
+    // Stale version must be rejected fail-closed
+    auto stale = ver - std::chrono::seconds(10);
+    EXPECT_TRUE(!aegis::security::atomic_write_file_utf8(p_u8, "v3", err, &stale));
+    fs::remove(p, ec);
+
+    // 3. Encrypted column safety in scenario branches & 3-way merge
+    aegis::Workbook wb;
+    wb.create_sheet("HR", {
+        aegis::ColumnSchema{"Name", aegis::StrongType::String, {}, false, ""},
+        aegis::ColumnSchema{"Salary", aegis::StrongType::Int64, {}, false, ""}
+    });
+    wb.set_cell("HR", {0, 0}, "Alice");
+    wb.set_cell("HR", {0, 1}, "95000000");
+
+    // Fork a branch BEFORE encrypting, then encrypt the column -> old plaintext in branch snapshots MUST be scrubbed!
+    EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "pre_enc_branch", "Before encryption", err));
+
+    aegis::security::CryptoKeyStore ks;
+    EXPECT_TRUE(ks.encrypt_existing_column(wb, "HR", 1, "hr-key", "super-secret", err));
+
+    const auto* br = wb.versioning().find_scenario_branch("pre_enc_branch");
+    EXPECT_TRUE(br != nullptr);
+    const auto scrubbed_head = br->head_snapshot.get_cell("HR", {0, 1});
+    const auto scrubbed_base = br->base_snapshot.get_cell("HR", {0, 1});
+    EXPECT_TRUE(scrubbed_head.encrypted && scrubbed_head.raw_input.empty());
+    EXPECT_TRUE(scrubbed_base.encrypted && scrubbed_base.raw_input.empty());
+
+    // Fork after encryption, modify encrypted cell on both branches, verify Manual plaintext override is blocked!
+    EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "hr_alt", "Alt salary", err));
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "hr_alt", err));
+    EXPECT_TRUE(ks.encrypt_cell(wb, "HR", 1, 0, "105000000"));
+    EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+    EXPECT_TRUE(ks.encrypt_cell(wb, "HR", 1, 0, "110000000"));
+    ks.lock_all();
+
+    auto diff = wb.versioning().diff_scenario_branches(wb, "main", "hr_alt");
+    EXPECT_EQ(diff.conflicts.size(), 1U);
+    EXPECT_TRUE(diff.conflicts[0].encrypted);
+    EXPECT_EQ(diff.conflicts[0].ours.summary_text(), std::string("**** (encrypted)"));
+    EXPECT_EQ(diff.conflicts[0].theirs.summary_text(), std::string("**** (encrypted)"));
+
+    std::map<aegis::FullCellKey, aegis::MergeResolution> bad_manual;
+    bad_manual[{"HR", {0, 1}}] = aegis::MergeResolution{aegis::MergeChoice::Manual, std::string("999"), std::nullopt};
+    auto m_reject = wb.versioning().merge_scenario_branch(wb, "hr_alt", bad_manual, "alice");
+    EXPECT_TRUE(!m_reject.ok);
+    EXPECT_TRUE(m_reject.error.find("encrypted") != std::string::npos);
+
+    // Resolving encrypted conflict via Theirs succeeds cleanly without decrypting!
+    std::map<aegis::FullCellKey, aegis::MergeResolution> ok_theirs;
+    ok_theirs[{"HR", {0, 1}}] = aegis::MergeResolution{aegis::MergeChoice::Theirs, std::nullopt, std::nullopt};
+    auto m_ok = wb.versioning().merge_scenario_branch(wb, "hr_alt", ok_theirs, "alice");
+    EXPECT_TRUE(m_ok.ok);
+    EXPECT_TRUE(ks.unlock_with_passphrase_verified("hr-key", "super-secret"));
+    EXPECT_EQ(wb.get_display_value("HR", {0, 1}, false), std::string("105000000"));
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -3854,6 +4072,8 @@ int main() {
     run_test("46. Review fixes: no plaintext digests in history, CSV formula-injection guard", test_phase2_review_fixes);
     run_test("47. Review fixes: optimizer verify-then-apply, Tidy fill-down & per-column totals, Pearson", test_phase3_review_fixes);
     run_test("48. Review fixes: JSONL rollback & exact numbers, exact SQL aggregates, WASM restore & traps", test_phase4_review_fixes);
+    run_test("49. Local Scenario Branches, 3-Way Diff/Merge (Values/Formulas/Styles) & Persistence", test_scenario_branches_and_three_way_merge);
+    run_test("50. Platform Abstraction (Crypto/IO) & Fail-Closed Encrypted Scenario Safety", test_platform_abstraction_and_encrypted_branch_safety);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

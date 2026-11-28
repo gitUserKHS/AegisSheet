@@ -2,6 +2,7 @@
 
 #include "core/storage.hpp"
 #include "core/workbook.hpp"
+#include "security/platform_crypto.hpp"
 
 #include <array>
 #include <cstdint>
@@ -14,27 +15,9 @@
 
 namespace aegis::security {
 
-// Cryptographic primitives powered by Windows CNG (bcrypt.lib)
-[[nodiscard]] std::string sha256_hex(std::span<const uint8_t> data);
-[[nodiscard]] std::string sha256_hex(std::string_view text);
+// Portable hex codecs (cryptographic primitives declared in platform_crypto.hpp)
 [[nodiscard]] std::string to_hex(std::span<const uint8_t> data);
 [[nodiscard]] std::optional<std::vector<uint8_t>> from_hex(std::string_view hex);
-bool random_bytes(std::span<uint8_t> out);
-
-[[nodiscard]] std::optional<std::array<uint8_t, 32>> derive_key_pbkdf2(
-    std::string_view passphrase,
-    std::span<const uint8_t> salt,
-    uint32_t iterations = 100'000);
-
-[[nodiscard]] std::optional<EncryptedCellBlob> aes256_gcm_encrypt(
-    std::span<const uint8_t, 32> key,
-    std::span<const uint8_t> plaintext,
-    std::span<const uint8_t> aad = {});
-
-[[nodiscard]] std::optional<std::vector<uint8_t>> aes256_gcm_decrypt(
-    std::span<const uint8_t, 32> key,
-    const EncryptedCellBlob& blob,
-    std::span<const uint8_t> aad = {});
 
 // Metadata persisted in .aegis files so passphrases can be verified on unlock
 struct KeyMetadata {

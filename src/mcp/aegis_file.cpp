@@ -1,9 +1,6 @@
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "security/platform_io.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -13,19 +10,6 @@
 namespace aegis::mcp {
 
 namespace {
-
-std::wstring utf8_to_wide_path(std::string_view s) {
-#ifdef _WIN32
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring w(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
-    return w;
-#else
-    return std::wstring(s.begin(), s.end());
-#endif
-}
 
 JsonValue style_to_json(const CellStyle& st) {
     JsonValue o = JsonValue::object();
@@ -102,6 +86,122 @@ JsonValue coord_json(CellCoord c) {
 std::optional<CellCoord> coord_from(const JsonValue* v) {
     if (!v || !v->as_string()) return std::nullopt;
     return CellCoord::from_a1(*v->as_string());
+}
+
+JsonValue scenario_snapshot_to_json(const ScenarioSnapshot& snap) {
+    JsonArray sheets;
+    for (const auto& ss : snap.sheets) {
+        JsonValue so = JsonValue::object();
+        so["name"] = ss.name;
+        JsonArray cols;
+        for (const auto& cs : ss.columns) {
+            JsonValue co = JsonValue::object();
+            co["name"] = cs.name;
+            co["type"] = std::string(to_string(cs.type));
+            co["unit"] = cs.unit.to_string();
+            co["encrypted"] = cs.encrypted;
+            co["key_id"] = cs.key_id;
+            if (!cs.enc_uid.empty()) co["enc_uid"] = cs.enc_uid;
+            co["width_px"] = static_cast<int64_t>(cs.width_px);
+            contract_fields_to_json(cs, co);
+            cols.push_back(std::move(co));
+        }
+        so["columns"] = std::move(cols);
+
+        JsonArray cells;
+        for (const auto& [coord, cd] : ss.cells) {
+            JsonValue ce = JsonValue::object();
+            ce["r"] = static_cast<int64_t>(coord.row);
+            ce["c"] = static_cast<int64_t>(coord.col);
+            if (cd.exists) ce["e"] = true;
+            if (cd.is_formula) ce["f"] = true;
+            if (!cd.encrypted && !cd.raw_input.empty()) ce["v"] = cd.raw_input;
+            if (cd.force_text) ce["t"] = true;
+            if (cd.is_error) ce["err"] = true;
+            if (cd.style.has_value() && !cd.style->is_default()) ce["st"] = style_to_json(*cd.style);
+            if (cd.encrypted) {
+                ce["enc"] = true;
+                if (cd.encrypted_blob.has_value()) {
+                    JsonValue b = JsonValue::object();
+                    b["n"] = security::to_hex(cd.encrypted_blob->nonce);
+                    b["c"] = security::to_hex(cd.encrypted_blob->ciphertext);
+                    b["t"] = security::to_hex(cd.encrypted_blob->tag);
+                    ce["blob"] = std::move(b);
+                }
+            }
+            cells.push_back(std::move(ce));
+        }
+        so["cells"] = std::move(cells);
+        sheets.push_back(std::move(so));
+    }
+    return JsonValue(std::move(sheets));
+}
+
+ScenarioSnapshot scenario_snapshot_from_json(const JsonValue* arr_v) {
+    ScenarioSnapshot snap;
+    if (!arr_v || !arr_v->as_array()) return snap;
+    for (const auto& so : *arr_v->as_array()) {
+        const auto* sname = so.get("name");
+        const auto* cols = so.get("columns");
+        if (!sname || !sname->as_string() || !cols || !cols->as_array()) continue;
+        ScenarioSheetSnapshot ss;
+        ss.name = *sname->as_string();
+        for (const auto& cv : *cols->as_array()) {
+            ColumnSchema cs;
+            if (const auto* n = cv.get("name"); n && n->as_string()) cs.name = *n->as_string();
+            if (const auto* t = cv.get("type"); t && t->as_string()) cs.type = parse_strong_type(*t->as_string()).value_or(StrongType::Any);
+            if (const auto* u = cv.get("unit"); u && u->as_string() && !u->as_string()->empty()) {
+                if (auto pu = Unit::parse(*u->as_string())) cs.unit = *pu;
+            }
+            if (const auto* e = cv.get("encrypted"); e && e->as_bool()) cs.encrypted = *e->as_bool();
+            if (const auto* k = cv.get("key_id"); k && k->as_string()) cs.key_id = *k->as_string();
+            if (const auto* uid = cv.get("enc_uid"); uid && uid->as_string()) cs.enc_uid = *uid->as_string();
+            if (const auto* w = cv.get("width_px"); w && w->as_int()) {
+                cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 40, 1790));
+            }
+            contract_fields_from_json(cv, cs);
+            ss.columns.push_back(std::move(cs));
+        }
+        if (const auto* cells = so.get("cells"); cells && cells->as_array()) {
+            for (const auto& ce : *cells->as_array()) {
+                const auto* rv = ce.get("r");
+                const auto* cv = ce.get("c");
+                if (!rv || !rv->as_int() || !cv || !cv->as_int()) continue;
+                if (*rv->as_int() < 0 || *rv->as_int() > static_cast<int64_t>(kWholeColumnLastRow)) continue;
+                if (*cv->as_int() < 0 || *cv->as_int() >= 1024) continue;
+                CellCoord coord{static_cast<uint64_t>(*rv->as_int()), static_cast<uint32_t>(*cv->as_int())};
+                ScenarioCellData cd;
+                if (const auto* e = ce.get("e"); e && e->as_bool()) cd.exists = *e->as_bool();
+                if (const auto* f = ce.get("f"); f && f->as_bool()) cd.is_formula = *f->as_bool();
+                if (const auto* v = ce.get("v"); v && v->as_string()) cd.raw_input = *v->as_string();
+                if (const auto* t = ce.get("t"); t && t->as_bool()) cd.force_text = *t->as_bool();
+                if (const auto* er = ce.get("err"); er && er->as_bool()) cd.is_error = *er->as_bool();
+                if (const auto* st = ce.get("st"); st && st->is_object()) {
+                    CellStyle s = style_from_json(*st);
+                    if (!s.is_default()) cd.style = std::move(s);
+                }
+                if (const auto* enc = ce.get("enc"); enc && enc->as_bool() && *enc->as_bool()) {
+                    cd.encrypted = true;
+                    cd.raw_input.clear(); // Fail-closed: never restore plaintext on encrypted entry
+                    if (const auto* bv = ce.get("blob"); bv && bv->is_object()) {
+                        const auto *bn = bv->get("n"), *bc = bv->get("c"), *bt = bv->get("t");
+                        if (bn && bn->as_string() && bc && bc->as_string() && bt && bt->as_string()) {
+                            auto nb = security::from_hex(*bn->as_string());
+                            auto cb = security::from_hex(*bc->as_string());
+                            auto tb = security::from_hex(*bt->as_string());
+                            if (nb && cb && tb) {
+                                cd.encrypted_blob = EncryptedCellBlob{std::move(*nb), std::move(*cb), std::move(*tb)};
+                                cd.exists = true;
+                            }
+                        }
+                    }
+                }
+                if (!cd.is_empty_all()) ss.cells[coord] = std::move(cd);
+            }
+        }
+        snap.sheets.push_back(std::move(ss));
+    }
+    return snap;
 }
 
 } // namespace
@@ -405,65 +505,32 @@ bool save_aegis_file(
         if (!wudfs.empty()) root["wasm_udfs"] = std::move(wudfs);
     }
 
+    // 5. Local scenario branches (Git-style lightweight branches for 3-way diff & merge)
+    const auto scen_branches = wb.versioning().list_scenario_branches();
+    if (!scen_branches.empty() || wb.versioning().active_scenario_branch() != "main") {
+        root["active_scenario_branch"] = wb.versioning().active_scenario_branch();
+        JsonArray sbarr;
+        for (const auto& sb : scen_branches) {
+            JsonValue bo = JsonValue::object();
+            bo["name"] = sb.name;
+            bo["parent"] = sb.parent_branch;
+            bo["base_commit_id"] = static_cast<int64_t>(sb.base_commit_id);
+            if (!sb.description.empty()) bo["description"] = sb.description;
+            bo["created_ms"] = sb.created_ms;
+            bo["base_snapshot"] = scenario_snapshot_to_json(sb.base_snapshot);
+            // Sync active branch head snapshot to live workbook state on save
+            if (sb.name == wb.versioning().active_scenario_branch()) {
+                bo["head_snapshot"] = scenario_snapshot_to_json(VersionControl::capture_scenario_snapshot(wb));
+            } else {
+                bo["head_snapshot"] = scenario_snapshot_to_json(sb.head_snapshot);
+            }
+            sbarr.push_back(std::move(bo));
+        }
+        root["scenario_branches"] = std::move(sbarr);
+    }
+
     const std::string payload = root.dump(2);
-    const std::string tmp_utf8 = utf8_path + ".tmp";
-
-    std::filesystem::path tmp_p(utf8_to_wide_path(tmp_utf8));
-    std::filesystem::path dst_p(utf8_to_wide_path(utf8_path));
-#ifdef _WIN32
-    // Serialize the version check and replacement across GUI and MCP processes.
-    // CREATE_NEW preserves an existing lock. Windows removes this one on close or process exit.
-    struct WriteLock {
-        HANDLE handle;
-        ~WriteLock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-    } lock{CreateFileW((dst_p.wstring() + L".aegis-writelock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
-                       CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
-    if (lock.handle == INVALID_HANDLE_VALUE) {
-        out_error = "Could not acquire the workbook write lock (Win32 error " + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-#endif
-    if (expected_version) {
-        std::error_code error;
-        auto current = std::filesystem::last_write_time(dst_p, error);
-        if (error || current != *expected_version) {
-            out_error = "Workbook changed on disk. Reopen the current file before retrying.";
-            return false;
-        }
-    }
-    {
-        std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            out_error = "Failed to open temporary file for writing: " + tmp_utf8;
-            return false;
-        }
-        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        ofs.flush();
-        if (!ofs) {
-            out_error = "Failed writing .aegis file payload";
-            return false;
-        }
-    }
-
-#ifdef _WIN32
-    if (!MoveFileExW(tmp_p.c_str(), dst_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        out_error = "Atomic file replace failed (Win32 error " + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-#else
-    std::error_code ec;
-    std::filesystem::rename(tmp_p, dst_p, ec);
-    if (ec) {
-        out_error = "Rename failed: " + ec.message();
-        return false;
-    }
-#endif
-    if (expected_version) {
-        std::error_code error;
-        *expected_version = std::filesystem::last_write_time(dst_p, error);
-        if (error) { out_error = "Workbook saved, but its new timestamp could not be read"; return false; }
-    }
-    return true;
+    return security::atomic_write_file_utf8(utf8_path, payload, out_error, expected_version);
 }
 
 bool load_aegis_file(
@@ -472,7 +539,7 @@ bool load_aegis_file(
     const std::string& utf8_path,
     std::string& out_error,
     security::WasmSandbox* out_wasm) {
-    std::filesystem::path p(utf8_to_wide_path(utf8_path));
+    std::filesystem::path p = security::utf8_to_fs_path(utf8_path);
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) {
         out_error = "Unable to open .aegis file: " + utf8_path;
@@ -858,6 +925,35 @@ bool load_aegis_file(
         wb.versioning().restore_commits(std::move(commits));
     }
 
+    // 3b. Restore local scenario branches (before column redaction so encrypted columns are scrubbed too)
+    {
+        std::string active_br = "main";
+        if (const auto* ab = root.get("active_scenario_branch"); ab && ab->as_string() && !ab->as_string()->empty()) {
+            active_br = *ab->as_string();
+        }
+        std::vector<ScenarioBranch> sbs;
+        if (const auto* sbv = root.get("scenario_branches"); sbv && sbv->as_array()) {
+            for (const auto& bo : *sbv->as_array()) {
+                const auto* bn = bo.get("name");
+                if (!bn || !bn->as_string() || bn->as_string()->empty()) continue;
+                ScenarioBranch sb;
+                sb.name = *bn->as_string();
+                if (const auto* par = bo.get("parent"); par && par->as_string()) sb.parent_branch = *par->as_string();
+                if (const auto* bc = bo.get("base_commit_id"); bc && bc->as_int()) {
+                    sb.base_commit_id = static_cast<uint64_t>(std::max<int64_t>(0, *bc->as_int()));
+                }
+                if (const auto* d = bo.get("description"); d && d->as_string()) sb.description = *d->as_string();
+                if (const auto* cm = bo.get("created_ms"); cm && cm->as_int()) sb.created_ms = *cm->as_int();
+                sb.base_snapshot = scenario_snapshot_from_json(bo.get("base_snapshot"));
+                sb.head_snapshot = scenario_snapshot_from_json(bo.get("head_snapshot"));
+                sbs.push_back(std::move(sb));
+            }
+        }
+        if (!sbs.empty() || active_br != "main") {
+            wb.versioning().restore_scenario_state(std::move(active_br), std::move(sbs));
+        }
+    }
+
     // Files written by older versions could hold plaintext of later-encrypted columns in their history
     for (const auto& sname : wb.sheet_names()) {
         const Sheet* sh = wb.get_sheet(sname);
@@ -1004,7 +1100,7 @@ std::optional<SchemaContractFile> parse_schema_contract(std::string_view json_te
 }
 
 std::optional<SchemaContractFile> load_schema_contract_file(const std::string& utf8_path, std::string& out_error) {
-    std::ifstream in(std::filesystem::path(utf8_to_wide_path(utf8_path)), std::ios::binary);
+    std::ifstream in(security::utf8_to_fs_path(utf8_path), std::ios::binary);
     if (!in) {
         out_error = "Cannot open schema file: " + utf8_path;
         return std::nullopt;

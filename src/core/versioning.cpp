@@ -781,6 +781,24 @@ void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
             }
         }
     }
+    auto scrub_snap = [&](ScenarioSnapshot& snap) {
+        for (auto& ss : snap.sheets) {
+            if (!sheet_iequals(ss.name, sheet)) continue;
+            if (col < ss.columns.size()) ss.columns[col].encrypted = true;
+            for (auto& [coord, cd] : ss.cells) {
+                if (coord.col != col) continue;
+                cd.raw_input.clear();
+                cd.is_formula = false;
+                cd.force_text = false;
+                cd.is_error = false;
+                cd.encrypted = true;
+            }
+        }
+    };
+    for (auto& [_, sb] : scenario_branches_) {
+        scrub_snap(sb.base_snapshot);
+        scrub_snap(sb.head_snapshot);
+    }
 }
 
 void VersionControl::rename_sheet_refs(std::string_view old_name, const std::string& new_name) {
@@ -793,6 +811,15 @@ void VersionControl::rename_sheet_refs(std::string_view old_name, const std::str
             }
         }
         if (touched) c.hash = compute_commit_hash(c);
+    }
+    auto rename_snap = [&](ScenarioSnapshot& snap) {
+        for (auto& ss : snap.sheets) {
+            if (sheet_iequals(ss.name, old_name)) ss.name = new_name;
+        }
+    };
+    for (auto& [_, sb] : scenario_branches_) {
+        rename_snap(sb.base_snapshot);
+        rename_snap(sb.head_snapshot);
     }
 }
 
@@ -811,6 +838,761 @@ size_t VersionControl::reject_pending_touching_sheet(std::string_view sheet, con
         ++n;
     }
     return n;
+}
+
+// ============================================================================
+// Git-Style Local Scenario Branches & Structural 3-Way Merge
+// ============================================================================
+std::string_view to_string(ThreeWayKind k) noexcept {
+    switch (k) {
+        case ThreeWayKind::OnlyOurs: return "OnlyOurs";
+        case ThreeWayKind::OnlyTheirs: return "OnlyTheirs";
+        case ThreeWayKind::Convergent: return "Convergent";
+        case ThreeWayKind::AutoCombined: return "AutoCombined";
+        case ThreeWayKind::Conflict: return "Conflict";
+    }
+    return "Conflict";
+}
+
+const ScenarioSheetSnapshot* ScenarioSnapshot::find_sheet(std::string_view sheet) const noexcept {
+    for (const auto& s : sheets) {
+        if (sheet_iequals(s.name, sheet)) return &s;
+    }
+    return nullptr;
+}
+
+ScenarioCellData ScenarioSnapshot::get_cell(std::string_view sheet, CellCoord coord) const {
+    const ScenarioSheetSnapshot* ss = find_sheet(sheet);
+    if (!ss) return ScenarioCellData{};
+    auto it = ss->cells.find(coord);
+    return (it == ss->cells.end()) ? ScenarioCellData{} : it->second;
+}
+
+ScenarioSnapshot VersionControl::capture_scenario_snapshot(const Workbook& wb) {
+    ScenarioSnapshot snap;
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        if (!sh) continue;
+        ScenarioSheetSnapshot ss;
+        ss.name = sh->name;
+        ss.columns.reserve(sh->columns.size());
+        for (uint32_t ci = 0; ci < sh->columns.size(); ++ci) {
+            const Column& col = sh->columns[ci];
+            ss.columns.push_back(col.schema);
+            for (uint64_t r : col.occupied_rows()) {
+                ScenarioCellData& cd = ss.cells[CellCoord{r, ci}];
+                if (col.schema.encrypted) {
+                    cd.encrypted = true;
+                    if (const auto* b = col.get_encrypted_blob(r)) {
+                        cd.exists = true;
+                        cd.encrypted_blob = *b;
+                    }
+                } else if (auto f = col.get_formula(r)) {
+                    cd.exists = true;
+                    cd.is_formula = true;
+                    cd.raw_input = *f;
+                } else {
+                    CellValue v = col.get_raw_non_formula_value(r);
+                    if (!v.is_empty()) {
+                        cd.exists = true;
+                        cd.raw_input = v.to_storage_string(true);
+                        if (v.is_string() && !parse_strict_value(v.to_raw_string(), col.schema.type, col.schema.unit).value.is_string()) {
+                            cd.force_text = true;
+                        } else if (v.is_error()) {
+                            cd.is_error = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& [coord, st] : sh->styles) {
+            if (!st.is_default()) {
+                ss.cells[coord].style = st;
+            }
+        }
+        // Drop any completely empty entries
+        for (auto it = ss.cells.begin(); it != ss.cells.end();) {
+            if (it->second.is_empty_all()) it = ss.cells.erase(it);
+            else ++it;
+        }
+        snap.sheets.push_back(std::move(ss));
+    }
+    return snap;
+}
+
+bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapshot& snap, std::string& out_error) {
+    if (snap.sheets.empty()) {
+        out_error = "Scenario snapshot has no sheets";
+        return false;
+    }
+
+    // Track sheets present in target snapshot so extra sheets can be removed cleanly after creation
+    std::set<std::string> keep_upper;
+    for (const auto& ss : snap.sheets) {
+        keep_upper.insert(ascii_upper(ss.name));
+        std::vector<ColumnSchema> schemas = ss.columns;
+        std::vector<std::string> saved_uids;
+        saved_uids.reserve(schemas.size());
+        for (const auto& cs : schemas) saved_uids.push_back(cs.enc_uid);
+
+        wb.create_or_replace_sheet(ss.name, std::move(schemas));
+        Sheet* sh = wb.get_sheet(ss.name);
+        if (!sh) {
+            out_error = "Failed to materialize sheet '" + ss.name + "'";
+            return false;
+        }
+        sh->styles.clear();
+        for (size_t ci = 0; ci < sh->columns.size() && ci < saved_uids.size(); ++ci) {
+            if (sh->columns[ci].schema.encrypted) sh->columns[ci].schema.enc_uid = saved_uids[ci];
+        }
+
+        for (const auto& [coord, cd] : ss.cells) {
+            if (coord.col >= sh->columns.size()) continue;
+            Column& col = sh->columns[coord.col];
+            if (cd.encrypted) {
+                if (cd.encrypted_blob.has_value()) {
+                    col.set_encrypted_blob(coord.row, *cd.encrypted_blob);
+                    sh->max_row = std::max(sh->max_row, coord.row + 1);
+                }
+            } else if (cd.exists) {
+                if (cd.is_formula) {
+                    auto cf = FormulaCompiler::compile(cd.raw_input);
+                    col.set_formula(coord.row, cd.raw_input, std::move(cf));
+                } else if (cd.force_text && (col.schema.type == StrongType::Any || col.schema.type == StrongType::String)) {
+                    col.set_value(coord.row, CellValue::from_string(cd.raw_input));
+                } else if (cd.is_error) {
+                    auto err = parse_error_literal(cd.raw_input);
+                    col.set_value(coord.row, err ? CellValue::from_error(*err) : CellValue::from_string(cd.raw_input));
+                } else {
+                    auto pr = parse_strict_value(cd.raw_input, col.schema.type, col.schema.unit);
+                    col.set_value(coord.row, pr.ok ? pr.value : CellValue::from_string(cd.raw_input));
+                }
+                sh->max_row = std::max(sh->max_row, coord.row + 1);
+            }
+            if (cd.style.has_value() && !cd.style->is_default()) {
+                sh->styles[coord] = *cd.style;
+            }
+        }
+    }
+
+    for (const auto& existing : wb.sheet_names()) {
+        if (!keep_upper.count(ascii_upper(existing))) {
+            std::string ignored;
+            (void)wb.delete_sheet(existing, ignored);
+        }
+    }
+
+    wb.rebuild_dag_and_recalc_all();
+    return true;
+}
+
+std::vector<ScenarioBranch> VersionControl::list_scenario_branches() const {
+    std::vector<ScenarioBranch> out;
+    out.reserve(scenario_branches_.size());
+    for (const auto& [_, b] : scenario_branches_) out.push_back(b);
+    return out;
+}
+
+const ScenarioBranch* VersionControl::find_scenario_branch(std::string_view name) const noexcept {
+    auto it = scenario_branches_.find(std::string(name));
+    return (it == scenario_branches_.end()) ? nullptr : &it->second;
+}
+
+void VersionControl::restore_scenario_state(std::string active_branch, std::vector<ScenarioBranch> branches) {
+    active_scenario_branch_ = active_branch.empty() ? "main" : std::move(active_branch);
+    scenario_branches_.clear();
+    for (auto& b : branches) {
+        if (b.name.empty()) continue;
+        std::string key = b.name;
+        scenario_branches_[std::move(key)] = std::move(b);
+    }
+}
+
+namespace {
+
+bool is_valid_branch_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64) return false;
+    for (char ch : name) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (!(std::isalnum(c) || ch == '_' || ch == '-' || ch == '/' || ch == '.')) return false;
+    }
+    return true;
+}
+
+ScenarioSheetSnapshot* find_sheet_mut(ScenarioSnapshot& snap, std::string_view name) {
+    for (auto& s : snap.sheets) {
+        if (sheet_iequals(s.name, name)) return &s;
+    }
+    return nullptr;
+}
+
+void ensure_sheet_and_col(ScenarioSnapshot& dst, const ScenarioSnapshot& src_hint, std::string_view sheet, uint32_t col) {
+    ScenarioSheetSnapshot* ds = find_sheet_mut(dst, sheet);
+    const ScenarioSheetSnapshot* ss = src_hint.find_sheet(sheet);
+    if (!ds) {
+        ScenarioSheetSnapshot created;
+        created.name = ss ? ss->name : std::string(sheet);
+        if (ss) created.columns = ss->columns;
+        dst.sheets.push_back(std::move(created));
+        ds = &dst.sheets.back();
+    }
+    while (ds->columns.size() <= col) {
+        uint32_t ci = static_cast<uint32_t>(ds->columns.size());
+        if (ss && ci < ss->columns.size()) {
+            ds->columns.push_back(ss->columns[ci]);
+        } else {
+            ColumnSchema cs;
+            cs.name = "Col" + std::to_string(ci + 1);
+            ds->columns.push_back(std::move(cs));
+        }
+    }
+}
+
+void set_snapshot_cell(ScenarioSnapshot& snap, const ScenarioSnapshot& src_hint, std::string_view sheet, CellCoord coord, const ScenarioCellData& cd) {
+    ensure_sheet_and_col(snap, src_hint, sheet, coord.col);
+    ScenarioSheetSnapshot* ds = find_sheet_mut(snap, sheet);
+    if (!ds) return;
+    if (cd.is_empty_all()) ds->cells.erase(coord);
+    else ds->cells[coord] = cd;
+}
+
+MergeResult execute_three_way_merge_impl(
+    const ScenarioSnapshot& base_snap,
+    const ScenarioSnapshot& ours_snap,
+    const ScenarioSnapshot& theirs_snap,
+    const std::string& base_ref,
+    const std::string& ours_ref,
+    const std::string& theirs_ref,
+    Workbook& target_wb,
+    const std::map<FullCellKey, MergeResolution>& resolutions,
+    const std::string& author,
+    const std::string& commit_branch,
+    std::optional<MergeChoice> default_conflict_choice,
+    ScenarioSnapshot& out_merged_snap) {
+    MergeResult res;
+    ThreeWayDiffReport diff = VersionControl::diff_snapshots_3way(
+        base_snap, ours_snap, theirs_snap, base_ref, ours_ref, theirs_ref);
+    if (!diff.ok) {
+        res.ok = false;
+        res.error = diff.error;
+        return res;
+    }
+
+    ScenarioSnapshot merged = ours_snap;
+    std::vector<CellChange> commit_changes;
+
+    auto make_raw_state = [](const ScenarioCellData& cd) -> RawCellState {
+        RawCellState rs;
+        rs.exists = cd.exists;
+        rs.is_formula = cd.is_formula;
+        rs.raw_input = cd.encrypted ? "<ENCRYPTED>" : cd.raw_input;
+        return rs;
+    };
+
+    for (const auto& entry : diff.entries) {
+        FullCellKey key{entry.sheet, entry.coord};
+        if (entry.kind == ThreeWayKind::OnlyOurs || entry.kind == ThreeWayKind::Convergent) {
+            continue;
+        }
+        if (entry.kind == ThreeWayKind::OnlyTheirs) {
+            set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, entry.theirs);
+            ++res.auto_merged_count;
+            CellChange ch;
+            ch.sheet = entry.sheet;
+            ch.coord = entry.coord;
+            ch.before = make_raw_state(entry.ours);
+            ch.after = make_raw_state(entry.theirs);
+            ch.encrypted = entry.encrypted;
+            commit_changes.push_back(std::move(ch));
+            continue;
+        }
+        if (entry.kind == ThreeWayKind::AutoCombined) {
+            // One side changed content only, the other changed style only: combine losslessly
+            ScenarioCellData combined = entry.ours;
+            const bool ours_content_chg = !entry.ours.content_equals(entry.base);
+            const bool theirs_content_chg = !entry.theirs.content_equals(entry.base);
+            if (!ours_content_chg && theirs_content_chg) {
+                combined.exists = entry.theirs.exists;
+                combined.is_formula = entry.theirs.is_formula;
+                combined.raw_input = entry.theirs.raw_input;
+                combined.force_text = entry.theirs.force_text;
+                combined.is_error = entry.theirs.is_error;
+                combined.encrypted = entry.theirs.encrypted;
+                combined.encrypted_blob = entry.theirs.encrypted_blob;
+            } else {
+                combined.style = entry.theirs.style;
+            }
+            set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, combined);
+            ++res.auto_merged_count;
+            CellChange ch;
+            ch.sheet = entry.sheet;
+            ch.coord = entry.coord;
+            ch.before = make_raw_state(entry.ours);
+            ch.after = make_raw_state(combined);
+            ch.encrypted = entry.encrypted;
+            commit_changes.push_back(std::move(ch));
+            continue;
+        }
+
+        // Conflict resolution
+        std::optional<MergeResolution> mr;
+        if (auto it = resolutions.find(key); it != resolutions.end()) {
+            mr = it->second;
+        } else if (default_conflict_choice.has_value()) {
+            MergeResolution def;
+            def.choice = *default_conflict_choice;
+            mr = def;
+        }
+        if (!mr) {
+            res.unresolved_conflicts.push_back(entry);
+            continue;
+        }
+
+        if (mr->choice == MergeChoice::Ours) {
+            ++res.resolved_conflict_count;
+            continue;
+        }
+        if (mr->choice == MergeChoice::Theirs) {
+            set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, entry.theirs);
+            ++res.resolved_conflict_count;
+            CellChange ch;
+            ch.sheet = entry.sheet;
+            ch.coord = entry.coord;
+            ch.before = make_raw_state(entry.ours);
+            ch.after = make_raw_state(entry.theirs);
+            ch.encrypted = entry.encrypted;
+            commit_changes.push_back(std::move(ch));
+            continue;
+        }
+
+        // MergeChoice::Manual
+        if (entry.encrypted) {
+            res.ok = false;
+            res.error = "Security policy forbids plaintext manual merge resolution on encrypted cell " +
+                        entry.sheet + "!" + entry.coord.to_a1();
+            return res;
+        }
+        ScenarioCellData manual_cd = entry.ours;
+        if (mr->manual_input.has_value()) {
+            const std::string& inp = *mr->manual_input;
+            if (inp.empty()) {
+                manual_cd.exists = false;
+                manual_cd.is_formula = false;
+                manual_cd.raw_input.clear();
+                manual_cd.force_text = false;
+                manual_cd.is_error = false;
+            } else if (inp[0] == '=') {
+                auto cf = FormulaCompiler::compile(inp);
+                if (!cf || !cf->compile_ok) {
+                    res.ok = false;
+                    res.error = "Invalid manual merge formula at " + entry.sheet + "!" + entry.coord.to_a1() +
+                                ": " + (cf ? cf->error_msg : "compile error");
+                    return res;
+                }
+                manual_cd.exists = true;
+                manual_cd.is_formula = true;
+                manual_cd.raw_input = inp;
+                manual_cd.force_text = false;
+                manual_cd.is_error = false;
+            } else {
+                StrongType stype = StrongType::Any;
+                Unit sunit{};
+                if (const ScenarioSheetSnapshot* ss = merged.find_sheet(entry.sheet);
+                    ss && entry.coord.col < ss->columns.size()) {
+                    stype = ss->columns[entry.coord.col].type;
+                    sunit = ss->columns[entry.coord.col].unit;
+                }
+                auto pr = parse_cell_input(inp, stype, sunit);
+                if (!pr.ok) {
+                    res.ok = false;
+                    res.error = "Manual merge value rejected at " + entry.sheet + "!" + entry.coord.to_a1() +
+                                ": " + pr.error_message;
+                    return res;
+                }
+                manual_cd.exists = !pr.value.is_empty();
+                manual_cd.is_formula = false;
+                manual_cd.raw_input = pr.value.to_storage_string(true);
+                manual_cd.force_text = pr.value.is_string() &&
+                    !parse_strict_value(pr.value.to_raw_string(), stype, sunit).value.is_string();
+                manual_cd.is_error = pr.value.is_error();
+            }
+        }
+        if (mr->manual_style.has_value()) {
+            manual_cd.style = mr->manual_style->is_default() ? std::nullopt : mr->manual_style;
+        }
+        set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, manual_cd);
+        ++res.resolved_conflict_count;
+        CellChange ch;
+        ch.sheet = entry.sheet;
+        ch.coord = entry.coord;
+        ch.before = make_raw_state(entry.ours);
+        ch.after = make_raw_state(manual_cd);
+        commit_changes.push_back(std::move(ch));
+    }
+
+    if (!res.unresolved_conflicts.empty()) {
+        res.ok = false;
+        res.error = std::to_string(res.unresolved_conflicts.size()) +
+                    " merge conflict(s) require resolution (Ours / Theirs / Manual)";
+        return res;
+    }
+
+    std::string apply_err;
+    if (!VersionControl::apply_scenario_snapshot(target_wb, merged, apply_err)) {
+        res.ok = false;
+        res.error = apply_err;
+        return res;
+    }
+
+    out_merged_snap = std::move(merged);
+    res.commit_id = target_wb.versioning().record_commit(
+        commit_branch,
+        author,
+        "merge",
+        "3-way merge '" + theirs_ref + "' into '" + ours_ref + "' (" +
+            std::to_string(res.auto_merged_count) + " auto-merged, " +
+            std::to_string(res.resolved_conflict_count) + " conflict(s) resolved)",
+        std::move(commit_changes));
+    res.ok = true;
+    return res;
+}
+
+} // namespace
+
+bool VersionControl::create_scenario_branch(
+    const Workbook& wb,
+    const std::string& name,
+    const std::string& description,
+    std::string& out_error) {
+    if (!is_valid_branch_name(name)) {
+        out_error = "Invalid scenario branch name (use 1-64 chars: letters, digits, '_', '-', '/', '.')";
+        return false;
+    }
+    if (scenario_branches_.count(name)) {
+        out_error = "Scenario branch already exists: " + name;
+        return false;
+    }
+
+    ScenarioSnapshot cur = capture_scenario_snapshot(wb);
+
+    // Ensure the active branch exists and is synced before forking
+    auto& active_ref = scenario_branches_[active_scenario_branch_];
+    if (active_ref.name.empty()) {
+        active_ref.name = active_scenario_branch_;
+        active_ref.base_commit_id = head_commit_id();
+        active_ref.created_ms = now_ms();
+        active_ref.base_snapshot = cur;
+    }
+    active_ref.head_snapshot = cur;
+
+    ScenarioBranch nb;
+    nb.name = name;
+    nb.parent_branch = active_scenario_branch_;
+    nb.base_commit_id = head_commit_id();
+    nb.description = description;
+    nb.created_ms = now_ms();
+    nb.base_snapshot = cur;
+    nb.head_snapshot = std::move(cur);
+    scenario_branches_[name] = std::move(nb);
+    return true;
+}
+
+bool VersionControl::checkout_scenario_branch(
+    Workbook& wb,
+    const std::string& name,
+    std::string& out_error) {
+    auto it = scenario_branches_.find(name);
+    if (it == scenario_branches_.end()) {
+        out_error = "Scenario branch not found: " + name;
+        return false;
+    }
+    if (name == active_scenario_branch_) return true;
+
+    // Persist live edits into current active branch before switching
+    ScenarioSnapshot cur = capture_scenario_snapshot(wb);
+    auto& active_ref = scenario_branches_[active_scenario_branch_];
+    if (active_ref.name.empty()) {
+        active_ref.name = active_scenario_branch_;
+        active_ref.base_commit_id = head_commit_id();
+        active_ref.created_ms = now_ms();
+        active_ref.base_snapshot = cur;
+    }
+    active_ref.head_snapshot = std::move(cur);
+
+    // Apply target branch head snapshot into workbook
+    std::string apply_err;
+    if (!apply_scenario_snapshot(wb, it->second.head_snapshot, apply_err)) {
+        out_error = apply_err;
+        return false;
+    }
+    active_scenario_branch_ = name;
+    wb.clear_undo_history();
+    return true;
+}
+
+bool VersionControl::delete_scenario_branch(
+    const std::string& name,
+    std::string& out_error) {
+    if (name == "main") {
+        out_error = "Cannot delete the default 'main' branch";
+        return false;
+    }
+    if (name == active_scenario_branch_) {
+        out_error = "Cannot delete the currently active branch '" + name + "'; switch branches first";
+        return false;
+    }
+    if (scenario_branches_.erase(name) == 0) {
+        out_error = "Scenario branch not found: " + name;
+        return false;
+    }
+    return true;
+}
+
+ThreeWayDiffReport VersionControl::diff_snapshots_3way(
+    const ScenarioSnapshot& base,
+    const ScenarioSnapshot& ours,
+    const ScenarioSnapshot& theirs,
+    std::string base_ref,
+    std::string ours_ref,
+    std::string theirs_ref) {
+    ThreeWayDiffReport rep;
+    rep.base_ref = std::move(base_ref);
+    rep.ours_ref = std::move(ours_ref);
+    rep.theirs_ref = std::move(theirs_ref);
+
+    // Collect union of all sheet names (ordered deterministically)
+    std::vector<std::string> sheet_order;
+    std::set<std::string> seen_sheets;
+    auto add_sheets = [&](const ScenarioSnapshot& snap) {
+        for (const auto& s : snap.sheets) {
+            std::string up = ascii_upper(s.name);
+            if (seen_sheets.insert(up).second) sheet_order.push_back(s.name);
+        }
+    };
+    add_sheets(base);
+    add_sheets(ours);
+    add_sheets(theirs);
+
+    for (const auto& sname : sheet_order) {
+        std::set<CellCoord> coords;
+        auto collect = [&](const ScenarioSnapshot& snap) {
+            if (const ScenarioSheetSnapshot* ss = snap.find_sheet(sname)) {
+                for (const auto& [coord, _] : ss->cells) coords.insert(coord);
+            }
+        };
+        collect(base);
+        collect(ours);
+        collect(theirs);
+
+        for (CellCoord coord : coords) {
+            ScenarioCellData b = base.get_cell(sname, coord);
+            ScenarioCellData o = ours.get_cell(sname, coord);
+            ScenarioCellData t = theirs.get_cell(sname, coord);
+
+            const bool o_chg = !(o == b);
+            const bool t_chg = !(t == b);
+            if (!o_chg && !t_chg) continue;
+
+            ThreeWayEntry e;
+            e.sheet = sname;
+            e.coord = coord;
+            e.base = std::move(b);
+            e.ours = std::move(o);
+            e.theirs = std::move(t);
+            e.encrypted = e.base.encrypted || e.ours.encrypted || e.theirs.encrypted;
+
+            if (o_chg && !t_chg) {
+                e.kind = ThreeWayKind::OnlyOurs;
+                ++rep.only_ours_count;
+            } else if (!o_chg && t_chg) {
+                e.kind = ThreeWayKind::OnlyTheirs;
+                ++rep.only_theirs_count;
+            } else if (e.ours == e.theirs) {
+                e.kind = ThreeWayKind::Convergent;
+                ++rep.convergent_count;
+            } else {
+                const bool o_content = !e.ours.content_equals(e.base);
+                const bool t_content = !e.theirs.content_equals(e.base);
+                const bool o_style = !e.ours.style_equals(e.base);
+                const bool t_style = !e.theirs.style_equals(e.base);
+
+                const bool content_conflict = o_content && t_content && !e.ours.content_equals(e.theirs);
+                const bool style_conflict = o_style && t_style && !e.ours.style_equals(e.theirs);
+
+                if (!content_conflict && !style_conflict) {
+                    e.kind = ThreeWayKind::AutoCombined;
+                    ++rep.auto_combined_count;
+                } else {
+                    e.kind = ThreeWayKind::Conflict;
+                    e.content_conflict = content_conflict;
+                    e.style_conflict = style_conflict;
+                    rep.conflicts.push_back(e);
+                }
+            }
+            rep.entries.push_back(std::move(e));
+        }
+    }
+    return rep;
+}
+
+ThreeWayDiffReport VersionControl::diff_scenario_branches(
+    const Workbook& wb,
+    const std::string& ours_branch,
+    const std::string& theirs_branch) const {
+    ThreeWayDiffReport rep;
+    const ScenarioBranch* ob = find_scenario_branch(ours_branch);
+    const ScenarioBranch* tb = find_scenario_branch(theirs_branch);
+    if (!ob && ours_branch != active_scenario_branch_) {
+        rep.ok = false;
+        rep.error = "Scenario branch not found: " + ours_branch;
+        return rep;
+    }
+    if (!tb && theirs_branch != active_scenario_branch_) {
+        rep.ok = false;
+        rep.error = "Scenario branch not found: " + theirs_branch;
+        return rep;
+    }
+
+    ScenarioSnapshot ours_snap = (ours_branch == active_scenario_branch_)
+        ? capture_scenario_snapshot(wb)
+        : ob->head_snapshot;
+    ScenarioSnapshot theirs_snap = (theirs_branch == active_scenario_branch_)
+        ? capture_scenario_snapshot(wb)
+        : tb->head_snapshot;
+
+    // Pick the common ancestor snapshot between ours and theirs
+    const ScenarioSnapshot* base_ptr = nullptr;
+    if (tb && tb->parent_branch == ours_branch) {
+        base_ptr = &tb->base_snapshot;
+    } else if (ob && ob->parent_branch == theirs_branch) {
+        base_ptr = &ob->base_snapshot;
+    } else if (ob && tb) {
+        base_ptr = (ob->base_commit_id <= tb->base_commit_id) ? &ob->base_snapshot : &tb->base_snapshot;
+    } else if (tb) {
+        base_ptr = &tb->base_snapshot;
+    } else if (ob) {
+        base_ptr = &ob->base_snapshot;
+    }
+
+    if (!base_ptr) {
+        return diff_snapshots_3way(ours_snap, ours_snap, theirs_snap, ours_branch, ours_branch, theirs_branch);
+    }
+    return diff_snapshots_3way(*base_ptr, ours_snap, theirs_snap, "base", ours_branch, theirs_branch);
+}
+
+MergeResult VersionControl::merge_scenario_branch(
+    Workbook& wb,
+    const std::string& source_branch,
+    const std::map<FullCellKey, MergeResolution>& resolutions,
+    const std::string& author,
+    std::optional<MergeChoice> default_conflict_choice) {
+    MergeResult res;
+    if (source_branch == active_scenario_branch_) {
+        res.ok = false;
+        res.error = "Cannot merge active branch '" + source_branch + "' into itself";
+        return res;
+    }
+    auto sit = scenario_branches_.find(source_branch);
+    if (sit == scenario_branches_.end()) {
+        res.ok = false;
+        res.error = "Source scenario branch not found: " + source_branch;
+        return res;
+    }
+
+    ScenarioSnapshot ours_snap = capture_scenario_snapshot(wb);
+    auto& active_ref = scenario_branches_[active_scenario_branch_];
+    if (active_ref.name.empty()) {
+        active_ref.name = active_scenario_branch_;
+        active_ref.base_commit_id = head_commit_id();
+        active_ref.created_ms = now_ms();
+        active_ref.base_snapshot = ours_snap;
+    }
+    active_ref.head_snapshot = ours_snap;
+
+    const ScenarioBranch& theirs_b = sit->second;
+    const ScenarioSnapshot& base_snap =
+        (theirs_b.parent_branch == active_scenario_branch_) ? theirs_b.base_snapshot
+        : (active_ref.parent_branch == source_branch) ? active_ref.base_snapshot
+        : (active_ref.base_commit_id <= theirs_b.base_commit_id ? active_ref.base_snapshot : theirs_b.base_snapshot);
+
+    ScenarioSnapshot merged_snap;
+    res = execute_three_way_merge_impl(
+        base_snap,
+        ours_snap,
+        theirs_b.head_snapshot,
+        "base",
+        active_scenario_branch_,
+        source_branch,
+        wb,
+        resolutions,
+        author,
+        active_scenario_branch_,
+        default_conflict_choice,
+        merged_snap);
+
+    if (res.ok) {
+        scenario_branches_[active_scenario_branch_].head_snapshot = merged_snap;
+        // Advance common ancestor so subsequent merges from the same branch don't replay merged edits
+        if (auto sit2 = scenario_branches_.find(source_branch); sit2 != scenario_branches_.end()) {
+            sit2->second.base_snapshot = sit2->second.head_snapshot;
+            sit2->second.base_commit_id = head_commit_id();
+        }
+        wb.clear_undo_history();
+    }
+    return res;
+}
+
+ThreeWayDiffReport VersionControl::diff_workbooks_2way(
+    const Workbook& left,
+    const Workbook& right,
+    std::string left_ref,
+    std::string right_ref) {
+    ScenarioSnapshot ls = capture_scenario_snapshot(left);
+    ScenarioSnapshot rs = capture_scenario_snapshot(right);
+    return diff_snapshots_3way(ls, ls, rs, left_ref, left_ref, std::move(right_ref));
+}
+
+ThreeWayDiffReport VersionControl::diff_workbooks_3way(
+    const Workbook& base,
+    const Workbook& ours,
+    const Workbook& theirs,
+    std::string base_ref,
+    std::string ours_ref,
+    std::string theirs_ref) {
+    return diff_snapshots_3way(
+        capture_scenario_snapshot(base),
+        capture_scenario_snapshot(ours),
+        capture_scenario_snapshot(theirs),
+        std::move(base_ref),
+        std::move(ours_ref),
+        std::move(theirs_ref));
+}
+
+MergeResult VersionControl::merge_workbooks_3way(
+    const Workbook& base,
+    Workbook& ours,
+    const Workbook& theirs,
+    const std::map<FullCellKey, MergeResolution>& resolutions,
+    const std::string& author,
+    std::optional<MergeChoice> default_conflict_choice) {
+    ScenarioSnapshot merged_snap;
+    MergeResult res = execute_three_way_merge_impl(
+        capture_scenario_snapshot(base),
+        capture_scenario_snapshot(ours),
+        capture_scenario_snapshot(theirs),
+        "base",
+        "ours",
+        "theirs",
+        ours,
+        resolutions,
+        author,
+        ours.versioning().active_scenario_branch(),
+        default_conflict_choice,
+        merged_snap);
+    if (res.ok) {
+        ours.clear_undo_history();
+    }
+    return res;
 }
 
 } // namespace aegis

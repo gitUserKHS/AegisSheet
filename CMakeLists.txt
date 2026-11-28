@@ -11,6 +11,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}")
 
 option(AEGIS_ENABLE_ASAN "Build every target with AddressSanitizer (memory-safety test builds)" OFF)
+option(AEGIS_BUILD_GUI "Build the Windows Direct2D desktop GUI executable (OFF = headless CLI/MCP/tests only)" ON)
 set(AEGIS_FUZZ_ITERATIONS 400 CACHE STRING "Mutations per target when ctest runs the fuzz corpus")
 
 if(MSVC)
@@ -67,12 +68,26 @@ endif()
 # ---------------------------------------------------------------------------
 # 2. Security Layer Library (CNG AES-256-GCM, Safe I/O, WASM Sandbox, Gatekeeper)
 # ---------------------------------------------------------------------------
+set(AEGIS_SECURITY_PLATFORM_SOURCES)
+if(WIN32)
+    list(APPEND AEGIS_SECURITY_PLATFORM_SOURCES
+        src/security/crypto_win32.cpp
+        src/security/platform_io_win32.cpp
+    )
+else()
+    list(APPEND AEGIS_SECURITY_PLATFORM_SOURCES
+        src/security/crypto_posix.cpp
+        src/security/platform_io_posix.cpp
+    )
+endif()
+
 add_library(aegis_security STATIC
     src/security/crypto.cpp
     src/security/safe_io.cpp
     src/security/wasm_sandbox.cpp
     src/security/gatekeeper.cpp
     src/security/pii_scanner.cpp
+    ${AEGIS_SECURITY_PLATFORM_SOURCES}
 )
 target_link_libraries(aegis_security PUBLIC aegis_core)
 if(WIN32)
@@ -80,14 +95,22 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# 3. MCP Server Library (JSON-RPC 2.0 over stdio + Named Pipe DACL)
+# 3. MCP Server Library (JSON-RPC 2.0 over stdio + Platform IPC)
 # ---------------------------------------------------------------------------
+set(AEGIS_MCP_PLATFORM_SOURCES)
+if(WIN32)
+    list(APPEND AEGIS_MCP_PLATFORM_SOURCES src/mcp/ipc_win32.cpp)
+else()
+    list(APPEND AEGIS_MCP_PLATFORM_SOURCES src/mcp/ipc_posix.cpp)
+endif()
+
 add_library(aegis_mcp STATIC
     src/mcp/json.cpp
     src/mcp/mcp_server.cpp
     src/mcp/aegis_file.cpp
     src/io/xlsx.cpp
     src/io/jsonl.cpp
+    ${AEGIS_MCP_PLATFORM_SOURCES}
 )
 target_link_libraries(aegis_mcp PUBLIC aegis_security)
 if(WIN32)
@@ -95,7 +118,7 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# 4. Executables: Tests, CLI Benchmark, Standalone MCP Server, Direct2D GUI
+# 4. Executables: Tests, CLI Benchmark, Standalone MCP Server, Optional Direct2D GUI
 # ---------------------------------------------------------------------------
 add_executable(aegis_tests tests/test_main.cpp)
 target_link_libraries(aegis_tests PRIVATE aegis_mcp)
@@ -112,9 +135,11 @@ endif()
 
 add_executable(aegis_mcp_server src/cli/mcp_main.cpp)
 target_link_libraries(aegis_mcp_server PRIVATE aegis_mcp)
-
 if(WIN32)
     target_link_libraries(aegis_mcp_server PRIVATE shell32)
+endif()
+
+if(WIN32 AND AEGIS_BUILD_GUI)
     add_executable(aegis_gui WIN32 src/gui/gui_main.cpp src/gui/dialogs.cpp)
     target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32)
 

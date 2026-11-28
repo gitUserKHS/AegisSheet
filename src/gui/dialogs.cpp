@@ -1063,4 +1063,203 @@ ProposalReviewResult proposal_review_dialog(
     return st.result;
 }
 
+// ============================================================================
+// 3-Way Scenario Merge Conflict Resolution Dialog (Ours / Theirs / Manual)
+// ============================================================================
+namespace {
+
+struct MergeDlgState {
+    const ThreeWayDiffReport* diff = nullptr;
+    HWND list = nullptr;
+    bool accepted = false;
+    bool done = false;
+    std::vector<MergeResolution> choices;
+
+    void refresh_row(int idx) {
+        if (!diff || idx < 0 || static_cast<size_t>(idx) >= diff->conflicts.size()) return;
+        const auto& mr = choices[static_cast<size_t>(idx)];
+        std::wstring label = L"Ours";
+        if (mr.choice == MergeChoice::Theirs) label = L"Theirs";
+        else if (mr.choice == MergeChoice::Manual) {
+            label = L"Manual: " + utf8_to_wide(mr.manual_input.value_or(""));
+        }
+        ListView_SetItemText(list, idx, 4, label.data());
+    }
+};
+
+LRESULT CALLBACK merge_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<MergeDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (!st) break;
+            if (id == 4001 || id == 4002 || id == 4003) {
+                int sel = ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
+                if (sel < 0 || static_cast<size_t>(sel) >= st->choices.size()) return 0;
+                const auto& conf = st->diff->conflicts[static_cast<size_t>(sel)];
+                if (id == 4001) {
+                    st->choices[static_cast<size_t>(sel)] = MergeResolution{MergeChoice::Ours, std::nullopt, std::nullopt};
+                } else if (id == 4002) {
+                    st->choices[static_cast<size_t>(sel)] = MergeResolution{MergeChoice::Theirs, std::nullopt, std::nullopt};
+                } else {
+                    if (conf.encrypted) {
+                        MessageBoxW(hwnd, L"암호화된 셀은 평문 수동 입력을 허용하지 않습니다. Ours 또는 Theirs를 선택하세요.",
+                                    L"보안 정책", MB_ICONWARNING);
+                        return 0;
+                    }
+                    auto inp = prompt_text_dialog(
+                        hwnd, L"충돌 수동 병합 값 입력",
+                        utf8_to_wide(conf.sheet + "!" + conf.coord.to_a1() +
+                                     " (Ours=" + conf.ours.summary_text() + ", Theirs=" + conf.theirs.summary_text() + ")"),
+                        conf.ours.raw_input);
+                    if (!inp) return 0;
+                    st->choices[static_cast<size_t>(sel)] = MergeResolution{MergeChoice::Manual, *inp, std::nullopt};
+                }
+                st->refresh_row(sel);
+                return 0;
+            }
+            if (id == 4004 || id == 4005) {
+                MergeChoice ch = (id == 4004) ? MergeChoice::Ours : MergeChoice::Theirs;
+                for (size_t i = 0; i < st->choices.size(); ++i) {
+                    st->choices[i] = MergeResolution{ch, std::nullopt, std::nullopt};
+                    st->refresh_row(static_cast<int>(i));
+                }
+                return 0;
+            }
+            if (id == IDOK) {
+                st->accepted = true;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->accepted = false;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->accepted = false;
+                st->done = true;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::optional<std::map<FullCellKey, MergeResolution>> merge_conflicts_dialog(
+    HWND owner,
+    const ThreeWayDiffReport& diff) {
+    static bool registered = false;
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = merge_dlg_proc;
+        wc.hInstance = hinst;
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.lpszClassName = L"AegisMergeConflictDlgClass";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    set_dialog_dpi(owner);
+    MergeDlgState st;
+    st.diff = &diff;
+    st.choices.resize(diff.conflicts.size(), MergeResolution{MergeChoice::Ours, std::nullopt, std::nullopt});
+
+    const int DW = 820, DH = 470;
+    std::wstring title = utf8_to_wide("3-Way 병합 충돌 해결 (" + diff.ours_ref + " ← " + diff.theirs_ref + ")");
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        L"AegisMergeConflictDlgClass",
+        title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, S(DW), S(DH),
+        owner, nullptr, hinst, &st);
+    if (!dlg) return std::nullopt;
+
+    HFONT font = get_ui_font();
+    std::string hdr_str = "충돌 " + std::to_string(diff.conflicts.size()) +
+                          "건 (자동 병합 예정 " + std::to_string(diff.only_theirs_count + diff.auto_combined_count) +
+                          "건). 각 충돌 행을 선택한 뒤 Ours / Theirs / Manual 중 하나를 지정하세요.";
+    HWND hdr = CreateWindowExW(0, L"STATIC", utf8_to_wide(hdr_str).c_str(), WS_CHILD | WS_VISIBLE,
+                               S(14), S(12), S(DW - 28), S(24), dlg, nullptr, hinst, nullptr);
+    SendMessageW(hdr, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    st.list = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        S(14), S(42), S(DW - 28), S(320), dlg, nullptr, hinst, nullptr);
+    ListView_SetExtendedListViewStyle(st.list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    SendMessageW(st.list, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    auto add_col = [&](int idx, const wchar_t* text, int w) {
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.cx = S(w);
+        col.pszText = const_cast<LPWSTR>(text);
+        ListView_InsertColumn(st.list, idx, &col);
+    };
+    add_col(0, L"셀", 110);
+    add_col(1, L"Base", 145);
+    add_col(2, L"Ours (현재)", 165);
+    add_col(3, L"Theirs (대상)", 165);
+    add_col(4, L"선택 결과", 190);
+
+    for (size_t i = 0; i < diff.conflicts.size(); ++i) {
+        const auto& c = diff.conflicts[i];
+        std::wstring cell_w = utf8_to_wide(c.sheet + "!" + c.coord.to_a1());
+        std::wstring base_w = utf8_to_wide(c.base.summary_text());
+        std::wstring ours_w = utf8_to_wide(c.ours.summary_text());
+        std::wstring theirs_w = utf8_to_wide(c.theirs.summary_text());
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = cell_w.data();
+        ListView_InsertItem(st.list, &item);
+        ListView_SetItemText(st.list, static_cast<int>(i), 1, base_w.data());
+        ListView_SetItemText(st.list, static_cast<int>(i), 2, ours_w.data());
+        ListView_SetItemText(st.list, static_cast<int>(i), 3, theirs_w.data());
+        st.refresh_row(static_cast<int>(i));
+    }
+
+    auto mk_btn = [&](int id, const wchar_t* text, int x, int y, int w, int h) {
+        HWND b = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                 S(x), S(y), S(w), S(h), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst, nullptr);
+        SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    };
+    mk_btn(4001, L"Ours 선택", 14, 376, 95, 28);
+    mk_btn(4002, L"Theirs 선택", 116, 376, 100, 28);
+    mk_btn(4003, L"수동 입력 (Manual)...", 224, 376, 145, 28);
+    mk_btn(4004, L"모두 Ours", 384, 376, 90, 28);
+    mk_btn(4005, L"모두 Theirs", 480, 376, 95, 28);
+    mk_btn(IDOK, L"병합 적용", 614, 376, 95, 28);
+    mk_btn(IDCANCEL, L"취소", 716, 376, 88, 28);
+
+    center_over_owner(dlg, owner, S(DW), S(DH));
+    SetFocus(st.list);
+    run_modal_loop(dlg, owner, st.done);
+    if (!st.accepted) return std::nullopt;
+
+    std::map<FullCellKey, MergeResolution> out;
+    for (size_t i = 0; i < diff.conflicts.size(); ++i) {
+        const auto& c = diff.conflicts[i];
+        out[FullCellKey{c.sheet, c.coord}] = st.choices[i];
+    }
+    return out;
+}
+
 } // namespace aegis::gui

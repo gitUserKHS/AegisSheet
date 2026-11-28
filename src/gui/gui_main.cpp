@@ -194,7 +194,10 @@ enum MenuCmd {
     CMD_VIEW_KPI_BAR,
     CMD_FILE_IMPORT_JSONL,
     CMD_FILE_WASM_MANAGER,
-    CMD_DATA_SQL_REFRESH
+    CMD_DATA_SQL_REFRESH,
+    CMD_SCENARIO_CREATE,
+    CMD_SCENARIO_CHECKOUT,
+    CMD_SCENARIO_MERGE
 };
 
 enum HitId {
@@ -635,7 +638,9 @@ public:
             std::filesystem::path p(utf8_to_wide(current_file_path_));
             fname = wide_to_utf8(p.filename().wstring());
         }
-        std::string title = (dirty_ ? "* " : "") + fname + " - AegisSheet";
+        const std::string& br = wb_.versioning().active_scenario_branch();
+        std::string br_tag = (br.empty() || br == "main") ? "" : (" [branch: " + br + "]");
+        std::string title = (dirty_ ? "* " : "") + fname + br_tag + " - AegisSheet";
         SetWindowTextW(hwnd_, utf8_to_wide(title).c_str());
     }
 
@@ -2045,6 +2050,135 @@ public:
             status_msg_ = "SQL 동적 뷰 새로 고침 완료: " + std::to_string(rep.refreshed_sheets) + "개 성공" +
                           (rep.failed_sheets > 0 ? (", " + std::to_string(rep.failed_sheets) + "개 실패") : "");
         }
+    }
+
+    void create_scenario_branch_interactive() {
+        auto bname = aegis::gui::prompt_text_dialog(
+            hwnd_, L"시나리오 브랜치 만들기",
+            utf8_to_wide("현재 브랜치 '" + wb_.versioning().active_scenario_branch() +
+                         "'에서 분기할 새 시나리오 브랜치 이름 (예: scenario_optimistic):"),
+            "scenario_optimistic");
+        if (!bname || aegis::trim_sv(*bname).empty()) return;
+        std::string err;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (!wb_.versioning().create_scenario_branch(wb_, std::string(aegis::trim_sv(*bname)), "GUI scenario branch", err)) {
+                status_msg_ = "브랜치 생성 실패: " + err;
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"시나리오 브랜치", MB_ICONWARNING);
+                return;
+            }
+            if (!wb_.versioning().checkout_scenario_branch(wb_, std::string(aegis::trim_sv(*bname)), err)) {
+                status_msg_ = "브랜치 전환 실패: " + err;
+                return;
+            }
+            dirty_ = true;
+            status_msg_ = "시나리오 브랜치 '" + wb_.versioning().active_scenario_branch() + "' 생성 및 전환 완료";
+        }
+        sync_formula_bar();
+        update_title();
+    }
+
+    void checkout_scenario_branch_interactive() {
+        std::string list_hint = "사용 가능한 브랜치: ";
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            auto list = wb_.versioning().list_scenario_branches();
+            if (list.empty()) {
+                MessageBoxW(hwnd_, L"전환할 시나리오 브랜치가 없습니다. 먼저 시나리오 브랜치를 만드세요.",
+                            L"시나리오 브랜치", MB_ICONINFORMATION);
+                return;
+            }
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i > 0) list_hint += ", ";
+                list_hint += list[i].name;
+                if (list[i].name == wb_.versioning().active_scenario_branch()) list_hint += " (현재)";
+            }
+        }
+        auto target = aegis::gui::prompt_text_dialog(
+            hwnd_, L"시나리오 브랜치 전환 (Checkout)",
+            utf8_to_wide(list_hint + "\n전환할 브랜치 이름을 입력하세요:"),
+            "main");
+        if (!target || aegis::trim_sv(*target).empty()) return;
+        std::string err;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (!wb_.versioning().checkout_scenario_branch(wb_, std::string(aegis::trim_sv(*target)), err)) {
+                status_msg_ = "브랜치 전환 실패: " + err;
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"시나리오 브랜치", MB_ICONWARNING);
+                return;
+            }
+            auto names = wb_.sheet_names();
+            if (!wb_.get_sheet(active_sheet_) && !names.empty()) active_sheet_ = names.front();
+            anchor_ = active_ = {0, 0};
+            scroll_row_ = scroll_col_ = 0;
+            status_msg_ = "시나리오 브랜치 '" + wb_.versioning().active_scenario_branch() + "'로 전환했습니다";
+        }
+        sync_formula_bar();
+        update_title();
+    }
+
+    void merge_scenario_branch_interactive() {
+        std::string active_br;
+        std::string list_hint = "병합 가능한 시나리오 브랜치: ";
+        std::string default_src;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            active_br = wb_.versioning().active_scenario_branch();
+            auto list = wb_.versioning().list_scenario_branches();
+            size_t count = 0;
+            for (const auto& b : list) {
+                if (b.name == active_br) continue;
+                if (count > 0) list_hint += ", ";
+                list_hint += b.name;
+                if (default_src.empty()) default_src = b.name;
+                ++count;
+            }
+            if (count == 0) {
+                MessageBoxW(hwnd_, L"병합할 다른 시나리오 브랜치가 없습니다.", L"3-Way 병합", MB_ICONINFORMATION);
+                return;
+            }
+        }
+        auto src = aegis::gui::prompt_text_dialog(
+            hwnd_, L"시나리오 3-Way 병합",
+            utf8_to_wide("현재 브랜치 '" + active_br + "'로 병합할 소스 브랜치 이름:\n" + list_hint),
+            default_src);
+        if (!src || aegis::trim_sv(*src).empty()) return;
+        const std::string src_name(aegis::trim_sv(*src));
+
+        aegis::ThreeWayDiffReport diff;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            diff = wb_.versioning().diff_scenario_branches(wb_, active_br, src_name);
+        }
+        if (!diff.ok) {
+            MessageBoxW(hwnd_, utf8_to_wide(diff.error).c_str(), L"3-Way 병합 오류", MB_ICONWARNING);
+            return;
+        }
+        std::map<aegis::FullCellKey, aegis::MergeResolution> resolutions;
+        if (!diff.conflicts.empty()) {
+            auto chosen = aegis::gui::merge_conflicts_dialog(hwnd_, diff);
+            if (!chosen) {
+                status_msg_ = "3-Way 병합이 취소되었습니다";
+                return;
+            }
+            resolutions = std::move(*chosen);
+        }
+        aegis::MergeResult mres;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            mres = wb_.versioning().merge_scenario_branch(wb_, src_name, resolutions, "human");
+            if (!mres.ok) {
+                status_msg_ = "병합 실패: " + mres.error;
+                MessageBoxW(hwnd_, utf8_to_wide(mres.error).c_str(), L"3-Way 병합 오류", MB_ICONWARNING);
+                return;
+            }
+            dirty_ = true;
+            status_msg_ = "'" + src_name + "' -> '" + active_br + "' 3-Way 병합 완료 (자동 " +
+                          std::to_string(mres.auto_merged_count) + "건, 충돌 해결 " +
+                          std::to_string(mres.resolved_conflict_count) + "건)";
+        }
+        sync_formula_bar();
+        update_title();
     }
 
     void toggle_pipe_server() {
@@ -4124,6 +4258,9 @@ public:
             case CMD_FILE_LOAD_WASM: load_wasm_interactive(); break;
             case CMD_FILE_WASM_MANAGER: manage_wasm_udfs_interactive(); break;
             case CMD_DATA_SQL_REFRESH: refresh_sql_views_interactive(); break;
+            case CMD_SCENARIO_CREATE: create_scenario_branch_interactive(); break;
+            case CMD_SCENARIO_CHECKOUT: checkout_scenario_branch_interactive(); break;
+            case CMD_SCENARIO_MERGE: merge_scenario_branch_interactive(); break;
             case CMD_FILE_EXIT: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
 
             case CMD_EDIT_UNDO: do_undo(); break;
@@ -6556,6 +6693,10 @@ HMENU build_main_menu() {
     AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sheet_m, MF_STRING, CMD_SORT_ASC, L"현재 열 기준 오름차순 정렬");
     AppendMenuW(sheet_m, MF_STRING, CMD_SORT_DESC, L"현재 열 기준 내림차순 정렬");
+    AppendMenuW(sheet_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sheet_m, MF_STRING, CMD_SCENARIO_CREATE, L"시나리오 브랜치 만들기 (분기)(&B)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SCENARIO_CHECKOUT, L"시나리오 브랜치 전환 (Checkout)(&K)...");
+    AppendMenuW(sheet_m, MF_STRING, CMD_SCENARIO_MERGE, L"시나리오 3-Way 병합 (Merge)(&M)...");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sheet_m), L"시트(&S)");
 
     HMENU sec_m = CreatePopupMenu();

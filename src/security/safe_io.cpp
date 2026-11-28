@@ -1,4 +1,5 @@
 #include "security/safe_io.hpp"
+#include "security/platform_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -334,7 +335,7 @@ CsvImportReport import_csv_file_safe(
     const std::string& file_path,
     const CsvImportOptions& opts) {
     CsvImportReport rep;
-    std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
+    std::ifstream ifs(utf8_to_fs_path(file_path), std::ios::binary | std::ios::ate);
     if (!ifs) {
         rep.ok = false;
         rep.error = "Unable to open CSV file: " + file_path;

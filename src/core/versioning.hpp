@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dag.hpp"
+#include "core/storage.hpp"
 #include "core/types.hpp"
 
 #include <cstdint>
@@ -106,6 +107,134 @@ struct DiffReport {
     std::vector<DiffEntry> cascaded_changes;
 };
 
+// ============================================================================
+// Git-Style Local Scenario Branches & Structural 3-Way Merge (Values, Formulas, Styles)
+// ============================================================================
+struct ScenarioCellData {
+    bool exists = false;
+    bool is_formula = false;
+    std::string raw_input;           // Lossless storage text or formula; always empty for encrypted cells
+    bool force_text = false;         // Preserves anti-mangling text like "00123", "1-2"
+    bool is_error = false;
+    std::optional<CellStyle> style;  // nullopt = default style
+    bool encrypted = false;
+    std::optional<EncryptedCellBlob> encrypted_blob; // Ciphertext only (Fail-Closed: never plaintext)
+
+    [[nodiscard]] bool content_equals(const ScenarioCellData& o) const noexcept {
+        if (encrypted || o.encrypted) {
+            if (encrypted != o.encrypted) return false;
+            if (encrypted_blob.has_value() != o.encrypted_blob.has_value()) return false;
+            if (!encrypted_blob) return true;
+            return encrypted_blob->nonce == o.encrypted_blob->nonce &&
+                   encrypted_blob->ciphertext == o.encrypted_blob->ciphertext &&
+                   encrypted_blob->tag == o.encrypted_blob->tag;
+        }
+        return exists == o.exists &&
+               is_formula == o.is_formula &&
+               raw_input == o.raw_input &&
+               force_text == o.force_text &&
+               is_error == o.is_error;
+    }
+
+    [[nodiscard]] bool style_equals(const ScenarioCellData& o) const noexcept {
+        return style == o.style;
+    }
+
+    [[nodiscard]] bool is_empty_all() const noexcept {
+        return !exists && !encrypted && !style.has_value();
+    }
+
+    bool operator==(const ScenarioCellData& o) const noexcept {
+        return content_equals(o) && style_equals(o);
+    }
+
+    [[nodiscard]] std::string summary_text() const {
+        if (encrypted) return "**** (encrypted)";
+        if (!exists) return style.has_value() ? "(empty, styled)" : "(empty)";
+        return raw_input;
+    }
+};
+
+struct ScenarioSheetSnapshot {
+    std::string name;
+    std::vector<ColumnSchema> columns;
+    std::map<CellCoord, ScenarioCellData> cells;
+};
+
+struct ScenarioSnapshot {
+    std::vector<ScenarioSheetSnapshot> sheets;
+
+    [[nodiscard]] ScenarioCellData get_cell(std::string_view sheet, CellCoord coord) const;
+    [[nodiscard]] const ScenarioSheetSnapshot* find_sheet(std::string_view sheet) const noexcept;
+};
+
+struct ScenarioBranch {
+    std::string name;               // e.g. "main", "scenario_optimistic"
+    std::string parent_branch;      // branch forked from (empty for "main")
+    uint64_t base_commit_id = 0;
+    std::string description;
+    int64_t created_ms = 0;
+    ScenarioSnapshot base_snapshot; // common ancestor snapshot captured at fork time
+    ScenarioSnapshot head_snapshot; // latest saved state of this branch
+};
+
+enum class ThreeWayKind : uint8_t {
+    OnlyOurs = 0,
+    OnlyTheirs,
+    Convergent,    // Both modified identically
+    AutoCombined,  // One modified content only, the other modified style only
+    Conflict       // Divergent edits to the same cell's content or style
+};
+
+[[nodiscard]] std::string_view to_string(ThreeWayKind k) noexcept;
+
+struct ThreeWayEntry {
+    std::string sheet;
+    CellCoord coord{};
+    ThreeWayKind kind = ThreeWayKind::OnlyOurs;
+    ScenarioCellData base{};
+    ScenarioCellData ours{};
+    ScenarioCellData theirs{};
+    bool content_conflict = false;
+    bool style_conflict = false;
+    bool encrypted = false;
+};
+
+struct ThreeWayDiffReport {
+    bool ok = true;
+    std::string error;
+    std::string base_ref;
+    std::string ours_ref;
+    std::string theirs_ref;
+    std::vector<ThreeWayEntry> entries;
+    std::vector<ThreeWayEntry> conflicts;
+    size_t only_ours_count = 0;
+    size_t only_theirs_count = 0;
+    size_t convergent_count = 0;
+    size_t auto_combined_count = 0;
+};
+
+enum class MergeChoice : uint8_t {
+    Ours = 0,
+    Theirs,
+    Manual
+};
+
+struct MergeResolution {
+    MergeChoice choice = MergeChoice::Ours;
+    std::optional<std::string> manual_input; // when choice == Manual ("" clears value/formula)
+    std::optional<CellStyle> manual_style;   // optional style override when choice == Manual
+};
+
+struct MergeResult {
+    bool ok = false;
+    std::string error;
+    uint64_t commit_id = 0;
+    size_t auto_merged_count = 0;
+    size_t resolved_conflict_count = 0;
+    std::vector<ThreeWayEntry> unresolved_conflicts;
+};
+
 class VersionControl {
 public:
     VersionControl();
@@ -196,9 +325,78 @@ public:
     // Structural edits invalidate the coordinates of pending AI drafts on that sheet
     size_t reject_pending_touching_sheet(std::string_view sheet, const std::string& reason);
 
+    // ---- Local Scenario Branching & Structural 3-Way Merge ----
+    [[nodiscard]] const std::string& active_scenario_branch() const noexcept { return active_scenario_branch_; }
+    [[nodiscard]] std::vector<ScenarioBranch> list_scenario_branches() const;
+    [[nodiscard]] const ScenarioBranch* find_scenario_branch(std::string_view name) const noexcept;
+    void restore_scenario_state(std::string active_branch, std::vector<ScenarioBranch> branches);
+
+    [[nodiscard]] static ScenarioSnapshot capture_scenario_snapshot(const Workbook& wb);
+    static bool apply_scenario_snapshot(Workbook& wb, const ScenarioSnapshot& snap, std::string& out_error);
+
+    bool create_scenario_branch(
+        const Workbook& wb,
+        const std::string& name,
+        const std::string& description,
+        std::string& out_error);
+
+    bool checkout_scenario_branch(
+        Workbook& wb,
+        const std::string& name,
+        std::string& out_error);
+
+    bool delete_scenario_branch(
+        const std::string& name,
+        std::string& out_error);
+
+    [[nodiscard]] ThreeWayDiffReport diff_scenario_branches(
+        const Workbook& wb,
+        const std::string& ours_branch,
+        const std::string& theirs_branch) const;
+
+    [[nodiscard]] MergeResult merge_scenario_branch(
+        Workbook& wb,
+        const std::string& source_branch,
+        const std::map<FullCellKey, MergeResolution>& resolutions = {},
+        const std::string& author = "human",
+        std::optional<MergeChoice> default_conflict_choice = std::nullopt);
+
+    // Structural 2-Way / 3-Way diff & merge across arbitrary Workbook instances (e.g. two/three .aegis files)
+    [[nodiscard]] static ThreeWayDiffReport diff_snapshots_3way(
+        const ScenarioSnapshot& base,
+        const ScenarioSnapshot& ours,
+        const ScenarioSnapshot& theirs,
+        std::string base_ref = "base",
+        std::string ours_ref = "ours",
+        std::string theirs_ref = "theirs");
+
+    [[nodiscard]] static ThreeWayDiffReport diff_workbooks_2way(
+        const Workbook& left,
+        const Workbook& right,
+        std::string left_ref = "left",
+        std::string right_ref = "right");
+
+    [[nodiscard]] static ThreeWayDiffReport diff_workbooks_3way(
+        const Workbook& base,
+        const Workbook& ours,
+        const Workbook& theirs,
+        std::string base_ref = "base",
+        std::string ours_ref = "ours",
+        std::string theirs_ref = "theirs");
+
+    [[nodiscard]] static MergeResult merge_workbooks_3way(
+        const Workbook& base,
+        Workbook& ours,
+        const Workbook& theirs,
+        const std::map<FullCellKey, MergeResolution>& resolutions = {},
+        const std::string& author = "merge",
+        std::optional<MergeChoice> default_conflict_choice = std::nullopt);
+
 private:
     std::vector<Commit> commits_;
     std::map<std::string, StagingBranch> branches_;
+    std::string active_scenario_branch_ = "main";
+    std::map<std::string, ScenarioBranch> scenario_branches_;
 
     [[nodiscard]] static int64_t now_ms() noexcept;
     [[nodiscard]] static std::string compute_commit_hash(const Commit& c);

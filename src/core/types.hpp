@@ -361,4 +361,38 @@ struct ParseResult {
 // Strict RFC 3629 check: rejects truncated sequences, overlong forms, surrogates and code points > U+10FFFF
 [[nodiscard]] bool is_valid_utf8(std::string_view s) noexcept;
 
+// ============================================================================
+// Cell Presentation Style (shared by Workbook, Scenario Branches, and 3-Way Merge)
+// ============================================================================
+enum class HAlign : uint8_t { General = 0, Left, Center, Right };
+
+struct BorderPen {
+    uint8_t pattern = 1; // SpreadsheetML border style, 1 = thin
+    std::optional<uint32_t> rgb;
+    auto operator<=>(const BorderPen&) const = default;
+};
+
+struct BorderFormat {
+    uint8_t borders = 0; // left, right, top, bottom (bits 0..3)
+    std::array<BorderPen, 4> pens{};
+    auto operator<=>(const BorderFormat&) const = default;
+};
+
+struct CellStyle : BorderFormat {
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    std::optional<uint32_t> font_color; // 0xRRGGBB, nullopt = automatic
+    std::optional<uint32_t> fill_color; // 0xRRGGBB, nullopt = no fill
+    HAlign align = HAlign::General;
+    std::string num_format;             // Excel-style pattern ("#,##0", "0.0%", "yyyy-mm-dd"), empty = General
+    bool wrap = false;                  // wrap text inside the cell (Excel "Wrap Text")
+
+    [[nodiscard]] bool is_default() const noexcept {
+        return !borders && !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General &&
+               num_format.empty() && !wrap;
+    }
+    bool operator==(const CellStyle&) const = default;
+};
+
 } // namespace aegis

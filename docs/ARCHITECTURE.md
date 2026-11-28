@@ -158,6 +158,7 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 | 목적 | 명령 |
 |---|---|
 | 로컬 빌드(+테스트) | `powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -RunTests` |
+| 헤드리스 빌드(GUI 제외) | `cmake -S . -B build-headless -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_BUILD_GUI=OFF` → `cmake --build build-headless` → `ctest --test-dir build-headless` |
 | AddressSanitizer 빌드 | `cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_ENABLE_ASAN=ON -DAEGIS_DEPLOY_DIR=` → `cmake --build build-asan` → `ctest --test-dir build-asan` |
 | 퍼징 | `aegis_fuzz.exe --iterations N --seed S [--target json\|jsonl\|inflate\|xlsx-zip\|xlsx-sheet\|xlsx-strings\|xlsx-styles\|csv\|sql\|formula\|cell-input\|regex\|fx-table\|schema\|pii\|tidy-recipe\|wasm\|aegis-file] [--max-ms M]` |
 
@@ -166,7 +167,7 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - **CI** (`.github/workflows/ci.yml`): 모든 push·PR에서 `windows-latest`로 정적(`/MT`) Release 빌드와 AddressSanitizer 빌드를 돌리고 ctest(단위 테스트 + 퍼징)를 실행합니다.
 - **Release** (`.github/workflows/release.yml`): `v*.*.*` 태그를 push하면 테스트를 통과한 빌드에서 `aegis_gui.exe`, `aegis_cli.exe`, `aegis_mcp_server.exe`, `AegisSheet.bat`, `README.md`, `LICENSE`를 ZIP으로 묶어 SHA-256과 함께 GitHub Release에 올립니다. 수동 실행(workflow_dispatch)은 아티팩트만 만듭니다.
 
-## 6. 기능별 메모 (Phase 2–4)
+## 6. 기능별 메모 (Phase 2–5)
 
 ### 6.1 AI 제안 Dry-Run·감사 로그 (Phase 2)
 
@@ -194,3 +195,15 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - `=WASM("mod", "func", ...)`, `=WASM.MY_FUNC(A1, B1)`, `=WASM.MOD.FUNC(A1, B1)`을 지원합니다. `Decimal128Scaled` ABI는 모든 매개변수·반환값이 `i64`인 함수에 Decimal128을 10^9배 정수로 넘깁니다.
 - 호출마다 `WasmPolicy`(연료 100,000, 메모리 1 MiB / 16페이지, 호출 깊이 64, 가져오기 금지)가 적용되고, 한도를 넘으면 `#WASM_LIMIT!`(`ErrorCode::WasmLimit`), 그 밖의 트랩은 `#WASM!`입니다.
 - `.aegis`에는 모듈 바이너리(hex)와 SHA-256, UDF 바인딩이 저장됩니다. 읽을 때 모든 모듈을 임시 샌드박스에서 검증한 뒤에만 호출자의 샌드박스와 바꿉니다. 해시가 하나라도 맞지 않으면 파일을 열지 않고 기존 샌드박스(내장 UDF 포함)도 그대로 둡니다. WASM 항목이 없는 파일은 기존 샌드박스를 건드리지 않습니다. `aegis_mcp_server --file`과 `aegis_cli optimize`도 모듈을 읽고 다시 저장합니다.
+
+### 6.6 로컬 시나리오 브랜치 & 3-Way 머지 (Phase 5.1)
+
+- `VersionControl`은 동일 통합 문서 안에서 경량 시나리오 브랜치(`main`, `scenario_optimistic` 등)의 생성(`create_scenario_branch`), 전환(`checkout_scenario_branch`), 삭제(`delete_scenario_branch`), 3-Way 비교(`diff_scenario_branches`) 및 병합(`merge_scenario_branch`)을 제공합니다.
+- 두/세 `.aegis` 파일 간 비교·병합도 동일한 구조적 엔진(`diff_workbooks_2way`, `diff_workbooks_3way`, `merge_workbooks_3way`)으로 값·수식·서식(`CellStyle`) 차이를 계산합니다. 서로 다른 셀 변경이나 한쪽은 값·다른 쪽은 서식만 바꾼 변경은 무충돌 자동 병합되며, 같은 셀을 다르게 수정한 충돌은 해결안(`Ours` / `Theirs` / `Manual`)이 주어지기 전까지 원본을 변경하지 않고(Fail-Closed) 충돌 목록을 반환합니다.
+- 암호화 열의 스냅샷은 평문 없이 AEAD 암호문 블롭만 보존하며, `Manual` 평문 덮어쓰기는 보안 정책으로 차단됩니다. 시나리오 브랜치 상태는 `.aegis`에 영속화되며 CLI(`branch` / `diff` / `merge`)와 GUI 충돌 해결 다이얼로그에서 사용할 수 있습니다.
+
+### 6.7 OS 종속 계층 추상화 & 헤드리스 빌드 (Phase 5.2)
+
+- `aegis_core`(`src/core/`)는 `<windows.h>` 의존성이 0건인 순수 C++20 계층입니다.
+- 암호화(`platform_crypto.hpp` → `crypto_win32.cpp` / `crypto_posix.cpp`), UTF-8 경로·원자적 쓰기 잠금(`platform_io.hpp` → `platform_io_win32.cpp` / `platform_io_posix.cpp`), MCP 로컬 IPC(`mcp_server.hpp` → `ipc_win32.cpp` / `ipc_posix.cpp`)를 OS별 소스 파일로 분리해 `crypto.cpp`, `safe_io.cpp`, `jsonl.cpp`, `aegis_file.cpp`, `mcp_server.cpp`에서 플랫폼 헤더를 제거했습니다.
+- `CMakeLists.txt`의 `AEGIS_BUILD_GUI=OFF` 옵션으로 Direct2D/Win32 GUI 의존성 없이 헤드리스 바이너리(`aegis_cli`, `aegis_mcp_server`, `aegis_tests`, `aegis_fuzz`)만 독립 빌드할 수 있습니다.
