@@ -1897,6 +1897,28 @@ bool test_hostile_inputs() {
         bad_magic[1] = 'X';
         EXPECT_TRUE(!sandbox.register_module("t", bad_magic, err));
     }
+
+    // Found by the CI fuzz run (seed 1, formula #568): a spill that adds columns while set_cell
+    // still held a reference into the column vector (use-after-free, caught by ASAN builds)
+    {
+        aegis::Workbook spill_wb = aegis::create_blank_workbook();
+        const auto sheet = spill_wb.sheet_names().front();
+        for (uint64_t r = 0; r < 3; ++r) {
+            spill_wb.set_cell(sheet, {r, 0}, std::to_string(r + 1));
+            spill_wb.set_cell(sheet, {r, 1}, std::to_string((r + 1) * 10));
+        }
+        auto er = spill_wb.set_cell(sheet, {5, 5}, "=SORT(UNIQUE(FILTER(BA1:A3,B1:B3>1)))");
+        EXPECT_TRUE(er.ok);
+        EXPECT_TRUE(spill_wb.set_cell(sheet, {10, 2}, "=SEQUENCE(1,300)").ok); // spills far to the right
+        EXPECT_EQ(spill_wb.get_display_value(sheet, {10, 301}), std::string("300"));
+        EXPECT_TRUE(spill_wb.set_cell(sheet, {10, 2}, "").ok);              // clearing shrinks the spill again
+        EXPECT_TRUE(spill_wb.get_display_value(sheet, {10, 301}).empty());
+        // Many independent spilling formulas in one wavefront are evaluated in parallel
+        for (uint64_t r = 20; r < 60; ++r)
+            EXPECT_TRUE(spill_wb.set_cell(sheet, {r, 0}, "=SEQUENCE(1," + std::to_string(r) + ")").ok);
+        spill_wb.rebuild_dag_and_recalc_all();
+        EXPECT_EQ(spill_wb.get_display_value(sheet, {59, 58}), std::string("59"));
+    }
     return true;
 }
 

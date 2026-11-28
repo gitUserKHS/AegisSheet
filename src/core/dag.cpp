@@ -275,8 +275,13 @@ void DependencyGraph::recalculate_parallel(
             for (const auto& node : level) {
                 futs.push_back(pool.enqueue([&, node]() { return evaluator(node); }));
             }
+            // Wait for the whole wavefront before writing any result: the applier mutates column
+            // caches (and may add columns for a spill) that workers are still reading.
+            std::vector<CellValue> values;
+            values.reserve(level.size());
+            for (auto& f : futs) values.push_back(f.get());
             for (size_t i = 0; i < level.size(); ++i) {
-                applier(level[i], futs[i].get());
+                applier(level[i], values[i]);
             }
         }
     }

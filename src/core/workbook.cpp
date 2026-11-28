@@ -657,18 +657,20 @@ EditResult Workbook::set_cell(
         }
     }
 
-    Column& col = sh->columns[coord.col];
-    if (col.schema.encrypted && (!is_key_unlocked(col.schema.key_id) || !crypto_hooks_.encrypt_cell)) {
+    // Recalculation can spill a dynamic array past the last column and reallocate `columns`,
+    // so the column is looked up again after every step instead of held by reference.
+    auto col = [sh, c = coord.col]() -> Column& { return sh->columns[c]; };
+    if (col().schema.encrypted && (!is_key_unlocked(col().schema.key_id) || !crypto_hooks_.encrypt_cell)) {
         res.ok = false;
         res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
-        res.error = "Column '" + col.schema.name + "' is encrypted and locked";
+        res.error = "Column '" + col().schema.name + "' is encrypted and locked";
         return res;
     }
-    if (col.schema.encrypted && col.schema.enc_uid.empty()) {
+    if (col().schema.encrypted && col().schema.enc_uid.empty()) {
         // Never mix legacy and v2 ciphertexts inside one column: upgrade first
         std::string up_err;
-        ensure_column_uid(col);
-        if (col.schema.enc_uid.empty() && !upgrade_legacy_encryption(up_err, sh->name)) {
+        ensure_column_uid(col());
+        if (col().schema.enc_uid.empty() && !upgrade_legacy_encryption(up_err, sh->name)) {
             res.ok = false;
             res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
             res.error = up_err;
@@ -694,7 +696,7 @@ EditResult Workbook::set_cell(
         }
     };
 
-    if (col.schema.encrypted) {
+    if (col().schema.encrypted) {
         if (!trimmed.empty() && trimmed.front() == '=') {
             res.ok = false;
             res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
@@ -704,11 +706,11 @@ EditResult Workbook::set_cell(
         if (trimmed.empty()) {
             dag_.remove_formula(fkey);
             drop_own_spill();
-            col.clear_cell(coord.row);
+            col().clear_cell(coord.row);
             recalc_from(fkey);
             res.value = CellValue::empty();
         } else {
-            auto pr = parse_strict_value(raw_input, col.schema.type, col.schema.unit);
+            auto pr = parse_strict_value(raw_input, col().schema.type, col().schema.unit);
             if (!pr.ok) {
                 res.ok = false;
                 res.value = pr.value;
@@ -716,7 +718,7 @@ EditResult Workbook::set_cell(
                 return res;
             }
             std::string plain_raw = pr.value.to_storage_string(true);
-            auto blob = crypto_hooks_.encrypt_cell(col.schema, sh->name, coord.row, plain_raw);
+            auto blob = crypto_hooks_.encrypt_cell(col().schema, sh->name, coord.row, plain_raw);
             if (!blob) {
                 res.ok = false;
                 res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
@@ -725,7 +727,7 @@ EditResult Workbook::set_cell(
             }
             dag_.remove_formula(fkey);
             drop_own_spill();
-            col.set_encrypted_blob(coord.row, std::move(*blob));
+            col().set_encrypted_blob(coord.row, std::move(*blob));
             sh->max_row = std::max(sh->max_row, coord.row + 1);
             recalc_from(fkey);
             res.value = pr.value;
@@ -739,7 +741,7 @@ EditResult Workbook::set_cell(
             return res;
         }
 
-        col.set_formula(coord.row, std::string(trimmed), compiled);
+        col().set_formula(coord.row, std::string(trimmed), compiled);
         sh->max_row = std::max(sh->max_row, coord.row + 1);
 
         std::vector<FullCellKey> pts;
@@ -747,9 +749,9 @@ EditResult Workbook::set_cell(
         collect_deps(*compiled, sh->name, pts, rngs);
         dag_.set_formula_deps(fkey, std::move(pts), std::move(rngs));
         recalc_from(fkey);
-        res.value = col.get_value(coord.row);
+        res.value = col().get_value(coord.row);
     } else {
-        auto pr = parse_cell_input(raw_input, col.schema.type, col.schema.unit);
+        auto pr = parse_cell_input(raw_input, col().schema.type, col().schema.unit);
         if (!pr.ok) {
             res.ok = false;
             res.value = pr.value;
@@ -758,7 +760,7 @@ EditResult Workbook::set_cell(
         }
         dag_.remove_formula(fkey);
         drop_own_spill();
-        col.set_value(coord.row, pr.value);
+        col().set_value(coord.row, pr.value);
         if (!pr.value.is_empty()) {
             sh->max_row = std::max(sh->max_row, coord.row + 1);
         }
@@ -775,7 +777,7 @@ EditResult Workbook::set_cell(
         RawCellState commit_before = before;
         RawCellState commit_after = after;
         std::string msg = message;
-        if (col.schema.encrypted) {
+        if (col().schema.encrypted) {
             redact_state(commit_before);
             redact_state(commit_after);
             if (msg.empty()) {

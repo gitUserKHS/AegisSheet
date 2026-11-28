@@ -18,6 +18,13 @@
 #include "security/wasm_sandbox.hpp"
 #include "fuzz_util.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -119,6 +126,31 @@ void mutate(Bytes& b, Rng& rng, size_t max_size) {
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
+// The input being processed, so a hard crash (access violation, stack overflow) still leaves a
+// reproducer behind: escaped C++ exceptions are caught normally, SEH faults land in on_crash.
+const char* g_target = nullptr;
+const Bytes* g_input = nullptr;
+uint64_t g_index = 0;
+
+#ifdef _WIN32
+LONG WINAPI on_crash(EXCEPTION_POINTERS* ep) {
+    if (g_target && g_input) {
+        const std::string name = std::string("fuzz-crash-") + g_target + ".bin";
+        if (FILE* f = std::fopen(name.c_str(), "wb")) {
+            std::fwrite(g_input->data(), 1, g_input->size(), f);
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "  [CRASH] %s #%llu: exception 0x%08lX, input saved to %s (%zu bytes)\n", g_target,
+                     static_cast<unsigned long long>(g_index),
+                     ep && ep->ExceptionRecord ? static_cast<unsigned long>(ep->ExceptionRecord->ExceptionCode) : 0UL,
+                     name.c_str(), g_input->size());
+        std::fflush(stderr);
+    }
+    std::fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 struct Stats {
     uint64_t runs = 0, accepted = 0;
     double slowest_ms = 0;
@@ -162,12 +194,20 @@ struct Fuzzer {
         Rng rng(seed ^ std::hash<std::string_view>{}(target));
         Stats st;
         const auto t0 = std::chrono::steady_clock::now();
-        for (const auto& c : corpus) run(target, st.runs, st, [&] { return fn(c); }); // the seeds themselves
+        g_target = target;
+        for (const auto& c : corpus) { // the seeds themselves
+            g_input = &c;
+            g_index = st.runs;
+            run(target, st.runs, st, [&] { return fn(c); });
+        }
         for (uint64_t i = 0; i < iterations; ++i) {
             Bytes input = corpus[rng.below(corpus.size())];
             mutate(input, rng, max_size);
             const int before = failures;
+            g_input = &input;
+            g_index = i;
             run(target, i, st, [&] { return fn(input); });
+            g_input = nullptr;
             if (failures != before) { // keep the reproducer next to the working directory
                 const std::string name = std::string("fuzz-failure-") + target + "-" + std::to_string(i) + ".bin";
                 std::ofstream(name, std::ios::binary).write(reinterpret_cast<const char*>(input.data()),
@@ -179,12 +219,17 @@ struct Fuzzer {
         std::printf("  %-12s %6llu inputs  %5.1f%% accepted  slowest %7.1f ms  total %8.1f ms\n", target,
                     static_cast<unsigned long long>(st.runs), st.runs ? 100.0 * double(st.accepted) / double(st.runs) : 0.0,
                     st.slowest_ms, total);
+        std::fflush(stdout); // CI logs keep finished targets even if a later one crashes
+        g_target = nullptr;
     }
 };
 
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(on_crash);
+#endif
     Fuzzer f;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string_view k = argv[i];
@@ -277,7 +322,7 @@ int main(int argc, char** argv) {
     f.campaign("formula",
                {to_bytes("=SUM(A1:B3)*2-AVERAGE(B1:B3)"), to_bytes("=IF(A1>2,\"big\",VLOOKUP(A2,A1:B3,2,FALSE))"),
                 to_bytes("=TEXT(DATE(2026,1,31),\"yyyy-mm-dd\")&LEFT(\"한글abc\",2)"),
-                to_bytes("=SORT(UNIQUE(FILTER(A1:A3,B1:B3>1)))"), to_bytes("=SUMIFS(B:B,A:A,\">=2\")+XLOOKUP(3,A1:A3,B1:B3,\"none\")")},
+                to_bytes("=SORT(UNIQUE(FILTER(A1:A3,B1:B3>1)))"), to_bytes("=SORT(UNIQUE(FILTER(BA1:A3,B1:B3>1)))") /* CI crash reproducer */, to_bytes("=SUMIFS(B:B,A:A,\">=2\")+XLOOKUP(3,A1:A3,B1:B3,\"none\")")},
                2048, [](const Bytes& in) {
                    const std::string text = to_string(in);
                    auto cf = FormulaCompiler::compile(text);
