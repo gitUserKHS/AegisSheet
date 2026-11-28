@@ -470,7 +470,9 @@ int main(int argc, char** argv) {
         const auto u8 = path.u8string();
         const std::string path_utf8(u8.begin(), u8.end());
         f.campaign("aegis-file",
-                   {to_bytes(R"({"format":"AegisSheet-v1","version":2,"key_metadata":[],"sheets":[{"name":"S","frozen_rows":1,"max_row":3,"columns":[{"name":"A","type":"Any","unit":"","width_px":100,"values":[[0,"00123"],[1,"1-2","text"]],"formulas":[[2,"=A1&A2"]]}],"styles":[[0,0,{"b":true,"wrap":true}]],"row_heights":[[0,40]],"validations":[{"from":"A1","to":"A9","spec":"x,y"}],"merges":[["B1","C2"]]}],"commits":[]})")},
+                   {to_bytes(R"({"format":"AegisSheet-v1","version":2,"key_metadata":[],"sheets":[{"name":"S","frozen_rows":1,"max_row":3,"columns":[{"name":"A","type":"Any","unit":"","width_px":100,"values":[[0,"00123"],[1,"1-2","text"]],"formulas":[[2,"=A1&A2"]]}],"styles":[[0,0,{"b":true,"wrap":true}]],"row_heights":[[0,40]],"validations":[{"from":"A1","to":"A9","spec":"x,y"}],"merges":[["B1","C2"]]}],"commits":[]})"),
+                    // Scenario branches: base/head snapshots with values, a formula, a style and an encrypted cell
+                    to_bytes(R"({"format":"AegisSheet-v1","version":2,"key_metadata":[],"sheets":[{"name":"S","max_row":2,"columns":[{"name":"A","type":"Any","unit":"","width_px":100,"values":[[0,"10"],[1,"20"]]},{"name":"B","type":"Any","unit":"","width_px":100,"values":[]}]}],"commits":[],"active_scenario_branch":"main","scenario_branches":[{"name":"main","parent":"","base_commit_id":0,"created_ms":0,"base_snapshot":[{"name":"S","columns":[{"name":"A","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100},{"name":"B","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100}],"cells":[{"r":0,"c":0,"e":true,"v":"10"},{"r":1,"c":0,"e":true,"v":"20"}]}],"head_snapshot":[{"name":"S","columns":[{"name":"A","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100},{"name":"B","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100}],"cells":[{"r":0,"c":0,"e":true,"v":"10"},{"r":1,"c":0,"e":true,"v":"20"}]}]},{"name":"alt","parent":"main","base_commit_id":0,"created_ms":0,"base_snapshot":[{"name":"S","columns":[{"name":"A","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100},{"name":"B","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100}],"cells":[{"r":0,"c":0,"e":true,"v":"10"},{"r":1,"c":0,"e":true,"v":"20"}]}],"head_snapshot":[{"name":"S","columns":[{"name":"A","type":"Any","unit":"","encrypted":false,"key_id":"","width_px":100},{"name":"B","type":"Any","unit":"","encrypted":true,"key_id":"k","enc_uid":"u1","width_px":100}],"cells":[{"r":0,"c":0,"e":true,"v":"15","st":{"b":true}},{"r":2,"c":0,"e":true,"f":true,"v":"=A1+A2"},{"r":0,"c":1,"enc":true,"blob":{"n":"000102030405060708090a0b","c":"aabb","t":"00112233445566778899aabbccddeeff"}}]}]}]})")},
                    1 << 16, [&](const Bytes& in) {
                        {
                            std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -479,7 +481,15 @@ int main(int argc, char** argv) {
                        Workbook wb;
                        security::CryptoKeyStore ks;
                        std::string err;
-                       return mcp::load_aegis_file(wb, ks, path_utf8, err);
+                       if (!mcp::load_aegis_file(wb, ks, path_utf8, err)) return false;
+                       // Exercise branch switching and merging on whatever branches survived parsing
+                       const auto branches = wb.versioning().list_scenario_branches();
+                       for (const auto& b : branches) (void)wb.versioning().checkout_scenario_branch(wb, b.name, err);
+                       for (const auto& b : branches) {
+                           if (b.name == wb.versioning().active_scenario_branch()) continue;
+                           (void)wb.versioning().merge_scenario_branch(wb, b.name, {}, "fuzz", MergeChoice::Theirs);
+                       }
+                       return true;
                    });
         std::error_code ec;
         std::filesystem::remove(path, ec);

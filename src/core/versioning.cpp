@@ -801,6 +801,40 @@ void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
     }
 }
 
+void VersionControl::encrypt_scenario_column(
+    std::string_view sheet,
+    uint32_t col,
+    const ColumnSchema& encrypted_schema,
+    const std::function<std::optional<EncryptedCellBlob>(uint64_t row, std::string_view plaintext)>& encrypt) {
+    auto convert = [&](ScenarioSnapshot& snap) {
+        for (auto& ss : snap.sheets) {
+            if (!sheet_iequals(ss.name, sheet) || col >= ss.columns.size()) continue;
+            if (ss.columns[col].encrypted) continue; // this snapshot already holds ciphertext only
+            ColumnSchema& cs = ss.columns[col];
+            cs.encrypted = true;
+            cs.key_id = encrypted_schema.key_id;
+            cs.enc_uid = encrypted_schema.enc_uid;
+            for (auto it = ss.cells.begin(); it != ss.cells.end();) {
+                if (it->first.col != col) { ++it; continue; }
+                ScenarioCellData& cd = it->second;
+                std::optional<EncryptedCellBlob> blob;
+                if (cd.exists && !cd.is_formula && !cd.raw_input.empty()) blob = encrypt(it->first.row, cd.raw_input);
+                cd.raw_input.clear();
+                cd.is_formula = cd.force_text = cd.is_error = false;
+                cd.encrypted = true;
+                cd.exists = blob.has_value();
+                cd.encrypted_blob = std::move(blob);
+                if (!cd.exists && !cd.style.has_value()) it = ss.cells.erase(it);
+                else ++it;
+            }
+        }
+    };
+    for (auto& [_, sb] : scenario_branches_) {
+        convert(sb.base_snapshot);
+        convert(sb.head_snapshot);
+    }
+}
+
 void VersionControl::rename_sheet_refs(std::string_view old_name, const std::string& new_name) {
     for (auto& c : commits_) {
         bool touched = false;
@@ -926,7 +960,9 @@ bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapsho
         return false;
     }
 
-    // Track sheets present in target snapshot so extra sheets can be removed cleanly after creation
+    // Track sheets present in target snapshot so extra sheets can be removed cleanly after creation.
+    // create_or_replace_sheet swaps the columns of an existing sheet and keeps the rest of it
+    // (merges, rules, filters, charts, panes, row heights, validations).
     std::set<std::string> keep_upper;
     for (const auto& ss : snap.sheets) {
         keep_upper.insert(ascii_upper(ss.name));
@@ -949,8 +985,10 @@ bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapsho
         for (const auto& [coord, cd] : ss.cells) {
             if (coord.col >= sh->columns.size()) continue;
             Column& col = sh->columns[coord.col];
-            if (cd.encrypted) {
-                if (cd.encrypted_blob.has_value()) {
+            if (col.schema.encrypted || cd.encrypted) {
+                // Fail-closed: an encrypted column only ever receives ciphertext, and ciphertext
+                // is never placed into a plaintext column
+                if (col.schema.encrypted && cd.encrypted && cd.encrypted_blob.has_value()) {
                     col.set_encrypted_blob(coord.row, *cd.encrypted_blob);
                     sh->max_row = std::max(sh->max_row, coord.row + 1);
                 }
@@ -1056,6 +1094,20 @@ void set_snapshot_cell(ScenarioSnapshot& snap, const ScenarioSnapshot& src_hint,
     else ds->cells[coord] = cd;
 }
 
+// Ciphertext is bound to its column (AAD v2 = enc_uid + key_id) and an encrypted column never takes
+// plaintext. Content may only move from `src` into `dst` when that column has the same encryption
+// identity on both sides (or does not exist yet in `dst`, which then copies `src`'s schema).
+bool column_encryption_compatible(const ScenarioSnapshot& dst, const ScenarioSnapshot& src,
+                                  std::string_view sheet, uint32_t col) {
+    const ScenarioSheetSnapshot* d = dst.find_sheet(sheet);
+    const ScenarioSheetSnapshot* s = src.find_sheet(sheet);
+    const ColumnSchema* dc = (d && col < d->columns.size()) ? &d->columns[col] : nullptr;
+    const ColumnSchema* sc = (s && col < s->columns.size()) ? &s->columns[col] : nullptr;
+    if (!dc || !sc) return true;
+    if (dc->encrypted != sc->encrypted) return false;
+    return !dc->encrypted || (dc->key_id == sc->key_id && dc->enc_uid == sc->enc_uid);
+}
+
 MergeResult execute_three_way_merge_impl(
     const ScenarioSnapshot& base_snap,
     const ScenarioSnapshot& ours_snap,
@@ -1089,12 +1141,23 @@ MergeResult execute_three_way_merge_impl(
         return rs;
     };
 
+    // Refuses (before anything is written) to move content across differently encrypted columns
+    auto encryption_guard = [&](const ThreeWayEntry& e) -> bool {
+        if (column_encryption_compatible(merged, theirs_snap, e.sheet, e.coord.col)) return true;
+        res.ok = false;
+        res.error = "Cannot merge " + e.sheet + "!" + e.coord.to_a1() +
+                    ": the column is encrypted differently on the two sides (ciphertext opens only in the "
+                    "column it was written for, and an encrypted column never takes plaintext)";
+        return false;
+    };
+
     for (const auto& entry : diff.entries) {
         FullCellKey key{entry.sheet, entry.coord};
         if (entry.kind == ThreeWayKind::OnlyOurs || entry.kind == ThreeWayKind::Convergent) {
             continue;
         }
         if (entry.kind == ThreeWayKind::OnlyTheirs) {
+            if (!entry.theirs.content_equals(entry.ours) && !encryption_guard(entry)) return res;
             set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, entry.theirs);
             ++res.auto_merged_count;
             CellChange ch;
@@ -1112,6 +1175,7 @@ MergeResult execute_three_way_merge_impl(
             const bool ours_content_chg = !entry.ours.content_equals(entry.base);
             const bool theirs_content_chg = !entry.theirs.content_equals(entry.base);
             if (!ours_content_chg && theirs_content_chg) {
+                if (!encryption_guard(entry)) return res;
                 combined.exists = entry.theirs.exists;
                 combined.is_formula = entry.theirs.is_formula;
                 combined.raw_input = entry.theirs.raw_input;
@@ -1153,6 +1217,7 @@ MergeResult execute_three_way_merge_impl(
             continue;
         }
         if (mr->choice == MergeChoice::Theirs) {
+            if (!entry.theirs.content_equals(entry.ours) && !encryption_guard(entry)) return res;
             set_snapshot_cell(merged, theirs_snap, entry.sheet, entry.coord, entry.theirs);
             ++res.resolved_conflict_count;
             CellChange ch;
@@ -1166,7 +1231,10 @@ MergeResult execute_three_way_merge_impl(
         }
 
         // MergeChoice::Manual
-        if (entry.encrypted) {
+        const ScenarioSheetSnapshot* manual_sheet = merged.find_sheet(entry.sheet);
+        const bool manual_col_encrypted = manual_sheet && entry.coord.col < manual_sheet->columns.size() &&
+                                          manual_sheet->columns[entry.coord.col].encrypted;
+        if (entry.encrypted || (manual_col_encrypted && mr->manual_input.has_value())) {
             res.ok = false;
             res.error = "Security policy forbids plaintext manual merge resolution on encrypted cell " +
                         entry.sheet + "!" + entry.coord.to_a1();

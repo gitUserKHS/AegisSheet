@@ -45,6 +45,7 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 | 스마트 아웃라인·KPI 바 | 분류나 날짜 열에서 **데이터 → 스마트 아웃라인**을 켜면 같은 값이 이어진 행을 그룹으로 접고(행 머리글 ▶/▼) 접힌 줄에 건수·합계·평균을 보여 줍니다. 편집하면 그룹을 다시 계산합니다. 위쪽 KPI 바는 현재 선택(또는 열)의 행 수·합계(Decimal128)·중앙값·결측·이상치를 표시합니다. |
 | JSONL 가져오기 | `.jsonl`·`.ndjson`을 열면 한 줄씩 스트리밍으로 읽어 파일 전체를 메모리에 올리지 않습니다. 중첩 키는 `user.id`처럼 펼치거나 JSON 텍스트로 보관합니다. `"00123"`은 문자열 그대로, `19.99` 같은 소수는 정확한 Decimal128로, 2^53을 넘는 정수는 반올림 없이 들어옵니다. 깨진 줄은 건너뛰고 다음 행에 섞이지 않습니다. SQL 결과를 시트에 연결해 두면 원본이 바뀐 뒤 다시 고칠 수 있습니다. |
 | WASM 사용자 함수 | **파일 → WASM 사용자 함수 불러오기**로 `.wasm`을 등록하고 `=WASM.MY_FUNC(A1, B1)`로 호출합니다. 모든 매개변수와 반환값이 `i64`이면 Decimal128을 10^9배 정수로 주고받아 `0.1 + 0.2`가 정확히 `0.3`입니다. 호출마다 연료 100,000, 메모리 1 MiB, 호출 깊이 64, 가져오기 금지가 적용되고 넘으면 `#WASM_LIMIT!`입니다. 모듈은 SHA-256과 함께 `.aegis`에 저장되며, 해시가 맞지 않는 파일은 열리지 않습니다. |
+| 시나리오 브랜치 | **시트 → 시나리오 브랜치 만들기**로 현재 상태에서 `scenario_optimistic` 같은 브랜치를 만들고, **시나리오 브랜치 전환**으로 오갑니다. **시나리오 3-Way 병합**은 공통 조상과 비교해 서로 다른 셀의 변경, 한쪽은 값·다른 쪽은 서식만 바꾼 변경을 자동으로 합치고, 같은 셀을 다르게 바꾼 충돌은 셀마다 Ours / Theirs / 직접 입력으로 고르게 합니다. 브랜치는 셀 값·수식·셀 서식·열 설정을 기록하며 병합 셀·조건부 서식·필터·차트 같은 시트 설정은 브랜치와 상관없이 유지됩니다. 나중에 열을 암호화하면 다른 브랜치의 그 열도 같은 키로 암호화됩니다. |
 | 셀 서식 | 두 번째 도구 모음: 굵게/기울임/밑줄(`Ctrl+B/I/U`), 글자색·채우기, 표시 형식(`#,##0`, `0.00`, `%`, `₩`, 날짜, 사용자 지정), 맞춤 |
 | 조건부 서식 | **조건부 서식 ▾** → `>=1000`, `<0`, `서울`, `*역*`, `서울\|부산` 같은 조건으로 셀 강조. 데이터 막대, 두 색조, 세 색조(중앙값), 상대·절대 참조를 쓰는 수식 규칙도 선택할 수 있습니다. |
 | 필터 | **필터**(`Ctrl+Shift+L`) → 머리글의 ▾ 단추로 표시할 고유값을 체크하거나 **조건 입력**을 선택합니다. 목록 위 검색 칸에 입력하면 일치하는 값만 보이고, 그대로 적용하면 검색된 값만 표시합니다. 고유값이 10,000개를 넘는 열은 바로 조건 입력으로 넘어갑니다. `>=10 AND <30`, `<5 OR >20`처럼 같은 열에 두 조건을 걸 수 있습니다. 숨겨진 행은 건너뛰고 상태 표시줄에 "N행 중 M행 표시" |
@@ -81,6 +82,7 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 - **AI 제안 영향 미리보기**: 수식 하나를 바꾸자는 제안이 어떤 집계 셀을 얼마나 바꾸는지 커밋 전에 계산하고, 셀 단위로 골라 승인합니다. 모든 변경에는 사람/AI 구분과 권한 토큰이 기록됩니다.
 - **민감정보 자동 탐지**: 평문으로 들어온 주민등록번호·카드 번호·API 키를 찾아 클릭 한 번으로 열을 암호화합니다.
 - **안전한 최적화와 정리**: 최적화는 결과 값이 100% 같을 때만 적용하고, 지저분한 보고서 시트는 원본을 건드리지 않고 분석용 표로 바꿉니다.
+- **예산 시나리오 분기·병합**: Git처럼 시나리오를 나눠 고치고 비교·병합합니다. 같은 셀을 다르게 고친 곳만 충돌로 보여 줍니다.
 - **VBA 대신 WASM**: 사용자 함수는 파일·네트워크에 접근할 수 없는 샌드박스에서 실행됩니다.
 - **200만 행 이상**: 희소 열 저장 + AVX2 SIMD 집계 (`SUM(A1:A2000000)` 0.2 ms 수준).
 - **열 단위 AES-256-GCM 암호화**: 잠긴 열은 `****`로 보이며 AI(MCP)에는 항상 가려집니다.
@@ -117,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 
 Windows에서 전체 빌드가 성공하면 `C:\AegisSheet`를 만들고 GUI, CLI, MCP 서버, 실행용 배치 파일, README를 자동으로 복사합니다. 다음 빌드에서 같은 파일을 갱신합니다. Visual C++ 런타임은 MSVC 실행 파일에 포함됩니다. 사용 중인 실행 파일을 Windows가 잠근 경우 해당 앱이나 서버를 닫고 빌드를 다시 실행하세요. CMake의 `AEGIS_DEPLOY_DIR` 값으로 설치 경로를 바꿀 수 있습니다. `-DAEGIS_DEPLOY_DIR=`를 지정하면 자동 복사를 끕니다.
 
-Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 48개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 18개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 일반 빌드와 ASAN 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다.
+Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 51개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 18개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 일반 빌드와 ASAN 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다.
 
 ### 실행 파일 (`build\`)
 
@@ -131,6 +133,9 @@ Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테�
   - `--validate-schema 스키마.json 데이터.csv|.xlsx|.aegis [--sheet 이름] [--output 결과.aegis|.xlsx] [--report 보고서.json]` — 열 계약 검사(CI·배치용). 종료 코드 0 = 모두 통과, 2 = 위반 있음(위반 행은 결과 파일의 `_Quarantine_<시트>`로), 1 = 오류. 스키마 형식은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#스키마-계약-파일)
   - `export-audit 파일.aegis [--format json|csv] [--output 경로] [--actor User|AI|System]` — 감사 로그 내보내기(암호화 열은 가림)
   - `optimize 입력.xlsx|.aegis [--dry-run] [--output 결과.aegis]` — 최적화 진단 또는 적용. 종료 코드 0 = 값 일치, 2 = 값이 달라져 적용하지 않음, 1 = 오류
+  - `branch 파일.aegis [list | create 이름 [설명] | checkout 이름 | delete 이름]` — 문서 안 시나리오 브랜치 관리
+  - `diff 왼쪽.aegis 오른쪽.aegis` — 두 파일의 값·수식·서식 차이
+  - `merge 기준.aegis 우리.aegis 상대.aegis --output 결과.aegis [--strategy ours|theirs]` — 3-way 병합. 종료 코드 0 = 성공, 2 = 해결되지 않은 충돌, 1 = 오류(서로 다르게 암호화된 열 사이의 병합 포함)
   - `import-jsonl 입력.jsonl|.ndjson [--output 결과.aegis] [--sheet 이름] [--no-flatten] [--sql "SELECT ..." --sql-sheet 이름]` — 스트리밍 가져오기와 SQL 결과 시트 연결
 - `aegis_mcp_server.exe` — MCP JSON-RPC 2.0 서버 (`--stdio` 또는 `--pipe <name>`, `--file <path.aegis>`, `--demo`, `--csv <sheet>:<path>`). 도구: 스키마·범위 읽기, SQL, `simulate_proposal`, `propose_batch_patch`, `inspect_formula_lineage`, `get_scientific_briefing`(원시 셀 대신 열 프로파일·이상치·중복·상관관계 요약, 암호화 열은 `****`), 감사 로그, WASM UDF
 

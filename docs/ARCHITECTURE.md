@@ -200,10 +200,14 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 
 - `VersionControl`은 동일 통합 문서 안에서 경량 시나리오 브랜치(`main`, `scenario_optimistic` 등)의 생성(`create_scenario_branch`), 전환(`checkout_scenario_branch`), 삭제(`delete_scenario_branch`), 3-Way 비교(`diff_scenario_branches`) 및 병합(`merge_scenario_branch`)을 제공합니다.
 - 두/세 `.aegis` 파일 간 비교·병합도 동일한 구조적 엔진(`diff_workbooks_2way`, `diff_workbooks_3way`, `merge_workbooks_3way`)으로 값·수식·서식(`CellStyle`) 차이를 계산합니다. 서로 다른 셀 변경이나 한쪽은 값·다른 쪽은 서식만 바꾼 변경은 무충돌 자동 병합되며, 같은 셀을 다르게 수정한 충돌은 해결안(`Ours` / `Theirs` / `Manual`)이 주어지기 전까지 원본을 변경하지 않고(Fail-Closed) 충돌 목록을 반환합니다.
-- 암호화 열의 스냅샷은 평문 없이 AEAD 암호문 블롭만 보존하며, `Manual` 평문 덮어쓰기는 보안 정책으로 차단됩니다. 시나리오 브랜치 상태는 `.aegis`에 영속화되며 CLI(`branch` / `diff` / `merge`)와 GUI 충돌 해결 다이얼로그에서 사용할 수 있습니다.
+- 암호화 열의 스냅샷은 평문 없이 AEAD 암호문 블롭만 보존하며, `Manual` 평문 덮어쓰기는 보안 정책으로 차단됩니다.
+- 브랜치 전환·병합은 셀 내용·수식·셀 서식·열 스키마만 바꾸고(`create_or_replace_sheet`), 병합 셀·조건부 서식·필터·차트·틀 고정·행 높이·유효성 검사는 시트에 그대로 둡니다.
+- 암호문은 쓰인 열에만 묶입니다(AAD v2 = `enc_uid` + `key_id`). 병합은 열의 암호화 여부·`key_id`·`enc_uid`가 양쪽에서 같을 때만 내용을 옮기고, 다르면 아무것도 쓰지 않고 실패합니다. 암호화 열에는 평문을, 평문 열에는 암호문을 넣지 않습니다.
+- `encrypt_existing_column`은 다른 브랜치 스냅샷(기준·최신)의 같은 열도 같은 키로 암호화합니다(`encrypt_scenario_column`). 그 브랜치로 돌아가도 값이 남고, 스냅샷과 `.aegis`에는 평문이 남지 않습니다. 수식 텍스트처럼 암호화할 수 없는 값은 버립니다. 시나리오 브랜치 상태는 `.aegis`에 영속화되며 CLI(`branch` / `diff` / `merge`)와 GUI 충돌 해결 다이얼로그에서 사용할 수 있습니다.
 
 ### 6.7 OS 종속 계층 추상화 & 헤드리스 빌드 (Phase 5.2)
 
 - `aegis_core`(`src/core/`)는 `<windows.h>` 의존성이 0건인 순수 C++20 계층입니다.
+- POSIX용 `crypto_posix.cpp`는 아직 AES-256-GCM·PBKDF2 백엔드가 없어 키 생성·암호화·복호화가 모두 실패합니다(fail-closed: 평문으로 대신 저장하지 않음). Named Pipe IPC(`ipc_posix.cpp`)도 비활성이며 `--stdio`만 지원합니다.
 - 암호화(`platform_crypto.hpp` → `crypto_win32.cpp` / `crypto_posix.cpp`), UTF-8 경로·원자적 쓰기 잠금(`platform_io.hpp` → `platform_io_win32.cpp` / `platform_io_posix.cpp`), MCP 로컬 IPC(`mcp_server.hpp` → `ipc_win32.cpp` / `ipc_posix.cpp`)를 OS별 소스 파일로 분리해 `crypto.cpp`, `safe_io.cpp`, `jsonl.cpp`, `aegis_file.cpp`, `mcp_server.cpp`에서 플랫폼 헤더를 제거했습니다.
 - `CMakeLists.txt`의 `AEGIS_BUILD_GUI=OFF` 옵션으로 Direct2D/Win32 GUI 의존성 없이 헤드리스 바이너리(`aegis_cli`, `aegis_mcp_server`, `aegis_tests`, `aegis_fuzz`)만 독립 빌드할 수 있습니다.

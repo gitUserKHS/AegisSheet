@@ -2111,6 +2111,7 @@ public:
             if (!wb_.get_sheet(active_sheet_) && !names.empty()) active_sheet_ = names.front();
             anchor_ = active_ = {0, 0};
             scroll_row_ = scroll_col_ = 0;
+            dirty_ = true; // the cells and the active branch changed
             status_msg_ = "시나리오 브랜치 '" + wb_.versioning().active_scenario_branch() + "'로 전환했습니다";
         }
         sync_formula_bar();

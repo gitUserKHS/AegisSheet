@@ -4009,6 +4009,146 @@ bool test_platform_abstraction_and_encrypted_branch_safety() {
     return true;
 }
 
+// 51. Review fixes for Phase 5: later-encrypted columns keep their branch values (encrypted), merges
+//     never move content across differently encrypted columns. Also pins down that branch switches
+//     and merges keep sheet metadata (merges, rules, panes, row heights, validations).
+bool test_phase5_review_fixes() {
+    using namespace aegis;
+
+    // --- Checkout and merge replace cells only; merges, rules, panes, row heights, validations stay (coverage) ---
+    {
+        Workbook wb;
+        wb.create_sheet("Plan", {
+            {"Item", StrongType::String, {}, false, ""},
+            {"Budget", StrongType::Decimal128, {}, false, ""}
+        });
+        wb.set_cell("Plan", {0, 0}, "Rent");
+        wb.set_cell("Plan", {0, 1}, "1000.50");
+        wb.set_cell("Plan", {1, 0}, "Ads");
+        wb.set_cell("Plan", {1, 1}, "200");
+        Sheet* sh = wb.get_sheet("Plan");
+        sh->merges.push_back({{5, 0}, {5, 1}});
+        CellStyle hl;
+        hl.bold = true;
+        sh->cond_rules.push_back(CondRule{{0, 1}, {9, 1}, ">500", hl, CondKind::Highlight});
+        sh->frozen_rows = 1;
+        sh->row_heights[0] = 40;
+        DataValidation dv;
+        dv.range = {{0, 0}, {9, 0}};
+        dv.items = {"Rent", "Ads", "Ops"};
+        sh->validations.push_back(dv);
+        auto metadata_intact = [&](const char* when) {
+            const Sheet* s = wb.get_sheet("Plan");
+            const bool ok = s && s->merges.size() == 1 && s->cond_rules.size() == 1 && s->frozen_rows == 1 &&
+                            s->row_heights.size() == 1 && s->validations.size() == 1;
+            if (!ok) std::cerr << "  metadata lost after " << when << "\n";
+            return ok;
+        };
+
+        std::string err;
+        const uint64_t rev0 = wb.revision();
+        EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "optimistic", "", err));
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "optimistic", err));
+        EXPECT_TRUE(wb.revision() > rev0); // view caches keyed by revision rebuild after a switch
+        EXPECT_TRUE(metadata_intact("checkout optimistic"));
+        EXPECT_TRUE(wb.set_cell("Plan", {1, 1}, "350").ok);
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+        EXPECT_TRUE(metadata_intact("checkout main"));
+        EXPECT_EQ(wb.get_display_value("Plan", {1, 1}), std::string("200"));
+        auto mr = wb.versioning().merge_scenario_branch(wb, "optimistic");
+        EXPECT_TRUE(mr.ok);
+        EXPECT_TRUE(metadata_intact("merge"));
+        EXPECT_EQ(wb.get_display_value("Plan", {1, 1}), std::string("350"));
+        EXPECT_EQ(wb.get_display_value("Plan", {0, 1}), std::string("1000.5"));
+    }
+
+    // --- Encrypting a column later encrypts it in the other branches too (no loss, no plaintext) ---
+    {
+        Workbook wb;
+        wb.create_sheet("HR", {
+            {"Name", StrongType::String, {}, false, ""},
+            {"Salary", StrongType::Decimal128, {}, false, ""}
+        });
+        wb.set_cell("HR", {0, 0}, "Kim");
+        wb.set_cell("HR", {0, 1}, "5000000");
+        security::CryptoKeyStore ks;
+        ks.attach_to_workbook(wb);
+        std::string err;
+        EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "raise", "", err));
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "raise", err));
+        EXPECT_TRUE(wb.set_cell("HR", {0, 1}, "7770001").ok);
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+
+        EXPECT_TRUE(ks.encrypt_existing_column(wb, "HR", 1, "hr-key", "Branch#2026", err));
+        for (const auto& b : wb.versioning().list_scenario_branches()) {
+            for (const auto* snap : {&b.base_snapshot, &b.head_snapshot}) {
+                const auto* ss = snap->find_sheet("HR");
+                EXPECT_TRUE(ss && ss->columns.size() > 1 && ss->columns[1].encrypted);
+                for (const auto& [coord, cd] : ss->cells) {
+                    if (coord.col == 1) EXPECT_TRUE(cd.encrypted && cd.raw_input.empty() && cd.encrypted_blob.has_value());
+                }
+            }
+        }
+        const auto path = std::filesystem::temp_directory_path() / "aegis_review_p5_branch_enc.aegis";
+        const std::string path_u8 = security::fs_path_to_utf8(path);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            EXPECT_TRUE(text.find("7770001") == std::string::npos);
+            EXPECT_TRUE(text.find("5000000") == std::string::npos);
+        }
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "raise", err));
+        EXPECT_EQ(wb.get_display_value("HR", {0, 1}, false), std::string("7770001")); // key still unlocked
+        ks.lock_all();
+        EXPECT_EQ(wb.get_display_value("HR", {0, 1}, false), std::string("****"));
+    }
+
+    // --- 3-way merge refuses to move content across differently encrypted columns ---
+    {
+        auto make = [](Workbook& w) {
+            w.create_sheet("S", {
+                {"K", StrongType::String, {}, false, ""},
+                {"V", StrongType::Any, {}, false, ""}
+            });
+            w.set_cell("S", {0, 0}, "a");
+            w.set_cell("S", {0, 1}, "10");
+        };
+        std::string err;
+        {
+            // theirs encrypted V and changed it; ours kept V in plaintext
+            Workbook base, ours, theirs;
+            make(base); make(ours); make(theirs);
+            security::CryptoKeyStore kt;
+            kt.attach_to_workbook(theirs);
+            EXPECT_TRUE(kt.encrypt_existing_column(theirs, "S", 1, "k1", "Theirs#2026", err));
+            EXPECT_TRUE(theirs.set_cell("S", {0, 1}, "99").ok);
+            auto r = VersionControl::merge_workbooks_3way(base, ours, theirs);
+            EXPECT_TRUE(!r.ok && r.error.find("encrypted differently") != std::string::npos);
+            EXPECT_TRUE(!ours.get_sheet("S")->columns[1].schema.encrypted);
+            EXPECT_EQ(ours.get_display_value("S", {0, 1}), std::string("10")); // untouched
+        }
+        {
+            // ours encrypted V; theirs changed V in plaintext: plaintext must not enter the encrypted column
+            Workbook base, ours, theirs;
+            make(base); make(ours); make(theirs);
+            security::CryptoKeyStore ko;
+            ko.attach_to_workbook(ours);
+            EXPECT_TRUE(ko.encrypt_existing_column(ours, "S", 1, "k2", "Ours#2026", err));
+            EXPECT_TRUE(theirs.set_cell("S", {0, 1}, "123456").ok);
+            auto r = VersionControl::merge_workbooks_3way(base, ours, theirs);
+            EXPECT_TRUE(!r.ok);
+            const Column& col = ours.get_sheet("S")->columns[1];
+            EXPECT_TRUE(col.schema.encrypted && col.get_encrypted_blob(0) != nullptr);
+            EXPECT_TRUE(col.get_raw_non_formula_value(0).is_empty());
+        }
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -4074,6 +4214,7 @@ int main() {
     run_test("48. Review fixes: JSONL rollback & exact numbers, exact SQL aggregates, WASM restore & traps", test_phase4_review_fixes);
     run_test("49. Local Scenario Branches, 3-Way Diff/Merge (Values/Formulas/Styles) & Persistence", test_scenario_branches_and_three_way_merge);
     run_test("50. Platform Abstraction (Crypto/IO) & Fail-Closed Encrypted Scenario Safety", test_platform_abstraction_and_encrypted_branch_safety);
+    run_test("51. Review fixes: branch-safe column encryption, merge encryption guard (+ branch switch keeps sheet metadata)", test_phase5_review_fixes);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

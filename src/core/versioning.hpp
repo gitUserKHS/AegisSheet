@@ -5,6 +5,7 @@
 #include "core/types.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -330,6 +331,16 @@ public:
     [[nodiscard]] std::vector<ScenarioBranch> list_scenario_branches() const;
     [[nodiscard]] const ScenarioBranch* find_scenario_branch(std::string_view name) const noexcept;
     void restore_scenario_state(std::string active_branch, std::vector<ScenarioBranch> branches);
+
+    // Called when a live column is encrypted: the same column in every stored branch snapshot is
+    // encrypted too (with `encrypted_schema`'s key identity), so switching back to a branch keeps
+    // its values instead of losing them. A value `encrypt` cannot encrypt (and any formula text)
+    // is dropped, never kept as plaintext. redact_column() afterwards scrubs whatever remains.
+    void encrypt_scenario_column(
+        std::string_view sheet,
+        uint32_t col,
+        const ColumnSchema& encrypted_schema,
+        const std::function<std::optional<EncryptedCellBlob>(uint64_t row, std::string_view plaintext)>& encrypt);
 
     [[nodiscard]] static ScenarioSnapshot capture_scenario_snapshot(const Workbook& wb);
     static bool apply_scenario_snapshot(Workbook& wb, const ScenarioSnapshot& snap, std::string& out_error);

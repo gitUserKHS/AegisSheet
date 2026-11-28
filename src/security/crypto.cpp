@@ -303,6 +303,17 @@ bool CryptoKeyStore::encrypt_existing_column(
     for (auto& [r, blob] : encrypted) {
         col.set_encrypted_blob(r, std::move(blob));
     }
+    // Other scenario branches hold their own values of this column: encrypt them with the same
+    // key identity so those branches keep their data, then scrub any plaintext that is left
+    wb.versioning().encrypt_scenario_column(
+        sh->name, col_idx, target_schema,
+        [&](uint64_t row, std::string_view plain) -> std::optional<EncryptedCellBlob> {
+            const std::string aad = build_cell_aad(target_schema, sh->name, row);
+            return aes256_gcm_encrypt(
+                std::span<const uint8_t, 32>(*key),
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(plain.data()), plain.size()),
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+        });
     // Plaintext must not survive in the commit log, AI drafts or the in-memory undo stack
     wb.versioning().redact_column(sh->name, col_idx);
     wb.clear_undo_history();
