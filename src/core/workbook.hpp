@@ -166,8 +166,27 @@ struct CondExtent {
     double low = 0, high = 0, median = 0;
 };
 using CondExtentCache = std::map<const CondRule*, CondExtent>; // scoped to a single paint
+
+// Non-destructive 3-Layer sheet provenance (RawSnapshot -> _Tidy_ -> _Digest_)
+enum class SheetLayer : uint8_t { Standard = 0, RawSnapshot, Tidy, Digest };
+[[nodiscard]] inline std::string_view to_string(SheetLayer l) noexcept {
+    switch (l) {
+        case SheetLayer::Standard: return "Standard";
+        case SheetLayer::RawSnapshot: return "RawSnapshot";
+        case SheetLayer::Tidy: return "Tidy";
+        case SheetLayer::Digest: return "Digest";
+    }
+    return "Standard";
+}
+struct LayerLink {
+    SheetLayer layer = SheetLayer::Standard;
+    std::string source_sheet;
+    bool read_only = false;
+};
+
 struct Sheet {
     std::string name;
+    LayerLink layer_link{};
     std::vector<Column> columns;
     uint64_t max_row = 0;
     std::unordered_map<CellCoord, CellStyle, CellCoordHash> styles;

@@ -1,4 +1,5 @@
 #include "cli/utf8_args.hpp"
+#include "core/optimizer.hpp"
 #include "core/simd_kernels.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
@@ -182,7 +183,9 @@ void print_usage() {
                  "                                          moved to _Quarantine_<Sheet> in the output.\n"
                  "                                          exit 0 = all rows valid, 2 = violations, 1 = error\n"
                  "  aegis_cli export-audit <file.aegis> [--format json|csv] [--output <path>] [--actor User|AI|System]\n"
-                 "                                          export the workbook audit trail (encrypted columns redacted)\n";
+                 "                                          export the workbook audit trail (encrypted columns redacted)\n"
+                 "  aegis_cli optimize <input.xlsx|.aegis> [--dry-run] [--output <out.aegis>]\n"
+                 "                                          clean ghost styles/bloat and optimize bottleneck formulas\n";
 }
 
 std::wstring cli_wide(const std::string& s) {
@@ -477,6 +480,85 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
     return 0;
 }
 
+int cmd_optimize(const std::vector<std::string>& args, size_t first) {
+    if (first >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string in_path = args[first];
+    bool dry_run = false;
+    std::string output;
+    for (size_t i = first + 1; i < args.size(); ++i) {
+        if (args[i] == "--dry-run") dry_run = true;
+        else if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
+        else {
+            std::cout << "Unknown option: " << args[i] << "\n";
+            return 1;
+        }
+    }
+    if (output.empty()) dry_run = true; // default to non-destructive dry-run when no output specified
+
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    std::string err;
+    if (ends_with_ci(in_path, ".aegis")) {
+        if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err)) {
+            std::cout << "Load failed: " << err << "\n";
+            return 1;
+        }
+    } else {
+        auto x = aegis::io::import_xlsx_file(wb, in_path);
+        if (!x.ok) {
+            std::cout << "Import failed: " << x.error << "\n";
+            return 1;
+        }
+        ks.attach_to_workbook(wb);
+    }
+
+    aegis::OptimizeOptions opts;
+    opts.dry_run = dry_run;
+    opts.verify_values = true;
+    auto rep = aegis::SheetOptimizer::run(wb, opts);
+
+    const double before_kb = static_cast<double>(rep.memory_before_bytes) / 1024.0;
+    const double after_kb = static_cast<double>(rep.memory_after_bytes) / 1024.0;
+    const double saved_kb = std::max(0.0, before_kb - after_kb);
+
+    std::cout << "AegisSheet Optimizer (" << (dry_run ? "DRY-RUN" : "APPLY") << "): " << in_path << "\n"
+              << std::fixed << std::setprecision(2)
+              << "  memory before          : " << before_kb << " KB (" << (before_kb / 1024.0) << " MB)\n"
+              << "  memory after           : " << after_kb << " KB (" << (after_kb / 1024.0) << " MB)\n"
+              << "  memory saved           : " << saved_kb << " KB (" << (saved_kb / 1024.0) << " MB)\n"
+              << "  recalc time            : " << rep.recalc_before_ms << " ms -> " << rep.recalc_after_ms << " ms\n"
+              << "  ghost styles removed   : " << rep.ghost_styles_removed << "\n"
+              << "  duplicate rules removed: " << rep.duplicate_rules_removed << "\n"
+              << "  trailing cols trimmed  : " << rep.trailing_cols_trimmed << "\n"
+              << "  whole-col refs shrunk  : " << rep.whole_col_formulas_tightened << "\n"
+              << "  VLOOKUPs collapsed     : " << rep.vlookup_formulas_collapsed
+              << " (into " << rep.vlookup_array_anchors_created << " dynamic array anchor(s))\n"
+              << "  value verification     : " << (rep.all_values_match ? "100% MATCH" : "MISMATCH")
+              << " (" << rep.verified_cells << " verified, " << rep.mismatched_cells << " mismatched)\n";
+
+    for (const auto& b : rep.bottlenecks) {
+        std::cout << "  [" << aegis::to_string(b.kind) << "] " << b.sheet << "!" << b.start.to_a1()
+                  << (b.start == b.end ? "" : (":" + b.end.to_a1()))
+                  << " (" << b.formula_count << " formula(s)) -> " << b.suggested_rewrite << "\n";
+        if (!b.sql_alternative.empty()) {
+            std::cout << "      SQL alternative: " << b.sql_alternative << "\n";
+        }
+    }
+
+    if (!rep.all_values_match) return 2;
+    if (!dry_run && !output.empty()) {
+        if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
+            std::cout << "Save failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "  wrote optimized workbook: " << output << "\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -492,6 +574,7 @@ int main(int argc, char** argv) {
         if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
         if (a == "--validate-schema") return cmd_validate_schema(args, i + 1);
         if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, i + 1);
+        if (a == "optimize" || a == "--optimize") return cmd_optimize(args, i + 1);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }

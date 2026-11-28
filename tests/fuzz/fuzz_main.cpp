@@ -11,6 +11,7 @@
 #include "core/regex_lite.hpp"
 #include "core/schema_contract.hpp"
 #include "core/sql_engine.hpp"
+#include "core/tidy_engine.hpp"
 #include "core/types.hpp"
 #include "core/workbook.hpp"
 #include "io/xlsx.hpp"
@@ -429,6 +430,17 @@ int main(int argc, char** argv) {
                 to_bytes("AKIAIOSFODNN7EXAMPLE"), to_bytes("2026-11-29")},
                1 << 14, [](const Bytes& in) {
                    return security::PiiScanner::detect_cell_pii(to_string(in)).has_value();
+               });
+
+    // Tidy recipe JSON parser: mutated recipes must never crash or throw
+    f.campaign("tidy-recipe",
+               {to_bytes(R"({"version":1,"header_start_row":2,"header_row_count":2,"data_start_row":4,"unmerge_and_fill_down":true,"drop_subtotal_rows":true,"unpivot":true,"var_name":"Period","val_name":"Value","id_cols":[0,1],"value_cols":[2,3,4],"column_names":["Region","Item","1월","2월","3월"]})")},
+               1 << 14, [](const Bytes& in) {
+                   std::string err;
+                   auto r = TidyRecipe::from_json(to_string(in), err);
+                   if (!r) return false;
+                   auto r2 = TidyRecipe::from_json(r->to_json(), err);
+                   return r2.has_value();
                });
 
     // .aegis documents (JSON on disk)

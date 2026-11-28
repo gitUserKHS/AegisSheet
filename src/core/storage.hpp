@@ -166,6 +166,9 @@ public:
     [[nodiscard]] RangeAggResult aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2 = true) const;
 
     [[nodiscard]] ColumnStats compute_stats(uint64_t sheet_max_row) const;
+    [[nodiscard]] size_t memory_bytes() const noexcept;
+    size_t compact();
+    void for_each_chunk(const std::function<void(uint64_t chunk_id, const ColumnChunk&)>& fn) const;
     [[nodiscard]] uint64_t max_row_index() const noexcept;
     [[nodiscard]] size_t chunk_count() const noexcept { return chunks_.size(); }
 

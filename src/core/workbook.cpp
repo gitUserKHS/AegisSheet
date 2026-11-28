@@ -157,6 +157,7 @@ std::string validation_spec(const DataValidation& v) {
 Sheet Sheet::clone() const {
     Sheet s;
     s.name = name;
+    s.layer_link = layer_link;
     s.code_name = code_name;
     s.max_row = max_row;
     s.styles = styles;
@@ -668,6 +669,12 @@ EditResult Workbook::set_cell(
         res.ok = false;
         res.value = CellValue::from_error(ErrorCode::Ref);
         res.error = "Sheet not found: " + sheet_name;
+        return res;
+    }
+    if (sh->layer_link.read_only && actor_type != "human_undo" && actor_type != "human_redo" && actor_type != "system") {
+        res.ok = false;
+        res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
+        res.error = "Sheet '" + sh->name + "' is a read-only Raw snapshot (edit the _Tidy_ sheet instead)";
         return res;
     }
 
@@ -1742,6 +1749,12 @@ EditResult Workbook::set_cells_batch(
         res.ok = false;
         res.value = CellValue::from_error(ErrorCode::Ref);
         res.error = "Sheet not found: " + sheet_name;
+        return res;
+    }
+    if (sh->layer_link.read_only) {
+        res.ok = false;
+        res.value = CellValue::from_error(ErrorCode::SecurityBlocked);
+        res.error = "Sheet '" + sh->name + "' is a read-only Raw snapshot (edit the _Tidy_ sheet instead)";
         return res;
     }
 

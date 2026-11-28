@@ -140,6 +140,13 @@ bool save_aegis_file(
         if (!sh) continue;
         JsonValue sh_obj = JsonValue::object();
         sh_obj["name"] = sh->name;
+        if (sh->layer_link.layer != SheetLayer::Standard || !sh->layer_link.source_sheet.empty() || sh->layer_link.read_only) {
+            JsonValue ll = JsonValue::object();
+            ll["layer"] = static_cast<int64_t>(sh->layer_link.layer);
+            ll["source"] = sh->layer_link.source_sheet;
+            ll["read_only"] = sh->layer_link.read_only;
+            sh_obj["layer_link"] = std::move(ll);
+        }
         sh_obj["frozen_rows"] = int64_t(sh->frozen_rows);
         sh_obj["frozen_cols"] = int64_t(sh->frozen_cols);
         if (!sh->code_name.empty()) sh_obj["code_name"] = sh->code_name;
@@ -552,6 +559,13 @@ bool load_aegis_file(
         if (auto* v = sh_v.get("frozen_rows"); v && v->as_int()) sh->frozen_rows = std::clamp<int64_t>(*v->as_int(),0,2000000);
         if (auto* v = sh_v.get("frozen_cols"); v && v->as_int()) sh->frozen_cols = uint32_t(std::clamp<int64_t>(*v->as_int(),0,1024));
         if (auto v = sh_v.get("code_name"); v && v->as_string()) sh->code_name = *v->as_string();
+        if (const auto* ll = sh_v.get("layer_link"); ll && ll->is_object()) {
+            if (const auto* l = ll->get("layer"); l && l->as_int()) {
+                sh->layer_link.layer = static_cast<SheetLayer>(std::clamp<int64_t>(*l->as_int(), 0, 3));
+            }
+            if (const auto* s = ll->get("source"); s && s->as_string()) sh->layer_link.source_sheet = *s->as_string();
+            if (const auto* ro = ll->get("read_only"); ro && ro->as_bool()) sh->layer_link.read_only = *ro->as_bool();
+        }
         // Keep the stored encryption identity exactly (empty = legacy v1 AAD, upgraded on unlock)
         for (size_t ci = 0; ci < sh->columns.size() && ci < file_uids.size(); ++ci) {
             if (sh->columns[ci].schema.encrypted) sh->columns[ci].schema.enc_uid = file_uids[ci];

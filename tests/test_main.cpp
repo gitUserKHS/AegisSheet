@@ -4,9 +4,12 @@
 #include "core/schema_contract.hpp"
 #include "core/dag.hpp"
 #include "core/formula.hpp"
+#include "core/optimizer.hpp"
+#include "core/profiler.hpp"
 #include "core/simd_kernels.hpp"
 #include "core/sql_engine.hpp"
 #include "core/storage.hpp"
+#include "core/tidy_engine.hpp"
 #include "core/types.hpp"
 #include "core/versioning.hpp"
 #include "core/workbook.hpp"
@@ -2769,6 +2772,431 @@ bool test_pii_scanner_and_one_click_encrypt() {
     return true;
 }
 
+// 40. Phase 3 / Task 3.1: Bloat Cleanup (500k Ghost Styles) & 10k VLOOKUP Vectorization
+bool test_bloat_and_formula_optimizer() {
+    using namespace aegis;
+    Workbook wb;
+    wb.create_sheet("Lookup", {
+        {"Code", StrongType::String, {}, false, ""},
+        {"Price", StrongType::Decimal128, {}, false, ""},
+        {"Label", StrongType::String, {}, false, ""}
+    });
+    wb.create_sheet("Orders", {
+        {"Code", StrongType::String, {}, false, ""},
+        {"UnitPrice", StrongType::Decimal128, {}, false, ""},
+        {"ItemLabel", StrongType::String, {}, false, ""},
+        {"Summary", StrongType::Any, {}, false, ""},
+        {"UnusedTrail1", StrongType::Any, {}, false, ""},
+        {"UnusedTrail2", StrongType::Any, {}, false, ""}
+    });
+
+    Sheet* lsh = wb.get_sheet("Lookup");
+    Sheet* osh = wb.get_sheet("Orders");
+    EXPECT_TRUE(lsh && osh);
+
+    // Populate 200-row lookup table (Decimal128 exact prices + string labels)
+    for (uint64_t r = 0; r < 200; ++r) {
+        std::string code = "SKU-" + std::to_string(1000 + r);
+        lsh->columns[0].set_value(r, CellValue::from_string(code));
+        lsh->columns[1].set_value(r, CellValue::from_decimal(Decimal128::from_string(std::to_string(100 + r) + ".25")));
+        lsh->columns[2].set_value(r, CellValue::from_string("Product_" + std::to_string(r)));
+    }
+    lsh->max_row = 200;
+
+    // Populate 10,000 orders with 10,000 repeated VLOOKUPs (5,000 Decimal128 + 5,000 String = 10,000 VLOOKUPs!)
+    constexpr uint64_t N_ROWS = 5'000;
+    for (uint64_t r = 0; r < N_ROWS; ++r) {
+        std::string code = "SKU-" + std::to_string(1000 + (r % 200));
+        osh->columns[0].set_value(r, CellValue::from_string(code));
+        std::string f1 = "=VLOOKUP(A" + std::to_string(r + 1) + ", Lookup!$A$1:$C$200, 2, FALSE)";
+        std::string f2 = "=VLOOKUP(A" + std::to_string(r + 1) + ", Lookup!$A$1:$C$200, 3, FALSE)";
+        osh->columns[1].set_formula(r, f1, FormulaCompiler::compile(f1));
+        osh->columns[2].set_formula(r, f2, FormulaCompiler::compile(f2));
+    }
+    // Add a whole-column ref formula and a volatile TODAY() formula
+    osh->columns[3].set_formula(0, "=SUM(B:B)", FormulaCompiler::compile("=SUM(B:B)"));
+    osh->columns[3].set_formula(1, "=TODAY()", FormulaCompiler::compile("=TODAY()"));
+    osh->max_row = 600'000; // oversized UsedRange!
+
+    // Plant 500,000 ghost formatted cells (empty cells with residual fill/bold style)
+    CellStyle ghost_style;
+    ghost_style.bold = true;
+    ghost_style.fill_color = 0x1E293B;
+    osh->styles.reserve(500'000);
+    for (uint64_t r = 10'000; r < 510'000; ++r) {
+        osh->styles.emplace(CellCoord{r, 0}, ghost_style);
+    }
+    // Plant duplicate conditional formatting rules
+    CondRule cr{{0, 1}, {100, 1}, ">200", ghost_style, CondKind::Highlight};
+    osh->cond_rules.push_back(cr);
+    osh->cond_rules.push_back(cr);
+    osh->cond_rules.push_back(cr);
+
+    wb.rebuild_dag_and_recalc_all();
+    const CellValue orig_sum = wb.get_cell_value("Orders", {0, 3});
+    const CellValue orig_p0 = wb.get_cell_value("Orders", {0, 1});
+    const CellValue orig_p_last = wb.get_cell_value("Orders", {N_ROWS - 1, 1});
+    const CellValue orig_lbl_last = wb.get_cell_value("Orders", {N_ROWS - 1, 2});
+    EXPECT_TRUE(orig_p0.is_decimal() && orig_p_last.is_decimal());
+    EXPECT_EQ(orig_lbl_last.to_display_string(), std::string("Product_199"));
+
+    // 1. Dry-Run must not mutate original workbook and must detect all bloat & 10,000 VLOOKUPs
+    OptimizeOptions dry_opts;
+    dry_opts.dry_run = true;
+    auto dry_rep = SheetOptimizer::run(wb, dry_opts);
+    EXPECT_TRUE(dry_rep.ok && dry_rep.all_values_match);
+    EXPECT_EQ(dry_rep.mismatched_cells, 0ULL);
+    EXPECT_EQ(dry_rep.ghost_styles_removed, 500'000ULL);
+    EXPECT_EQ(dry_rep.duplicate_rules_removed, 2ULL);
+    EXPECT_EQ(dry_rep.trailing_cols_trimmed, 2ULL);
+    EXPECT_EQ(dry_rep.vlookup_formulas_collapsed, 10'000ULL);
+    EXPECT_EQ(dry_rep.vlookup_array_anchors_created, 2ULL);
+    EXPECT_TRUE(dry_rep.whole_col_formulas_tightened >= 1);
+    EXPECT_TRUE(dry_rep.memory_after_bytes * 2 < dry_rep.memory_before_bytes);
+    // Original workbook untouched after dry-run!
+    EXPECT_EQ(wb.get_sheet("Orders")->styles.size(), size_t(500'000));
+    EXPECT_EQ(wb.get_sheet("Orders")->columns[1].formulas_map().size(), size_t(N_ROWS));
+
+    // 2. Apply in-place and verify memory drop + 100% exact Decimal128/String output parity
+    OptimizeOptions apply_opts;
+    apply_opts.dry_run = false;
+    auto app_rep = SheetOptimizer::run(wb, apply_opts);
+    EXPECT_TRUE(app_rep.ok && app_rep.all_values_match);
+    EXPECT_EQ(app_rep.mismatched_cells, 0ULL);
+    EXPECT_EQ(wb.get_sheet("Orders")->styles.size(), size_t(0));
+    EXPECT_EQ(wb.get_sheet("Orders")->cond_rules.size(), size_t(1));
+    EXPECT_EQ(wb.get_sheet("Orders")->max_row, N_ROWS);
+    EXPECT_EQ(wb.get_sheet("Orders")->columns[1].formulas_map().size(), size_t(1)); // collapsed to 1 dynamic array!
+    EXPECT_EQ(wb.get_cell_value("Orders", {0, 1}), orig_p0);
+    EXPECT_EQ(wb.get_cell_value("Orders", {N_ROWS - 1, 1}), orig_p_last);
+    EXPECT_EQ(wb.get_cell_value("Orders", {N_ROWS - 1, 2}), orig_lbl_last);
+    EXPECT_EQ(wb.get_cell_value("Orders", {0, 3}), orig_sum);
+    return true;
+}
+
+// 41. Phase 3 / Task 3.2: Tidy Data Pipeline (Merged Headers + Subtotals + 12-Month Wide -> 3-Layer)
+bool test_tidy_data_3layer_pipeline() {
+    using namespace aegis;
+    Workbook wb;
+    std::vector<ColumnSchema> cols;
+    cols.push_back({"A", StrongType::Any, {}, false, ""});
+    cols.push_back({"B", StrongType::Any, {}, false, ""});
+    for (int m = 1; m <= 12; ++m) cols.push_back({"M" + std::to_string(m), StrongType::Any, {}, false, ""});
+    cols.push_back({"TotalCol", StrongType::Any, {}, false, ""});
+    wb.create_sheet("MonthlyReport", cols);
+    Sheet* sh = wb.get_sheet("MonthlyReport");
+    EXPECT_TRUE(sh != nullptr);
+
+    // Row 0: Title banner (merged across A1:O1)
+    wb.set_cell("MonthlyReport", {0, 0}, "2026년 월별 매출 보고서");
+    sh->merges.push_back({{0, 0}, {0, 14}});
+    // Row 1: Meta row
+    wb.set_cell("MonthlyReport", {1, 0}, "작성일: 2026-11-29");
+    // Row 2-3: 2-row multi-level merged header
+    wb.set_cell("MonthlyReport", {2, 0}, "지역");
+    wb.set_cell("MonthlyReport", {2, 1}, "제품");
+    sh->merges.push_back({{2, 0}, {3, 0}}); // vertical merge
+    sh->merges.push_back({{2, 1}, {3, 1}});
+    wb.set_cell("MonthlyReport", {2, 2}, "상반기");
+    sh->merges.push_back({{2, 2}, {2, 7}}); // horizontal merge over 1월..6월
+    wb.set_cell("MonthlyReport", {2, 8}, "하반기");
+    sh->merges.push_back({{2, 8}, {2, 13}}); // horizontal merge over 7월..12월
+    wb.set_cell("MonthlyReport", {2, 14}, "합계");
+    sh->merges.push_back({{2, 14}, {3, 14}});
+    for (int m = 1; m <= 12; ++m) {
+        wb.set_cell("MonthlyReport", {3, static_cast<uint32_t>(m + 1)}, std::to_string(m) + "월");
+    }
+
+    // Data rows: Seoul (rows 4, 5) + Seoul subtotal (row 6) + Busan (rows 7, 8) + Busan subtotal (row 9) + Grand Total (row 10)
+    auto set_prod_row = [&](uint64_t r, const std::string& reg, const std::string& prod, int base) {
+        if (!reg.empty()) wb.set_cell("MonthlyReport", {r, 0}, reg);
+        wb.set_cell("MonthlyReport", {r, 1}, prod);
+        for (int m = 1; m <= 12; ++m) {
+            std::string val = std::to_string(base + m * 10) + ".25";
+            wb.set_cell("MonthlyReport", {r, static_cast<uint32_t>(m + 1)}, val);
+        }
+        wb.set_cell("MonthlyReport", {r, 14}, "=SUM(C" + std::to_string(r + 1) + ":N" + std::to_string(r + 1) + ")");
+    };
+    set_prod_row(4, "서울", "노트북", 1000);
+    set_prod_row(5, "", "태블릿", 500); // blank Region -> must fill-down to "서울"!
+    wb.set_cell("MonthlyReport", {6, 0}, "서울 소계");
+    for (uint32_t c = 2; c <= 14; ++c) {
+        std::string col_a1 = CellCoord{0, c}.to_a1();
+        col_a1.pop_back();
+        wb.set_cell("MonthlyReport", {6, c}, "=SUM(" + col_a1 + "5:" + col_a1 + "6)");
+    }
+
+    set_prod_row(7, "부산", "노트북", 800);
+    set_prod_row(8, "", "태블릿", 400); // blank Region -> must fill-down to "부산"!
+    wb.set_cell("MonthlyReport", {9, 0}, "부산 소계");
+    for (uint32_t c = 2; c <= 14; ++c) {
+        std::string col_a1 = CellCoord{0, c}.to_a1();
+        col_a1.pop_back();
+        wb.set_cell("MonthlyReport", {9, c}, "=SUM(" + col_a1 + "8:" + col_a1 + "9)");
+    }
+
+    wb.set_cell("MonthlyReport", {10, 0}, "총계");
+    for (uint32_t c = 2; c <= 14; ++c) {
+        std::string col_a1 = CellCoord{0, c}.to_a1();
+        col_a1.pop_back();
+        wb.set_cell("MonthlyReport", {10, c}, "=" + col_a1 + "7+" + col_a1 + "10");
+    }
+
+    const Decimal128 expected_grand = wb.get_cell_value("MonthlyReport", {10, 14}).as_decimal().value();
+
+    // 1. Heuristic analysis & JSON recipe round-trip
+    auto ana = TidyEngine::analyze(wb, "MonthlyReport");
+    EXPECT_TRUE(ana.ok);
+    EXPECT_EQ(ana.skipped_title_rows.size(), size_t(2));
+    EXPECT_EQ(ana.suggested_recipe.header_start_row, 2ULL);
+    EXPECT_EQ(ana.suggested_recipe.header_row_count, 2U);
+    EXPECT_TRUE(ana.detected_wide_periods);
+    EXPECT_EQ(ana.detected_period_cols.size(), size_t(12));
+    EXPECT_EQ(ana.subtotal_rows.size(), size_t(3)); // 2 subtotals + 1 grand total
+    EXPECT_EQ(ana.suggested_recipe.column_names[2], std::string("상반기_1월"));
+    EXPECT_EQ(ana.suggested_recipe.column_names[13], std::string("하반기_12월"));
+
+    std::string rerr;
+    const std::string recipe_json = ana.suggested_recipe.to_json();
+    auto parsed_recipe = TidyRecipe::from_json(recipe_json, rerr);
+    EXPECT_TRUE(parsed_recipe.has_value());
+    EXPECT_EQ(parsed_recipe->value_cols.size(), size_t(12));
+    EXPECT_TRUE(parsed_recipe->unpivot);
+
+    // 2. Apply non-destructive 3-Layer pipeline
+    auto res = TidyEngine::apply(wb, "MonthlyReport", *parsed_recipe);
+    EXPECT_TRUE(res.ok);
+    EXPECT_EQ(res.source_data_rows, 4ULL);
+    EXPECT_EQ(res.subtotal_rows_excluded, 3ULL);
+    EXPECT_EQ(res.tidy_rows_written, 48ULL); // 4 rows * 12 months
+    EXPECT_TRUE(res.totals_match_exact);
+    EXPECT_EQ(res.tidy_grand_total, expected_grand); // Decimal128 error == 0!
+
+    // Verify _Tidy_ sheet provenance (_src_row) and fill-down Region
+    const Sheet* tidy_sh = wb.get_sheet("_Tidy_MonthlyReport");
+    const Sheet* dig_sh = wb.get_sheet("_Digest_MonthlyReport");
+    const Sheet* raw_sh = wb.get_sheet("MonthlyReport");
+    EXPECT_TRUE(tidy_sh && dig_sh && raw_sh);
+    EXPECT_EQ(raw_sh->layer_link.layer, SheetLayer::RawSnapshot);
+    EXPECT_TRUE(raw_sh->layer_link.read_only);
+    EXPECT_EQ(tidy_sh->layer_link.layer, SheetLayer::Tidy);
+    EXPECT_EQ(dig_sh->layer_link.layer, SheetLayer::Digest);
+    // Row 13 in _Tidy_ is the first month of row 6 (태블릿 in 서울, original row 6)
+    EXPECT_EQ(wb.get_display_value("_Tidy_MonthlyReport", {13, 0}), std::string("6"));
+    EXPECT_EQ(wb.get_display_value("_Tidy_MonthlyReport", {13, 1}), std::string("서울"));
+    EXPECT_EQ(wb.get_display_value("_Tidy_MonthlyReport", {13, 2}), std::string("태블릿"));
+
+    // Raw sheet is preserved intact and protected from accidental edits
+    auto blocked = wb.set_cell("MonthlyReport", {4, 2}, "999999");
+    EXPECT_TRUE(!blocked.ok && blocked.value.error() == ErrorCode::SecurityBlocked);
+    EXPECT_EQ(wb.get_display_value("MonthlyReport", {4, 2}), std::string("1010.25"));
+    return true;
+}
+
+// 42. Phase 3 / Task 3.3: AVX2 Scientific Profiler (1M rows < 50ms, Outliers, Duplicates, Correlation, Fail-Closed)
+bool test_avx2_scientific_profiler_and_security() {
+    using namespace aegis;
+
+    // 1. AVX2 vs Scalar kernel parity check
+    std::vector<double> test_vec(10'000);
+    for (size_t i = 0; i < test_vec.size(); ++i) test_vec[i] = static_cast<double>((i * 37) % 1000) * 0.5 - 100.0;
+    auto m_avx = simd::avx2_moments_f64_dense(test_vec.data(), test_vec.size());
+    auto m_sca = simd::scalar_moments_f64_dense(test_vec.data(), test_vec.size());
+    EXPECT_TRUE(std::abs(m_avx.mean - m_sca.mean) < 1e-9);
+    EXPECT_TRUE(std::abs(m_avx.stddev - m_sca.stddev) < 1e-9);
+    EXPECT_TRUE(std::abs(m_avx.skewness - m_sca.skewness) < 1e-9);
+    uint64_t h_avx[16]{}, h_sca[16]{};
+    simd::avx2_histogram_f64_dense(test_vec.data(), test_vec.size(), m_avx.min_val, m_avx.max_val, h_avx);
+    simd::scalar_histogram_f64_dense(test_vec.data(), test_vec.size(), m_sca.min_val, m_sca.max_val, h_sca);
+    for (int b = 0; b < 16; ++b) EXPECT_EQ(h_avx[b], h_sca[b]);
+
+    // 2. 1,000,000-row AVX2 numeric profiling + extreme outliers + r=1.0 correlation
+    constexpr uint64_t N = 1'000'000;
+    Workbook big_wb;
+    big_wb.create_sheet("Telemetry", {
+        {"SensorX", StrongType::Double, {}, false, ""},
+        {"SensorY", StrongType::Double, {}, false, ""}
+    });
+    std::vector<double> xs(N), ys(N);
+    for (uint64_t i = 0; i < N; ++i) {
+        double v = 50.0 + static_cast<double>(i % 20); // tight distribution in [50, 69]
+        xs[static_cast<size_t>(i)] = v;
+        ys[static_cast<size_t>(i)] = 2.5 * v + 10.0; // exact r = 1.0!
+    }
+    // Inject 15 extreme outliers into SensorX (and matching Y to keep r = 1.0)
+    for (size_t k = 0; k < 15; ++k) {
+        size_t pos = k * 50'000 + 7;
+        xs[pos] = 500'000.0 + static_cast<double>(k * 100);
+        ys[pos] = 2.5 * xs[pos] + 10.0;
+    }
+    EXPECT_TRUE(big_wb.bulk_load_doubles("Telemetry", 0, 0, xs));
+    EXPECT_TRUE(big_wb.bulk_load_doubles("Telemetry", 1, 0, ys));
+
+    const Sheet* tsh = big_wb.get_sheet("Telemetry");
+    const auto t0 = std::chrono::steady_clock::now();
+    ColumnProfile cp = ScientificProfiler::profile_column(*tsh, 0);
+    const double col_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(cp.has_numeric_stats);
+    EXPECT_EQ(cp.non_empty_count, N);
+    EXPECT_EQ(cp.iqr_outlier_count, 15ULL);
+    EXPECT_EQ(cp.mad_outlier_count, 15ULL);
+    uint64_t hist_sum = 0;
+    for (uint64_t b : cp.histogram) hist_sum += b;
+    EXPECT_EQ(hist_sum, N);
+#if !defined(__SANITIZE_ADDRESS__)
+    if (simd::cpu_supports_avx2()) {
+        EXPECT_TRUE(col_ms < 50.0);
+    }
+#else
+    (void)col_ms;
+#endif
+
+    // Check Pearson r = 1.0 across 1,000,000 rows
+    ProfileOptions popts;
+    popts.compute_duplicates = false;
+    popts.compute_correlations = true;
+    auto sprof = ScientificProfiler::profile_sheet(big_wb, "Telemetry", popts);
+    EXPECT_EQ(sprof.correlations.size(), size_t(1));
+    EXPECT_TRUE(std::abs(sprof.correlations[0].pearson_r - 1.0) < 1e-9);
+
+    // 3. Duplicate row detection + Fail-Closed encryption exclusion in Profile & _Digest_
+    Workbook qual_wb;
+    qual_wb.create_sheet("Records", {
+        {"Name", StrongType::String, {}, false, ""},
+        {"Score", StrongType::Double, {}, false, ""},
+        {"SecretSalary", StrongType::Decimal128, {}, false, ""}
+    });
+    const std::string secret_val = "777888999";
+    qual_wb.set_cell("Records", {0, 0}, "Alice"); qual_wb.set_cell("Records", {0, 1}, "10"); qual_wb.set_cell("Records", {0, 2}, secret_val);
+    qual_wb.set_cell("Records", {1, 0}, "Bob");   qual_wb.set_cell("Records", {1, 1}, "20"); qual_wb.set_cell("Records", {1, 2}, "1000000");
+    qual_wb.set_cell("Records", {2, 0}, "Alice"); qual_wb.set_cell("Records", {2, 1}, "10"); qual_wb.set_cell("Records", {2, 2}, "2000000");
+    qual_wb.set_cell("Records", {3, 0}, "Alice"); qual_wb.set_cell("Records", {3, 1}, "10"); qual_wb.set_cell("Records", {3, 2}, "3000000");
+
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(qual_wb);
+    std::string err;
+    EXPECT_TRUE(ks.encrypt_existing_column(qual_wb, "Records", 2, "prof-key", "ProfPass#2026", err));
+    ks.lock_all();
+
+    auto qprof = ScientificProfiler::profile_sheet(qual_wb, "Records");
+    EXPECT_EQ(qprof.duplicate_row_count, 2ULL); // 3 identical (Alice, 10) rows -> 2 duplicates
+    EXPECT_EQ(qprof.duplicate_clusters.size(), size_t(1));
+    EXPECT_EQ(qprof.duplicate_clusters[0].count, 3ULL);
+    // Encrypted column must have ZERO stats and badge "Encrypted (****)"
+    EXPECT_TRUE(qprof.columns[2].encrypted);
+    EXPECT_EQ(qprof.columns[2].badge, std::string("Encrypted (****)"));
+    EXPECT_TRUE(!qprof.columns[2].has_numeric_stats);
+    EXPECT_TRUE(qprof.correlations.empty()); // Encrypted numeric col excluded from correlation!
+
+    EXPECT_TRUE(ScientificProfiler::populate_digest_sheet(qual_wb, qprof));
+    EXPECT_EQ(qual_wb.get_display_value("_Digest_Records", {3, 1}), std::string("Encrypted (****)"));
+    EXPECT_EQ(qual_wb.get_display_value("_Digest_Records", {3, 4}), std::string("****"));
+    return true;
+}
+
+// 43. Phase 3 / Task 3.4: Smart Outline (500k rows), Live KPI Bar & MCP get_scientific_briefing
+bool test_smart_outline_kpi_and_mcp_briefing() {
+    using namespace aegis;
+
+    // 1. Smart Outline + KPI Bar on 50,000-row grouped sheet (plus 500k KPI speed check)
+    Workbook wb;
+    wb.create_sheet("Sales", {
+        {"Region", StrongType::String, {}, false, ""},
+        {"Revenue", StrongType::Decimal128, {}, false, ""},
+        {"SecretMargin", StrongType::Decimal128, {}, false, ""}
+    });
+    const std::string secret_margin = "991122334";
+    wb.set_cell("Sales", {0, 0}, "Region");
+    wb.set_cell("Sales", {0, 1}, "Revenue");
+    wb.set_cell("Sales", {0, 2}, "SecretMargin");
+    Sheet* sh = wb.get_sheet("Sales");
+    for (uint64_t r = 1; r <= 30; ++r) {
+        std::string reg = (r <= 10) ? "Seoul" : (r <= 20 ? "Busan" : "Incheon");
+        sh->columns[0].set_value(r, CellValue::from_string(reg));
+        sh->columns[1].set_value(r, CellValue::from_decimal(Decimal128::from_int64(static_cast<int64_t>(r * 100))));
+        sh->columns[2].set_value(r, CellValue::from_string(r == 1 ? secret_margin : "12345"));
+    }
+    sh->max_row = 31;
+
+    security::CryptoKeyStore ks;
+    security::WasmSandbox wasm;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    EXPECT_TRUE(ks.encrypt_existing_column(wb, "Sales", 2, "brief-key", "BriefPass#2026", err));
+    ks.lock_all();
+
+    // Build Smart Outline on Region column
+    auto ol = ScientificProfiler::build_smart_outline(wb, "Sales", 0, 1, false);
+    EXPECT_TRUE(ol.active);
+    EXPECT_EQ(ol.groups.size(), size_t(3));
+    EXPECT_EQ(ol.groups[0].label, std::string("Seoul"));
+    EXPECT_EQ(ol.groups[0].count, 10ULL);
+    EXPECT_EQ(ol.groups[0].sum, Decimal128::from_int64(5500)); // 100+200+...+1000
+    EXPECT_EQ(ol.visible_row_count(31), 31ULL);
+
+    // Collapse Seoul group -> visible rows drops by 9 (31 -> 22)
+    ol.groups[0].collapsed = true;
+    EXPECT_EQ(ol.visible_row_count(31), 22ULL);
+    auto m1 = ol.map_view_row(1);
+    EXPECT_TRUE(m1.is_group_header && m1.group_idx == 0 && m1.sheet_row == 1);
+    auto m2 = ol.map_view_row(2);
+    EXPECT_EQ(m2.sheet_row, 11ULL); // Busan starts right after collapsed Seoul!
+
+    // KPI bar on Revenue column vs encrypted SecretMargin column
+    auto kpi_rev = ScientificProfiler::compute_kpi_summary(wb, "Sales", {1, 1}, {30, 1});
+    EXPECT_TRUE(!kpi_rev.encrypted_redacted && kpi_rev.has_sum && kpi_rev.has_median);
+    EXPECT_EQ(kpi_rev.row_count, 30ULL);
+    EXPECT_EQ(kpi_rev.sum_dec, Decimal128::from_int64(46500)); // 100 * (30*31/2)
+    auto kpi_sec = ScientificProfiler::compute_kpi_summary(wb, "Sales", {1, 2}, {30, 2});
+    EXPECT_TRUE(kpi_sec.encrypted_redacted && !kpi_sec.has_sum);
+
+    // 500,000-row KPI computation speed check (< 50 ms)
+    Workbook huge_wb;
+    huge_wb.create_sheet("HalfM", {{"Val", StrongType::Double, {}, false, ""}});
+    std::vector<double> v500(500'000, 12.5);
+    EXPECT_TRUE(huge_wb.bulk_load_doubles("HalfM", 0, 0, v500));
+    const auto kt0 = std::chrono::steady_clock::now();
+    auto kpi_500 = ScientificProfiler::compute_kpi_summary(huge_wb, "HalfM", {0, 0}, {0, 0});
+    const double kpi_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - kt0).count();
+    EXPECT_EQ(kpi_500.row_count, 500'000ULL);
+    EXPECT_TRUE(kpi_500.has_sum && kpi_500.has_median);
+#if !defined(__SANITIZE_ADDRESS__)
+    EXPECT_TRUE(kpi_ms < 50.0);
+#else
+    (void)kpi_ms;
+#endif
+
+    // 2. MCP get_scientific_briefing via SecurityGatekeeper: token-efficient JSON & zero encrypted plaintext
+    wb.create_sheet("PrivateSheet", {{"Data", StrongType::String, {}, false, ""}});
+    wb.set_cell("PrivateSheet", {0, 0}, "TopSecretNote");
+
+    security::SecurityGatekeeper gk(wb, ks, wasm);
+    security::CapabilityToken tok;
+    tok.session_id = "analyst-ai";
+    tok.token_id = "tok-brief-01";
+    tok.allowed_sheets = {"Sales"};
+
+    mcp::McpServer srv(gk, tok);
+    std::string list = srv.process_json_message(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+    EXPECT_TRUE(list.find("get_scientific_briefing") != std::string::npos);
+
+    std::string brief = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_scientific_briefing","arguments":{"sheet":"Sales"}}})");
+    EXPECT_TRUE(brief.find("Encrypted (****)") != std::string::npos);
+    EXPECT_TRUE(brief.find("numeric_stats") != std::string::npos);
+    EXPECT_TRUE(brief.find("bloat") != std::string::npos);
+    EXPECT_EQ(brief.find(secret_margin), std::string::npos); // ZERO encrypted plaintext!
+    EXPECT_EQ(brief.find("TopSecretNote"), std::string::npos);
+
+    // Denied sheet blocked & audited
+    std::string denied = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_scientific_briefing","arguments":{"sheet":"PrivateSheet"}}})");
+    EXPECT_TRUE(denied.find("Access denied") != std::string::npos);
+    EXPECT_EQ(denied.find("TopSecretNote"), std::string::npos);
+    EXPECT_TRUE(gk.verify_audit_integrity());
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -2823,6 +3251,10 @@ int main() {
     run_test("37. AI Proposal Dry-Run Diff (Cascaded Deltas) & Partial Approval", test_proposal_dry_run_and_partial_approval);
     run_test("38. Unified Audit Trail (Actor/Token/Rationale/Redaction/Export)", test_unified_audit_trail_and_export);
     run_test("39. PII Auto-Detection & One-Click Column Encryption", test_pii_scanner_and_one_click_encrypt);
+    run_test("40. Sheet Optimizer: 500k Ghost Styles & 10k VLOOKUP Vectorization", test_bloat_and_formula_optimizer);
+    run_test("41. Tidy Data Pipeline: Merged Headers, Subtotals, 12m Unpivot & 3-Layer", test_tidy_data_3layer_pipeline);
+    run_test("42. AVX2 Scientific Profiler: 1M Rows, Outliers, Duplicates, Correlation & Crypto", test_avx2_scientific_profiler_and_security);
+    run_test("43. Smart Explorer: Outline Folding, 500k KPI Bar & MCP Scientific Briefing", test_smart_outline_kpi_and_mcp_briefing);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

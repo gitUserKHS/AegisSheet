@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <immintrin.h>
 #include <limits>
 
@@ -252,6 +253,216 @@ SimdAggResult agg_i64_masked(
         res.count = count;
     }
     return res;
+}
+
+void scalar_moments_f64_pass2(const double* data, size_t n, double mean, double& out_m2, double& out_m3) noexcept {
+    if (!data || n == 0) return;
+    double m2 = 0.0;
+    double m3 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = data[i] - mean;
+        const double d2 = d * d;
+        m2 += d2;
+        m3 += d2 * d;
+    }
+    out_m2 += m2;
+    out_m3 += m3;
+}
+
+void avx2_moments_f64_pass2(const double* data, size_t n, double mean, double& out_m2, double& out_m3) noexcept {
+    if (!data || n == 0) return;
+    if (!cpu_supports_avx2() || n < 8) {
+        scalar_moments_f64_pass2(data, n, mean, out_m2, out_m3);
+        return;
+    }
+
+    const __m256d v_mean = _mm256_set1_pd(mean);
+    __m256d v_m2_0 = _mm256_setzero_pd();
+    __m256d v_m2_1 = _mm256_setzero_pd();
+    __m256d v_m3_0 = _mm256_setzero_pd();
+    __m256d v_m3_1 = _mm256_setzero_pd();
+
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(data + i), v_mean);
+        const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(data + i + 4), v_mean);
+        const __m256d d0_2 = _mm256_mul_pd(d0, d0);
+        const __m256d d1_2 = _mm256_mul_pd(d1, d1);
+        v_m2_0 = _mm256_add_pd(v_m2_0, d0_2);
+        v_m2_1 = _mm256_add_pd(v_m2_1, d1_2);
+        v_m3_0 = _mm256_add_pd(v_m3_0, _mm256_mul_pd(d0_2, d0));
+        v_m3_1 = _mm256_add_pd(v_m3_1, _mm256_mul_pd(d1_2, d1));
+    }
+
+    const __m256d v_m2 = _mm256_add_pd(v_m2_0, v_m2_1);
+    const __m256d v_m3 = _mm256_add_pd(v_m3_0, v_m3_1);
+    alignas(32) double a2[4]{};
+    alignas(32) double a3[4]{};
+    _mm256_store_pd(a2, v_m2);
+    _mm256_store_pd(a3, v_m3);
+
+    double m2 = a2[0] + a2[1] + a2[2] + a2[3];
+    double m3 = a3[0] + a3[1] + a3[2] + a3[3];
+    for (; i < n; ++i) {
+        const double d = data[i] - mean;
+        const double d2 = d * d;
+        m2 += d2;
+        m3 += d2 * d;
+    }
+    out_m2 += m2;
+    out_m3 += m3;
+}
+
+SimdMomentResult scalar_moments_f64_dense(const double* data, size_t n) noexcept {
+    SimdMomentResult res{};
+    if (!data || n == 0) return res;
+    const SimdAggResult agg = scalar_agg_f64_dense(data, n);
+    res.sum = agg.sum;
+    res.min_val = agg.min_val;
+    res.max_val = agg.max_val;
+    res.count = agg.count;
+    res.mean = agg.sum / static_cast<double>(agg.count);
+    scalar_moments_f64_pass2(data, n, res.mean, res.m2, res.m3);
+    res.variance = (res.count > 1) ? (res.m2 / static_cast<double>(res.count - 1)) : 0.0;
+    res.stddev = std::sqrt(std::max(0.0, res.variance));
+    const double pop_sd = std::sqrt(std::max(0.0, res.m2 / static_cast<double>(res.count)));
+    res.skewness = (pop_sd > 1e-15) ? ((res.m3 / static_cast<double>(res.count)) / (pop_sd * pop_sd * pop_sd)) : 0.0;
+    res.used_avx2 = false;
+    return res;
+}
+
+SimdMomentResult avx2_moments_f64_dense(const double* data, size_t n) noexcept {
+    if (!data || n == 0) return {};
+    if (!cpu_supports_avx2() || n < 8) {
+        return scalar_moments_f64_dense(data, n);
+    }
+    SimdMomentResult res{};
+    const SimdAggResult agg = avx2_agg_f64_dense(data, n);
+    res.sum = agg.sum;
+    res.min_val = agg.min_val;
+    res.max_val = agg.max_val;
+    res.count = agg.count;
+    res.mean = agg.sum / static_cast<double>(agg.count);
+    avx2_moments_f64_pass2(data, n, res.mean, res.m2, res.m3);
+    res.variance = (res.count > 1) ? (res.m2 / static_cast<double>(res.count - 1)) : 0.0;
+    res.stddev = std::sqrt(std::max(0.0, res.variance));
+    const double pop_sd = std::sqrt(std::max(0.0, res.m2 / static_cast<double>(res.count)));
+    res.skewness = (pop_sd > 1e-15) ? ((res.m3 / static_cast<double>(res.count)) / (pop_sd * pop_sd * pop_sd)) : 0.0;
+    res.used_avx2 = true;
+    return res;
+}
+
+void scalar_histogram_f64_dense(const double* data, size_t n, double min_val, double max_val, uint64_t bins[16]) noexcept {
+    if (!data || n == 0 || !bins) return;
+    const double span = max_val - min_val;
+    if (!(span > 0.0) || !std::isfinite(span)) {
+        bins[0] += n;
+        return;
+    }
+    const double scale = 16.0 / span;
+    for (size_t i = 0; i < n; ++i) {
+        int idx = static_cast<int>((data[i] - min_val) * scale);
+        if (idx < 0) idx = 0;
+        else if (idx > 15) idx = 15;
+        ++bins[idx];
+    }
+}
+
+void avx2_histogram_f64_dense(const double* data, size_t n, double min_val, double max_val, uint64_t bins[16]) noexcept {
+    if (!data || n == 0 || !bins) return;
+    const double span = max_val - min_val;
+    if (!(span > 0.0) || !std::isfinite(span)) {
+        bins[0] += n;
+        return;
+    }
+    if (!cpu_supports_avx2() || n < 8) {
+        scalar_histogram_f64_dense(data, n, min_val, max_val, bins);
+        return;
+    }
+
+    const __m256d v_min = _mm256_set1_pd(min_val);
+    const __m256d v_scale = _mm256_set1_pd(16.0 / span);
+    const __m256d v_zero = _mm256_setzero_pd();
+    const __m256d v_maxb = _mm256_set1_pd(15.0);
+
+    size_t i = 0;
+    alignas(16) int32_t idx_a[4]{};
+    alignas(16) int32_t idx_b[4]{};
+    for (; i + 8 <= n; i += 8) {
+        __m256d a = _mm256_mul_pd(_mm256_sub_pd(_mm256_loadu_pd(data + i), v_min), v_scale);
+        __m256d b = _mm256_mul_pd(_mm256_sub_pd(_mm256_loadu_pd(data + i + 4), v_min), v_scale);
+        a = _mm256_min_pd(_mm256_max_pd(a, v_zero), v_maxb);
+        b = _mm256_min_pd(_mm256_max_pd(b, v_zero), v_maxb);
+        __m128i ia = _mm256_cvttpd_epi32(a);
+        __m128i ib = _mm256_cvttpd_epi32(b);
+        _mm_store_si128(reinterpret_cast<__m128i*>(idx_a), ia);
+        _mm_store_si128(reinterpret_cast<__m128i*>(idx_b), ib);
+        ++bins[idx_a[0]]; ++bins[idx_a[1]]; ++bins[idx_a[2]]; ++bins[idx_a[3]];
+        ++bins[idx_b[0]]; ++bins[idx_b[1]]; ++bins[idx_b[2]]; ++bins[idx_b[3]];
+    }
+    if (i < n) {
+        scalar_histogram_f64_dense(data + i, n - i, min_val, max_val, bins);
+    }
+}
+
+void scalar_dot_centered_f64(
+    const double* x, const double* y, size_t n,
+    double mx, double my,
+    double& out_sxy, double& out_sxx, double& out_syy) noexcept {
+    if (!x || !y || n == 0) return;
+    double sxy = 0.0, sxx = 0.0, syy = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double dx = x[i] - mx;
+        const double dy = y[i] - my;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    out_sxy += sxy;
+    out_sxx += sxx;
+    out_syy += syy;
+}
+
+void avx2_dot_centered_f64(
+    const double* x, const double* y, size_t n,
+    double mx, double my,
+    double& out_sxy, double& out_sxx, double& out_syy) noexcept {
+    if (!x || !y || n == 0) return;
+    if (!cpu_supports_avx2() || n < 8) {
+        scalar_dot_centered_f64(x, y, n, mx, my, out_sxy, out_sxx, out_syy);
+        return;
+    }
+    const __m256d v_mx = _mm256_set1_pd(mx);
+    const __m256d v_my = _mm256_set1_pd(my);
+    __m256d v_xy = _mm256_setzero_pd();
+    __m256d v_xx = _mm256_setzero_pd();
+    __m256d v_yy = _mm256_setzero_pd();
+
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m256d dx = _mm256_sub_pd(_mm256_loadu_pd(x + i), v_mx);
+        const __m256d dy = _mm256_sub_pd(_mm256_loadu_pd(y + i), v_my);
+        v_xy = _mm256_add_pd(v_xy, _mm256_mul_pd(dx, dy));
+        v_xx = _mm256_add_pd(v_xx, _mm256_mul_pd(dx, dx));
+        v_yy = _mm256_add_pd(v_yy, _mm256_mul_pd(dy, dy));
+    }
+    alignas(32) double xy[4]{}, xx[4]{}, yy[4]{};
+    _mm256_store_pd(xy, v_xy);
+    _mm256_store_pd(xx, v_xx);
+    _mm256_store_pd(yy, v_yy);
+    double sxy = xy[0] + xy[1] + xy[2] + xy[3];
+    double sxx = xx[0] + xx[1] + xx[2] + xx[3];
+    double syy = yy[0] + yy[1] + yy[2] + yy[3];
+    for (; i < n; ++i) {
+        const double dx = x[i] - mx;
+        const double dy = y[i] - my;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    out_sxy += sxy;
+    out_sxx += sxx;
+    out_syy += syy;
 }
 
 } // namespace aegis::simd

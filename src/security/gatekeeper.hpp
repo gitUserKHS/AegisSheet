@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/optimizer.hpp"
+#include "core/profiler.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
 #include "security/crypto.hpp"
@@ -181,6 +183,23 @@ public:
         double bottleneck_threshold_us = -1.0; // slowest 5% of timed formulas start here
     };
     [[nodiscard]] LineageView inspect_formula_lineage(const CapabilityToken& tok, const std::string& sheet, CellCoord coord, int max_depth = 6);
+
+    // Token-efficient 3-Layer + ColumnProfile + Quality + Correlation briefing for AI agents.
+    // Fail-closed: encrypted columns are excluded from all statistics and masked as ****.
+    struct ScientificBriefing {
+        bool ok = true;
+        std::string error;
+        std::string sheet;
+        SheetLayer layer = SheetLayer::Standard;
+        std::string source_sheet;
+        bool read_only = false;
+        std::vector<std::string> linked_sheets;
+        SheetProfile profile;
+        uint64_t ghost_style_cells = 0;
+        uint64_t bottleneck_formula_count = 0;
+        std::vector<PromptInjectionWarning> injection_warnings;
+    };
+    [[nodiscard]] ScientificBriefing get_scientific_briefing(const CapabilityToken& tok, const std::string& sheet);
 
     // Dry-run impact simulation without mutating workbook or creating a staging branch
     [[nodiscard]] DiffReport simulate_proposal(

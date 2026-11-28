@@ -288,6 +288,92 @@ SecurityGatekeeper::LineageView SecurityGatekeeper::inspect_formula_lineage(
     return view;
 }
 
+SecurityGatekeeper::ScientificBriefing SecurityGatekeeper::get_scientific_briefing(
+    const CapabilityToken& tok, const std::string& sheet) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    ScientificBriefing out;
+    out.sheet = sheet;
+    const std::string tid = tok.effective_token_id();
+
+    if (!is_sheet_allowed(tok, sheet)) {
+        out.ok = false;
+        out.error = "Access denied to sheet: " + sheet;
+        audit_.append("agent:" + tok.session_id, "get_scientific_briefing", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    const Sheet* sh = wb_.get_sheet(sheet);
+    if (!sh) {
+        out.ok = false;
+        out.error = "Sheet not found: " + sheet;
+        audit_.append("agent:" + tok.session_id, "get_scientific_briefing", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+
+    out.sheet = sh->name;
+    out.layer = sh->layer_link.layer;
+    out.source_sheet = sh->layer_link.source_sheet;
+    out.read_only = sh->layer_link.read_only;
+
+    // Collect 3-layer sibling sheets that are also permitted by the capability token
+    const std::string group_root = sh->layer_link.source_sheet.empty() ? sh->name : sh->layer_link.source_sheet;
+    for (const auto& sname : wb_.sheet_names()) {
+        if (sname == sh->name || !is_sheet_allowed(tok, sname)) continue;
+        const Sheet* other = wb_.get_sheet(sname);
+        if (!other) continue;
+        const std::string other_root = other->layer_link.source_sheet.empty() ? other->name : other->layer_link.source_sheet;
+        if (ascii_upper(other_root) == ascii_upper(group_root) &&
+            (other->layer_link.layer != SheetLayer::Standard || sh->layer_link.layer != SheetLayer::Standard)) {
+            out.linked_sheets.push_back(other->name);
+        }
+    }
+
+    out.profile = ScientificProfiler::profile_sheet(wb_, sh->name);
+
+    // Defense-in-depth: double-check encrypted columns carry zero stats & scan top values for prompt injection
+    for (auto& cp : out.profile.columns) {
+        if (cp.encrypted) {
+            cp.badge = "Encrypted (****)";
+            cp.top_values.clear();
+            cp.outlier_sample_rows.clear();
+            cp.has_numeric_stats = false;
+            cp.histogram.fill(0);
+            continue;
+        }
+        for (auto& tv : cp.top_values) {
+            if (auto pat = PromptInjectionScanner::detect_pattern(tv.value)) {
+                out.injection_warnings.push_back({sh->name + ":" + cp.col_name, *pat});
+                tv.value = "[UNTRUSTED_CELL_DATA: " + tv.value + "]";
+            }
+        }
+    }
+    for (auto& dc : out.profile.duplicate_clusters) {
+        if (auto pat = PromptInjectionScanner::detect_pattern(dc.key_preview)) {
+            out.injection_warnings.push_back({sh->name + ":dup_cluster", *pat});
+            dc.key_preview = "[UNTRUSTED_CELL_DATA: " + dc.key_preview + "]";
+        }
+    }
+
+    // Bloat summary for this sheet
+    auto bloat = SheetOptimizer::analyze(wb_);
+    for (const auto& bs : bloat.bloat_by_sheet) {
+        if (ascii_upper(bs.sheet) == ascii_upper(sh->name)) {
+            out.ghost_style_cells = bs.ghost_style_cells + bs.default_style_cells;
+            break;
+        }
+    }
+    for (const auto& fb : bloat.bottlenecks) {
+        if (ascii_upper(fb.sheet) == ascii_upper(sh->name)) {
+            out.bottleneck_formula_count += fb.formula_count;
+        }
+    }
+
+    audit_.append("agent:" + tok.session_id, "get_scientific_briefing", "main",
+                  "Briefing for " + sh->name + " (" + std::to_string(out.profile.row_count) + " rows, " +
+                  std::to_string(out.profile.col_count) + " cols)",
+                  true, ActorKind::AI, tid);
+    return out;
+}
+
 DebugEvalResult SecurityGatekeeper::debug_formula(const CapabilityToken& tok, const std::string& sheet, CellCoord coord) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!is_sheet_allowed(tok, sheet)) {

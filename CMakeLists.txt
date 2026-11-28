@@ -51,6 +51,9 @@ add_library(aegis_core STATIC
     src/core/currency.cpp
     src/core/regex_lite.cpp
     src/core/schema_contract.cpp
+    src/core/optimizer.cpp
+    src/core/tidy_engine.cpp
+    src/core/profiler.cpp
 )
 target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 

@@ -283,6 +283,13 @@ JsonValue McpServer::build_tools_list() const {
     }
     {
         JsonValue p = JsonValue::object();
+        p["sheet"] = make_prop("string", "Sheet name to profile and brief");
+        tools.push_back(make_tool("get_scientific_briefing",
+            "Token-efficient scientific data briefing: 3-Layer schema provenance, AVX2 ColumnProfile (missing %, distinct, 5-number summary, IQR/MAD outliers, top-5), duplicate clusters, Pearson correlations, and bloat summary. Encrypted columns are always masked as ****.",
+            std::move(p), {"sheet"}));
+    }
+    {
+        JsonValue p = JsonValue::object();
         p["module"] = make_prop("string", "Registered WASM module name");
         p["func"] = make_prop("string", "Exported function name");
         p["args"] = make_prop("array", "Numeric arguments");
@@ -625,6 +632,122 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             arr.push_back(std::move(eo));
         }
         obj["entries"] = std::move(arr);
+        return make_tool_response(obj, false);
+    }
+
+    if (name == "get_scientific_briefing") {
+        const auto* sh_v = args.get("sheet");
+        if (!sh_v || !sh_v->as_string()) {
+            JsonValue e = JsonValue::object(); e["error"] = "Missing required 'sheet' string";
+            return make_tool_response(e, true);
+        }
+        auto br = gk_.get_scientific_briefing(token_, *sh_v->as_string());
+        JsonValue obj = JsonValue::object();
+        obj["ok"] = br.ok;
+        if (!br.ok) {
+            obj["error"] = br.error;
+            return make_tool_response(obj, true);
+        }
+        obj["sheet"] = br.sheet;
+        obj["layer"] = std::string(to_string(br.layer));
+        if (!br.source_sheet.empty()) obj["source_sheet"] = br.source_sheet;
+        obj["read_only"] = br.read_only;
+        JsonArray linked;
+        for (const auto& s : br.linked_sheets) linked.emplace_back(s);
+        obj["linked_layers"] = std::move(linked);
+        obj["row_count"] = static_cast<int64_t>(br.profile.row_count);
+        obj["col_count"] = static_cast<int64_t>(br.profile.col_count);
+        obj["elapsed_ms"] = std::round(br.profile.elapsed_ms * 100.0) / 100.0;
+
+        auto round4 = [](double v) { return std::round(v * 10000.0) / 10000.0; };
+        uint64_t total_iqr_out = 0, total_mad_out = 0;
+        JsonArray cols;
+        for (const auto& cp : br.profile.columns) {
+            JsonValue co = JsonValue::object();
+            co["name"] = cp.col_name;
+            co["type"] = std::string(to_string(cp.schema_type));
+            if (!cp.unit.empty()) co["unit"] = cp.unit;
+            co["encrypted"] = cp.encrypted;
+            if (cp.encrypted) {
+                co["badge"] = "Encrypted (****)";
+                co["values"] = "****";
+                co["stats_redacted"] = true;
+            } else {
+                co["non_empty"] = static_cast<int64_t>(cp.non_empty_count);
+                co["missing_pct"] = std::round(cp.missing_pct * 100.0) / 100.0;
+                co["distinct_count"] = static_cast<int64_t>(cp.distinct_count);
+                co["distinct_approx"] = cp.distinct_is_approx;
+                JsonValue mix = JsonValue::object();
+                mix["numeric"] = static_cast<int64_t>(cp.numeric_count);
+                mix["string"] = static_cast<int64_t>(cp.string_count);
+                mix["date"] = static_cast<int64_t>(cp.date_count);
+                mix["bool"] = static_cast<int64_t>(cp.bool_count);
+                mix["error"] = static_cast<int64_t>(cp.error_count);
+                co["type_mix"] = std::move(mix);
+                if (cp.has_numeric_stats) {
+                    JsonValue st = JsonValue::object();
+                    st["min"] = round4(cp.min_val);
+                    st["q1"] = round4(cp.q1);
+                    st["median"] = round4(cp.median);
+                    st["q3"] = round4(cp.q3);
+                    st["max"] = round4(cp.max_val);
+                    st["iqr"] = round4(cp.iqr);
+                    st["mean"] = round4(cp.mean);
+                    st["stddev"] = round4(cp.stddev);
+                    st["skewness"] = round4(cp.skewness);
+                    st["mad"] = round4(cp.mad);
+                    st["iqr_outliers"] = static_cast<int64_t>(cp.iqr_outlier_count);
+                    st["mad_outliers"] = static_cast<int64_t>(cp.mad_outlier_count);
+                    total_iqr_out += cp.iqr_outlier_count;
+                    total_mad_out += cp.mad_outlier_count;
+                    co["numeric_stats"] = std::move(st);
+                }
+                JsonArray top;
+                for (const auto& tv : cp.top_values) {
+                    JsonValue tvo = JsonValue::object();
+                    tvo["value"] = tv.value;
+                    tvo["count"] = static_cast<int64_t>(tv.count);
+                    top.push_back(std::move(tvo));
+                }
+                co["top_values"] = std::move(top);
+            }
+            cols.push_back(std::move(co));
+        }
+        obj["columns"] = std::move(cols);
+
+        JsonValue qual = JsonValue::object();
+        qual["duplicate_rows"] = static_cast<int64_t>(br.profile.duplicate_row_count);
+        qual["duplicate_clusters"] = static_cast<int64_t>(br.profile.duplicate_clusters.size());
+        qual["total_iqr_outliers"] = static_cast<int64_t>(total_iqr_out);
+        qual["total_mad_outliers"] = static_cast<int64_t>(total_mad_out);
+        obj["quality"] = std::move(qual);
+
+        JsonArray corrs;
+        const size_t max_corr = std::min<size_t>(br.profile.correlations.size(), 25);
+        for (size_t i = 0; i < max_corr; ++i) {
+            const auto& ce = br.profile.correlations[i];
+            JsonValue co = JsonValue::object();
+            co["col_a"] = ce.name_a;
+            co["col_b"] = ce.name_b;
+            co["pearson_r"] = round4(ce.pearson_r);
+            co["pairs"] = static_cast<int64_t>(ce.pair_count);
+            corrs.push_back(std::move(co));
+        }
+        obj["correlations"] = std::move(corrs);
+
+        JsonValue bloat = JsonValue::object();
+        bloat["ghost_style_cells"] = static_cast<int64_t>(br.ghost_style_cells);
+        bloat["bottleneck_formulas"] = static_cast<int64_t>(br.bottleneck_formula_count);
+        obj["bloat"] = std::move(bloat);
+
+        JsonArray warns;
+        for (const auto& w : br.injection_warnings) {
+            JsonValue wo = JsonValue::object();
+            wo["source"] = w.cell_ref;
+            wo["pattern"] = w.matched_pattern;
+            warns.push_back(std::move(wo));
+        }
+        obj["prompt_injection_warnings"] = std::move(warns);
         return make_tool_response(obj, false);
     }
 

@@ -23,7 +23,10 @@
 #include <dwrite.h>
 
 #include "core/formula.hpp"
+#include "core/optimizer.hpp"
+#include "core/profiler.hpp"
 #include "core/sql_engine.hpp"
+#include "core/tidy_engine.hpp"
 #include "core/workbook.hpp"
 #include "gui/dialogs.hpp"
 #include "gui/func_signatures.hpp"
@@ -178,7 +181,16 @@ enum MenuCmd {
     CMD_CONTRACT_CHECK,
     CMD_SEC_SCAN_PII,
     CMD_SEC_EXPORT_AUDIT,
-    CMD_AI_REVIEW
+    CMD_AI_REVIEW,
+    CMD_DATA_OPTIMIZE,
+    CMD_DATA_TIDY,
+    CMD_DATA_DIGEST,
+    CMD_DATA_OUTLINE_TOGGLE,
+    CMD_DATA_OUTLINE_COLLAPSE,
+    CMD_DATA_OUTLINE_EXPAND,
+    CMD_VIEW_PROFILE,
+    CMD_VIEW_OUTLIERS,
+    CMD_VIEW_KPI_BAR
 };
 
 enum HitId {
@@ -242,7 +254,8 @@ enum HitId {
     HIT_VALIDATION_DROPDOWN,
 
     HIT_SHEET_BASE = 200,
-    HIT_FILTER_BASE = 5000 // + column index: AutoFilter dropdown buttons
+    HIT_FILTER_BASE = 5000, // + column index: AutoFilter dropdown buttons
+    HIT_OUTLINE_BASE = 10000 // + group index: Smart Outline fold/expand toggles
 };
 
 enum class InspectorTab {
@@ -490,23 +503,47 @@ public:
         }
         filt_on_ = true;
     }
+    [[nodiscard]] bool outline_active() const noexcept {
+        return !filt_on_ && smart_outline_.active && smart_outline_.sheet == active_sheet_;
+    }
     [[nodiscard]] uint64_t view_to_row(uint64_t v) const {
-        if (!filt_on_) return v;
-        if (v < filt_rows_.size()) return filt_rows_[static_cast<size_t>(v)];
-        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        return (sh ? sh->max_row : 0) + (v - filt_rows_.size());
+        if (filt_on_) {
+            if (v < filt_rows_.size()) return filt_rows_[static_cast<size_t>(v)];
+            const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+            return (sh ? sh->max_row : 0) + (v - filt_rows_.size());
+        }
+        if (outline_active()) {
+            return smart_outline_.map_view_row(v).sheet_row;
+        }
+        return v;
     }
     [[nodiscard]] uint64_t row_to_view(uint64_t r) const {
-        if (!filt_on_) return r;
-        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        const uint64_t mr = sh ? sh->max_row : 0;
-        if (r >= mr) return filt_rows_.size() + (r - mr);
-        auto it = std::lower_bound(filt_rows_.begin(), filt_rows_.end(), r);
-        return static_cast<uint64_t>(it - filt_rows_.begin());
+        if (filt_on_) {
+            const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+            const uint64_t mr = sh ? sh->max_row : 0;
+            if (r >= mr) return filt_rows_.size() + (r - mr);
+            auto it = std::lower_bound(filt_rows_.begin(), filt_rows_.end(), r);
+            return static_cast<uint64_t>(it - filt_rows_.begin());
+        }
+        if (outline_active()) {
+            if (r < smart_outline_.header_rows) return r;
+            uint64_t cur_v = smart_outline_.header_rows;
+            for (const auto& g : smart_outline_.groups) {
+                if (r <= g.end_row) {
+                    return g.collapsed ? cur_v : (cur_v + (r - g.start_row));
+                }
+                cur_v += g.collapsed ? 1ULL : g.count;
+            }
+            if (!smart_outline_.groups.empty()) {
+                return cur_v + (r - (smart_outline_.groups.back().end_row + 1));
+            }
+        }
+        return r;
     }
     [[nodiscard]] uint64_t view_total() const {
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         if (filt_on_) return filt_rows_.size() + 50;
+        if (outline_active() && sh) return std::max<uint64_t>(smart_outline_.visible_row_count(sh->max_row) + 50, 100);
         return sh ? std::max<uint64_t>(sh->max_row + 50, 1000) : 1000;
     }
 
@@ -1911,14 +1948,15 @@ public:
         constexpr float SHEET_TAB_H = 28.0f;
         constexpr float SB_SIZE = 14.0f;
         constexpr float ROW_HDR_W = 64.0f;
-        constexpr float COL_HDR_H = 32.0f;
+        const float COL_HDR_H = col_hdr_h();
         constexpr float ROW_H = 25.0f;
 
         const float split_x = split_x_for(W);
         split_x_ = split_x;
+        const float KPI_BAR_H = kpi_bar_visible_ ? 26.0f : 0.0f;
         const bool show_pii_banner = pii_banner_visible();
         const float PII_BANNER_H = show_pii_banner ? 34.0f : 0.0f;
-        const float grid_top = TOOLBAR_H + FORMULA_H + PII_BANNER_H;
+        const float grid_top = TOOLBAR_H + FORMULA_H + KPI_BAR_H + PII_BANNER_H;
         const float grid_bottom = H - STATUS_H - SHEET_TAB_H - SB_SIZE;
         const float grid_right = split_x - SB_SIZE;
 
@@ -2022,9 +2060,38 @@ public:
 
         if (inline_) draw_txt(editor_text(),fbox,br_text_,txt_small_);
 
-        // 2b. Non-blocking PII detection notification banner (between Formula Bar and Grid)
+        // 2a. Live Top KPI Bar (selection / active filtered column summary)
+        if (kpi_bar_visible_) {
+            const float ky0 = TOOLBAR_H + FORMULA_H;
+            const float ky1 = ky0 + KPI_BAR_H;
+            rt_->FillRectangle(D2D1::RectF(0, ky0, split_x, ky1), dyn_brush(0x132238));
+            rt_->DrawLine(D2D1::Point2F(0, ky1 - 0.5f), D2D1::Point2F(split_x, ky1 - 0.5f), br_grid_line_, 1.0f);
+            auto [ks, ke] = selection_bounds();
+            refresh_kpi_cache(ks, ke);
+            std::string kline = "KPI [" + cached_kpi_.scope_label + "]   ";
+            if (cached_kpi_.encrypted_redacted) {
+                kline += "행: " + std::to_string(cached_kpi_.row_count) + "  |  🔒 Encrypted (****)";
+            } else {
+                kline += "행: " + std::to_string(cached_kpi_.row_count);
+                if (cached_kpi_.has_sum) {
+                    kline += "  |  합계: " + cached_kpi_.sum_dec.to_string() +
+                             (cached_kpi_.unit.empty() ? "" : (" " + cached_kpi_.unit));
+                }
+                if (cached_kpi_.has_median) {
+                    kline += "  |  중앙값: " + aegis::format_double_roundtrip(cached_kpi_.median);
+                }
+                kline += "  |  결측: " + std::to_string(cached_kpi_.missing_count);
+                kline += "  |  이상치: " + std::to_string(cached_kpi_.outlier_count);
+                if (outline_active()) {
+                    kline += "  |  아웃라인 그룹: " + std::to_string(smart_outline_.groups.size());
+                }
+            }
+            draw_txt(utf8_to_wide(kline), D2D1::RectF(10.0f, ky0 + 4.0f, split_x - 10.0f, ky1 - 2.0f), br_sel_border_, txt_small_);
+        }
+
+        // 2b. Non-blocking PII detection notification banner (between KPI/Formula Bar and Grid)
         if (show_pii_banner) {
-            const float by0 = TOOLBAR_H + FORMULA_H;
+            const float by0 = TOOLBAR_H + FORMULA_H + KPI_BAR_H;
             const float by1 = grid_top;
             rt_->FillRectangle(D2D1::RectF(0, by0, split_x, by1), dyn_brush(0x3B2A14));
             rt_->DrawLine(D2D1::Point2F(0, by1 - 0.5f), D2D1::Point2F(split_x, by1 - 0.5f), br_amber_, 1.2f);
@@ -2104,7 +2171,52 @@ public:
             }
             bool col_sel = (c >= sel_s.col && c <= sel_e.col);
             if (col_sel) rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_sel_);
-            draw_txt(utf8_to_wide(hdr), D2D1::RectF(cx + 6, grid_top + 7, x1 - 6, grid_top + COL_HDR_H - 3), br_text_, txt_small_);
+            draw_txt(utf8_to_wide(hdr), D2D1::RectF(cx + 6, grid_top + 5, x1 - 6, grid_top + 24), br_text_, txt_small_);
+            if (profile_mode_ && sh && c < sh->columns.size()) {
+                refresh_profile_cache();
+                if (c < cached_profile_.columns.size()) {
+                    const auto& cp = cached_profile_.columns[c];
+                    const float inner_l = cx + 6.0f;
+                    const float inner_r = x1 - 6.0f;
+                    const float inner_w = std::max(8.0f, inner_r - inner_l);
+                    if (cp.encrypted) {
+                        D2D1_RECT_F badge = D2D1::RectF(inner_l, grid_top + 30.0f, inner_r, grid_top + 52.0f);
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(badge, 3, 3), dyn_brush(0x3B2A14));
+                        rt_->DrawRoundedRectangle(D2D1::RoundedRect(badge, 3, 3), br_amber_, 1.0f);
+                        draw_txt(L"Encrypted (****)", D2D1::RectF(badge.left + 4, badge.top + 3, badge.right - 2, badge.bottom), br_amber_, txt_small_);
+                    } else {
+                        // Missing-rate bar (green present vs red missing)
+                        const float fill_frac = std::clamp(1.0f - static_cast<float>(cp.missing_pct / 100.0), 0.0f, 1.0f);
+                        const float bar_y0 = grid_top + 26.0f;
+                        const float bar_y1 = grid_top + 31.0f;
+                        rt_->FillRectangle(D2D1::RectF(inner_l, bar_y0, inner_r, bar_y1), br_red_);
+                        if (fill_frac > 0.0f) {
+                            rt_->FillRectangle(D2D1::RectF(inner_l, bar_y0, inner_l + inner_w * fill_frac, bar_y1), br_green_);
+                        }
+                        // 16-bin mini histogram sparkline
+                        uint64_t max_bin = 0;
+                        for (uint64_t b : cp.histogram) max_bin = std::max(max_bin, b);
+                        const float hist_y0 = grid_top + 34.0f;
+                        const float hist_y1 = grid_top + 60.0f;
+                        const float hist_h = hist_y1 - hist_y0;
+                        if (max_bin > 0) {
+                            const float bw = inner_w / 16.0f;
+                            for (size_t bi = 0; bi < 16; ++bi) {
+                                float bh = hist_h * static_cast<float>(cp.histogram[bi]) / static_cast<float>(max_bin);
+                                if (bh > 0.5f) {
+                                    float bx0 = inner_l + static_cast<float>(bi) * bw;
+                                    float bx1 = std::max(bx0 + 1.0f, bx0 + bw - 1.0f);
+                                    rt_->FillRectangle(D2D1::RectF(bx0, hist_y1 - bh, bx1, hist_y1), br_sel_border_);
+                                }
+                            }
+                        } else {
+                            std::string sub = "고유 " + std::to_string(cp.distinct_count) + " · 결측 " +
+                                              std::to_string(static_cast<int>(std::round(cp.missing_pct))) + "%";
+                            draw_txt(utf8_to_wide(sub), D2D1::RectF(inner_l, hist_y0 + 3.0f, inner_r, hist_y1), br_muted_, txt_small_);
+                        }
+                    }
+                }
+            }
             rt_->DrawLine(D2D1::Point2F(x1, grid_top), D2D1::Point2F(x1, grid_bottom), br_grid_line_, 1.0f);
             cx = x1;
         }
@@ -2119,7 +2231,9 @@ public:
         for (uint64_t vr = 0; row_cursor < grid_bottom; ++vr) {
             const uint64_t view = vr < pinned_r ? vr : vr + scroll_row_;
             if (view >= total_rows) break;
-            const uint64_t r = view_to_row(view);
+            const bool is_ol = outline_active();
+            const auto ol_map = is_ol ? smart_outline_.map_view_row(view) : aegis::SmartOutline::ViewRowMapping{view_to_row(view), -1, false};
+            const uint64_t r = ol_map.sheet_row;
             float y0 = row_cursor;
             float y1 = y0 + (sh ? static_cast<float>(sh->row_height(r)) : ROW_H);
             row_cursor = y1;
@@ -2129,8 +2243,29 @@ public:
             bool row_sel = (r >= sel_s.row && r <= sel_e.row);
             rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
             const bool filtered_row = filt_on_ && sh && r > sh->filter.header_row && r < sh->max_row;
-            draw_txt(std::to_wstring(r + 1), D2D1::RectF(6, y0 + 5, ROW_HDR_W - 4, y1 - 2), filtered_row ? br_sel_border_ : br_muted_, txt_small_);
-            rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
+            if (is_ol && ol_map.is_group_header && ol_map.group_idx >= 0 &&
+                static_cast<size_t>(ol_map.group_idx) < smart_outline_.groups.size()) {
+                const auto& grp = smart_outline_.groups[static_cast<size_t>(ol_map.group_idx)];
+                D2D1_RECT_F ob = D2D1::RectF(3.0f, y0 + 3.0f, 21.0f, y1 - 3.0f);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(ob, 2, 2), grp.collapsed ? br_accent_ : br_btn_);
+                draw_txt(grp.collapsed ? L"▶" : L"▼", D2D1::RectF(ob.left + 3, ob.top + 1, ob.right, ob.bottom), br_text_, txt_small_);
+                hits_.push_back({ob, HIT_OUTLINE_BASE + ol_map.group_idx});
+                draw_txt(std::to_wstring(r + 1), D2D1::RectF(24, y0 + 5, ROW_HDR_W - 2, y1 - 2), br_sel_border_, txt_small_);
+                rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
+                if (grp.collapsed) {
+                    rt_->FillRectangle(D2D1::RectF(ROW_HDR_W, y0, grid_right, y1), dyn_brush(0x182A44));
+                    std::string sum_s = "▶ [" + grp.label + "]   (" + std::to_string(grp.count) + "건";
+                    if (grp.has_numeric_agg) {
+                        sum_s += " · 합계: " + grp.sum.to_string() + " · 평균: " + aegis::format_double_roundtrip(std::round(grp.avg * 100.0) / 100.0);
+                    }
+                    sum_s += ")";
+                    draw_txt(utf8_to_wide(sum_s), D2D1::RectF(ROW_HDR_W + 10.0f, y0 + 4.0f, grid_right - 8.0f, y1 - 2.0f), br_sel_border_, txt_bold_);
+                    continue;
+                }
+            } else {
+                draw_txt(std::to_wstring(r + 1), D2D1::RectF(6, y0 + 5, ROW_HDR_W - 4, y1 - 2), filtered_row ? br_sel_border_ : br_muted_, txt_small_);
+                rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
+            }
 
             for (const auto& [c, span] : vis_col_spans) {
                 float x0 = span.first;
@@ -2145,6 +2280,13 @@ public:
                     if (has_rules) st = wb_.effective_style(active_sheet_, {r, c}, cv, &bar, &extents);
                 }
                 if (st.fill_color) rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(*st.fill_color));
+                if (outlier_highlight_ && in_sheet && cv.is_numeric() && !sh->columns[c].schema.encrypted) {
+                    refresh_profile_cache();
+                    if (c < cached_profile_.columns.size() && cached_profile_.columns[c].is_numeric_outlier(cv.as_double().value_or(0.0))) {
+                        rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(0x4A1D24));
+                        rt_->DrawRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f), br_amber_, 1.2f);
+                    }
+                }
                 if (bar) {
                     float axis = x0 + 2 + (x1 - x0 - 4) * float(bar->axis), end = x0 + 2 + (x1 - x0 - 4) * float(bar->fraction);
                     rt_->FillRectangle({std::min(axis, end), y0 + 3, std::max(axis, end), y1 - 3}, dyn_brush(bar->color));
@@ -2422,7 +2564,8 @@ public:
         }
         return float(total);
     }
-    float body_top() const { return grid_rect_.top + 32; }
+    [[nodiscard]] float col_hdr_h() const noexcept { return profile_mode_ ? 64.0f : 32.0f; }
+    float body_top() const { return grid_rect_.top + col_hdr_h(); }
     uint64_t pinned_rows() const {
         auto* sh = wb_.get_sheet(active_sheet_);
         if (!sh || !sh->frozen_rows) return 0;
@@ -2584,7 +2727,7 @@ public:
     }
 
     bool hit_grid_cell(float mx, float my, aegis::CellCoord& out_coord) const {
-        if (mx < grid_rect_.left + 64.0f || mx > grid_rect_.right || my < grid_rect_.top + 32.0f ||
+        if (mx < grid_rect_.left + 64.0f || mx > grid_rect_.right || my < body_top() ||
             my > grid_rect_.bottom) {
             return false;
         }
@@ -3955,6 +4098,34 @@ public:
             case CMD_FREEZE_TOP: case CMD_FREEZE_CELL: case CMD_UNFREEZE: freeze_at(id); break;
             case CMD_VIEW_TOGGLE_INSP: set_inspector(!inspector_open_, tab_); break;
             case CMD_VIEW_XRAY: toggle_xray(); break;
+            case CMD_VIEW_PROFILE:
+                profile_mode_ = !profile_mode_;
+                if (profile_mode_) refresh_profile_cache(true);
+                CheckMenuItem(GetMenu(hwnd_), CMD_VIEW_PROFILE, MF_BYCOMMAND | (profile_mode_ ? MF_CHECKED : MF_UNCHECKED));
+                status_msg_ = profile_mode_
+                    ? ("통계 프로파일 모드 켜짐 (AVX2 " + std::to_string(static_cast<int>(std::round(cached_profile_.elapsed_ms))) + " ms)")
+                    : "통계 프로파일 모드 꺼짐";
+                break;
+            case CMD_VIEW_OUTLIERS:
+                outlier_highlight_ = !outlier_highlight_;
+                if (outlier_highlight_) refresh_profile_cache(true);
+                CheckMenuItem(GetMenu(hwnd_), CMD_VIEW_OUTLIERS, MF_BYCOMMAND | (outlier_highlight_ ? MF_CHECKED : MF_UNCHECKED));
+                status_msg_ = outlier_highlight_ ? "이상치 강조 표시(IQR/MAD) 켜짐" : "이상치 강조 표시 꺼짐";
+                break;
+            case CMD_VIEW_KPI_BAR:
+                kpi_bar_visible_ = !kpi_bar_visible_;
+                CheckMenuItem(GetMenu(hwnd_), CMD_VIEW_KPI_BAR, MF_BYCOMMAND | (kpi_bar_visible_ ? MF_CHECKED : MF_UNCHECKED));
+                break;
+            case CMD_DATA_OPTIMIZE: optimize_workbook_dialog(); break;
+            case CMD_DATA_TIDY: tidy_normalize_dialog(); break;
+            case CMD_DATA_DIGEST: generate_digest_dashboard(); break;
+            case CMD_DATA_OUTLINE_TOGGLE: toggle_smart_outline(); break;
+            case CMD_DATA_OUTLINE_COLLAPSE:
+                if (outline_active()) { smart_outline_.set_all_collapsed(true); scroll_row_ = 0; }
+                break;
+            case CMD_DATA_OUTLINE_EXPAND:
+                if (outline_active()) { smart_outline_.set_all_collapsed(false); }
+                break;
             case CMD_FX_RATES: fx_rates_dialog(); break;
             case CMD_CONTRACT_CHECK: contract_check_dialog(); break;
             case CMD_VIEW_TAB_DAG: set_inspector(true, InspectorTab::DagAndDebug); break;
@@ -5346,6 +5517,170 @@ private:
     aegis::security::PiiScanReport pii_banner_;
     bool pii_banner_dismissed_ = false;
 
+    bool profile_mode_ = false;
+    bool outlier_highlight_ = false;
+    bool kpi_bar_visible_ = true;
+    aegis::SheetProfile cached_profile_;
+    uint64_t cached_profile_rev_ = 0;
+    std::string cached_profile_sheet_;
+
+    aegis::KpiSummary cached_kpi_;
+    uint64_t cached_kpi_rev_ = 0;
+    std::string cached_kpi_sheet_;
+    aegis::CellCoord cached_kpi_s_{UINT64_MAX, UINT32_MAX};
+    aegis::CellCoord cached_kpi_e_{UINT64_MAX, UINT32_MAX};
+
+    aegis::SmartOutline smart_outline_;
+
+    void refresh_profile_cache(bool force = false) {
+        if (!force && cached_profile_rev_ == wb_.revision() && cached_profile_sheet_ == active_sheet_) return;
+        aegis::ProfileOptions opts;
+        opts.compute_duplicates = false; // keep header repaint instant; full dup/corr computed in _Digest_ & MCP
+        opts.compute_correlations = false;
+        cached_profile_ = aegis::ScientificProfiler::profile_sheet(wb_, active_sheet_, opts);
+        cached_profile_rev_ = wb_.revision();
+        cached_profile_sheet_ = active_sheet_;
+    }
+
+    void refresh_kpi_cache(aegis::CellCoord s, aegis::CellCoord e) {
+        if (cached_kpi_rev_ == wb_.revision() && cached_kpi_sheet_ == active_sheet_ &&
+            cached_kpi_s_ == s && cached_kpi_e_ == e) {
+            return;
+        }
+        const aegis::SheetProfile* prof_ptr = (cached_profile_rev_ == wb_.revision() && cached_profile_sheet_ == active_sheet_)
+            ? &cached_profile_ : nullptr;
+        cached_kpi_ = aegis::ScientificProfiler::compute_kpi_summary(wb_, active_sheet_, s, e, prof_ptr);
+        cached_kpi_rev_ = wb_.revision();
+        cached_kpi_sheet_ = active_sheet_;
+        cached_kpi_s_ = s;
+        cached_kpi_e_ = e;
+    }
+
+    void optimize_workbook_dialog() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        aegis::OptimizeOptions dry_opts;
+        dry_opts.dry_run = true;
+        auto rep = aegis::SheetOptimizer::run(wb_, dry_opts);
+        const double before_kb = static_cast<double>(rep.memory_before_bytes) / 1024.0;
+        const double after_kb = static_cast<double>(rep.memory_after_bytes) / 1024.0;
+        const double saved_kb = std::max(0.0, before_kb - after_kb);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1)
+            << "시트 최적화 Dry-Run 진단 결과:\n\n"
+            << "• 예상 메모리: " << before_kb << " KB -> " << after_kb << " KB (절감 " << saved_kb << " KB)\n"
+            << "• 재계산 시간: " << rep.recalc_before_ms << " ms -> " << rep.recalc_after_ms << " ms\n"
+            << "• 제거 대상 유령 서식 셀: " << rep.ghost_styles_removed << "건\n"
+            << "• 중복 조건부 서식 제거: " << rep.duplicate_rules_removed << "건\n"
+            << "• 전체 열 참조 축소: " << rep.whole_col_formulas_tightened << "건\n"
+            << "• 반복 VLOOKUP -> 동적 배열 XLOOKUP 치환: " << rep.vlookup_formulas_collapsed << "건\n"
+            << "• 결과 값 검증: " << (rep.all_values_match ? "100% 일치" : "불일치 감지")
+            << " (" << rep.verified_cells << "셀)\n\n"
+            << "이 최적화를 지금 적용할까요?";
+        if (smoke_test_) return;
+        if (MessageBoxW(hwnd_, utf8_to_wide(oss.str()).c_str(), L"시트 최적화 (Dry-Run)", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            return;
+        }
+        if (!rep.all_values_match) {
+            status_msg_ = "최적화 중단: Dry-Run 결과 값 불일치가 감지되었습니다";
+            return;
+        }
+        auto snap = wb_.capture_snapshot();
+        dry_opts.dry_run = false;
+        auto applied = aegis::SheetOptimizer::run(wb_, dry_opts);
+        wb_.push_structural_undo(std::move(snap), "시트 최적화 적용");
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "최적화 완료: 유령 서식 " + std::to_string(applied.ghost_styles_removed) +
+                      "건 정리, VLOOKUP " + std::to_string(applied.vlookup_formulas_collapsed) + "건 벡터화 (값 100% 일치)";
+    }
+
+    void tidy_normalize_dialog() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto ana = aegis::TidyEngine::analyze(wb_, active_sheet_);
+        if (!ana.ok) {
+            status_msg_ = "Tidy 분석 실패: " + ana.error;
+            return;
+        }
+        std::string label = "감지된 레이아웃: 헤더 행 " + std::to_string(ana.suggested_recipe.header_start_row + 1) +
+                            " (" + std::to_string(ana.suggested_recipe.header_row_count) + "줄), 소계 행 " +
+                            std::to_string(ana.subtotal_rows.size()) + "건, " +
+                            (ana.detected_wide_periods
+                                 ? ("가로형 기간 열 " + std::to_string(ana.detected_period_cols.size()) + "개 Unpivot 제안")
+                                 : "표준 정규화") +
+                            "\n아래 JSON 레시피를 확인·수정하거나 저장된 레시피를 붙여넣어 적용하세요:";
+        std::string json_text = ana.suggested_recipe.to_json();
+        if (!smoke_test_) {
+            auto edited = aegis::gui::prompt_multiline_dialog(
+                hwnd_, L"비정형 시트 정규화 (Tidy Data / 3-Layer)", utf8_to_wide(label), json_text);
+            if (!edited) return;
+            json_text = *edited;
+        }
+        std::string perr;
+        auto recipe = aegis::TidyRecipe::from_json(json_text, perr);
+        if (!recipe) {
+            status_msg_ = "레시피 JSON 오류: " + perr;
+            if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(perr).c_str(), L"Tidy 레시피 오류", MB_ICONERROR);
+            return;
+        }
+        auto snap = wb_.capture_snapshot();
+        auto res = aegis::TidyEngine::apply(wb_, active_sheet_, *recipe);
+        if (!res.ok) {
+            status_msg_ = "Tidy 적용 실패: " + res.error;
+            return;
+        }
+        wb_.push_structural_undo(std::move(snap), "Tidy Data 3-Layer 정규화");
+        active_sheet_ = res.tidy_sheet;
+        anchor_ = active_ = {0, 0};
+        scroll_row_ = 0;
+        scroll_col_ = 0;
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "3-Layer 정규화 완료: '" + res.tidy_sheet + "' (" + std::to_string(res.tidy_rows_written) +
+                      "행) + '" + res.digest_sheet + "' 생성 (원본 시트 읽기 전용 보존 · 합계 " +
+                      (res.totals_match_exact ? "Decimal128 오차 0 일치" : "확인 필요") + ")";
+    }
+
+    void generate_digest_dashboard() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto snap = wb_.capture_snapshot();
+        auto prof = aegis::ScientificProfiler::profile_sheet(wb_, active_sheet_);
+        if (!prof.ok || !aegis::ScientificProfiler::populate_digest_sheet(wb_, prof)) {
+            status_msg_ = "프로파일 대시보드 생성 실패";
+            return;
+        }
+        wb_.push_structural_undo(std::move(snap), "프로파일 대시보드 생성");
+        active_sheet_ = aegis::digest_sheet_name(active_sheet_);
+        anchor_ = active_ = {0, 0};
+        scroll_row_ = 0;
+        scroll_col_ = 0;
+        dirty_ = true;
+        sync_formula_bar();
+        update_title();
+        status_msg_ = "프로파일 대시보드 '" + active_sheet_ + "' 생성 완료 (중복 " +
+                      std::to_string(prof.duplicate_row_count) + "행, 상관관계 " +
+                      std::to_string(prof.correlations.size()) + "쌍)";
+    }
+
+    void toggle_smart_outline() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (outline_active() && smart_outline_.group_col == active_.col) {
+            smart_outline_ = {};
+            status_msg_ = "스마트 아웃라인을 해제했습니다";
+            return;
+        }
+        auto ol = aegis::ScientificProfiler::build_smart_outline(wb_, active_sheet_, active_.col, 1, false);
+        if (!ol.active) {
+            status_msg_ = "스마트 아웃라인 불가 (암호화된 열이거나 데이터가 부족합니다)";
+            return;
+        }
+        smart_outline_ = std::move(ol);
+        scroll_row_ = 0;
+        status_msg_ = "스마트 아웃라인 켜짐: " + std::to_string(smart_outline_.groups.size()) +
+                      "개 그룹 (행 머리글 ▶/▼ 클릭으로 접기/펼치기)";
+    }
+
     [[nodiscard]] bool pii_banner_visible() const {
         return !pii_banner_dismissed_ && !pii_banner_.findings.empty() && pii_banner_.sheet == active_sheet_;
     }
@@ -5702,6 +6037,13 @@ private:
             case HIT_COPY_MCP_CFG: copy_mcp_config_json(); break;
             case HIT_SHEET_ADD: add_sheet_dialog(); break;
             default:
+                if (id >= HIT_OUTLINE_BASE) {
+                    const size_t gidx = static_cast<size_t>(id - HIT_OUTLINE_BASE);
+                    if (outline_active() && gidx < smart_outline_.groups.size()) {
+                        smart_outline_.groups[gidx].collapsed = !smart_outline_.groups[gidx].collapsed;
+                    }
+                    break;
+                }
                 if (id >= HIT_FILTER_BASE && id < HIT_FILTER_BASE + 1024) {
                     filter_column_dialog(static_cast<uint32_t>(id - HIT_FILTER_BASE));
                     break;
@@ -6054,6 +6396,9 @@ HMENU build_main_menu() {
     AppendMenuW(view_m, MF_STRING, CMD_UNFREEZE,L"틀 고정 해제");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"검사기 패널 표시/숨기기(&T)");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_XRAY, L"수식 X-Ray (의존성 화살표·순환·병목)(&X)\tCtrl+Shift+D");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_PROFILE, L"통계 프로파일 모드 (헤더 히스토그램·결측률)(&P)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_OUTLIERS, L"통계적 이상치 강조 표시 (IQR/MAD)(&O)");
+    AppendMenuW(view_m, MF_STRING | MF_CHECKED, CMD_VIEW_KPI_BAR, L"실시간 상단 KPI 바(&K)");
     AppendMenuW(view_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DAG, L"수식 의존성 & 디버거(&D)");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록(&H)");
@@ -6121,6 +6466,13 @@ HMENU build_main_menu() {
     AppendMenuW(data_m, MF_STRING, CMD_VALIDATION_CLEAR, L"선택 영역 유효성 검사 지우기");
     AppendMenuW(data_m, MF_STRING, CMD_CONTRACT_CHECK, L"열 데이터 계약 검사 · 위반 행 격리(&Q)...");
     AppendMenuW(data_m, MF_STRING, CMD_FX_RATES, L"환율 표 (통화 환산)(&X)...");
+    AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_OPTIMIZE, L"시트 최적화 진단 & 압축 (Bloat·VLOOKUP)(&Z)...");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_TIDY, L"비정형 시트 정규화 (Tidy Data / 3-Layer)(&T)...");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_DIGEST, L"과학적 프로파일 대시보드 생성 (_Digest_)(&G)");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_TOGGLE, L"스마트 아웃라인 (현재 열 기준 그룹 접기/펼치기)(&O)");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_COLLAPSE, L"스마트 아웃라인 - 모두 접기");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_EXPAND, L"스마트 아웃라인 - 모두 펼치기");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬");
     AppendMenuW(data_m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");

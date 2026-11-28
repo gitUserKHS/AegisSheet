@@ -14,7 +14,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 
 | 계층 (CMake 타깃) | 파일 | 역할 | 허용되는 의존 |
 |---|---|---|---|
-| `aegis_core` | `types`, `storage`, `simd_kernels`, `formula`, `dag`, `versioning`, `sql_engine`, `workbook`, `currency`, `regex_lite`, `schema_contract`, `autofill.hpp` | 값 타입(Decimal128, 물리·ISO 4217 통화 단위, ISO 날짜), 환율 표, 희소 열 저장소, AVX2 커널, 수식 컴파일러·바이트코드 VM, 의존성 DAG(계보·재계산 시간), 셀 단위 버전 관리, SQL 엔진, 선형 시간 정규식, 열 데이터 계약, 워크북 모델(서식·필터·차트·유효성 검사·격리) | C++20 표준 라이브러리만. `<windows.h>` 금지(`simd_kernels.cpp`의 `<intrin.h>`만 예외) |
+| `aegis_core` | `types`, `storage`, `simd_kernels`, `formula`, `dag`, `versioning`, `sql_engine`, `workbook`, `currency`, `regex_lite`, `schema_contract`, `optimizer`, `tidy_engine`, `profiler`, `autofill.hpp` | 값 타입(Decimal128, 물리·ISO 4217 통화 단위, ISO 날짜), 환율 표, 희소 열 저장소, AVX2 통계·히스토그램·상관관계 커널, 수식 컴파일러·바이트코드 VM(벡터화 XLOOKUP 포함), 의존성 DAG(계보·재계산 시간), 셀 단위 버전 관리, SQL 엔진, 선형 시간 정규식, 열 데이터 계약, Bloat/수식 최적화기, Tidy Data 3-Layer 정규화, 과학적 프로파일러·스마트 아웃라인·KPI 요약, 워크북 모델 | C++20 표준 라이브러리만. `<windows.h>` 금지(`simd_kernels.cpp`의 `<intrin.h>`만 예외) |
 | `aegis_security` | `crypto`, `gatekeeper`, `pii_scanner`, `safe_io`, `wasm_sandbox` | Windows CNG AES-256-GCM, PBKDF2, `SecurityGatekeeper`·`CapabilityToken`(Dry-Run 시뮬레이션·부분 승인·해시 체인 감사), 경량 PII 스캐너(주민등록번호·Luhn 카드·이메일·전화번호·API 키), CSV/ZIP/XML 무신뢰 검사, 연료 제한 WASM 인터프리터 | core + Windows SDK(`bcrypt`, `advapi32`) |
 | `aegis_mcp` | `json`, `mcp_server`, `aegis_file`, `io/xlsx` | 자체 JSON, JSON-RPC 2.0 MCP 서버(stdio·Named Pipe), `.aegis` 저장/열기, `.xlsx`/`.xlsm` 읽기·쓰기(DEFLATE, VBA 바이너리 보존) | security + core |
 | 실행 파일 | `gui_main`, `dialogs`, `cli_main`, `mcp_main`, `tests/*` | Direct2D/DirectWrite GUI, CLI, 독립 MCP 서버, 테스트 | 모든 라이브러리 |
@@ -30,9 +30,9 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | 파일 | 설명 |
 |---|---|
 | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로 실행 |
-| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV) |
+| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV), `optimize` 시트 최적화(Dry-Run/적용) |
 | `aegis_mcp_server.exe` | `--stdio` 또는 실행 중인 GUI에 연결하는 `--connect-live <pid>` MCP 서버 |
-| `aegis_tests.exe` | 39개 C++ 테스트 묶음 |
+| `aegis_tests.exe` | 43개 C++ 테스트 묶음 |
 | `aegis_fuzz.exe` | 결정적 변이 퍼저(§4) |
 
 ## 2. 런타임 데이터 흐름

@@ -317,6 +317,8 @@ bool may_return_array(const AstNode& node) {
         if (node.op == "SEQUENCE" || node.op == "FILTER" || node.op == "UNIQUE" || node.op == "SORT" || node.op == "SORTBY" ||
             node.op == "TRANSPOSE" || node.op == "ANCHORARRAY")
             return true;
+        if (node.op == "XLOOKUP" && !node.children.empty())
+            return may_return_array(*node.children[0]);
         if (node.op != "IF") return false;
     }
     return std::any_of(node.children.begin(), node.children.end(), [](const auto& ch) { return may_return_array(*ch); });
@@ -2803,7 +2805,9 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
             return CellValue::from_int(static_cast<int64_t>(*hit + 1));
         }
         case Fn::XLookup: {
-            CellValue target = a.v(0);
+            const CellValue& raw_target = a.raw(0).value;
+            const bool target_is_arr = !a.raw(0).is_range && raw_target.is_array();
+            CellValue target = target_is_arr ? raw_target : a.v(0);
             if (target.is_error()) return target;
             const bool vertical = a.cols(1) == 1;
             if (a.rows(1) != 1 && a.cols(1) != 1) return err(ErrorCode::ValueError);
@@ -2818,11 +2822,74 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
                 if (auto e = int_arg(a, 5, search_mode); e.is_error()) return e;
             }
             if (match_mode < -1 || match_mode > 2) return err(ErrorCode::ValueError);
-            auto hit = lookup_index(a, 1, target, static_cast<int>(match_mode), search_mode < 0, false);
-            if (!hit) {
-                if (n >= 4 && !a.raw(3).is_range && !a.v(3).is_empty()) return a.v(3);
-                return err(ErrorCode::NA);
+            const CellValue not_found = (n >= 4 && !a.raw(3).is_range && !a.v(3).is_empty()) ? a.v(3) : err(ErrorCode::NA);
+
+            // Vectorized array lookup: O(N + M) hash join for exact match (match_mode == 0)
+            if (target.is_array()) {
+                const ArrayValue& tv = target.array();
+                std::vector<CellValue> out;
+                out.reserve(tv.cells.size());
+                if (match_mode == 0) {
+                    const uint64_t scan_len = vertical ? std::min(len, a.scan_rows(1)) : len;
+                    auto make_key = [](const CellValue& v) -> std::optional<std::string> {
+                        if (v.is_empty() || v.is_error() || v.is_array()) return std::nullopt;
+                        if (v.is_string()) {
+                            std::string low = ascii_lower(std::get<std::string>(v.data));
+                            // Fall back to linear if non-ASCII case folding needed
+                            for (unsigned char c : low) if (c >= 0x80) return "U:" + std::get<std::string>(v.data);
+                            return "S:" + low;
+                        }
+                        if (v.is_bool()) return std::get<bool>(v.data) ? "B:1" : "B:0";
+                        if (v.is_date()) return "D:" + std::to_string(std::get<IsoDate>(v.data).to_days());
+                        if (v.is_decimal() || v.is_int()) {
+                            if (auto d = v.as_decimal()) return "N:" + d->to_string();
+                        }
+                        if (auto dv = v.as_double()) {
+                            if (auto d = Decimal128::from_double(*dv)) return "N:" + d->to_string();
+                            return "F:" + format_double_roundtrip(*dv);
+                        }
+                        return std::nullopt;
+                    };
+                    std::unordered_map<std::string, uint64_t> index_map;
+                    index_map.reserve(static_cast<size_t>(std::min<uint64_t>(scan_len, 250'000)));
+                    const bool reverse = (search_mode < 0);
+                    for (uint64_t step = 0; step < scan_len; ++step) {
+                        const uint64_t k = reverse ? (scan_len - 1 - step) : step;
+                        CellValue kv = vertical ? a.cell(1, k, 0) : a.cell(1, 0, static_cast<uint32_t>(k));
+                        if (auto key_s = make_key(kv)) {
+                            index_map.emplace(std::move(*key_s), k);
+                        }
+                    }
+                    for (const CellValue& q : tv.cells) {
+                        if (q.is_error()) { out.push_back(q); continue; }
+                        if (auto qk = make_key(q)) {
+                            if (auto it = index_map.find(*qk); it != index_map.end()) {
+                                const uint64_t hit = it->second;
+                                out.push_back(vertical ? a.cell(2, hit, 0) : a.cell(2, 0, static_cast<uint32_t>(hit)));
+                                continue;
+                            }
+                            // For non-ASCII strings with different case, fall back cleanly to lookup_index
+                            if (qk->rfind("U:", 0) == 0) {
+                                if (auto hit = lookup_index(a, 1, q, 0, reverse, false)) {
+                                    out.push_back(vertical ? a.cell(2, *hit, 0) : a.cell(2, 0, static_cast<uint32_t>(*hit)));
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push_back(not_found);
+                    }
+                } else {
+                    for (const CellValue& q : tv.cells) {
+                        if (q.is_error()) { out.push_back(q); continue; }
+                        auto hit = lookup_index(a, 1, q, static_cast<int>(match_mode), search_mode < 0, false);
+                        out.push_back(hit ? (vertical ? a.cell(2, *hit, 0) : a.cell(2, 0, static_cast<uint32_t>(*hit))) : not_found);
+                    }
+                }
+                return CellValue::from_array(ArrayValue::make(tv.rows, tv.cols, std::move(out)));
             }
+
+            auto hit = lookup_index(a, 1, target, static_cast<int>(match_mode), search_mode < 0, false);
+            if (!hit) return not_found;
             return vertical ? a.cell(2, *hit, 0) : a.cell(2, 0, static_cast<uint32_t>(*hit));
         }
         case Fn::Index: {

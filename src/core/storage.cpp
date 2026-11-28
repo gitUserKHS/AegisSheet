@@ -680,4 +680,49 @@ bool Column::delete_row(uint64_t at_row, std::string& out_error) {
     return true;
 }
 
+size_t Column::memory_bytes() const noexcept {
+    size_t mem = sizeof(*this);
+    for (const auto& [_, ch] : chunks_) {
+        mem += ch->memory_bytes() + 64;
+    }
+    for (const auto& [_, f] : formulas_) {
+        mem += sizeof(uint64_t) + sizeof(std::string) + f.capacity() + 48;
+    }
+    mem += compiled_formulas_.size() * 256;
+    mem += computed_cache_.size() * (sizeof(uint64_t) + sizeof(CellValue) + 32);
+    mem += spill_cache_.size() * (sizeof(uint64_t) + sizeof(CellValue) + 32);
+    for (const auto& [_, b] : encrypted_blobs_) {
+        mem += b.nonce.size() + b.ciphertext.size() + b.tag.size() + 64;
+    }
+    return mem;
+}
+
+size_t Column::compact() {
+    const size_t before = memory_bytes();
+    for (auto it = chunks_.begin(); it != chunks_.end();) {
+        if (it->second->non_empty_count == 0) {
+            it = chunks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (formulas_.empty() && formulas_.bucket_count() > 16) {
+        std::unordered_map<uint64_t, std::string>().swap(formulas_);
+        std::unordered_map<uint64_t, std::shared_ptr<const CompiledFormula>>().swap(compiled_formulas_);
+        std::unordered_map<uint64_t, CellValue>().swap(computed_cache_);
+    } else if (formulas_.size() * 4 < formulas_.bucket_count() && formulas_.bucket_count() > 64) {
+        std::unordered_map<uint64_t, std::string>(formulas_.begin(), formulas_.end()).swap(formulas_);
+        std::unordered_map<uint64_t, std::shared_ptr<const CompiledFormula>>(compiled_formulas_.begin(), compiled_formulas_.end()).swap(compiled_formulas_);
+        std::unordered_map<uint64_t, CellValue>(computed_cache_.begin(), computed_cache_.end()).swap(computed_cache_);
+    }
+    const size_t after = memory_bytes();
+    return (before > after) ? (before - after) : 0;
+}
+
+void Column::for_each_chunk(const std::function<void(uint64_t chunk_id, const ColumnChunk&)>& fn) const {
+    for (const auto& [cid, ch] : chunks_) {
+        fn(cid, *ch);
+    }
+}
+
 } // namespace aegis
