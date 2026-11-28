@@ -558,7 +558,10 @@ std::string xml_unescape(std::string_view s) {
             const bool hex = ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X');
             std::string_view digits = ent.substr(hex ? 2 : 1);
             auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), cp, hex ? 16 : 10);
-            if (ec == std::errc{} && cp > 0 && cp <= 0x10FFFF) append_utf8(out, cp);
+            // Only complete references to real characters: no "&#12ab;", NUL, surrogates or > U+10FFFF
+            if (ec == std::errc{} && p == digits.data() + digits.size() && cp > 0 && cp <= 0x10FFFF &&
+                !(cp >= 0xD800 && cp <= 0xDFFF))
+                append_utf8(out, cp);
         } else {
             out.append(s.substr(i, semi - i + 1));
         }

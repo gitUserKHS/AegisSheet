@@ -1,5 +1,6 @@
 # Build outputs
 build/
+build-*/
 out/
 .vs/
 CMakeUserPresets.json
@@ -22,3 +23,4 @@ CMakeUserPresets.json
 # Temporary / local data
 *.tmp
 *.log
+fuzz-failure-*.bin

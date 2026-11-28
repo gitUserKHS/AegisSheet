@@ -77,7 +77,7 @@ std::optional<std::pair<uint32_t, bool>> parse_col_letters(std::string_view w) {
         if (++letters > 3) return std::nullopt;
         col = col * 26U + static_cast<uint32_t>(std::toupper(c) - 'A' + 1);
     }
-    if (letters == 0) return std::nullopt;
+    if (letters == 0 || col > 16384) return std::nullopt; // XFD is Excel's last column
     return std::make_pair(col - 1, abs);
 }
 
@@ -302,7 +302,12 @@ struct AstNode {
     RangeRefSpec range{};
     std::string op;
     std::vector<std::unique_ptr<AstNode>> children;
+    uint32_t height = 1; // longest path to a leaf; bounded so compiling and destroying the tree cannot exhaust the stack
 };
+// Parsing, compiling and destroying a formula are recursive. These bounds keep the deepest legal
+// formula well inside a 1 MiB thread stack even in AddressSanitizer builds (whose frames are larger).
+constexpr uint32_t kMaxAstHeight = 512;   // operators in one chain, e.g. =A1+A2+...+A512
+constexpr int kMaxParseNesting = 64;      // nested parentheses / functions, Excel's own limit is 64
 
 bool may_return_array(const AstNode& node) {
     using K = AstNode::Kind;
@@ -344,18 +349,33 @@ private:
         return t;
     }
 
-    static std::unique_ptr<AstNode> make_binary(std::string op, std::unique_ptr<AstNode> lhs, std::unique_ptr<AstNode> rhs) {
+    // Long operator chains ("=1+1+1+...") build left-deep trees: refuse them before they get too tall
+    std::unique_ptr<AstNode> make_binary(std::string op, std::unique_ptr<AstNode> lhs, std::unique_ptr<AstNode> rhs) {
+        const uint32_t height = 1 + std::max(lhs->height, rhs->height);
+        if (height > kMaxAstHeight) {
+            error = "Formula has too many chained operations (limit 512)";
+            return nullptr;
+        }
         auto n = std::make_unique<AstNode>();
         n->kind = AstNode::Kind::Binary;
         n->op = std::move(op);
+        n->height = height;
         n->children.push_back(std::move(lhs));
         n->children.push_back(std::move(rhs));
         return n;
     }
+    // Guards right-recursive rules ("2^2^2^...", "-----1") the same way as parenthesised nesting
+    bool enter() {
+        if (++depth_ > kMaxParseNesting) {
+            error = "Formula nesting too deep (limit 64)";
+            return false;
+        }
+        return true;
+    }
 
     std::unique_ptr<AstNode> parse_comparison() {
-        if (++depth_ > 200) {
-            error = "Formula nesting too deep";
+        if (++depth_ > kMaxParseNesting) {
+            error = "Formula nesting too deep (limit 64)";
             return nullptr;
         }
         auto lhs = parse_concat();
@@ -367,6 +387,7 @@ private:
             auto rhs = parse_concat();
             if (!rhs) return nullptr;
             lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
+            if (!lhs) return nullptr;
         }
         --depth_;
         return lhs;
@@ -380,6 +401,7 @@ private:
             auto rhs = parse_additive();
             if (!rhs) return nullptr;
             lhs = make_binary("&", std::move(lhs), std::move(rhs));
+            if (!lhs) return nullptr;
         }
         return lhs;
     }
@@ -392,6 +414,7 @@ private:
             auto rhs = parse_multiplicative();
             if (!rhs) return nullptr;
             lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
+            if (!lhs) return nullptr;
         }
         return lhs;
     }
@@ -404,6 +427,7 @@ private:
             auto rhs = parse_power();
             if (!rhs) return nullptr;
             lhs = make_binary(std::move(op), std::move(lhs), std::move(rhs));
+            if (!lhs) return nullptr;
         }
         return lhs;
     }
@@ -413,7 +437,9 @@ private:
         if (!lhs) return nullptr;
         if (peek().kind == TokKind::Caret) {
             advance();
+            if (!enter()) return nullptr;
             auto rhs = parse_power();
+            --depth_;
             if (!rhs) return nullptr;
             lhs = make_binary("^", std::move(lhs), std::move(rhs));
         }
@@ -423,12 +449,15 @@ private:
     std::unique_ptr<AstNode> parse_unary() {
         if (peek().kind == TokKind::Minus || peek().kind == TokKind::Plus) {
             std::string op = advance().text;
+            if (!enter()) return nullptr;
             auto inner = parse_unary();
+            --depth_;
             if (!inner) return nullptr;
             if (op == "+") return inner;
             auto n = std::make_unique<AstNode>();
             n->kind = AstNode::Kind::Unary;
             n->op = "-";
+            n->height = inner->height + 1;
             n->children.push_back(std::move(inner));
             return n;
         }
@@ -448,6 +477,7 @@ private:
             hundred->kind = AstNode::Kind::Literal;
             hundred->lit = CellValue::from_int(100);
             node = make_binary("/", std::move(node), std::move(hundred));
+            if (!node) return nullptr;
         }
         return node;
     }
@@ -535,6 +565,11 @@ private:
                         } else {
                             auto arg = parse_expr();
                             if (!arg) return nullptr;
+                            n->height = std::max(n->height, arg->height + 1);
+                            if (n->height > kMaxAstHeight) {
+                                error = "Formula has too many chained operations (limit 512)";
+                                return nullptr;
+                            }
                             n->children.push_back(std::move(arg));
                         }
                         if (peek().kind == TokKind::Comma) {

@@ -857,7 +857,9 @@ std::optional<CellCoord> CellCoord::from_a1(std::string_view raw) noexcept {
         ++col_letters;
         ++i;
     }
-    if (col_letters == 0) return std::nullopt;
+    // Excel's last column is XFD (16,384). Longer letter runs such as "BLIMIT3" are names, not cells:
+    // accepting them made ranges like A1:BLIMIT3 span tens of millions of columns.
+    if (col_letters == 0 || col_letters > 3 || col > 16384) return std::nullopt;
     if (i < s.size() && s[i] == '$') ++i;
     if (i >= s.size()) return std::nullopt;
 
@@ -1004,6 +1006,32 @@ std::string u32_to_utf8(std::u32string_view s) {
         }
     }
     return out;
+}
+
+bool is_valid_utf8(std::string_view s) noexcept {
+    size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t extra = 0;
+        uint32_t cp = 0, min = 0;
+        if (c >= 0xC2 && c <= 0xDF) { extra = 1; cp = c & 0x1F; min = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; min = 0x800; }
+        else if (c >= 0xF0 && c <= 0xF4) { extra = 3; cp = c & 0x07; min = 0x10000; }
+        else return false; // continuation byte, 0xC0/0xC1 overlong lead or 0xF5..0xFF
+        if (s.size() - i <= extra) return false;
+        for (size_t k = 1; k <= extra; ++k) {
+            const auto cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += extra + 1;
+    }
+    return true;
 }
 
 size_t utf8_length(std::string_view s) noexcept {

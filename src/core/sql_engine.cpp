@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -192,6 +193,12 @@ public:
 
     std::string error;
 
+    // The WHERE tree is built, evaluated and destroyed recursively: bound both its nesting
+    // ("((((", "NOT NOT ...") and the length of AND/OR chains so hostile queries cannot
+    // exhaust the stack.
+    static constexpr int kMaxNesting = 64;
+    static constexpr size_t kMaxTerms = 1000;
+
     std::optional<ParsedQuery> parse() {
         if (!match_kw("SELECT")) {
             error = "SQL query must start with SELECT";
@@ -342,14 +349,24 @@ public:
         }
 
         // LIMIT / OFFSET
-        if (match_kw("LIMIT")) {
-            if (peek().kind != SqlTokKind::Number) { error = "Expected integer after LIMIT"; return std::nullopt; }
-            q.limit = static_cast<size_t>(std::stoull(advance().text));
-        }
-        if (match_kw("OFFSET")) {
-            if (peek().kind != SqlTokKind::Number) { error = "Expected integer after OFFSET"; return std::nullopt; }
-            q.offset = static_cast<size_t>(std::stoull(advance().text));
-        }
+        // Checked conversion: std::stoull would throw out of the parser on "LIMIT 99999999999999999999"
+        auto count_literal = [&](const char* clause, auto& out) {
+            if (peek().kind != SqlTokKind::Number) {
+                error = std::string("Expected integer after ") + clause;
+                return false;
+            }
+            const std::string text = advance().text;
+            uint64_t v = 0;
+            auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+            if (ec != std::errc{} || p != text.data() + text.size()) {
+                error = std::string(clause) + " must be a whole number below 2^64";
+                return false;
+            }
+            out = static_cast<size_t>(v);
+            return true;
+        };
+        if (match_kw("LIMIT") && !count_literal("LIMIT", q.limit)) return std::nullopt;
+        if (match_kw("OFFSET") && !count_literal("OFFSET", q.offset)) return std::nullopt;
 
         if (peek().kind == SqlTokKind::Semicolon) advance();
         if (peek().kind != SqlTokKind::End) {
@@ -405,10 +422,28 @@ private:
         return ColRef{"", first};
     }
 
+    int nesting_ = 0;
+    size_t terms_ = 0;
+    bool enter_nesting() {
+        if (++nesting_ > kMaxNesting) {
+            error = "WHERE clause nesting exceeds security limit (64)";
+            return false;
+        }
+        return true;
+    }
+    bool count_term() {
+        if (++terms_ > kMaxTerms) {
+            error = "WHERE clause has more than 1000 AND/OR conditions";
+            return false;
+        }
+        return true;
+    }
+
     std::unique_ptr<WhereExpr> parse_or() {
         auto lhs = parse_and();
         if (!lhs) return nullptr;
         while (match_kw("OR")) {
+            if (!count_term()) return nullptr;
             auto rhs = parse_and();
             if (!rhs) return nullptr;
             auto n = std::make_unique<WhereExpr>();
@@ -424,6 +459,7 @@ private:
         auto lhs = parse_not();
         if (!lhs) return nullptr;
         while (match_kw("AND")) {
+            if (!count_term()) return nullptr;
             auto rhs = parse_not();
             if (!rhs) return nullptr;
             auto n = std::make_unique<WhereExpr>();
@@ -437,7 +473,9 @@ private:
 
     std::unique_ptr<WhereExpr> parse_not() {
         if (match_kw("NOT")) {
+            if (!enter_nesting()) return nullptr;
             auto inner = parse_not();
+            --nesting_;
             if (!inner) return nullptr;
             auto n = std::make_unique<WhereExpr>();
             n->kind = WhereExpr::Kind::Not;
@@ -450,7 +488,9 @@ private:
     std::unique_ptr<WhereExpr> parse_predicate() {
         if (peek().kind == SqlTokKind::LParen) {
             advance();
+            if (!enter_nesting()) return nullptr;
             auto e = parse_or();
+            --nesting_;
             if (!e) return nullptr;
             if (peek().kind != SqlTokKind::RParen) {
                 error = "Expected ')' in WHERE clause";
@@ -511,10 +551,17 @@ private:
             n->rhs_lit = CellValue::from_string(advance().text);
         } else if (peek().kind == SqlTokKind::Number) {
             std::string num = advance().text;
-            if (num.find('.') == std::string::npos) {
-                n->rhs_lit = CellValue::from_int(std::stoll(num));
+            const char* first = num.data();
+            const char* last = num.data() + num.size();
+            int64_t iv = 0;
+            double dv = 0;
+            if (auto [p, ec] = std::from_chars(first, last, iv); num.find('.') == std::string::npos && ec == std::errc{} && p == last) {
+                n->rhs_lit = CellValue::from_int(iv);
+            } else if (auto [q, ec2] = std::from_chars(first, last, dv); ec2 == std::errc{} && q == last && std::isfinite(dv)) {
+                n->rhs_lit = CellValue::from_double(dv); // integers beyond int64 compare as doubles
             } else {
-                n->rhs_lit = CellValue::from_double(std::stod(num));
+                error = "Invalid number in WHERE clause: " + num;
+                return nullptr;
             }
         } else if (peek().kind == SqlTokKind::Ident && (peek().upper == "TRUE" || peek().upper == "FALSE")) {
             n->rhs_lit = CellValue::from_bool(advance().upper == "TRUE");

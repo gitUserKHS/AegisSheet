@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release (static /MT)
+            asan: "OFF"
+            fuzz_iterations: "2000"
+          - name: AddressSanitizer
+            asan: "ON"
+            fuzz_iterations: "400"
+    steps:
+      - uses: actions/checkout@v4
+
+      # MSVC + CMake + Ninja from the runner's Visual Studio, without third-party actions
+      - name: Set up the MSVC developer environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio with the x64 C++ tools was not found" }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=cl
+          -DAEGIS_DEPLOY_DIR=
+          -DAEGIS_ENABLE_ASAN=${{ matrix.asan }}
+          -DAEGIS_FUZZ_ITERATIONS=${{ matrix.fuzz_iterations }}
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Test (33 unit suites + fuzz corpus)
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure --timeout 1200

@@ -10,12 +10,30 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}")
 
+option(AEGIS_ENABLE_ASAN "Build every target with AddressSanitizer (memory-safety test builds)" OFF)
+set(AEGIS_FUZZ_ITERATIONS 400 CACHE STRING "Mutations per target when ctest runs the fuzz corpus")
+
 if(MSVC)
     add_compile_options(/utf-8 /EHsc /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN)
     # Keep the installed executables self-contained on Windows.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    # 8 MiB main-thread stack: headroom for the recursive formula / WHERE / JSON parsers on top of
+    # their own depth limits (worker threads keep the 1 MiB default and stay within those limits)
+    add_link_options(/STACK:8388608)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+if(AEGIS_ENABLE_ASAN)
+    if(MSVC)
+        # MSVC AddressSanitizer: needs full debug info and no incremental linking
+        add_compile_options(/fsanitize=address /Zi)
+        add_link_options(/INCREMENTAL:NO /DEBUG)
+    else()
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address)
+    endif()
+    message(STATUS "AegisSheet: AddressSanitizer enabled")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -74,6 +92,10 @@ endif()
 add_executable(aegis_tests tests/test_main.cpp)
 target_link_libraries(aegis_tests PRIVATE aegis_mcp)
 
+# Deterministic mutation fuzzer for the hand-written parsers and the WASM interpreter
+add_executable(aegis_fuzz tests/fuzz/fuzz_main.cpp)
+target_link_libraries(aegis_fuzz PRIVATE aegis_mcp)
+
 add_executable(aegis_cli src/cli/cli_main.cpp)
 target_link_libraries(aegis_cli PRIVATE aegis_mcp)
 if(WIN32)
@@ -91,13 +113,14 @@ if(WIN32)
     set(AEGIS_DEPLOY_DIR "C:/AegisSheet" CACHE PATH "Automatic deployment directory (empty to disable)")
     install(TARGETS aegis_gui aegis_cli aegis_mcp_server
         RUNTIME DESTINATION . COMPONENT AegisRuntime)
-    install(FILES AegisSheet.bat README.md DESTINATION . COMPONENT AegisRuntime)
+    install(FILES AegisSheet.bat README.md LICENSE DESTINATION . COMPONENT AegisRuntime)
 
-    if(NOT AEGIS_DEPLOY_DIR STREQUAL "")
+    # Sanitizer builds are for testing only: never deploy them over the installed copy
+    if(NOT AEGIS_DEPLOY_DIR STREQUAL "" AND NOT AEGIS_ENABLE_ASAN)
         add_custom_target(aegis_deploy ALL
             COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
                     --config "$<CONFIG>" --component AegisRuntime --prefix "${AEGIS_DEPLOY_DIR}"
-            DEPENDS aegis_gui aegis_cli aegis_mcp_server aegis_tests
+            DEPENDS aegis_gui aegis_cli aegis_mcp_server aegis_tests aegis_fuzz
             COMMENT "Updating AegisSheet in ${AEGIS_DEPLOY_DIR}"
             VERBATIM)
     endif()
@@ -105,3 +128,4 @@ endif()
 
 enable_testing()
 add_test(NAME AegisSheetAllTests COMMAND aegis_tests)
+add_test(NAME AegisSheetFuzzCorpus COMMAND aegis_fuzz --iterations ${AEGIS_FUZZ_ITERATIONS} --seed 1)

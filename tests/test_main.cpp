@@ -7,6 +7,7 @@
 #include "core/types.hpp"
 #include "core/versioning.hpp"
 #include "core/workbook.hpp"
+#include "fuzz/fuzz_util.hpp"
 #include "gui/func_signatures.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
@@ -17,6 +18,7 @@
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -1655,8 +1657,251 @@ bool test_rows_validation_and_editing() {
     return true;
 }
 
+// Phase 0 / Task 0.2: deterministic negative tests for the hand-written parsers and the WASM sandbox
+bool test_hostile_inputs() {
+    using namespace aegis;
+    using aegis_fuzz::Bytes;
+    using aegis_fuzz::to_bytes;
+    std::string err;
+
+    // --- UTF-8 ---------------------------------------------------------------------------------
+    EXPECT_TRUE(is_valid_utf8("plain ASCII, 한글, \xF0\x9F\x98\x80"));
+    for (std::string bad : {std::string("\xC0\x80"), std::string("\xE0\x80\xAF"), std::string("\xED\xA0\x80"),
+                            std::string("\xF4\x90\x80\x80"), std::string("\xE2\x82"), std::string("\x80"),
+                            std::string("\xFF"), std::string("ok\xC3")})
+        EXPECT_TRUE(!is_valid_utf8(bad));
+
+    // --- JSON ----------------------------------------------------------------------------------
+    EXPECT_TRUE(!mcp::JsonValue::parse("\"\xC3\x28\"", err) && err.find("UTF-8") != std::string::npos);
+    auto lone = mcp::JsonValue::parse(R"(["\ud800x", "\ud83d\ude00"])", err);
+    EXPECT_TRUE(lone.has_value());
+    if (!lone) return false;
+    const auto& items = *lone->as_array();
+    EXPECT_TRUE(*items[0].as_string() == "\xEF\xBF\xBDx" && *items[1].as_string() == "\xF0\x9F\x98\x80");
+    EXPECT_TRUE(is_valid_utf8(lone->dump()));
+    EXPECT_TRUE(mcp::JsonValue::parse(std::string(60, '[') + std::string(60, ']'), err).has_value());
+    EXPECT_TRUE(!mcp::JsonValue::parse(std::string(100, '[') + std::string(100, ']'), err) && err.find("depth") != std::string::npos);
+    EXPECT_TRUE(!mcp::JsonValue::parse(std::string(1'000'000, '['), err)); // no stack exhaustion
+    EXPECT_TRUE(!mcp::JsonValue::parse(std::string(500'000, '{'), err));
+    EXPECT_TRUE(!mcp::JsonValue::parse("{\"a\":1,}", err) && !mcp::JsonValue::parse("[1 2]", err) &&
+                !mcp::JsonValue::parse("\"tab\there\"", err) && !mcp::JsonValue::parse("\"\\x41\"", err));
+
+    // --- ZIP / XLSX ----------------------------------------------------------------------------
+    auto parts = [](std::string sheet, std::string shared = aegis_fuzz::kShared) {
+        return aegis_fuzz::xlsx_parts(sheet, shared, aegis_fuzz::kStyles);
+    };
+    {
+        Workbook wb;
+        auto ok = io::import_xlsx(wb, aegis_fuzz::make_zip(parts(aegis_fuzz::kSheet)));
+        EXPECT_TRUE(ok.ok);
+        if (!ok.ok) std::cout << "  baseline package: " << ok.error << "\n";
+        EXPECT_TRUE(wb.get_sheet("Fuzz") && wb.get_sheet("Fuzz")->validations.size() == 2);
+    }
+    {   // ZIP bomb: 32 MB of zeros (~129:1 with fixed Huffman) breaks the default 100:1 ratio and a 16 MB budget
+        auto zp = parts(aegis_fuzz::kSheet);
+        zp.push_back({"xl/media/bomb.bin", Bytes(32u << 20, 0), true});
+        Bytes zip = aegis_fuzz::make_zip(zp);
+        auto v = security::validate_zip_archive_safe(zip);
+        EXPECT_TRUE(!v.safe && v.reason.find("ZIP bomb") != std::string::npos);
+        io::XlsxImportOptions budget;
+        budget.max_uncompressed_bytes = 16u << 20;
+        Workbook wb;
+        auto r = io::import_xlsx(wb, zip, budget);
+        EXPECT_TRUE(!r.ok && r.error.find("ZIP bomb") != std::string::npos);
+        // A forged header claiming 4 GB for a tiny entry is refused before anything is inflated
+        auto forged = parts(aegis_fuzz::kSheet);
+        forged.push_back({"xl/media/forged.bin", Bytes(64, 0), true, 0xFFFFFFF0u});
+        Workbook wb2;
+        auto r2 = io::import_xlsx(wb2, aegis_fuzz::make_zip(forged));
+        EXPECT_TRUE(!r2.ok && r2.error.find("ZIP bomb") != std::string::npos);
+    }
+    {   // Lying header: declares 4 KB but inflates to 8 MB; the bounded inflater stops at the declared size
+        auto zp = parts(std::string(aegis_fuzz::kSheet).replace(std::string(aegis_fuzz::kSheet).find("</sheetData>"), 0,
+                                                                 std::string(4u << 20, ' ') + std::string(4u << 20, ' ')));
+        zp[4].declared_size = 4096;
+        Workbook wb;
+        auto r = io::import_xlsx(wb, aegis_fuzz::make_zip(zp));
+        EXPECT_TRUE(!r.ok);
+        Bytes stream = io::deflate_raw(Bytes(8u << 20, 'x'));
+        EXPECT_TRUE(!io::inflate_raw(stream, 4096, &err).has_value());
+    }
+    {   // Zip-slip entry names
+        auto zp = parts(aegis_fuzz::kSheet);
+        zp.push_back({"../../evil.xml", to_bytes("<x/>")});
+        EXPECT_TRUE(!security::validate_zip_archive_safe(aegis_fuzz::make_zip(zp)).safe);
+        Workbook wb;
+        EXPECT_TRUE(!io::import_xlsx(wb, aegis_fuzz::make_zip(zp)).ok);
+    }
+    {   // XXE / billion laughs
+        const std::string xxe = "<?xml version=\"1.0\"?><!DOCTYPE lol [<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;&a;\">]>" +
+                                std::string(aegis_fuzz::kSheet).substr(std::string(aegis_fuzz::kSheet).find("<worksheet"));
+        Workbook wb;
+        auto r = io::import_xlsx(wb, aegis_fuzz::make_zip(parts(xxe)));
+        EXPECT_TRUE(!r.ok && (r.error.find("DOCTYPE") != std::string::npos || r.error.find("XXE") != std::string::npos));
+    }
+    {   // Malformed UTF-8 inside a part is refused instead of leaking into cell strings
+        std::string shared = aegis_fuzz::kShared;
+        shared.replace(shared.find("지역"), 6, "\xED\xA0\x80\xC0\xAF");
+        Workbook wb;
+        auto r = io::import_xlsx(wb, aegis_fuzz::make_zip(parts(aegis_fuzz::kSheet, shared)));
+        EXPECT_TRUE(!r.ok && r.error.find("UTF-8") != std::string::npos);
+    }
+    {   // Numeric character references: only complete references to real characters are decoded
+        const std::string sheet =
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\">"
+            "<c r=\"A1\" t=\"inlineStr\"><is><t>&#xD800;&#12ab;&#x110000;&#0;&lt;ok&#xAC00;&#44032;&unknown;</t></is></c>"
+            "</row></sheetData></worksheet>";
+        Workbook wb;
+        auto r = io::import_xlsx(wb, aegis_fuzz::make_zip(parts(sheet)));
+        EXPECT_TRUE(r.ok);
+        const auto value = wb.get_display_value("Fuzz", {0, 0});
+        EXPECT_EQ(value, "<ok가가&unknown;");
+        EXPECT_TRUE(is_valid_utf8(value));
+    }
+    {   // Truncated archives at every prefix length must fail cleanly
+        Bytes zip = aegis_fuzz::make_zip(parts(aegis_fuzz::kSheet));
+        for (size_t n = 0; n < zip.size(); n += 97) {
+            Workbook wb;
+            EXPECT_TRUE(!io::import_xlsx(wb, std::span<const uint8_t>(zip.data(), n)).ok);
+        }
+    }
+
+    // --- Formula and SQL nesting -----------------------------------------------------------------
+    EXPECT_TRUE(!FormulaCompiler::compile("=" + std::string(100'000, '(') + "1" + std::string(100'000, ')'))->compile_ok);
+    {
+        Workbook demo = create_demo_workbook();
+        auto r = SqlEngine::execute(demo, "SELECT " + std::string(50'000, '(') + "1" + std::string(50'000, ')') + " FROM Sales");
+        EXPECT_TRUE(!r.ok);
+        EXPECT_TRUE(!SqlEngine::execute(demo, std::string("SELECT * FROM Sales WHERE ") + std::string(20'000, '(')).ok);
+        std::string nots;
+        for (int i = 0; i < 100'000; ++i) nots += "NOT ";
+        auto deep_not = SqlEngine::execute(demo, "SELECT * FROM Sales WHERE " + nots + "1 = 1");
+        EXPECT_TRUE(!deep_not.ok && deep_not.error.find("nesting") != std::string::npos);
+        std::string chain = "SELECT * FROM Sales WHERE Region = 'a'";
+        for (int i = 0; i < 50'000; ++i) chain += " OR Region = 'a'";
+        auto long_chain = SqlEngine::execute(demo, chain);
+        EXPECT_TRUE(!long_chain.ok && long_chain.error.find("1000") != std::string::npos);
+        // Numeric literals that do not fit are errors, not escaped std::out_of_range exceptions
+        auto big_limit = SqlEngine::execute(demo, "SELECT * FROM Sales LIMIT 99999999999999999999999");
+        EXPECT_TRUE(!big_limit.ok && big_limit.error.find("LIMIT") != std::string::npos);
+        auto big_number = SqlEngine::execute(demo, "SELECT * FROM Sales WHERE Qty > 99999999999999999999999");
+        EXPECT_TRUE(big_number.ok); // compares as a double
+        EXPECT_TRUE(!SqlEngine::execute(demo, "SELECT * FROM Sales WHERE Qty > 1e999").ok);
+        auto nested_ok = SqlEngine::execute(demo, "SELECT * FROM Sales WHERE " + std::string(60, '(') + "1 = 1" + std::string(60, ')'));
+        EXPECT_TRUE(nested_ok.error.find("nesting") == std::string::npos);
+    }
+    {   // References past Excel's last column (XFD) are not cells: A1:BLIMIT3 used to span ~20M columns
+        EXPECT_TRUE(CellCoord::from_a1("XFD1").has_value() && CellCoord::from_a1("XFD1")->col == 16383);
+        EXPECT_TRUE(!CellCoord::from_a1("XFE1") && !CellCoord::from_a1("BLIMIT3") && !CellCoord::from_a1("AAAA1"));
+        Workbook wb = create_blank_workbook();
+        const auto sheet = wb.sheet_names().front();
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)wb.set_cell(sheet, {0, 0}, "=SUM(A1:BLIMIT3)*2-AVERAGE(B1:B3)");
+        (void)wb.set_cell(sheet, {0, 1}, "=SUM(B2:XFD3)");
+        EXPECT_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    }
+    {   // long operator chains build deep left-leaning trees
+        auto chain = [](std::string head, std::string_view link, int n) {
+            for (int i = 0; i < n; ++i) head += link;
+            return head;
+        };
+        auto huge = FormulaCompiler::compile(chain("=1", "+1", 100'000));
+        EXPECT_TRUE(!huge->compile_ok && huge->error_msg.find("512") != std::string::npos);
+        EXPECT_TRUE(!FormulaCompiler::compile(chain("=\"a\"", "&\"a\"", 100'000))->compile_ok);
+        EXPECT_TRUE(!FormulaCompiler::compile("=" + std::string(100'000, '-') + "1")->compile_ok);
+        EXPECT_TRUE(!FormulaCompiler::compile(chain("=2", "^1", 100'000))->compile_ok);
+        EXPECT_TRUE(!FormulaCompiler::compile(chain("=1", "%", 100'000))->compile_ok);
+        Workbook wb = create_blank_workbook();
+        const auto sheet = wb.sheet_names().front();
+        EXPECT_TRUE(wb.set_cell(sheet, {0, 0}, chain("=1", "+1", 500)).ok); // long but legitimate
+        EXPECT_EQ(wb.get_display_value(sheet, {0, 0}), "501");
+        EXPECT_TRUE(!wb.set_cell(sheet, {0, 1}, chain("=1", "+1", 100'000)).ok);
+    }
+
+    // --- WASM sandbox boundaries (fuel 100,000 / memory 16 pages = 1 MiB / call depth 64) ----------
+    using aegis_fuzz::wasm_module;
+    auto run = [](const Bytes& module, std::vector<double> args = {}, uint64_t fuel = 0) {
+        security::WasmSandbox sandbox;
+        security::WasmResult r;
+        std::string e;
+        if (!sandbox.register_module("m", module, e)) {
+            r.error = "register: " + e;
+            return r;
+        }
+        return sandbox.call("m", "f", args, fuel);
+    };
+    {   // stack underflow: drop / i32.add / br_if on an empty value stack
+        for (Bytes body : {Bytes{0x1A, 0x41, 0x00, 0x0B}, Bytes{0x6A, 0x0B}, Bytes{0x0D, 0x00, 0x41, 0x00, 0x0B}}) {
+            auto r = run(wasm_module({}, {0x7F}, body));
+            EXPECT_TRUE(!r.ok && !r.error.empty());
+        }
+        // value-stack overflow: 1,100 pushes against the 1,024-slot stack trap instead of dropping values
+        Bytes pushes;
+        for (int i = 0; i < 1100; ++i) pushes.insert(pushes.end(), {0x41, 0x01});
+        pushes.push_back(0x0B);
+        auto over = run(wasm_module({}, {0x7F}, pushes));
+        EXPECT_TRUE(!over.ok && over.error.find("overflow") != std::string::npos);
+    }
+    {   // branch targets outside the enclosing blocks
+        auto r = run(wasm_module({}, {0x7F}, {0x02, 0x40, 0x0C, 0x05, 0x0B, 0x41, 0x00, 0x0B}));
+        EXPECT_TRUE(!r.ok && !r.error.empty());
+        r = run(wasm_module({}, {0x7F}, {0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x0B}));
+        EXPECT_TRUE(!r.ok);
+    }
+    {   // fuel: an infinite loop stops at exactly the policy limit, or at an explicit smaller budget
+        auto r = run(security::WasmModuleBuilder::build_infinite_loop());
+        EXPECT_TRUE(!r.ok); // export is "spin", so call through the sandbox directly
+        security::WasmSandbox sandbox;
+        EXPECT_TRUE(sandbox.register_module("loop", security::WasmModuleBuilder::build_infinite_loop(), err));
+        auto spin = sandbox.call("loop", "spin", {});
+        EXPECT_TRUE(!spin.ok && spin.error.find("fuel") != std::string::npos && spin.fuel_used == 100'000);
+        auto small = sandbox.call("loop", "spin", {}, 10);
+        EXPECT_TRUE(!small.ok && small.fuel_used == 10);
+        auto finite = run(wasm_module({}, {0x7F}, {0x41, 0x2A, 0x0B}));
+        EXPECT_TRUE(finite.ok && finite.value == 42 && finite.fuel_used < 10);
+    }
+    {   // memory: 16 pages (1 MiB) is the ceiling
+        auto at_limit = run(wasm_module({}, {0x7F}, {0x3F, 0x00, 0x0B}, 16));
+        EXPECT_TRUE(at_limit.ok && at_limit.value == 16);
+        auto over = run(wasm_module({}, {0x7F}, {0x3F, 0x00, 0x0B}, 17));
+        EXPECT_TRUE(!over.ok && over.error.find("register") != std::string::npos);
+        auto oob = run(wasm_module({}, {0x7F}, {0x41, 0xFC, 0xFF, 0x3F, 0x28, 0x02, 0x00, 0x0B}, 16)); // i32.load at 1 MiB - 4
+        EXPECT_TRUE(oob.ok);
+        auto past = run(wasm_module({}, {0x7F}, {0x41, 0xFD, 0xFF, 0x3F, 0x28, 0x02, 0x00, 0x0B}, 16)); // 1 byte past the end
+        EXPECT_TRUE(!past.ok && past.error.find("out-of-bounds") != std::string::npos);
+    }
+    {   // call depth: unbounded recursion is cut at 64 frames, long before the fuel runs out
+        auto r = run(wasm_module({}, {}, {0x10, 0x00, 0x0B}));
+        EXPECT_TRUE(!r.ok && r.error.find("depth") != std::string::npos && r.fuel_used < 1000);
+    }
+    {   // imports, bad headers and truncation
+        security::WasmSandbox sandbox;
+        EXPECT_TRUE(!sandbox.register_module("i", security::WasmModuleBuilder::build_with_host_import(), err));
+        Bytes good = security::WasmModuleBuilder::build_tax_calculator();
+        // Every proper prefix is either refused or (header / type section only: a valid empty module)
+        // registers without anything callable
+        for (size_t n = 0; n < good.size(); ++n) {
+            security::WasmSandbox s;
+            if (s.register_module("t", std::span<const uint8_t>(good.data(), n), err))
+                EXPECT_TRUE(!s.call("t", "calc_tax", {1.0, 2.0}).ok);
+        }
+        // Declared functions without a Code section are invalid
+        Bytes no_code{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0};
+        EXPECT_TRUE(!sandbox.register_module("n", no_code, err) && err.find("Code") != std::string::npos);
+        // Counts that claim billions of entries are refused before any allocation
+        Bytes huge_params{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 1, 8, 1, 0x60, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0};
+        EXPECT_TRUE(!sandbox.register_module("h", huge_params, err) && !err.empty());
+        Bytes huge_funcs{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 1, 4, 1, 0x60, 0, 0, 3, 6, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0};
+        EXPECT_TRUE(!sandbox.register_module("h", huge_funcs, err) && !err.empty());
+        Bytes bad_magic = good;
+        bad_magic[1] = 'X';
+        EXPECT_TRUE(!sandbox.register_module("t", bad_magic, err));
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
-    std::cout << "[RUN ] " << name << "\n";
+    std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
         std::cout << "[PASS] " << name << "\n";
         ++g_passed;
@@ -1702,6 +1947,7 @@ int main() {
     run_test("30. Smart fill, formatting undo, frozen panes and literal filters", test_fill_and_view_edits);
     run_test("31. Opt-in AI application and permission checks", test_auto_apply_policy);
     run_test("32. Multi-row ops, row heights, wrap, validation, fill codes", test_rows_validation_and_editing);
+    run_test("33. Hostile inputs: UTF-8, JSON depth, ZIP bombs, XXE, WASM limits", test_hostile_inputs);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

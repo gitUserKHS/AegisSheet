@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Package label for a manual build (e.g. v1.2.0-rc1). Manual runs upload an artifact only."
+        required: false
+        default: "manual"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up the MSVC developer environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio with the x64 C++ tools was not found" }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Configure (static /MT release)
+        shell: pwsh
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DAEGIS_DEPLOY_DIR=
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Test before packaging
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure --timeout 1200
+
+      - name: Package
+        shell: pwsh
+        env:
+          MANUAL_LABEL: ${{ inputs.label }}
+        run: |
+          $label = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:MANUAL_LABEL) { $env:MANUAL_LABEL } else { 'manual' }
+          if ($label -notmatch '^[A-Za-z0-9._-]+$') { throw "Unsafe package label: $label" }
+          $name = "AegisSheet-$label-win-x64"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item build/aegis_gui.exe, build/aegis_cli.exe, build/aegis_mcp_server.exe, AegisSheet.bat, README.md, LICENSE -Destination $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File "$name.zip.sha256" -Encoding ascii
+          "PACKAGE=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AegisSheet-win-x64
+          path: |
+            AegisSheet-*.zip
+            AegisSheet-*.zip.sha256
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" "$env:PACKAGE" "$env:PACKAGE.sha256" --title "AegisSheet $env:GITHUB_REF_NAME" --generate-notes

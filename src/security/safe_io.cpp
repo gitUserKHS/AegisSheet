@@ -443,6 +443,11 @@ ZipValidationResult validate_zip_archive_safe(
 }
 
 XmlValidationResult validate_xml_safe(std::string_view xml) {
+    // OOXML parts are UTF-8 (a UTF-8 BOM is allowed). Malformed bytes would otherwise flow into cell
+    // strings and break every later UTF-8 -> UTF-16 conversion.
+    std::string_view body = xml;
+    if (body.starts_with("\xEF\xBB\xBF")) body.remove_prefix(3);
+    if (!is_valid_utf8(body)) return {false, "Malformed XML: the part is not valid UTF-8"};
     std::string up = ascii_upper(xml);
     if (up.find("<!DOCTYPE") != std::string::npos) {
         return {false, "XXE blocked: <!DOCTYPE declarations are forbidden"};

@@ -1,5 +1,7 @@
 #include "mcp/json.hpp"
 
+#include "core/types.hpp"
+
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -292,6 +294,8 @@ private:
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                             }
                         }
+                        // An unpaired surrogate escape has no UTF-8 form: store U+FFFD instead of CESU bytes
+                        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                         append_utf8(out, cp);
                         break;
                     }
@@ -399,6 +403,12 @@ std::string JsonValue::dump(int indent) const {
 }
 
 std::optional<JsonValue> JsonValue::parse(std::string_view input, std::string& out_error) {
+    // RFC 8259 §8.1: JSON exchanged between systems must be UTF-8. Rejecting malformed bytes up front
+    // keeps invalid sequences out of cell values, file names and MCP responses.
+    if (!is_valid_utf8(input)) {
+        out_error = "Invalid UTF-8 in JSON input";
+        return std::nullopt;
+    }
     JsonParser p(input);
     auto res = p.parse_root();
     if (!res) out_error = p.error;

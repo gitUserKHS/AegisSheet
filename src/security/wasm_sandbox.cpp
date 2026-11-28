@@ -203,6 +203,11 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
     WasmModule mod;
     mod.name = name;
     BinReader br{wasm_binary, 8};
+    out_error = "Malformed WASM module"; // replaced by a specific reason below; cleared on success
+    bool code_seen = false;
+    // Every declared element occupies at least one byte, so a count larger than the bytes left in its
+    // section is a lie: refuse it before it reaches resize() (a 5-byte LEB128 could ask for 4 billion)
+    auto plausible = [](const BinReader& r, uint32_t count) { return count <= r.data.size() - r.pos; };
 
     while (!br.eof()) {
         uint8_t sec_id = 0;
@@ -224,10 +229,10 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
                     if (!sec.read_u8(form) || form != 0x60) { out_error = "Expected func type 0x60"; return false; }
                     WasmModule::FuncType ft;
                     uint32_t np = 0, nr = 0;
-                    if (!sec.read_u32_leb(np)) return false;
+                    if (!sec.read_u32_leb(np) || !plausible(sec, np)) { out_error = "Bad Type section"; return false; }
                     ft.params.resize(np);
                     for (uint32_t p = 0; p < np; ++p) if (!sec.read_u8(ft.params[p])) return false;
-                    if (!sec.read_u32_leb(nr)) return false;
+                    if (!sec.read_u32_leb(nr) || !plausible(sec, nr)) { out_error = "Bad Type section"; return false; }
                     ft.results.resize(nr);
                     for (uint32_t r = 0; r < nr; ++r) if (!sec.read_u8(ft.results[r])) return false;
                     mod.types.push_back(std::move(ft));
@@ -244,7 +249,7 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
             }
             case 3: { // Function section
                 uint32_t count = 0;
-                if (!sec.read_u32_leb(count)) { out_error = "Bad Function section"; return false; }
+                if (!sec.read_u32_leb(count) || !plausible(sec, count)) { out_error = "Bad Function section"; return false; }
                 mod.funcs.resize(count);
                 for (uint32_t i = 0; i < count; ++i) {
                     if (!sec.read_u32_leb(mod.funcs[i].type_idx) || mod.funcs[i].type_idx >= mod.types.size()) {
@@ -296,6 +301,7 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
                     out_error = "Code section function count mismatch";
                     return false;
                 }
+                code_seen = true;
                 for (uint32_t i = 0; i < count; ++i) {
                     uint32_t body_size = 0;
                     if (!sec.read_u32_leb(body_size) || sec.pos + body_size > sec.data.size()) {
@@ -311,7 +317,7 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
                         uint32_t cnt = 0;
                         uint8_t vt = 0;
                         if (!body.read_u32_leb(cnt) || !body.read_u8(vt)) return false;
-                        if (cnt > 256) { out_error = "Too many locals"; return false; }
+                        if (cnt > 256 || mod.funcs[i].locals.size() + cnt > 1024) { out_error = "Too many locals"; return false; }
                         for (uint32_t k = 0; k < cnt; ++k) mod.funcs[i].locals.push_back(vt);
                     }
                     mod.funcs[i].code.assign(body.data.begin() + body.pos, body.data.end());
@@ -322,7 +328,12 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
                 break; // Ignore custom/empty sections safely
         }
     }
+    if (!mod.funcs.empty() && !code_seen) {
+        out_error = "WASM module declares functions without a Code section";
+        return false;
+    }
 
+    out_error.clear();
     modules_[name] = std::move(mod);
     return true;
 }
@@ -361,8 +372,14 @@ WasmResult WasmSandbox::call(
         vstack.pop_back();
         return true;
     };
+    // A push onto a full stack must trap: silently dropping the value would let the program keep
+    // running on a corrupted stack. The flag is checked before every instruction.
+    bool stack_overflow = false;
     auto push_val = [&](WasmVal w) -> bool {
-        if (vstack.size() >= policy_.max_value_stack) return false;
+        if (vstack.size() >= policy_.max_value_stack) {
+            stack_overflow = true;
+            return false;
+        }
         vstack.push_back(w);
         return true;
     };
@@ -398,6 +415,10 @@ WasmResult WasmSandbox::call(
 
         BinReader br{fn.code, 0};
         while (!br.eof()) {
+            if (stack_overflow) {
+                trap_err = "WASM value stack overflow";
+                return false;
+            }
             if (fuel_left == 0) {
                 trap_err = "WASM fuel exhausted (infinite loop / timeout prevented)";
                 return false;
@@ -611,9 +632,15 @@ WasmResult WasmSandbox::call(
     }
 
     std::string trap_err;
-    if (!exec_func(fit->second, std::move(init_args), 0, trap_err)) {
+    bool completed = exec_func(fit->second, std::move(init_args), 0, trap_err);
+    if (completed && stack_overflow) { // the final instruction overflowed
+        completed = false;
+        trap_err = "WASM value stack overflow";
+    }
+    if (!completed) {
         res.ok = false;
-        res.error = trap_err;
+        // Arithmetic opcodes report an empty operand stack without a message of their own
+        res.error = trap_err.empty() ? "WASM value stack underflow" : trap_err;
         res.fuel_used = fuel_max - fuel_left;
         return res;
     }

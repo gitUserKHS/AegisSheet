@@ -339,5 +339,7 @@ struct ParseResult {
 [[nodiscard]] std::u32string utf8_to_u32(std::string_view s);
 [[nodiscard]] std::string u32_to_utf8(std::u32string_view s);
 [[nodiscard]] size_t utf8_length(std::string_view s) noexcept;
+// Strict RFC 3629 check: rejects truncated sequences, overlong forms, surrogates and code points > U+10FFFF
+[[nodiscard]] bool is_valid_utf8(std::string_view s) noexcept;
 
 } // namespace aegis
