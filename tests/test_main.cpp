@@ -32,6 +32,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -3470,6 +3471,326 @@ bool test_wasm_udf_workflow_and_sha256() {
     return true;
 }
 
+// 46. Review fixes for Phase 2: no plaintext-derived digests, CSV formula-injection guard
+bool test_phase2_review_fixes() {
+    using namespace aegis;
+    Workbook wb;
+    wb.create_sheet("HR", {
+        {"Name", StrongType::String, {}, false, ""},
+        {"Salary", StrongType::Decimal128, {}, false, ""},
+        {"Note", StrongType::Any, {}, false, ""}
+    });
+    wb.set_cell("HR", {0, 0}, "Kim", "alice", "human");
+    wb.set_cell("HR", {0, 1}, "5000000", "alice", "human");
+    wb.set_cell("HR", {1, 1}, "7300000", "alice", "human");
+    wb.set_cell("HR", {0, 2}, "=1+1", "alice", "human");
+    wb.set_cell("HR", {1, 2}, "@cmd", "alice", "human");
+    wb.set_cell("HR", {2, 2}, "-5", "alice", "human");
+
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    EXPECT_TRUE(ks.encrypt_existing_column(wb, "HR", 1, "hr-key", "Review#2026", err));
+    // Edit made while encrypted: its digest is of the ciphertext ("enc:")
+    EXPECT_TRUE(wb.set_cell("HR", {2, 1}, "6100000", "alice", "human").ok);
+
+    // History from before the encryption keeps no digest of the plaintext at all
+    bool saw_cipher_digest = false;
+    for (const auto& c : wb.versioning().commits()) {
+        for (const auto& ch : c.changes) {
+            if (ch.sheet != "HR" || ch.coord.col != 1) continue;
+            EXPECT_TRUE(ch.encrypted);
+            for (const auto* h : {&ch.before_hash, &ch.after_hash}) {
+                EXPECT_TRUE(h->empty() || h->rfind("enc:", 0) == 0);
+                if (!h->empty()) saw_cipher_digest = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_cipher_digest);
+
+    // A file from an early Phase 2 build with "redacted:<sha>" digests loses them on load
+    const auto path = std::filesystem::temp_directory_path() / "aegis_review_p2.aegis";
+    const auto u8 = path.u8string();
+    const std::string path_u8(u8.begin(), u8.end());
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        const size_t at = text.find("\"enc\": true");
+        EXPECT_TRUE(at != std::string::npos);
+        text.insert(at, "\"bhash\": \"redacted:0123456789abcdef0123456789abcdef\", ");
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs << text;
+    }
+    Workbook reloaded;
+    security::CryptoKeyStore ks2;
+    EXPECT_TRUE(mcp::load_aegis_file(reloaded, ks2, path_u8, err));
+    for (const auto& c : reloaded.versioning().commits())
+        for (const auto& ch : c.changes) EXPECT_TRUE(ch.before_hash.rfind("redacted:", 0) != 0);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+
+    // CSV export neutralises cells that a spreadsheet would run as formulas
+    const std::string csv = mcp::export_audit_trail_csv(wb);
+    EXPECT_TRUE(csv.find(",'=1+1,") != std::string::npos);
+    EXPECT_TRUE(csv.find(",=1+1,") == std::string::npos);
+    EXPECT_TRUE(csv.find(",'@cmd,") != std::string::npos);
+    EXPECT_TRUE(csv.find(",-5,") != std::string::npos); // a negative number is left alone
+    EXPECT_TRUE(csv.find("5000000") == std::string::npos && csv.find("7300000") == std::string::npos);
+    return true;
+}
+
+// 47. Review fixes for Phase 3: optimizer keeps in-table formatting and verifies before applying,
+//     Tidy never fills measures and reconciles per column, hostile recipes, paired Pearson means
+bool test_phase3_review_fixes() {
+    using namespace aegis;
+
+    // --- Optimizer ---
+    {
+        Workbook wb;
+        wb.create_sheet("T", {
+            {"Item", StrongType::String, {}, false, ""},
+            {"Qty", StrongType::Any, {}, false, ""},
+            {"When", StrongType::Any, {}, false, ""}
+        });
+        for (uint64_t r = 0; r < 10; ++r) {
+            wb.set_cell("T", {r, 0}, "item" + std::to_string(r));
+            if (r != 5) wb.set_cell("T", {r, 1}, std::to_string(r * 3));
+        }
+        wb.set_cell("T", {0, 2}, "=TODAY()");
+        wb.set_cell("T", {1, 2}, "=C1+1");
+        Sheet* sh = wb.get_sheet("T");
+        CellStyle input_fill;
+        input_fill.fill_color = 0xFFF2CC;
+        sh->styles.emplace(CellCoord{5, 1}, input_fill);   // empty input cell inside the table: kept
+        sh->styles.emplace(CellCoord{400, 0}, input_fill); // far below the data: ghost
+        sh->styles.emplace(CellCoord{2, 9}, input_fill);   // right of the data: ghost
+
+        OptimizeOptions opts;
+        opts.dry_run = true;
+        auto dry = SheetOptimizer::run(wb, opts);
+        EXPECT_TRUE(dry.ok && dry.all_values_match);
+        EXPECT_EQ(dry.ghost_styles_removed, 2ULL);
+        EXPECT_EQ(dry.volatile_cells_skipped, 2ULL); // TODAY() and the cell computed from it
+        EXPECT_EQ(sh->styles.size(), size_t(3));     // dry run leaves the workbook alone
+
+        opts.dry_run = false;
+        auto applied = SheetOptimizer::run(wb, opts);
+        EXPECT_TRUE(applied.ok && applied.all_values_match);
+        EXPECT_EQ(applied.ghost_styles_removed, 2ULL);
+        sh = wb.get_sheet("T");
+        EXPECT_EQ(sh->styles.size(), size_t(1));
+        EXPECT_TRUE(sh->styles.count(CellCoord{5, 1}) == 1);
+    }
+
+    // --- Tidy: labels are filled down, measures never; totals reconciled column by column ---
+    {
+        Workbook wb;
+        wb.create_sheet("Ledger", {
+            {"A", StrongType::Any, {}, false, ""},
+            {"B", StrongType::Any, {}, false, ""},
+            {"C", StrongType::Any, {}, false, ""},
+            {"D", StrongType::Any, {}, false, ""}
+        });
+        const char* hdr[4] = {"지역", "품목", "연도", "금액"};
+        for (uint32_t c = 0; c < 4; ++c) wb.set_cell("Ledger", {0, c}, hdr[c]);
+        wb.set_cell("Ledger", {1, 0}, "서울"); wb.set_cell("Ledger", {1, 1}, "A");
+        wb.set_cell("Ledger", {1, 2}, "2026"); wb.set_cell("Ledger", {1, 3}, "100.5");
+        wb.set_cell("Ledger", {2, 1}, "B"); wb.set_cell("Ledger", {2, 2}, "2026"); // amount left empty
+        wb.set_cell("Ledger", {3, 1}, "C"); wb.set_cell("Ledger", {3, 2}, "2026");
+        wb.set_cell("Ledger", {3, 3}, "50.25");
+        wb.set_cell("Ledger", {4, 0}, "합계"); wb.set_cell("Ledger", {4, 3}, "=SUM(D2:D4)");
+
+        auto res = TidyEngine::normalize_auto(wb, "Ledger");
+        EXPECT_TRUE(res.ok);
+        EXPECT_EQ(res.source_data_rows, 3ULL);
+        EXPECT_TRUE(res.totals_match_exact);              // the year column is not part of the check
+        EXPECT_TRUE(res.mismatched_columns.empty());
+        EXPECT_EQ(res.tidy_grand_total, Decimal128::from_string("150.75"));
+        EXPECT_EQ(wb.get_display_value("_Tidy_Ledger", {2, 1}), std::string("서울")); // label filled down
+        EXPECT_EQ(wb.get_display_value("_Tidy_Ledger", {2, 4}), std::string(""));     // amount stays empty
+        EXPECT_EQ(wb.get_display_value("_Tidy_Ledger", {3, 4}), std::string("50.25"));
+
+        // A subtotal that disagrees with its rows is reported for that column
+        Workbook bad;
+        bad.create_sheet("L", {
+            {"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""}, {"C", StrongType::Any, {}, false, ""}
+        });
+        bad.set_cell("L", {0, 0}, "지역"); bad.set_cell("L", {0, 1}, "수량"); bad.set_cell("L", {0, 2}, "금액");
+        bad.set_cell("L", {1, 0}, "서울"); bad.set_cell("L", {1, 1}, "2"); bad.set_cell("L", {1, 2}, "10");
+        bad.set_cell("L", {2, 0}, "부산"); bad.set_cell("L", {2, 1}, "3"); bad.set_cell("L", {2, 2}, "20");
+        bad.set_cell("L", {3, 0}, "합계"); bad.set_cell("L", {3, 1}, "5"); bad.set_cell("L", {3, 2}, "31");
+        auto bres = TidyEngine::normalize_auto(bad, "L");
+        EXPECT_TRUE(bres.ok && !bres.totals_match_exact);
+        EXPECT_EQ(bres.mismatched_columns.size(), size_t(1));
+        EXPECT_EQ(bres.mismatched_columns[0], 2U);
+    }
+
+    // --- Tidy recipe parser rejects hostile input instead of overflowing ---
+    {
+        std::string err;
+        const std::string deep = "{\"x\":" + std::string(20000, '[') + std::string(20000, ']') + "}";
+        EXPECT_TRUE(!TidyRecipe::from_json(deep, err).has_value());
+        EXPECT_TRUE(!TidyRecipe::from_json("{\"header_start_row\": 99999999999999999999999}", err).has_value());
+    }
+
+    // --- Pearson uses the means of the paired rows ---
+    {
+        Workbook wb;
+        wb.create_sheet("Corr", {
+            {"X", StrongType::Double, {}, false, ""},
+            {"Y", StrongType::Double, {}, false, ""}
+        });
+        Sheet* sh = wb.get_sheet("Corr");
+        for (uint64_t r = 0; r < CHUNK_ROWS; ++r) {
+            sh->columns[0].set_value(r, CellValue::from_double(static_cast<double>(r)));
+            sh->columns[1].set_value(r, CellValue::from_double(2.0 * static_cast<double>(r) + 1.0));
+        }
+        for (uint64_t r = 2 * CHUNK_ROWS; r < 3 * CHUNK_ROWS; ++r) {
+            sh->columns[1].set_value(r, CellValue::from_double(1.0e6)); // Y only: not paired with X
+        }
+        sh->max_row = 3 * CHUNK_ROWS;
+        auto prof = ScientificProfiler::profile_sheet(wb, "Corr");
+        EXPECT_EQ(prof.correlations.size(), size_t(1));
+        EXPECT_EQ(prof.correlations[0].pair_count, CHUNK_ROWS);
+        EXPECT_TRUE(prof.correlations[0].pearson_r > 0.999999);
+    }
+
+    // --- Scalar histogram never converts NaN/inf to int ---
+    {
+        const double d[3] = {std::nan(""), std::numeric_limits<double>::infinity(), 0.5};
+        uint64_t bins[16]{};
+        simd::scalar_histogram_f64_dense(d, 3, 0.0, 1.0, bins);
+        EXPECT_EQ(bins[0], 1ULL);
+        EXPECT_EQ(bins[15], 1ULL);
+        EXPECT_EQ(bins[8], 1ULL);
+    }
+    return true;
+}
+
+// 48. Review fixes for Phase 4: malformed JSONL lines roll back, exact JSON numbers, exact SQL
+//     aggregates, fail-closed WASM restore, trapping float-to-int conversions
+bool test_phase4_review_fixes() {
+    using namespace aegis;
+
+    // --- A malformed line leaves nothing behind for the next record ---
+    {
+        std::istringstream iss("{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\",\n{\"a\":3}\n");
+        Workbook wb;
+        auto rep = io::import_jsonl_stream(wb, "J", iss);
+        EXPECT_TRUE(rep.ok);
+        EXPECT_EQ(rep.rows_loaded, 2ULL);
+        EXPECT_EQ(rep.malformed_lines_skipped, 1ULL);
+        const Sheet* sh = wb.get_sheet("J");
+        const int a = sh->find_column_index("a");
+        const int b = sh->find_column_index("b");
+        EXPECT_EQ(wb.get_display_value("J", {1, static_cast<uint32_t>(a)}), std::string("3"));
+        EXPECT_EQ(wb.get_display_value("J", {1, static_cast<uint32_t>(b)}), std::string(""));
+    }
+
+    // --- JSON numbers keep their exact value ---
+    {
+        std::istringstream iss(
+            "{\"price\":19.99,\"q\":1,\"id\":9007199254740993}\n"
+            "{\"price\":0.1,\"q\":2.5,\"id\":1.5e3}\n");
+        Workbook wb;
+        auto rep = io::import_jsonl_stream(wb, "N", iss);
+        EXPECT_TRUE(rep.ok && rep.rows_loaded == 2);
+        const Sheet* sh = wb.get_sheet("N");
+        const auto price = static_cast<uint32_t>(sh->find_column_index("price"));
+        const auto q = static_cast<uint32_t>(sh->find_column_index("q"));
+        const auto id = static_cast<uint32_t>(sh->find_column_index("id"));
+        EXPECT_EQ(sh->columns[price].schema.type, StrongType::Decimal128);
+        EXPECT_EQ(sh->columns[q].schema.type, StrongType::Decimal128); // Int64 widened exactly
+        EXPECT_EQ(sh->columns[id].schema.type, StrongType::Any);        // 2^53+1 must not round via double
+        EXPECT_EQ(wb.get_display_value("N", {0, id}), std::string("9007199254740993"));
+        EXPECT_EQ(wb.get_display_value("N", {1, q}), std::string("2.5"));
+
+        auto sr = SqlEngine::execute(wb, "SELECT SUM(price) AS P FROM N");
+        EXPECT_TRUE(sr.ok && sr.rows.size() == 1);
+        EXPECT_TRUE(sr.rows[0][0].is_decimal());
+        EXPECT_EQ(*sr.rows[0][0].as_decimal(), Decimal128::from_string("20.09"));
+    }
+
+    // --- SQL MIN/MAX/SUM stay exact for decimals and large integers ---
+    {
+        Workbook wb;
+        wb.create_sheet("Money", {
+            {"Amt", StrongType::Decimal128, {}, false, ""},
+            {"Big", StrongType::Int64, {}, false, ""},
+            {"K", StrongType::String, {}, false, ""}
+        });
+        wb.set_cell("Money", {0, 0}, "0.123456789");
+        wb.set_cell("Money", {1, 0}, "12345678901234567.5");
+        wb.set_cell("Money", {0, 1}, "9007199254740993");
+        wb.set_cell("Money", {1, 1}, "1");
+        wb.set_cell("Money", {0, 2}, "k");
+        wb.set_cell("Money", {1, 2}, "k");
+        for (const char* q : {"SELECT MAX(Amt) AS M, MIN(Amt) AS N, SUM(Big) AS S FROM Money",
+                              "SELECT MAX(a.Amt) AS M, MIN(a.Amt) AS N, SUM(a.Big) AS S FROM Money a JOIN Money b ON a.K = b.K WHERE a.Amt = b.Amt"}) {
+            auto sr = SqlEngine::execute(wb, q);
+            EXPECT_TRUE(sr.ok && sr.rows.size() == 1);
+            EXPECT_EQ(*sr.rows[0][0].as_decimal(), Decimal128::from_string("12345678901234567.5"));
+            EXPECT_EQ(*sr.rows[0][1].as_decimal(), Decimal128::from_string("0.123456789"));
+            EXPECT_EQ(*sr.rows[0][2].as_decimal(), Decimal128::from_string("9007199254740994"));
+        }
+    }
+
+    // --- A .aegis whose WASM fails verification leaves the caller's sandbox untouched ---
+    {
+        const auto path = std::filesystem::temp_directory_path() / "aegis_review_p4_wasm.aegis";
+        const auto u8 = path.u8string();
+        const std::string path_u8(u8.begin(), u8.end());
+        std::string err;
+        security::WasmSandbox src;
+        EXPECT_TRUE(src.register_module("finance", security::WasmModuleBuilder::build_tax_calculator(), err));
+        Workbook wb;
+        wb.create_sheet("S", {{"V", StrongType::Any, {}, false, ""}});
+        security::CryptoKeyStore ks;
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err, nullptr, &src));
+        std::string good;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            good.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+        std::string bad = good;
+        const size_t at = bad.find(src.module_sha256("finance"));
+        EXPECT_TRUE(at != std::string::npos);
+        bad[at] = (bad[at] == '0') ? '1' : '0';
+        { std::ofstream ofs(path, std::ios::binary | std::ios::trunc); ofs << bad; }
+
+        security::WasmSandbox dst;
+        EXPECT_TRUE(dst.register_module("keep", security::WasmModuleBuilder::build_tax_calculator(), err));
+        Workbook out;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(!mcp::load_aegis_file(out, ks2, path_u8, err, &dst));
+        EXPECT_TRUE(dst.has_module("keep") && !dst.has_module("finance"));
+
+        { std::ofstream ofs(path, std::ios::binary | std::ios::trunc); ofs << good; }
+        EXPECT_TRUE(mcp::load_aegis_file(out, ks2, path_u8, err, &dst));
+        EXPECT_TRUE(dst.has_module("finance") && !dst.has_module("keep")); // the file's modules replace them
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    // --- Float-to-int conversions trap instead of invoking undefined behaviour ---
+    {
+        security::WasmSandbox sb;
+        std::string err;
+        EXPECT_TRUE(sb.register_module("t", aegis_fuzz::wasm_module({0x7C}, {0x7E}, {0x20, 0x00, 0xB0, 0x0B}), err));
+        auto ok = sb.call("t", "f", {42.7});
+        EXPECT_TRUE(ok.ok && ok.value == 42.0);
+        EXPECT_TRUE(!sb.call("t", "f", {std::nan("")}).ok);
+        EXPECT_TRUE(!sb.call("t", "f", {1.0e300}).ok);
+        EXPECT_TRUE(sb.register_module("i", aegis_fuzz::wasm_module({0x7F}, {0x7F}, {0x20, 0x00, 0x0B}), err));
+        auto range = sb.call("i", "f", {1.0e20});
+        EXPECT_TRUE(!range.ok && range.error.find("out of range") != std::string::npos);
+        EXPECT_TRUE(sb.call("i", "f", {-7.0}).ok);
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -3530,6 +3851,9 @@ int main() {
     run_test("43. Smart Explorer: Outline Folding, 500k KPI Bar & MCP Scientific Briefing", test_smart_outline_kpi_and_mcp_briefing);
     run_test("44. Streaming JSONL (500k Rows), SQL GROUP BY & Dynamic View Binding", test_jsonl_streaming_and_sql_binding);
     run_test("45. WASM UDF (=WASM.FUNC), Decimal128 ABI, #WASM_LIMIT! & SHA-256 Integrity", test_wasm_udf_workflow_and_sha256);
+    run_test("46. Review fixes: no plaintext digests in history, CSV formula-injection guard", test_phase2_review_fixes);
+    run_test("47. Review fixes: optimizer verify-then-apply, Tidy fill-down & per-column totals, Pearson", test_phase3_review_fixes);
+    run_test("48. Review fixes: JSONL rollback & exact numbers, exact SQL aggregates, WASM restore & traps", test_phase4_review_fixes);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

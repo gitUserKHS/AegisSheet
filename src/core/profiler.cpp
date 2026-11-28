@@ -142,8 +142,13 @@ void compute_pearson_fast_pair(
             }
         });
         if (n < 2) return;
-        const double mx = all_full_aligned ? mean_a : (sum_x / static_cast<double>(n));
-        const double my = all_full_aligned ? mean_b : (sum_y / static_cast<double>(n));
+        // Means over the paired rows only: a column may have values in chunks the other one
+        // lacks, and its whole-column mean would then bias r.
+        (void)all_full_aligned;
+        (void)mean_a;
+        (void)mean_b;
+        const double mx = sum_x / static_cast<double>(n);
+        const double my = sum_y / static_cast<double>(n);
         double sxy = 0.0, sxx = 0.0, syy = 0.0;
         col_a.for_each_chunk([&](uint64_t cid, const ColumnChunk& cha) {
             auto it = map_b.find(cid);

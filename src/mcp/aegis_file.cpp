@@ -844,8 +844,12 @@ bool load_aegis_file(
                     if (const auto* v = cho.get("af"); v && v->as_bool()) ch.after.is_formula = *v->as_bool();
                     if (const auto* v = cho.get("ar"); v && v->as_string()) ch.after.raw_input = *v->as_string();
                     if (const auto* v = cho.get("enc"); v && v->as_bool()) ch.encrypted = *v->as_bool();
-                    if (const auto* v = cho.get("bhash"); v && v->as_string()) ch.before_hash = *v->as_string();
-                    if (const auto* v = cho.get("ahash"); v && v->as_string()) ch.after_hash = *v->as_string();
+                    // Only ciphertext digests ("enc:...") are kept; a digest of plaintext (written by
+                    // early Phase 2 builds) is brute-forceable metadata and is dropped on load.
+                    if (const auto* v = cho.get("bhash"); v && v->as_string() && v->as_string()->rfind("enc:", 0) == 0)
+                        ch.before_hash = *v->as_string();
+                    if (const auto* v = cho.get("ahash"); v && v->as_string() && v->as_string()->rfind("enc:", 0) == 0)
+                        ch.after_hash = *v->as_string();
                     c.changes.push_back(std::move(ch));
                 }
             }
@@ -881,9 +885,14 @@ bool load_aegis_file(
         wb.load_fx_rates(std::move(table));
     }
 
-    // 4. Verify & restore persisted WASM UDF modules (fail-closed on SHA-256 mismatch)
-    if (const auto* wmods = root.get("wasm_modules"); wmods && wmods->as_array()) {
-        if (out_wasm) out_wasm->clear();
+    // 4. Verify & restore persisted WASM UDF modules (fail-closed on SHA-256 mismatch).
+    //    Everything is staged in a scratch sandbox first: a file that fails verification
+    //    must not leave the caller's sandbox emptied or half-replaced.
+    const auto* wmods = root.get("wasm_modules");
+    const auto* wudfs = root.get("wasm_udfs");
+    const bool file_has_wasm = (wmods && wmods->as_array()) || (wudfs && wudfs->as_array());
+    security::WasmSandbox staged(out_wasm ? out_wasm->policy() : security::WasmPolicy{});
+    if (wmods && wmods->as_array()) {
         for (const auto& mo : *wmods->as_array()) {
             const auto* name_v = mo.get("name");
             const auto* sha_v = mo.get("sha256");
@@ -902,17 +911,15 @@ bool load_aegis_file(
                 out_error = "WASM SHA-256 integrity verification failed for module '" + *name_v->as_string() + "'";
                 return false;
             }
-            if (out_wasm) {
-                std::string werr;
-                if (!out_wasm->register_module_verified(*name_v->as_string(), *bytes, *sha_v->as_string(), werr)) {
-                    out_error = "Failed to restore WASM module '" + *name_v->as_string() + "': " + werr;
-                    return false;
-                }
+            std::string werr;
+            if (!staged.register_module_verified(*name_v->as_string(), *bytes, *sha_v->as_string(), werr)) {
+                out_error = "Failed to restore WASM module '" + *name_v->as_string() + "': " + werr;
+                return false;
             }
         }
     }
     if (out_wasm) {
-        if (const auto* wudfs = root.get("wasm_udfs"); wudfs && wudfs->as_array()) {
+        if (wudfs && wudfs->as_array()) {
             for (const auto& uo : *wudfs->as_array()) {
                 const auto* uname = uo.get("udf_name");
                 const auto* mod = uo.get("module");
@@ -925,9 +932,11 @@ bool load_aegis_file(
                 std::string desc;
                 if (const auto* dv = uo.get("description"); dv && dv->as_string()) desc = *dv->as_string();
                 std::string uerr;
-                (void)out_wasm->register_udf(*uname->as_string(), *mod->as_string(), *fn->as_string(), abi, uerr, std::move(desc));
+                (void)staged.register_udf(*uname->as_string(), *mod->as_string(), *fn->as_string(), abi, uerr, std::move(desc));
             }
         }
+        // A file without WASM entries leaves the caller's modules (e.g. built-in UDFs) alone
+        if (file_has_wasm) *out_wasm = std::move(staged);
         out_wasm->attach_to_workbook(wb);
     }
 
@@ -1018,7 +1027,29 @@ bool is_cell_encrypted_in_wb(const Workbook& wb, std::string_view sheet_name, ui
     return sh && col < sh->columns.size() && sh->columns[col].schema.encrypted;
 }
 
-std::string csv_escape_field(std::string_view s) {
+// A field that starts like a formula would run when the CSV is opened in a spreadsheet
+// (CSV/formula injection): audit rows carry user and AI supplied text such as "=HYPERLINK(...)".
+// Such fields get a leading apostrophe, the usual neutralisation; plain negative numbers stay as is.
+bool csv_field_needs_guard(std::string_view s) {
+    if (s.empty()) return false;
+    const char c = s.front();
+    if (c == '=' || c == '+' || c == '@' || c == '\t' || c == '\r') return true;
+    if (c == '-') {
+        if (s.size() == 1) return false;
+        for (size_t i = 1; i < s.size(); ++i) {
+            if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) return true;
+        }
+    }
+    return false;
+}
+
+std::string csv_escape_field(std::string_view raw) {
+    std::string guarded;
+    if (csv_field_needs_guard(raw)) {
+        guarded = "'" + std::string(raw);
+        raw = guarded;
+    }
+    std::string_view s = raw;
     bool need_quotes = false;
     for (char c : s) {
         if (c == ',' || c == '"' || c == '\n' || c == '\r') {

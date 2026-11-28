@@ -836,10 +836,22 @@ WasmResult WasmSandbox::call_values(
                 // Conversions
                 case 0xA7: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(a.v.i64))); break; }
                 case 0xAD: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(a.v.i32))); break; }
-                case 0xB0: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(a.v.f64))); break; }
+                // trunc_f64_s traps on NaN and out-of-range input (WebAssembly 1.0); the C++
+                // conversion of such a double would be undefined behaviour
+                case 0xB0: {
+                    WasmVal a; if (!pop_val(a)) return false;
+                    if (!(a.v.f64 >= -9223372036854775808.0 && a.v.f64 < 9223372036854775808.0)) { trap_err = "i64.trunc_f64_s: invalid conversion"; return false; }
+                    push_val(WasmVal::make_i64(static_cast<int64_t>(a.v.f64)));
+                    break;
+                }
                 case 0xB7: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_f64(static_cast<double>(a.v.i32))); break; }
                 case 0xB9: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_f64(static_cast<double>(a.v.i64))); break; }
-                case 0xAA: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(a.v.f64))); break; }
+                case 0xAA: {
+                    WasmVal a; if (!pop_val(a)) return false;
+                    if (!(a.v.f64 > -2147483649.0 && a.v.f64 < 2147483648.0)) { trap_err = "i32.trunc_f64_s: invalid conversion"; return false; }
+                    push_val(WasmVal::make_i32(static_cast<int32_t>(a.v.f64)));
+                    break;
+                }
 
                 default:
                     trap_err = "Unsupported WASM opcode";
@@ -879,6 +891,13 @@ WasmResult WasmSandbox::call_values(
             auto dv = cv.as_double();
             if (!dv) {
                 res.error = "WASM numeric argument expected";
+                return res;
+            }
+            const bool fits = (pt == VAL_I32) ? (*dv > -2147483649.0 && *dv < 2147483648.0)
+                            : (pt == VAL_I64) ? (*dv >= -9223372036854775808.0 && *dv < 9223372036854775808.0)
+                                              : true;
+            if (!fits) { // NaN or out of range for an integer parameter
+                res.error = "WASM integer argument out of range";
                 return res;
             }
             if (pt == VAL_I32) init_args.push_back(WasmVal::make_i32(static_cast<int32_t>(*dv)));

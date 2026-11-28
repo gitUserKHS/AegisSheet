@@ -190,6 +190,7 @@ struct MiniJsonParser {
         if (pos < s.size() && s[pos] == '-') ++pos;
         while (pos < s.size() && is_digit_ch(s[pos])) ++pos;
         if (pos == start || (pos == start + 1 && s[start] == '-')) return std::nullopt;
+        if (pos - start > 18) return std::nullopt; // would overflow int64
         int64_t v = 0;
         for (size_t i = (s[start] == '-' ? start + 1 : start); i < pos; ++i) {
             v = v * 10 + (s[i] - '0');
@@ -230,7 +231,9 @@ struct MiniJsonParser {
         }
         return out;
     }
-    bool skip_value() {
+    // Unknown keys are skipped recursively; nesting is capped so "[[[[..." cannot exhaust the stack
+    bool skip_value(int depth = 0) {
+        if (depth > 64) return false;
         skip_ws();
         if (pos >= s.size()) return false;
         if (s[pos] == '"') return parse_string().has_value();
@@ -238,7 +241,7 @@ struct MiniJsonParser {
             ++pos;
             if (consume('}')) return true;
             while (true) {
-                if (!parse_string() || !consume(':') || !skip_value()) return false;
+                if (!parse_string() || !consume(':') || !skip_value(depth + 1)) return false;
                 if (consume('}')) return true;
                 if (!consume(',')) return false;
             }
@@ -247,7 +250,7 @@ struct MiniJsonParser {
             ++pos;
             if (consume(']')) return true;
             while (true) {
-                if (!skip_value()) return false;
+                if (!skip_value(depth + 1)) return false;
                 if (consume(']')) return true;
                 if (!consume(',')) return false;
             }
@@ -675,6 +678,39 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
     std::vector<ExtractedRow> extracted;
     std::vector<CellValue> last_id_vals(recipe.id_cols.size(), CellValue::empty());
 
+    // Fill-down restores hierarchical labels (a region written once above its rows). It must
+    // never invent measures: an empty amount stays empty. Only the leading id columns up to the
+    // first mostly-numeric one are treated as labels.
+    std::vector<bool> fill_ok(recipe.id_cols.size(), false);
+    {
+        std::vector<uint64_t> numeric(recipe.id_cols.size(), 0), non_empty(recipe.id_cols.size(), 0);
+        for (uint64_t r = recipe.data_start_row; r < nrows; ++r) {
+            if (subtotal_row_set.count(r) || is_row_blank(*raw, r, ncols)) continue;
+            for (size_t i = 0; i < recipe.id_cols.size(); ++i) {
+                const uint32_t c = recipe.id_cols[i];
+                if (c >= ncols) continue;
+                bool enc = false;
+                CellValue v = virtual_cell(*raw, r, c, enc);
+                if (enc || v.is_empty()) continue;
+                ++non_empty[i];
+                if (v.is_numeric()) ++numeric[i];
+            }
+        }
+        for (size_t i = 0; i < recipe.id_cols.size(); ++i) {
+            if (non_empty[i] > 0 && numeric[i] * 2 >= non_empty[i]) break;
+            fill_ok[i] = true;
+        }
+    }
+
+    // Exact per-column totals of the data rows, reconciled column by column against the
+    // sheet's own subtotal rows. A merged numeric block counts once (at its anchor).
+    std::map<uint32_t, Decimal128> data_sums;
+    auto add_measure = [&](uint64_t r, uint32_t c, const CellValue& v) {
+        if (!v.is_numeric()) return;
+        if (const CellBlock* m = raw->merge_at({r, c}); m && !(m->start == CellCoord{r, c})) return;
+        data_sums[c] = data_sums[c] + v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
+    };
+
     for (uint64_t r = recipe.data_start_row; r < nrows; ++r) {
         if (is_row_blank(*raw, r, ncols)) continue;
         if (recipe.drop_subtotal_rows && subtotal_row_set.count(r) > 0) {
@@ -691,9 +727,10 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
             if (c >= ncols) { er.id_vals.push_back(CellValue::empty()); continue; }
             bool enc = false;
             CellValue v = virtual_cell(*raw, r, c, enc);
+            if (!enc && !recipe.unpivot) add_measure(r, c, v);
             if (enc) {
                 v = CellValue::from_string("****");
-            } else if (v.is_empty() && recipe.unmerge_and_fill_down && !last_id_vals[i].is_empty()) {
+            } else if (v.is_empty() && recipe.unmerge_and_fill_down && fill_ok[i] && !last_id_vals[i].is_empty()) {
                 // Fill-down hierarchical ID column values
                 v = last_id_vals[i];
             } else if (!v.is_empty()) {
@@ -709,48 +746,57 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
                 CellValue v = virtual_cell(*raw, r, vc, enc);
                 if (enc) v = CellValue::from_string("****");
                 if (!v.is_empty()) {
+                    if (!enc) add_measure(r, vc, v);
                     if (v.is_numeric()) {
                         Decimal128 d = v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
-                        res.tidy_grand_total = res.tidy_grand_total + d;
                         v = CellValue::from_decimal(d, common_val_unit);
                     }
                     er.period_vals.emplace_back(col_title(vc), std::move(v));
-                }
-            }
-        } else {
-            for (const auto& v : er.id_vals) {
-                if (v.is_numeric()) {
-                    Decimal128 d = v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
-                    res.tidy_grand_total = res.tidy_grand_total + d;
                 }
             }
         }
         extracted.push_back(std::move(er));
     }
 
-    // Reconcile against original subtotal rows: prefer explicit Grand Total row, else sum of subtotals
-    Decimal128 grand_sum{};
-    bool has_grand = false;
-    Decimal128 sub_sum{};
-    bool has_sub = false;
+    // Reconcile column by column against the original subtotal rows: an explicit grand-total
+    // row when there is one, otherwise the sum of the subtotal rows. Columns the subtotal rows
+    // leave empty (labels, years, IDs) are not compared.
+    std::map<uint32_t, Decimal128> reference;
+    const SubtotalRecord* grand = nullptr;
     for (const auto& sr : ana.subtotal_rows) {
-        if (sr.is_grand_total) {
-            grand_sum = sr.row_sum;
-            has_grand = true;
-        } else {
-            sub_sum = sub_sum + sr.row_sum;
-            has_sub = true;
+        if (sr.is_grand_total) grand = &sr;
+    }
+    if (grand) {
+        reference = grand->col_totals;
+    } else {
+        for (const auto& sr : ana.subtotal_rows) {
+            for (const auto& [c, d] : sr.col_totals) reference[c] = reference[c] + d;
         }
     }
-    if (has_grand) {
-        res.raw_subtotal_grand_total = grand_sum;
-        res.totals_match_exact = (res.tidy_grand_total == grand_sum);
-    } else if (has_sub) {
-        res.raw_subtotal_grand_total = sub_sum;
-        res.totals_match_exact = (res.tidy_grand_total == sub_sum);
-    } else {
+    Decimal128 tidy_total{};
+    if (reference.empty()) {
+        for (const auto& [_, d] : data_sums) tidy_total = tidy_total + d;
         res.totals_match_exact = true;
+    } else {
+        Decimal128 ref_total{};
+        bool all_match = true;
+        for (const auto& [c, d] : reference) {
+            const auto it = data_sums.find(c);
+            const Decimal128 got = (it == data_sums.end()) ? Decimal128{} : it->second;
+            tidy_total = tidy_total + got;
+            ref_total = ref_total + d;
+            if (!(got == d)) {
+                all_match = false;
+                res.mismatched_columns.push_back(c);
+            }
+        }
+        res.raw_subtotal_grand_total = ref_total;
+        res.totals_match_exact = all_match;
     }
+    res.tidy_grand_total = tidy_total;
+    // Built now: `raw` (and col_title) must not be used once new sheets are created below
+    std::string mismatch_note;
+    for (uint32_t c : res.mismatched_columns) mismatch_note += (mismatch_note.empty() ? "" : ", ") + col_title(c);
 
     // Create _Tidy_<Sheet> and write normalized records (row 0 = header row, rows 1.. = data)
     wb.create_or_replace_sheet(tname, tidy_cols);
@@ -819,7 +865,7 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
                        res.totals_match_exact ? "EXACT MATCH (error = 0)" : "DIFF DETECTED");
             Decimal128 delta = res.tidy_grand_total - *res.raw_subtotal_grand_total;
             add_digest("Reconciliation Error", CellValue::from_decimal(delta, common_val_unit),
-                       delta.is_zero() ? "PASS" : "CHECK");
+                       res.totals_match_exact ? "PASS" : ("CHECK: " + mismatch_note));
         }
         add_digest("Tidy Recipe JSON", CellValue::from_string(recipe.to_json()), "Reusable for next month's report");
         dig_sh->max_row = dr;

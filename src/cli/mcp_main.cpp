@@ -107,7 +107,8 @@ int main(int argc, char** argv) {
         std::error_code ec;
         file_version = std::filesystem::last_write_time(file_path,ec);
         std::string ferr;
-        if (!aegis::mcp::load_aegis_file(wb, keystore, aegis_file, ferr)) {
+        // Restores the workbook's own WASM UDF modules (SHA-256 verified) so =WASM.<NAME>(...) works
+        if (!aegis::mcp::load_aegis_file(wb, keystore, aegis_file, ferr, &wasm)) {
             std::cerr << "[AegisMCP] Failed to load .aegis file: " << ferr << "\n";
             return 1;
         }
@@ -142,7 +143,7 @@ int main(int argc, char** argv) {
     if (auto_apply && !aegis_file.empty())
         server.set_persist_callback([&](std::string& error) {
             std::lock_guard<std::recursive_mutex> lock(gk.mutex());
-            return aegis::mcp::save_aegis_file(wb, keystore, aegis_file, error, &file_version);
+            return aegis::mcp::save_aegis_file(wb, keystore, aegis_file, error, &file_version, &wasm);
         });
     if (use_stdio) {
         server.run_stdio(std::cin, std::cout);

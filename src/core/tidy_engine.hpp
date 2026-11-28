@@ -61,7 +61,8 @@ struct TidyResult {
     uint64_t tidy_rows_written = 0;
     Decimal128 tidy_grand_total{};
     std::optional<Decimal128> raw_subtotal_grand_total;
-    bool totals_match_exact = true;
+    bool totals_match_exact = true;            // every reconciled column equals its subtotal total
+    std::vector<uint32_t> mismatched_columns;  // source columns whose data sum differs from it
     TidyRecipe applied_recipe;
 };
 

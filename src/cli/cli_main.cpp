@@ -504,9 +504,10 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
 
     aegis::Workbook wb;
     aegis::security::CryptoKeyStore ks;
+    aegis::security::WasmSandbox wasm; // keeps the workbook's WASM UDFs evaluating and saved
     std::string err;
     if (ends_with_ci(in_path, ".aegis")) {
-        if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err)) {
+        if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err, &wasm)) {
             std::cout << "Load failed: " << err << "\n";
             return 1;
         }
@@ -541,7 +542,10 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
               << "  VLOOKUPs collapsed     : " << rep.vlookup_formulas_collapsed
               << " (into " << rep.vlookup_array_anchors_created << " dynamic array anchor(s))\n"
               << "  value verification     : " << (rep.all_values_match ? "100% MATCH" : "MISMATCH")
-              << " (" << rep.verified_cells << " verified, " << rep.mismatched_cells << " mismatched)\n";
+              << " (" << rep.verified_cells << " verified, " << rep.mismatched_cells << " mismatched, "
+              << rep.volatile_cells_skipped << " volatile skipped)\n";
+    for (const auto& k : rep.mismatch_samples) std::cout << "  would change: " << k.label() << "\n";
+    if (!rep.ok) std::cout << "  " << rep.error << "\n";
 
     for (const auto& b : rep.bottlenecks) {
         std::cout << "  [" << aegis::to_string(b.kind) << "] " << b.sheet << "!" << b.start.to_a1()
@@ -552,9 +556,9 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
         }
     }
 
-    if (!rep.all_values_match) return 2;
+    if (!rep.ok || !rep.all_values_match) return 2;
     if (!dry_run && !output.empty()) {
-        if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
+        if (!aegis::mcp::save_aegis_file(wb, ks, output, err, nullptr, &wasm)) {
             std::cout << "Save failed: " << err << "\n";
             return 1;
         }

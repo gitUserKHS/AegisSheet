@@ -30,7 +30,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | 파일 | 설명 |
 |---|---|
 | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로 실행 |
-| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV), `optimize` 시트 최적화(Dry-Run/적용) |
+| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV), `optimize` 시트 최적화(Dry-Run/적용), `import-jsonl` JSONL 스트리밍 가져오기·SQL 뷰 |
 | `aegis_mcp_server.exe` | `--stdio` 또는 실행 중인 GUI에 연결하는 `--connect-live <pid>` MCP 서버 |
 | `aegis_tests.exe` | 43개 C++ 테스트 묶음 |
 | `aegis_fuzz.exe` | 결정적 변이 퍼저(§4) |
@@ -88,7 +88,7 @@ UTF-8 JSON 문서입니다. 현재 `version`은 2입니다(무손실 숫자 저�
 
 - **값**: `values`의 두 번째 항목은 `CellValue::to_storage_string`으로 만든 무손실 문자열입니다(부동소수점 왕복 표기, Decimal128 원문, 단위 포함). 세 번째 항목 `"text"`는 숫자처럼 보이지만 문자열로 입력된 값(`00123`), `"error"`는 오류 리터럴을 뜻합니다.
 - **암호화 열**: `encrypted_blobs`에 AES-256-GCM 결과만 저장합니다. AAD v2는 `"AEGIS-AAD-v2|" + enc_uid + "|" + key_id`이고, `enc_uid`는 열 이동·이름 변경에도 바뀌지 않는 열 ID입니다. `enc_uid`가 빈 열은 이전(v1) AAD로 쓰인 열이며, 키를 잠금 해제하면 v2로 다시 암호화됩니다.
-- **변경 기록**: 암호화 열의 커밋은 이전·이후 값을 비운(redact) 채 저장합니다. 열을 암호화하면 그 열의 기존 기록도 지웁니다.
+- **변경 기록**: 암호화 열의 커밋은 이전·이후 값을 비운(redact) 채 저장합니다. 열을 암호화하면 그 열의 기존 기록도 지우며, 그 기록에는 해시도 남기지 않습니다(급여·주민등록번호처럼 경우의 수가 작은 값은 평문 해시로 되찾을 수 있기 때문). 암호화된 뒤의 편집에는 암호문의 SHA-256(`bhash`/`ahash`, `enc:` 접두사)만 남고, 읽을 때 `enc:`가 아닌 해시는 버립니다.
 - **데이터 계약**: `not_null`·`unique`·`regex`·`min`·`max`는 값이 있을 때만 씁니다. 읽을 때 계약 정의가 손상되었으면(잘못된 정규식 등) 계약만 버리고 데이터는 엽니다.
 - **환율 표**: `fx`가 없으면 빈 표입니다. 통화 코드는 ISO 4217 대문자, 환율은 양수 Decimal128 문자열입니다.
 
@@ -129,7 +129,9 @@ UTF-8 JSON 문서입니다. 현재 `version`은 2입니다(무손실 숫자 저�
 | 스키마 계약 파일 | `aegis_file::parse_schema_contract` | 4 MiB, 위 JSON 한도, 계약 정의 검증(정규식·경계값·형식) |
 | 환율 표 텍스트 | `ExchangeRateTable::parse_text` | ISO 4217 코드만, 양수 환율, 같은 날짜의 정·역방향 중복 금지, 줄 번호가 붙은 오류 |
 | SQL | `sql_engine` | WHERE 중첩 64단계, AND/OR 조건 1,000개, 숫자 리터럴은 예외 없이 검사 |
-| WASM | `wasm_sandbox` (`WasmPolicy`) | 연료 100,000, 메모리 16페이지(1 MiB), 호출 깊이 64, 값 스택 1,024(넘치면 트랩), 지역 변수 1,024, 가져오기(import) 금지, 섹션의 개수 필드는 남은 바이트 수를 넘을 수 없음 |
+| JSONL / NDJSON | `io/jsonl` | 한 줄 4 MiB, 열 1,024개, 200만 행, 중첩 평탄화 8단계(그 아래는 JSON 텍스트), 원시 값 건너뛰기 64단계. 깨진 줄은 건너뛰고 그 줄에서 이미 쓴 셀은 되돌림 |
+| Tidy 레시피 JSON | `TidyRecipe::from_json` | 모르는 키의 값 중첩 64단계, 정수 18자리, 머리글 1~10줄 |
+| WASM | `wasm_sandbox` (`WasmPolicy`) | 연료 100,000, 메모리 16페이지(1 MiB), 호출 깊이 64, 값 스택 1,024(넘치면 트랩), 지역 변수 1,024, 가져오기(import) 금지, 섹션의 개수 필드는 남은 바이트 수를 넘을 수 없음, NaN·범위 밖 실수의 정수 변환(`trunc`)과 정수 인수는 트랩 |
 
 ### 4.2 AI(MCP) 경계
 
@@ -159,19 +161,36 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 | AddressSanitizer 빌드 | `cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_ENABLE_ASAN=ON -DAEGIS_DEPLOY_DIR=` → `cmake --build build-asan` → `ctest --test-dir build-asan` |
 | 퍼징 | `aegis_fuzz.exe --iterations N --seed S [--target json\|jsonl\|inflate\|xlsx-zip\|xlsx-sheet\|xlsx-strings\|xlsx-styles\|csv\|sql\|formula\|cell-input\|regex\|fx-table\|schema\|pii\|tidy-recipe\|wasm\|aegis-file] [--max-ms M]` |
 
-### 5.1 대용량 JSONL 스트리밍 & 동적 SQL 바인딩 (Phase 4.1)
-
-- `src/io/jsonl.hpp/.cpp` (`aegis_mcp`): 256 KiB 스트리밍 버퍼와 단일 패스 재사용 스크래치 버퍼 파서로 수백 MB `.jsonl`/`.ndjson` 파일을 전체 메모리 적재 없이 4096행 희소 열 청크(`Column`)로 직접 적재합니다.
-- 중첩 JSON 객체는 기본값으로 점 표기법(`user.id`)으로 평탄화하거나, 옵션(`flatten_nested = false`)으로 원본 JSON 문자열 열로 유지할 수 있으며 `"00123"`, `"1-2"` 같은 문자열은 절대 숫자/날짜로 강제 변환하지 않습니다.
-- `SqlEngine`은 단일 테이블 `GROUP BY`/집계 쿼리에 대해 O(그룹 수) 메모리의 스트리밍 집계 패스를 사용해 50만 행 이상에서도 메모리 급증 없이 고속 집계하며, `bind_query_sheet` / `refresh_bound_view` / `refresh_all_bound_views`로 동적 SQL 뷰 바인딩을 `.aegis` 파일에 영속화합니다.
-
-### 5.2 WASM UDF 워크플로 & SHA-256 무결성 검증 (Phase 4.2)
-
-- `WasmSandbox`는 `=WASM("mod", "func", ...)`뿐 아니라 단축 호출 `=WASM.MY_FUNC(A1, B1)` 및 `=WASM.MOD.FUNC(A1, B1)`을 지원하며, `Float64`와 부동소수점 오차가 없는 고정소수점($10^9$ 스케일 `i64`) `Decimal128Scaled` ABI를 모두 제공합니다.
-- 모든 호출은 `WasmPolicy`(연료 100,000, 메모리 1 MiB / 16페이지, 호출 깊이 64, 호스트 임포트 금지)를 강제하며, 정책 한도를 초과하면 `#WASM_LIMIT!` (`ErrorCode::WasmLimit`)를 반환합니다.
-- `.aegis` 저장 시 등록된 `.wasm` 바이너리와 UDF 바인딩이 SHA-256 해시와 함께 저장되며, 로드 시 SHA-256 무결성 불일치가 감지되면 Fail-Closed로 로드를 거부합니다.
-
 - `aegis_fuzz`는 외부 엔진 없이 고정 시드 PRNG로 시드 코퍼스를 변이시킵니다. 같은 시드와 반복 횟수로 실패를 그대로 재현할 수 있고, 실패한 입력은 `fuzz-failure-<대상>-<번호>.bin`으로 저장됩니다. 입력 하나가 크래시, 새어 나온 C++ 예외, 제한 시간(기본 3초) 초과 중 하나라도 일으키면 실패입니다. ctest는 대상마다 `AEGIS_FUZZ_ITERATIONS`(기본 400)번 실행합니다.
 - 실행 파일은 `/STACK:8388608`(8 MiB)로 링크합니다. 재귀 파서의 깊이 한도는 1 MiB 작업 스레드 스택에서도 안전하도록 정했고, 8 MiB는 그 위의 여유분입니다.
 - **CI** (`.github/workflows/ci.yml`): 모든 push·PR에서 `windows-latest`로 정적(`/MT`) Release 빌드와 AddressSanitizer 빌드를 돌리고 ctest(단위 테스트 + 퍼징)를 실행합니다.
 - **Release** (`.github/workflows/release.yml`): `v*.*.*` 태그를 push하면 테스트를 통과한 빌드에서 `aegis_gui.exe`, `aegis_cli.exe`, `aegis_mcp_server.exe`, `AegisSheet.bat`, `README.md`, `LICENSE`를 ZIP으로 묶어 SHA-256과 함께 GitHub Release에 올립니다. 수동 실행(workflow_dispatch)은 아티팩트만 만듭니다.
+
+## 6. 기능별 메모 (Phase 2–4)
+
+### 6.1 AI 제안 Dry-Run·감사 로그 (Phase 2)
+
+- `VersionControl::simulate_proposal`은 오버레이 위에서 직접 편집과 모든 후행 수식을 다시 계산해 Before → After와 변화량(Decimal128 경로 우선)을 돌려주고, 통합 문서는 바꾸지 않습니다. `approve_partial`·`reject_partial`은 선택한 셀만 반영·거절하며 선택한 부분 집합이 순환 참조를 만들면 거부합니다.
+- `export_audit_trail_json/csv`는 커밋 이력을 내보냅니다. CSV에서 `=`, `+`, `@`, 탭, CR, 또는 숫자가 아닌 `-…`로 시작하는 필드는 앞에 `'`를 붙입니다(수식 주입 방지). 음수는 그대로 둡니다.
+
+### 6.2 시트 최적화 (Phase 3.1)
+
+- `SheetOptimizer::run`은 항상 사본(환율·암호화·WASM 훅 공유)에 먼저 적용하고 모든 수식 결과를 원본과 비교합니다. 하나라도 다르면 `ok = false`로 원본에 적용하지 않습니다. `TODAY()` 같은 휘발성 수식과 그 후행 셀은 비교에서 빼고 `volatile_cells_skipped`로 셉니다.
+- 유령 서식은 데이터가 있는 마지막 행·열 밖의 서식입니다. 데이터 영역 안 빈 셀의 서식(표 테두리, 입력 칸 채우기)은 남깁니다. 기본값과 같은 서식 항목은 위치와 관계없이 지웁니다.
+
+### 6.3 Tidy Data (Phase 3.2)
+
+- 채우기(fill-down)는 왼쪽부터 처음으로 숫자가 절반 이상인 열이 나오기 전까지의 라벨 열에만 적용합니다. 수치 열의 빈 칸은 빈 칸으로 남습니다.
+- 합계 대조는 열마다 합니다. 총계 행이 있으면 그 행, 없으면 소계 행들의 합을 기준으로, 기준 행에 숫자가 있는 열만 데이터 행 합계(Decimal128, 병합 블록은 한 번)와 비교하고 다른 열을 `mismatched_columns`와 `_Digest_`에 남깁니다.
+
+### 6.4 JSONL 스트리밍 & 동적 SQL 바인딩 (Phase 4.1)
+
+- `src/io/jsonl.hpp/.cpp`는 256 KiB 버퍼로 한 줄씩 읽어 4,096행 희소 열 청크에 바로 적재합니다. 중첩 객체는 점 표기법(`user.id`)으로 펼치거나(`flatten_nested`) 원본 JSON 텍스트로 보관합니다. 문자열(`"00123"`, `"1-2"`)은 변환하지 않습니다.
+- 숫자 형식: 정수는 Int64, 지수 없이 소수 9자리 이하인 숫자(`19.99`)는 Decimal128, 그 밖은 Double입니다. 열 형식은 값을 바꾸지 않는 쪽으로만 넓힙니다(Int64 → Decimal128, 모든 정수가 2^53 이하일 때만 Int64 → Double, 그 밖의 조합은 Any).
+- `SqlEngine`은 JOIN 없는 집계를 O(그룹 수) 메모리로 스트리밍합니다. 정수·Decimal128 값의 SUM은 Decimal128로 더하고(Int64 열의 SUM 결과 형식은 Decimal128), MIN/MAX는 원래 값을 그대로 돌려줍니다. Double이 섞이면 그 그룹은 부동소수점입니다. AVG는 Double입니다. `bind_query_sheet` / `refresh_bound_view` / `refresh_all_bound_views`의 SQL 바인딩은 `.aegis`에 저장됩니다.
+
+### 6.5 WASM UDF & SHA-256 검증 (Phase 4.2)
+
+- `=WASM("mod", "func", ...)`, `=WASM.MY_FUNC(A1, B1)`, `=WASM.MOD.FUNC(A1, B1)`을 지원합니다. `Decimal128Scaled` ABI는 모든 매개변수·반환값이 `i64`인 함수에 Decimal128을 10^9배 정수로 넘깁니다.
+- 호출마다 `WasmPolicy`(연료 100,000, 메모리 1 MiB / 16페이지, 호출 깊이 64, 가져오기 금지)가 적용되고, 한도를 넘으면 `#WASM_LIMIT!`(`ErrorCode::WasmLimit`), 그 밖의 트랩은 `#WASM!`입니다.
+- `.aegis`에는 모듈 바이너리(hex)와 SHA-256, UDF 바인딩이 저장됩니다. 읽을 때 모든 모듈을 임시 샌드박스에서 검증한 뒤에만 호출자의 샌드박스와 바꿉니다. 해시가 하나라도 맞지 않으면 파일을 열지 않고 기존 샌드박스(내장 UDF 포함)도 그대로 둡니다. WASM 항목이 없는 파일은 기존 샌드박스를 건드리지 않습니다. `aegis_mcp_server --file`과 `aegis_cli optimize`도 모듈을 읽고 다시 저장합니다.

@@ -683,6 +683,60 @@ int compare_cell_values(const CellValue& a, const CellValue& b) {
     return sa < sb ? -1 : 1;
 }
 
+// SUM / MIN / MAX / AVG accumulator. Integers and decimals stay exact: they are summed as
+// Decimal128 and MIN / MAX return the original cell value, so money never takes a detour
+// through double. The first double (or a Double column) makes that group floating point.
+struct NumericAgg {
+    double sum = 0.0;
+    double mn = 0.0;
+    double mx = 0.0;
+    uint64_t count = 0;
+    bool exact = true;
+    Decimal128 dec_sum{};
+    CellValue min_cv;
+    CellValue max_cv;
+
+    void add(const CellValue& cv) {
+        const auto dv = cv.as_double();
+        if (!dv) return;
+        const bool exact_val = cv.is_int() || cv.is_decimal();
+        if (!exact_val) exact = false;
+        sum += *dv;
+        if (count == 0) {
+            mn = mx = *dv;
+            min_cv = max_cv = cv;
+        } else if (exact && exact_val) {
+            const Decimal128 d = *cv.as_decimal();
+            if (d < *min_cv.as_decimal()) { min_cv = cv; mn = *dv; }
+            if (d > *max_cv.as_decimal()) { max_cv = cv; mx = *dv; }
+        } else {
+            if (*dv < mn) { mn = *dv; min_cv = cv; }
+            if (*dv > mx) { mx = *dv; max_cv = cv; }
+        }
+        if (exact_val) dec_sum = dec_sum + *cv.as_decimal();
+        ++count;
+    }
+
+    [[nodiscard]] CellValue result(const std::string& fn, StrongType col_type, const Unit& u) const {
+        const bool use_dec = exact && col_type != StrongType::Double;
+        if (fn == "SUM") return use_dec ? CellValue::from_decimal(dec_sum, u) : CellValue::from_double(sum, u);
+        if (count == 0) return CellValue::empty();
+        if (fn == "AVG") return CellValue::from_double(sum / static_cast<double>(count), u);
+        const CellValue& pick = (fn == "MIN") ? min_cv : max_cv;
+        if (use_dec) return pick.is_decimal() ? CellValue::from_decimal(*pick.as_decimal(), u) : pick;
+        return CellValue::from_double(fn == "MIN" ? mn : mx, u);
+    }
+};
+
+// Output type of an aggregate over a column: COUNT is Int64, AVG Double, an exact SUM of an
+// Int64 column is Decimal128 (it can exceed int64 and must not round through double)
+StrongType aggregate_output_type(const std::string& fn, StrongType src) {
+    if (fn == "COUNT") return StrongType::Int64;
+    if (fn == "AVG") return StrongType::Double;
+    if (fn == "SUM" && src == StrongType::Int64) return StrongType::Decimal128;
+    return src;
+}
+
 bool eval_where(
     const WhereExpr& expr,
     const std::vector<SchemaEntry>& schema,
@@ -923,8 +977,7 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
                 meta.type = StrongType::Int64;
             } else if (!proj[i].agg_func.empty()) {
                 const auto& src_meta = schema[static_cast<size_t>(proj_idxs[i])].meta;
-                meta.type = (proj[i].agg_func == "AVG") ? StrongType::Double : src_meta.type;
-                if (meta.type == StrongType::Int64 && proj[i].agg_func == "SUM") meta.type = StrongType::Double;
+                meta.type = aggregate_output_type(proj[i].agg_func, src_meta.type);
                 meta.unit = src_meta.unit;
             } else {
                 meta.type = schema[static_cast<size_t>(proj_idxs[i])].meta.type;
@@ -936,12 +989,7 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
 
         struct AggSlot {
             int64_t non_empty = 0;
-            double sum = 0.0;
-            double mn = 0.0;
-            double mx = 0.0;
-            uint64_t num_cnt = 0;
-            bool has_val = false;
-            Decimal128 dec_sum{};
+            NumericAgg num;
         };
         struct StreamGroup {
             std::vector<CellValue> first_vals;
@@ -1025,15 +1073,7 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
                 AggSlot& slot = grp.aggs[i];
                 ++slot.non_empty;
                 if (si.agg_func == "COUNT") continue;
-                if (schema[col_i].meta.type == StrongType::Decimal128 && si.agg_func == "SUM" && cv.as_decimal()) {
-                    slot.dec_sum = slot.dec_sum + *cv.as_decimal();
-                }
-                if (auto dv = cv.as_double(); dv.has_value()) {
-                    slot.sum += *dv;
-                    if (!slot.has_val) { slot.mn = slot.mx = *dv; slot.has_val = true; }
-                    else { slot.mn = std::min(slot.mn, *dv); slot.mx = std::max(slot.mx, *dv); }
-                    ++slot.num_cnt;
-                }
+                slot.num.add(cv);
             }
         }
 
@@ -1058,22 +1098,7 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
                     out_row.push_back(CellValue::from_int(grp.aggs[i].non_empty));
                 } else {
                     const size_t col_i = static_cast<size_t>(proj_idxs[i]);
-                    const Unit& u = schema[col_i].meta.unit;
-                    const AggSlot& slot = grp.aggs[i];
-                    const bool use_dec = (schema[col_i].meta.type == StrongType::Decimal128);
-                    if (si.agg_func == "SUM") {
-                        out_row.push_back(use_dec
-                            ? CellValue::from_decimal(slot.dec_sum, u)
-                            : CellValue::from_double(slot.sum, u));
-                    } else if (si.agg_func == "AVG") {
-                        out_row.push_back(slot.num_cnt == 0
-                            ? CellValue::empty()
-                            : CellValue::from_double(slot.sum / static_cast<double>(slot.num_cnt), u));
-                    } else if (si.agg_func == "MIN") {
-                        out_row.push_back(!slot.has_val ? CellValue::empty() : CellValue::from_double(slot.mn, u));
-                    } else {
-                        out_row.push_back(!slot.has_val ? CellValue::empty() : CellValue::from_double(slot.mx, u));
-                    }
+                    out_row.push_back(grp.aggs[i].num.result(si.agg_func, schema[col_i].meta.type, schema[col_i].meta.unit));
                 }
             }
             res.rows.push_back(std::move(out_row));
@@ -1285,8 +1310,7 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
                 meta.type = StrongType::Int64;
             } else if (!proj[i].agg_func.empty()) {
                 const auto& src_meta = table.schema[static_cast<size_t>(proj_idxs[i])].meta;
-                meta.type = (proj[i].agg_func == "AVG") ? StrongType::Double : src_meta.type;
-                if (meta.type == StrongType::Int64 && proj[i].agg_func == "SUM") meta.type = StrongType::Double;
+                meta.type = aggregate_output_type(proj[i].agg_func, src_meta.type);
                 meta.unit = src_meta.unit;
             } else {
                 meta.type = table.schema[static_cast<size_t>(proj_idxs[i])].meta.type;
@@ -1317,35 +1341,12 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
                         }
                         out_row.push_back(CellValue::from_int(cnt));
                     } else {
-                        double sum = 0.0, mn = 0.0, mx = 0.0;
-                        bool has_val = false;
-                        uint64_t cnt = 0;
-                        Decimal128 dec_sum{};
-                        bool use_dec = (table.schema[col_i].meta.type == StrongType::Decimal128);
+                        NumericAgg agg;
                         for (size_t rid : row_ids) {
                             const CellValue& cv = table.rows[rid][col_i];
-                            if (cv.is_empty()) continue;
-                            if (use_dec && si.agg_func == "SUM" && cv.as_decimal()) {
-                                dec_sum = dec_sum + *cv.as_decimal();
-                            }
-                            if (auto dv = cv.as_double(); dv.has_value()) {
-                                sum += *dv;
-                                if (!has_val) { mn = mx = *dv; has_val = true; }
-                                else { mn = std::min(mn, *dv); mx = std::max(mx, *dv); }
-                                ++cnt;
-                            }
+                            if (!cv.is_empty()) agg.add(cv);
                         }
-                        if (si.agg_func == "SUM") {
-                            out_row.push_back(use_dec
-                                ? CellValue::from_decimal(dec_sum, u)
-                                : CellValue::from_double(sum, u));
-                        } else if (si.agg_func == "AVG") {
-                            out_row.push_back(cnt == 0 ? CellValue::empty() : CellValue::from_double(sum / static_cast<double>(cnt), u));
-                        } else if (si.agg_func == "MIN") {
-                            out_row.push_back(!has_val ? CellValue::empty() : CellValue::from_double(mn, u));
-                        } else {
-                            out_row.push_back(!has_val ? CellValue::empty() : CellValue::from_double(mx, u));
-                        }
+                        out_row.push_back(agg.result(si.agg_func, table.schema[col_i].meta.type, u));
                     }
                 }
             }

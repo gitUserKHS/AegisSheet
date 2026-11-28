@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from chart_drag import wait_for
+from chart_drag import GRID_DY, wait_for
 
 
 def test_grid_interaction():
@@ -51,7 +51,7 @@ def test_grid_interaction():
 
             def drag(x, y, end_x, end_y):
                 def pos(xx, yy):
-                    return round(xx*scale) | (round(yy*scale) << 16)
+                    return round(xx*scale) | (round((yy + GRID_DY)*scale) << 16)
                 user.SendMessageW(hwnd, 0x0201, 1, pos(x, y))
                 user.SendMessageW(hwnd, 0x0200, 1, pos(end_x, end_y))
                 user.SendMessageW(hwnd, 0x0202, 0, pos(end_x, end_y))
@@ -84,7 +84,7 @@ def test_grid_interaction():
             # Two seed rows. A4 is filtered out between A3 and A5.
             def pointer_drag(x, y, end_x, end_y):
                 def move(xx, yy):
-                    p = wintypes.POINT(round(xx*scale),round(yy*scale))
+                    p = wintypes.POINT(round(xx*scale),round((yy + GRID_DY)*scale))
                     user.ClientToScreen(hwnd, ctypes.byref(p))
                     assert user.GetForegroundWindow() == hwnd
                     assert user.SetCursorPos(p.x, p.y)
@@ -151,7 +151,7 @@ def test_grid_interaction():
             wait_for(filled)
             # Double-click B2's handle: the adjacent A column supplies the visible extent.
             click(214,177)
-            user.SendMessageW(hwnd,0x0203,1,round(264*scale) | (round(190*scale)<<16))
+            user.SendMessageW(hwnd,0x0203,1,round(264*scale) | (round((190 + GRID_DY)*scale)<<16))
             user.SendMessageW(hwnd,0x0111,1003,0)
             formulas = dict(read()["columns"][1]["formulas"])
             assert 3 not in formulas and formulas.get(5) == "=SUM($A$2:$A$3)", formulas
@@ -194,7 +194,7 @@ def test_grid_interaction():
             user.SendMessageW(hwnd, 0x0111, 1003, 0)
             assert read()["frozen_rows"] == read()["frozen_cols"] == 1, (read()["frozen_rows"], read()["frozen_cols"])
             # Use the filter dropdown on C1 and choose all distinct values.
-            user.PostMessageW(hwnd, 0x0201, 1, round(352*scale) | (round(152*scale)<<16))
+            user.PostMessageW(hwnd, 0x0201, 1, round(352*scale) | (round((152 + GRID_DY)*scale)<<16))
             checklist = wait_for(lambda: user.FindWindowW("AegisFilterChecklist", None))
             assert user.FindWindowExW(checklist, 0, "SysListView32", None)
             user.SendMessageW(checklist, 0x0111, 10, 0)
@@ -204,7 +204,7 @@ def test_grid_interaction():
             user.SendMessageW(hwnd, 0x0111, 1003, 0)
             assert read()["filter"]["criteria"] == []
             # AutoFit can be undone without disturbing the pane or edited cells.
-            user.SendMessageW(hwnd, 0x0203, 1, round(164*scale) | (round(124*scale)<<16))
+            user.SendMessageW(hwnd, 0x0203, 1, round(164*scale) | (round((124 + GRID_DY)*scale)<<16))
             user.SendMessageW(hwnd, 0x0111, 1003, 0)
             assert read()["columns"][0]["width_px"] != 100
             user.SendMessageW(hwnd, 0x0111, 1101, 0)

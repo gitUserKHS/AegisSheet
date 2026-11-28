@@ -176,11 +176,27 @@ uint64_t compute_actual_max_row(const Sheet& sh) {
     return actual;
 }
 
+// One past the last column holding a value, formula or spill
+uint32_t compute_actual_data_cols(const Sheet& sh) {
+    uint32_t cols = 0;
+    for (uint32_t c = 0; c < static_cast<uint32_t>(sh.columns.size()); ++c) {
+        if (sh.columns[c].cell_count() > 0) cols = c + 1;
+    }
+    for (const auto& [anchor, sp] : sh.spills) {
+        if (!sp.blocked) cols = std::max<uint32_t>(cols, anchor.col + sp.cols);
+    }
+    return cols;
+}
+
 bool is_cell_in_merge(const Sheet& sh, CellCoord c) {
     return sh.merge_at(c) != nullptr;
 }
 
-bool is_ghost_style_cell(const Sheet& sh, CellCoord c) {
+// A ghost cell is formatting left outside the used data rectangle: the classic bloat of a
+// fill or border dragged down to row 1,048,576. Empty cells inside the data area keep their
+// format (table borders, input-cell fills and number formats are deliberate).
+bool is_ghost_style_cell(const Sheet& sh, CellCoord c, uint64_t data_rows, uint32_t data_cols) {
+    if (c.row < data_rows && c.col < data_cols) return false;
     if (c.col < sh.columns.size()) {
         const Column& col = sh.columns[c.col];
         if (col.has_real_cell(c.row) || col.has_spill(c.row)) return false;
@@ -325,11 +341,12 @@ bool apply_optimizations_inplace(Workbook& wb, const OptimizeOptions& opts, Opti
         if (!sh) continue;
 
         const uint64_t actual_max = compute_actual_max_row(*sh);
+        const uint32_t data_cols = compute_actual_data_cols(*sh);
 
         if (opts.remove_ghost_styles && !sh->styles.empty()) {
             size_t removed = 0;
             for (auto it = sh->styles.begin(); it != sh->styles.end();) {
-                if (it->second.is_default() || is_ghost_style_cell(*sh, it->first)) {
+                if (it->second.is_default() || is_ghost_style_cell(*sh, it->first, actual_max, data_cols)) {
                     it = sh->styles.erase(it);
                     ++removed;
                 } else {
@@ -513,10 +530,11 @@ OptimizationReport SheetOptimizer::analyze(const Workbook& wb, uint64_t min_vloo
         bs.sheet = sh->name;
         bs.declared_max_row = sh->max_row;
         bs.actual_max_row = compute_actual_max_row(*sh);
+        const uint32_t data_cols = compute_actual_data_cols(*sh);
 
         for (const auto& [cc, st] : sh->styles) {
             if (st.is_default()) ++bs.default_style_cells;
-            else if (is_ghost_style_cell(*sh, cc)) ++bs.ghost_style_cells;
+            else if (is_ghost_style_cell(*sh, cc, bs.actual_max_row, data_cols)) ++bs.ghost_style_cells;
         }
         for (const auto& [r, _] : sh->row_heights) {
             if (bs.actual_max_row > 0 && r >= bs.actual_max_row) ++bs.orphan_row_heights;
@@ -637,10 +655,28 @@ OptimizationReport SheetOptimizer::run(Workbook& wb, const OptimizeOptions& opts
     rep.dry_run = opts.dry_run;
     rep.memory_before_bytes = estimate_workbook_memory(wb);
 
-    // Measure baseline recalculation time and capture all formula output values for 100% parity verification
+    // Baseline recalculation time and the value of every formula, for the parity check
     auto t0 = clock::now();
     wb.rebuild_dag_and_recalc_all();
     rep.recalc_before_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+
+    // Cells driven by NOW()/RAND()/... legitimately differ between two recalculations, so they
+    // (and every formula downstream of them) are excluded from the comparison and counted.
+    std::set<FullCellKey> volatile_keys;
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        if (!sh) continue;
+        for (uint32_t c = 0; c < static_cast<uint32_t>(sh->columns.size()); ++c) {
+            const Column& col = sh->columns[c];
+            for (const auto& [r, _] : col.formulas_map()) {
+                auto cf = col.get_compiled_formula(r);
+                if (!cf || !cf->volatile_fn) continue;
+                const FullCellKey key{sh->name, {r, c}};
+                if (!volatile_keys.insert(key).second) continue;
+                for (const auto& dep : wb.dag().lineage(key, 64, 100'000).dependents) volatile_keys.insert(dep.key);
+            }
+        }
+    }
 
     std::vector<std::pair<FullCellKey, CellValue>> expected_outputs;
     if (opts.verify_values) {
@@ -651,64 +687,81 @@ OptimizationReport SheetOptimizer::run(Workbook& wb, const OptimizeOptions& opts
                 const Column& col = sh->columns[c];
                 if (col.schema.encrypted) continue; // Fail-closed: never inspect encrypted cells
                 for (const auto& [r, _] : col.formulas_map()) {
-                    expected_outputs.emplace_back(FullCellKey{sh->name, {r, c}}, col.get_value(r));
+                    const FullCellKey key{sh->name, {r, c}};
+                    if (volatile_keys.count(key)) {
+                        ++rep.volatile_cells_skipped;
+                        continue;
+                    }
+                    expected_outputs.emplace_back(key, col.get_value(r));
                 }
             }
         }
     }
 
-    if (opts.dry_run) {
-        // Clone workbook cleanly into a temporary candidate so the original is untouched
-        Workbook candidate;
-        candidate.load_fx_rates(wb.fx_rates());
-        for (const auto& sname : wb.sheet_names()) {
-            const Sheet* sh = wb.get_sheet(sname);
-            if (!sh) continue;
-            std::vector<ColumnSchema> schemas;
-            schemas.reserve(sh->columns.size());
-            for (const auto& col : sh->columns) schemas.push_back(col.schema);
-            candidate.create_sheet(sh->name, std::move(schemas));
-            Sheet* dst = candidate.get_sheet(sh->name);
-            if (dst) *dst = sh->clone();
-        }
-        apply_optimizations_inplace(candidate, opts, rep);
-
-        auto t1 = clock::now();
-        candidate.rebuild_dag_and_recalc_all();
-        rep.recalc_after_ms = std::chrono::duration<double, std::milli>(clock::now() - t1).count();
-        rep.memory_after_bytes = estimate_workbook_memory(candidate);
-
-        if (opts.verify_values) {
-            rep.verified_cells = expected_outputs.size();
-            for (const auto& [k, exp_val] : expected_outputs) {
-                CellValue got = candidate.get_cell_value(k.sheet, k.coord, false);
-                if (!(got == exp_val)) {
-                    ++rep.mismatched_cells;
-                }
+    auto verify = [&](const Workbook& target, OptimizationReport& out) {
+        if (!opts.verify_values) return;
+        out.verified_cells = expected_outputs.size();
+        out.mismatched_cells = 0;
+        out.mismatch_samples.clear();
+        for (const auto& [k, exp_val] : expected_outputs) {
+            CellValue got = target.get_cell_value(k.sheet, k.coord, false);
+            if (!(got == exp_val)) {
+                ++out.mismatched_cells;
+                if (out.mismatch_samples.size() < 20) out.mismatch_samples.push_back(k);
             }
-            rep.all_values_match = (rep.mismatched_cells == 0);
         }
+        out.all_values_match = (out.mismatched_cells == 0);
+    };
+
+    // 1. Optimize a scratch copy. It shares the exchange rates and the crypto/WASM hooks, so
+    //    formulas over encrypted columns or WASM UDFs evaluate exactly as in the original.
+    Workbook candidate;
+    candidate.load_fx_rates(wb.fx_rates());
+    candidate.set_crypto_hooks(wb.crypto_hooks());
+    candidate.set_wasm_hook(wb.wasm_hook());
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        if (!sh) continue;
+        std::vector<ColumnSchema> schemas;
+        schemas.reserve(sh->columns.size());
+        for (const auto& col : sh->columns) schemas.push_back(col.schema);
+        candidate.create_sheet(sh->name, std::move(schemas));
+        Sheet* dst = candidate.get_sheet(sh->name);
+        if (dst) *dst = sh->clone();
+    }
+    apply_optimizations_inplace(candidate, opts, rep);
+
+    auto t1 = clock::now();
+    candidate.rebuild_dag_and_recalc_all();
+    rep.recalc_after_ms = std::chrono::duration<double, std::milli>(clock::now() - t1).count();
+    rep.memory_after_bytes = estimate_workbook_memory(candidate);
+    verify(candidate, rep);
+
+    if (opts.dry_run) return rep;
+
+    // 2. Apply to the real workbook only when the copy reproduced every value exactly
+    if (!rep.all_values_match) {
+        rep.ok = false;
+        rep.error = "Optimization not applied: " + std::to_string(rep.mismatched_cells) +
+                    " formula value(s) would change";
         return rep;
     }
 
-    // Apply in-place
-    apply_optimizations_inplace(wb, opts, rep);
-    auto t1 = clock::now();
+    OptimizationReport applied = rep;
+    applied.ghost_styles_removed = applied.duplicate_rules_removed = applied.trailing_cols_trimmed = 0;
+    applied.orphan_heights_removed = applied.whole_col_formulas_tightened = 0;
+    applied.vlookup_formulas_collapsed = applied.vlookup_array_anchors_created = 0;
+    apply_optimizations_inplace(wb, opts, applied);
+    auto t2 = clock::now();
     wb.rebuild_dag_and_recalc_all();
-    rep.recalc_after_ms = std::chrono::duration<double, std::milli>(clock::now() - t1).count();
-    rep.memory_after_bytes = estimate_workbook_memory(wb);
-
-    if (opts.verify_values) {
-        rep.verified_cells = expected_outputs.size();
-        for (const auto& [k, exp_val] : expected_outputs) {
-            CellValue got = wb.get_cell_value(k.sheet, k.coord, false);
-            if (!(got == exp_val)) {
-                ++rep.mismatched_cells;
-            }
-        }
-        rep.all_values_match = (rep.mismatched_cells == 0);
+    applied.recalc_after_ms = std::chrono::duration<double, std::milli>(clock::now() - t2).count();
+    applied.memory_after_bytes = estimate_workbook_memory(wb);
+    verify(wb, applied);
+    if (!applied.all_values_match) {
+        applied.ok = false;
+        applied.error = "Values changed after applying the optimization (undo restores the workbook)";
     }
-    return rep;
+    return applied;
 }
 
 } // namespace aegis

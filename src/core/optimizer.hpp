@@ -75,7 +75,9 @@ struct OptimizationReport {
 
     uint64_t verified_cells = 0;
     uint64_t mismatched_cells = 0;
+    uint64_t volatile_cells_skipped = 0; // NOW()/RAND()-driven cells cannot be compared run to run
     bool all_values_match = true;
+    std::vector<FullCellKey> mismatch_samples; // first few cells whose value would change
 
     std::vector<BloatSummary> bloat_by_sheet;
     std::vector<FormulaBottleneck> bottlenecks;
@@ -90,8 +92,11 @@ public:
     // and formula bottlenecks (whole-column refs, repeated VLOOKUP clusters, volatile chains).
     [[nodiscard]] static OptimizationReport analyze(const Workbook& wb, uint64_t min_vlookup_cluster = 8);
 
-    // Runs dry-run verification (wb untouched) or applies optimizations in-place with
-    // before/after memory, recalc timing, and 100% output value parity verification.
+    // Always optimizes a scratch copy first and compares every formula result with the original.
+    // dry_run: reports only. Otherwise the changes are applied to wb only when every compared
+    // value matches; on any mismatch ok = false and wb is left exactly as it was.
+    // Ghost styles are formats outside the used data rectangle (rows/columns past the last value);
+    // formatting of empty cells inside the data area is deliberate and kept.
     [[nodiscard]] static OptimizationReport run(Workbook& wb, const OptimizeOptions& opts = {});
 };
 

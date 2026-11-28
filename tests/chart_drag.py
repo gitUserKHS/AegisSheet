@@ -8,6 +8,11 @@ import tempfile
 import time
 
 
+# The live KPI bar (on by default) sits between the formula bar and the grid,
+# so every grid coordinate below is shifted down by its height (DIPs).
+GRID_DY = 26
+
+
 def wait_for(check, timeout=8):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -48,7 +53,7 @@ def test_chart_drag():
             scale = user.GetDpiForWindow(hwnd) / 96
 
             def point(x, y):
-                pos = wintypes.POINT(round(x * scale), round(y * scale))
+                pos = wintypes.POINT(round(x * scale), round((y + GRID_DY) * scale))
                 user.ClientToScreen(hwnd, ctypes.byref(pos))
                 assert user.GetForegroundWindow() == hwnd, "Test window lost focus"
                 assert user.SetCursorPos(pos.x, pos.y), "Interactive desktop unavailable"
@@ -63,7 +68,7 @@ def test_chart_drag():
                     user.mouse_event(4, 0, 0, 0, 0)
                 time.sleep(0.12)
 
-            # Grid origin at (64, 140) DIPs, chart inset 4, row height 25.
+            # Grid origin at (64, 140 + GRID_DY) DIPs, chart inset 4, row height 25.
             drag(90, 158, 100, 50)
             drag(168 + 240 - 5, 194 + 160 - 5, 45, 25)
             assert user.GetForegroundWindow() == hwnd

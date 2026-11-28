@@ -487,6 +487,10 @@ public:
     // Optional security & WASM hooks (injected by Security layer)
     void set_crypto_hooks(CryptoHooks hooks) { crypto_hooks_ = std::move(hooks); }
     void set_wasm_hook(WasmHook hook) { wasm_hook_ = std::move(hook); }
+    // Lets a scratch copy of the workbook (e.g. the optimizer's dry-run candidate) evaluate
+    // encrypted references and WASM UDFs exactly like the original
+    [[nodiscard]] const CryptoHooks& crypto_hooks() const noexcept { return crypto_hooks_; }
+    [[nodiscard]] const WasmHook& wasm_hook() const noexcept { return wasm_hook_; }
     [[nodiscard]] bool is_key_unlocked(std::string_view key_id) const;
 
     [[nodiscard]] DependencyGraph& dag() noexcept { return dag_; }

@@ -32,10 +32,30 @@ std::wstring utf8_to_wide_path(std::string_view s) {
 #endif
 }
 
-constexpr uint8_t kTypeInt    = 1 << 0;
-constexpr uint8_t kTypeDouble = 1 << 1;
-constexpr uint8_t kTypeBool   = 1 << 2;
-constexpr uint8_t kTypeString = 1 << 3;
+constexpr uint8_t kTypeInt     = 1 << 0;
+constexpr uint8_t kTypeDouble  = 1 << 1;
+constexpr uint8_t kTypeBool    = 1 << 2;
+constexpr uint8_t kTypeString  = 1 << 3;
+constexpr uint8_t kTypeDecimal = 1 << 4;
+constexpr uint8_t kSeenBigInt  = 1 << 5; // an integer beyond 2^53 (not exact as a double)
+
+constexpr int64_t kMaxExactDoubleInt = int64_t(1) << 53;
+
+bool fits_double_exactly(int64_t v) noexcept {
+    return v >= -kMaxExactDoubleInt && v <= kMaxExactDoubleInt;
+}
+
+// A JSON number such as 19.99 or -0.125 has an exact decimal value; keep it exact (Decimal128,
+// 9 fraction digits) instead of rounding it to the nearest double. Exponents and longer
+// fractions fall back to double.
+bool is_exact_decimal_token(std::string_view tok) noexcept {
+    const size_t dot = tok.find('.');
+    if (dot == std::string_view::npos) return false;
+    if (tok.find_first_of("eE") != std::string_view::npos) return false;
+    const size_t int_digits = dot - (tok.front() == '-' ? 1 : 0);
+    const size_t frac_digits = tok.size() - dot - 1;
+    return frac_digits >= 1 && frac_digits <= 9 && int_digits >= 1 && int_digits <= 20;
+}
 
 // Bounded single-line reader that never allocates past max_line_bytes.
 // Returns false on EOF (with no bytes read). Sets `oversized = true` if line exceeded limit.
@@ -118,11 +138,21 @@ public:
         row_idx_ = row_idx;
         wrote_any_ = false;
         prefix_buf_.clear();
+        row_cols_.clear();
         skip_ws();
-        if (pos_ >= s_.size() || s_[pos_] != '{') return false;
-        if (!parse_object(0)) return false;
-        skip_ws();
-        return pos_ == s_.size();
+        bool ok = pos_ < s_.size() && s_[pos_] == '{' && parse_object(0);
+        if (ok) {
+            skip_ws();
+            ok = (pos_ == s_.size());
+        }
+        if (!ok) {
+            // Cells are written while parsing; a line that turns out malformed must not leave
+            // half a record behind for the next line (which reuses this row) to merge into.
+            for (uint32_t ci : row_cols_) sheet_.columns[ci].set_value(row_idx_, CellValue::empty());
+            row_cols_.clear();
+            wrote_any_ = false;
+        }
+        return ok;
     }
 
     [[nodiscard]] bool wrote_any() const noexcept { return wrote_any_; }
@@ -319,7 +349,27 @@ private:
             case kTypeDouble: return StrongType::Double;
             case kTypeBool: return StrongType::Bool;
             case kTypeString: return StrongType::String;
+            case kTypeDecimal: return StrongType::Decimal128;
             default: return StrongType::Any;
+        }
+    }
+
+    // Widens a column's type without ever rounding a value already stored in it:
+    // Int64 -> Decimal128 is exact; Int64 -> Double only while every integer is below 2^53;
+    // anything else becomes Any, which keeps each cell's own exact value.
+    void widen_for(Column& col, uint8_t seen, StrongType incoming, const CellValue& val) {
+        const StrongType cur = col.schema.type;
+        if (cur == StrongType::Any || cur == incoming) return;
+        if (cur == StrongType::Int64 && incoming == StrongType::Decimal128) {
+            migrate_column_type(col, StrongType::Decimal128);
+        } else if (cur == StrongType::Decimal128 && incoming == StrongType::Int64) {
+            // Decimal128 holds every int64 exactly
+        } else if (cur == StrongType::Int64 && incoming == StrongType::Double) {
+            migrate_column_type(col, (seen & kSeenBigInt) ? StrongType::Any : StrongType::Double);
+        } else if (cur == StrongType::Double && incoming == StrongType::Int64) {
+            if (val.is_int() && !fits_double_exactly(std::get<int64_t>(val.data))) migrate_column_type(col, StrongType::Any);
+        } else {
+            migrate_column_type(col, StrongType::Any);
         }
     }
 
@@ -333,19 +383,15 @@ private:
         if (opts_.infer_column_types) {
             if (seen == 0 && col.cell_count() == 0) {
                 col.schema.type = incoming;
-            } else if (col.schema.type != StrongType::Any && col.schema.type != incoming) {
-                if (col.schema.type == StrongType::Int64 && incoming == StrongType::Double) {
-                    migrate_column_type(col, StrongType::Double);
-                } else if (col.schema.type == StrongType::Double && incoming == StrongType::Int64) {
-                    // Double column already accepts Int64 values losslessly
-                } else {
-                    migrate_column_type(col, StrongType::Any);
-                }
+            } else {
+                widen_for(col, seen, incoming, val);
             }
         }
 
         col.set_value(row_idx_, val);
         seen |= type_bit;
+        if (val.is_int() && !fits_double_exactly(std::get<int64_t>(val.data))) seen |= kSeenBigInt;
+        row_cols_.push_back(static_cast<uint32_t>(ci));
         wrote_any_ = true;
     }
 
@@ -363,6 +409,10 @@ private:
                 write_cell(col_name, CellValue::from_int(iv), kTypeInt);
                 return true;
             }
+        }
+        if (is_exact_decimal_token(tok)) {
+            write_cell(col_name, CellValue::from_decimal(Decimal128::from_string(tok)), kTypeDecimal);
+            return true;
         }
         double dv = 0.0;
         auto [p, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), dv);
@@ -486,6 +536,7 @@ private:
     std::string prefix_buf_;
     std::string key_buf_;
     std::string val_buf_;
+    std::vector<uint32_t> row_cols_; // columns written for the current line (rolled back if it is malformed)
 };
 
 } // namespace

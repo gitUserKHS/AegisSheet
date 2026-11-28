@@ -732,18 +732,17 @@ bool sheet_iequals(std::string_view a, std::string_view b) {
 } // namespace
 
 void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
-    auto redact = [](RawCellState& st, std::vector<std::string>& leaked, std::string& out_hash,
-                     const std::string& salt) {
+    // History written before the column was encrypted only ever held plaintext. A hash of it
+    // would be metadata an attacker can brute-force (salaries, RRNs and card numbers are small
+    // search spaces and the salt would be public), so those entries keep no digest at all.
+    // Edits made while the column is encrypted carry a digest of the ciphertext (see set_cell).
+    auto redact = [](RawCellState& st, std::vector<std::string>& leaked) {
         if (!st.exists) return;
-        if (!st.raw_input.empty() && st.raw_input != "<ENCRYPTED>") {
-            leaked.push_back(st.raw_input);
-            if (out_hash.empty()) {
-                out_hash = "redacted:" + sha256_hex_core(salt + "|" + st.raw_input).substr(0, 32);
-            }
-        }
+        if (!st.raw_input.empty() && st.raw_input != "<ENCRYPTED>") leaked.push_back(st.raw_input);
         st.raw_input = "<ENCRYPTED>";
         st.value = CellValue::from_string("<ENCRYPTED>");
     };
+    auto plaintext_digest = [](const std::string& h) { return !h.empty() && h.rfind("enc:", 0) != 0; };
     for (auto& c : commits_) {
         std::vector<std::string> leaked;
         bool touched = false;
@@ -751,10 +750,10 @@ void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
             if (ch.coord.col != col || !sheet_iequals(ch.sheet, sheet)) continue;
             touched = true;
             ch.encrypted = true;
-            const std::string base_salt = std::to_string(c.id) + "|" + std::to_string(c.timestamp_ms) + "|" +
-                                          ch.sheet + "|" + ch.coord.to_a1();
-            redact(ch.before, leaked, ch.before_hash, base_salt + "|b");
-            redact(ch.after, leaked, ch.after_hash, base_salt + "|a");
+            if (plaintext_digest(ch.before_hash)) ch.before_hash.clear();
+            if (plaintext_digest(ch.after_hash)) ch.after_hash.clear();
+            redact(ch.before, leaked);
+            redact(ch.after, leaked);
         }
         if (!touched) continue;
         // Auto-generated messages or rationales may also carry the plaintext
@@ -771,10 +770,7 @@ void VersionControl::redact_column(std::string_view sheet, uint32_t col) {
     for (auto& [_, b] : branches_) {
         std::vector<std::string> leaked;
         for (auto& [k, st] : b.overlay) {
-            if (k.coord.col == col && sheet_iequals(k.sheet, sheet)) {
-                std::string ignored_hash;
-                redact(st, leaked, ignored_hash, "branch|" + b.name);
-            }
+            if (k.coord.col == col && sheet_iequals(k.sheet, sheet)) redact(st, leaked);
         }
         for (const auto& p : leaked) {
             if (!p.empty() && b.description.find(p) != std::string::npos) {

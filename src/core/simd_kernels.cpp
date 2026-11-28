@@ -361,10 +361,12 @@ void scalar_histogram_f64_dense(const double* data, size_t n, double min_val, do
     }
     const double scale = 16.0 / span;
     for (size_t i = 0; i < n; ++i) {
-        int idx = static_cast<int>((data[i] - min_val) * scale);
-        if (idx < 0) idx = 0;
-        else if (idx > 15) idx = 15;
-        ++bins[idx];
+        // Clamp in floating point first: converting NaN or an out-of-range double to int is UB.
+        // Matches the AVX2 path (max_pd/min_pd map NaN to bin 0 and +inf to bin 15).
+        double pos = (data[i] - min_val) * scale;
+        if (!(pos > 0.0)) pos = 0.0;
+        else if (pos > 15.0) pos = 15.0;
+        ++bins[static_cast<int>(pos)];
     }
 }
 

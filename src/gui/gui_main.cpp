@@ -513,7 +513,26 @@ public:
         filt_on_ = true;
     }
     [[nodiscard]] bool outline_active() const noexcept {
-        return !filt_on_ && smart_outline_.active && smart_outline_.sheet == active_sheet_;
+        // A stale outline (the sheet changed since it was built) maps rows wrongly, so it is
+        // ignored until refresh_outline_if_stale() rebuilds it on the next paint
+        return !filt_on_ && smart_outline_.active && smart_outline_.sheet == active_sheet_ &&
+               smart_outline_rev_ == wb_.revision();
+    }
+    // Regroups after edits, keeping the folded state of groups whose label is unchanged
+    void refresh_outline_if_stale() {
+        if (!smart_outline_.active || smart_outline_rev_ == wb_.revision()) return;
+        std::set<std::string> folded;
+        for (const auto& g : smart_outline_.groups)
+            if (g.collapsed) folded.insert(g.label);
+        auto ol = aegis::ScientificProfiler::build_smart_outline(
+            wb_, smart_outline_.sheet, smart_outline_.group_col, smart_outline_.header_rows, false);
+        if (!ol.active) {
+            smart_outline_ = {};
+            return;
+        }
+        for (auto& g : ol.groups) g.collapsed = folded.count(g.label) > 0;
+        smart_outline_ = std::move(ol);
+        smart_outline_rev_ = wb_.revision();
     }
     [[nodiscard]] uint64_t view_to_row(uint64_t v) const {
         if (filt_on_) {
@@ -2086,6 +2105,7 @@ public:
 
         auto t0 = std::chrono::steady_clock::now();
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        refresh_outline_if_stale();
         hits_.clear();
         col_borders_.clear();
         col_headers_.clear();
@@ -5685,6 +5705,7 @@ private:
     aegis::CellCoord cached_kpi_e_{UINT64_MAX, UINT32_MAX};
 
     aegis::SmartOutline smart_outline_;
+    uint64_t smart_outline_rev_ = 0; // workbook revision the outline groups were built from
 
     void refresh_profile_cache(bool force = false) {
         if (!force && cached_profile_rev_ == wb_.revision() && cached_profile_sheet_ == active_sheet_) return;
@@ -5741,12 +5762,21 @@ private:
         auto snap = wb_.capture_snapshot();
         dry_opts.dry_run = false;
         auto applied = aegis::SheetOptimizer::run(wb_, dry_opts);
+        if (applied.error.rfind("Optimization not applied", 0) == 0) { // refused before touching the workbook
+            status_msg_ = "최적화 중단: 결과 값 " + std::to_string(applied.mismatched_cells) + "개가 달라져 적용하지 않았습니다";
+            return;
+        }
         wb_.push_structural_undo(std::move(snap), "시트 최적화 적용");
         dirty_ = true;
         sync_formula_bar();
         update_title();
+        if (!applied.ok) {
+            status_msg_ = "최적화 후 값 불일치 " + std::to_string(applied.mismatched_cells) + "건 — Ctrl+Z로 되돌리세요";
+            return;
+        }
         status_msg_ = "최적화 완료: 유령 서식 " + std::to_string(applied.ghost_styles_removed) +
-                      "건 정리, VLOOKUP " + std::to_string(applied.vlookup_formulas_collapsed) + "건 벡터화 (값 100% 일치)";
+                      "건 정리, VLOOKUP " + std::to_string(applied.vlookup_formulas_collapsed) + "건 벡터화 (값 100% 일치" +
+                      (applied.volatile_cells_skipped ? ", 휘발성 " + std::to_string(applied.volatile_cells_skipped) + "셀 제외" : std::string()) + ")";
     }
 
     void tidy_normalize_dialog() {
@@ -5830,6 +5860,7 @@ private:
             return;
         }
         smart_outline_ = std::move(ol);
+        smart_outline_rev_ = wb_.revision();
         scroll_row_ = 0;
         status_msg_ = "스마트 아웃라인 켜짐: " + std::to_string(smart_outline_.groups.size()) +
                       "개 그룹 (행 머리글 ▶/▼ 클릭으로 접기/펼치기)";
