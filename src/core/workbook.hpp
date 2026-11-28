@@ -184,9 +184,17 @@ struct LayerLink {
     bool read_only = false;
 };
 
+// Dynamic SQL view binding metadata: allows refreshing a query-backed sheet in-place
+struct SqlViewBinding {
+    bool active = false;
+    std::string sql;
+    uint64_t last_rows = 0;
+};
+
 struct Sheet {
     std::string name;
     LayerLink layer_link{};
+    SqlViewBinding sql_binding{};
     std::vector<Column> columns;
     uint64_t max_row = 0;
     std::unordered_map<CellCoord, CellStyle, CellCoordHash> styles;
@@ -277,7 +285,7 @@ struct CryptoHooks {
         std::string_view plaintext)> encrypt_cell;
 };
 
-using WasmHook = std::function<CellValue(std::string_view module, std::string_view func, const std::vector<double>& args)>;
+using WasmHook = std::function<CellValue(std::string_view module, std::string_view func, const std::vector<CellValue>& args)>;
 
 class Workbook {
 public:

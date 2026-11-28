@@ -14,6 +14,7 @@
 #include "core/tidy_engine.hpp"
 #include "core/types.hpp"
 #include "core/workbook.hpp"
+#include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -413,14 +414,34 @@ int main(int argc, char** argv) {
     f.campaign("wasm",
                {security::WasmModuleBuilder::build_tax_calculator(), security::WasmModuleBuilder::build_infinite_loop(),
                 security::WasmModuleBuilder::build_oob_memory_read(), security::WasmModuleBuilder::build_memory_sum_demo(),
+                security::WasmModuleBuilder::build_decimal_scaled_add(), security::WasmModuleBuilder::build_decimal_fee_calculator(),
                 wasm_module({0x7F}, {0x7F}, {0x20, 0x00, 0x41, 0x01, 0x6A, 0x0B}),
                 wasm_module({}, {0x7F}, {0x02, 0x40, 0x41, 0x05, 0x0D, 0x00, 0x0B, 0x41, 0x07, 0x0B}, 1)},
                1 << 14, [](const Bytes& in) {
                    security::WasmSandbox sandbox;
                    std::string err;
                    if (!sandbox.register_module("m", in, err)) return false;
-                   for (const char* fn : {"f", "calc_tax", "spin", "read_oob", "sum"}) (void)sandbox.call("m", fn, {2.0, 3.0});
+                   for (const char* fn : {"f", "calc_tax", "spin", "read_oob", "sum", "dec_add", "dec_fee"}) {
+                       (void)sandbox.call("m", fn, {2.0, 3.0});
+                   }
                    return true;
+               });
+
+    // JSONL / NDJSON streaming importer: hostile nested/malformed lines must never crash or blow up memory
+    f.campaign("jsonl",
+               {to_bytes("{\"user\":{\"id\":\"00123\",\"name\":\"Alice\"},\"amount\":42.5,\"tags\":[1,2]}\n"
+                         "{\"user\":{\"id\":\"1-2\",\"deep\":{\"a\":{\"b\":true}}},\"amount\":null}\n"),
+                to_bytes("{\"x\":\"\\uD83D\\uDE00\",\"arr\":[[[]]]}\n{broken\n{\"k\":1e309}\n")},
+               1 << 14, [](const Bytes& in) {
+                   std::istringstream iss(to_string(in));
+                   Workbook wb;
+                   io::JsonlImportOptions opts;
+                   opts.max_columns = 64;
+                   opts.max_rows = 256;
+                   opts.max_line_bytes = 8192;
+                   opts.flatten_nested = !in.empty() && ((in[0] & 1) == 0);
+                   auto rep = io::import_jsonl_stream(wb, "FuzzJsonl", iss, opts);
+                   return rep.ok && rep.rows_loaded > 0;
                });
 
     // PII scanner: arbitrary cell strings must complete in linear time without crashing

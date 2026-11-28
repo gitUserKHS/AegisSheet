@@ -23,7 +23,13 @@ struct SqlExecOptions {
     bool mask_encrypted = false;
     bool forbid_encrypted_predicates = true;
     std::vector<std::string> allowed_sheets; // empty = all sheets permitted
-    size_t max_scan_rows = 200'000;
+    size_t max_scan_rows = 2'000'000;
+};
+
+struct SqlRefreshReport {
+    uint32_t refreshed_sheets = 0;
+    uint32_t failed_sheets = 0;
+    std::vector<std::string> errors;
 };
 
 struct SqlResult {
@@ -46,6 +52,27 @@ public:
         Workbook& wb,
         const std::string& target_sheet,
         std::string_view sql,
+        const SqlExecOptions& opts = {},
+        const std::string& author = "human");
+
+    // Materializes SQL query and dynamically binds it to target_sheet for future refreshes
+    [[nodiscard]] static SqlResult bind_query_sheet(
+        Workbook& wb,
+        const std::string& target_sheet,
+        std::string_view sql,
+        const SqlExecOptions& opts = {},
+        const std::string& author = "human");
+
+    // Re-executes the SQL bound to target_sheet and updates it in-place
+    [[nodiscard]] static SqlResult refresh_bound_view(
+        Workbook& wb,
+        const std::string& target_sheet,
+        const SqlExecOptions& opts = {},
+        const std::string& author = "human");
+
+    // Refreshes every active SQL-bound sheet in the workbook
+    [[nodiscard]] static SqlRefreshReport refresh_all_bound_views(
+        Workbook& wb,
         const SqlExecOptions& opts = {},
         const std::string& author = "human");
 };

@@ -116,7 +116,7 @@ struct EvalContext {
     std::function<CellValue(std::string_view sheet, CellCoord coord)> resolve_cell;
     std::function<CellValue(std::string_view, CellCoord)> resolve_spill;
     std::function<RangeAggResult(std::string_view sheet, uint32_t col, uint64_t r0, uint64_t r1, AggOp op)> agg_range;
-    std::function<CellValue(std::string_view module, std::string_view func, const std::vector<double>& args)> call_wasm;
+    std::function<CellValue(std::string_view module, std::string_view func, const std::vector<CellValue>& args)> call_wasm;
     std::function<uint64_t(std::string_view sheet)> sheet_rows; // used rows, for whole-column refs
     // Workbook exchange rates: CONVERT_FX and KRW+USD style arithmetic. Without a table
     // (or without a quote for the pair) mixing currencies stays a #UNIT! error.

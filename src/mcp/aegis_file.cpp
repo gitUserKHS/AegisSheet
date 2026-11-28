@@ -110,7 +110,9 @@ bool save_aegis_file(
     const Workbook& wb,
     const security::CryptoKeyStore& keystore,
     const std::string& utf8_path,
-    std::string& out_error, std::filesystem::file_time_type* expected_version) {
+    std::string& out_error,
+    std::filesystem::file_time_type* expected_version,
+    const security::WasmSandbox* wasm) {
     JsonValue root = JsonValue::object();
     root["format"] = "AegisSheet-v1";
     root["version"] = 2; // v2: lossless numbers + per-column encryption IDs (AAD v2)
@@ -146,6 +148,13 @@ bool save_aegis_file(
             ll["source"] = sh->layer_link.source_sheet;
             ll["read_only"] = sh->layer_link.read_only;
             sh_obj["layer_link"] = std::move(ll);
+        }
+        if (sh->sql_binding.active && !sh->sql_binding.sql.empty()) {
+            JsonValue sb = JsonValue::object();
+            sb["active"] = true;
+            sb["sql"] = sh->sql_binding.sql;
+            sb["last_rows"] = static_cast<int64_t>(sh->sql_binding.last_rows);
+            sh_obj["sql_binding"] = std::move(sb);
         }
         sh_obj["frozen_rows"] = int64_t(sh->frozen_rows);
         sh_obj["frozen_cols"] = int64_t(sh->frozen_cols);
@@ -369,6 +378,33 @@ bool save_aegis_file(
     }
     root["commits"] = std::move(commits_arr);
 
+    // 4. Sandboxed WASM UDF modules & bindings (persisted with SHA-256 integrity hash)
+    if (wasm) {
+        JsonArray wmods;
+        for (const auto& mname : wasm->list_modules()) {
+            const auto* mod = wasm->get_module(mname);
+            if (!mod || mod->raw_binary.empty()) continue;
+            JsonValue mo = JsonValue::object();
+            mo["name"] = mod->name;
+            mo["sha256"] = mod->sha256_hex;
+            mo["binary_hex"] = security::to_hex(mod->raw_binary);
+            wmods.push_back(std::move(mo));
+        }
+        if (!wmods.empty()) root["wasm_modules"] = std::move(wmods);
+
+        JsonArray wudfs;
+        for (const auto& u : wasm->list_udfs()) {
+            JsonValue uo = JsonValue::object();
+            uo["udf_name"] = u.udf_name;
+            uo["module"] = u.module_name;
+            uo["func"] = u.export_func;
+            uo["abi"] = std::string(security::to_string(u.abi));
+            if (!u.description.empty()) uo["description"] = u.description;
+            wudfs.push_back(std::move(uo));
+        }
+        if (!wudfs.empty()) root["wasm_udfs"] = std::move(wudfs);
+    }
+
     const std::string payload = root.dump(2);
     const std::string tmp_utf8 = utf8_path + ".tmp";
 
@@ -434,7 +470,8 @@ bool load_aegis_file(
     Workbook& out_wb,
     security::CryptoKeyStore& out_keystore,
     const std::string& utf8_path,
-    std::string& out_error) {
+    std::string& out_error,
+    security::WasmSandbox* out_wasm) {
     std::filesystem::path p(utf8_to_wide_path(utf8_path));
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) {
@@ -565,6 +602,13 @@ bool load_aegis_file(
             }
             if (const auto* s = ll->get("source"); s && s->as_string()) sh->layer_link.source_sheet = *s->as_string();
             if (const auto* ro = ll->get("read_only"); ro && ro->as_bool()) sh->layer_link.read_only = *ro->as_bool();
+        }
+        if (const auto* sb = sh_v.get("sql_binding"); sb && sb->is_object()) {
+            if (const auto* act = sb->get("active"); act && act->as_bool()) sh->sql_binding.active = *act->as_bool();
+            if (const auto* q = sb->get("sql"); q && q->as_string()) sh->sql_binding.sql = *q->as_string();
+            if (const auto* lr = sb->get("last_rows"); lr && lr->as_int()) {
+                sh->sql_binding.last_rows = static_cast<uint64_t>(std::max<int64_t>(0, *lr->as_int()));
+            }
         }
         // Keep the stored encryption identity exactly (empty = legacy v1 AAD, upgraded on unlock)
         for (size_t ci = 0; ci < sh->columns.size() && ci < file_uids.size(); ++ci) {
@@ -835,6 +879,56 @@ bool load_aegis_file(
             }
         }
         wb.load_fx_rates(std::move(table));
+    }
+
+    // 4. Verify & restore persisted WASM UDF modules (fail-closed on SHA-256 mismatch)
+    if (const auto* wmods = root.get("wasm_modules"); wmods && wmods->as_array()) {
+        if (out_wasm) out_wasm->clear();
+        for (const auto& mo : *wmods->as_array()) {
+            const auto* name_v = mo.get("name");
+            const auto* sha_v = mo.get("sha256");
+            const auto* bin_v = mo.get("binary_hex");
+            if (!name_v || !name_v->as_string() || !sha_v || !sha_v->as_string() || !bin_v || !bin_v->as_string()) {
+                out_error = "Malformed WASM module entry in .aegis file";
+                return false;
+            }
+            auto bytes = security::from_hex(*bin_v->as_string());
+            if (!bytes) {
+                out_error = "Corrupt WASM binary hex for module: " + *name_v->as_string();
+                return false;
+            }
+            const std::string actual_sha = security::sha256_hex(*bytes);
+            if (ascii_lower(actual_sha) != ascii_lower(*sha_v->as_string())) {
+                out_error = "WASM SHA-256 integrity verification failed for module '" + *name_v->as_string() + "'";
+                return false;
+            }
+            if (out_wasm) {
+                std::string werr;
+                if (!out_wasm->register_module_verified(*name_v->as_string(), *bytes, *sha_v->as_string(), werr)) {
+                    out_error = "Failed to restore WASM module '" + *name_v->as_string() + "': " + werr;
+                    return false;
+                }
+            }
+        }
+    }
+    if (out_wasm) {
+        if (const auto* wudfs = root.get("wasm_udfs"); wudfs && wudfs->as_array()) {
+            for (const auto& uo : *wudfs->as_array()) {
+                const auto* uname = uo.get("udf_name");
+                const auto* mod = uo.get("module");
+                const auto* fn = uo.get("func");
+                if (!uname || !uname->as_string() || !mod || !mod->as_string() || !fn || !fn->as_string()) continue;
+                security::WasmAbi abi = security::WasmAbi::Float64;
+                if (const auto* abiv = uo.get("abi"); abiv && abiv->as_string()) {
+                    abi = security::parse_wasm_abi(*abiv->as_string()).value_or(security::WasmAbi::Float64);
+                }
+                std::string desc;
+                if (const auto* dv = uo.get("description"); dv && dv->as_string()) desc = *dv->as_string();
+                std::string uerr;
+                (void)out_wasm->register_udf(*uname->as_string(), *mod->as_string(), *fn->as_string(), abi, uerr, std::move(desc));
+            }
+        }
+        out_wasm->attach_to_workbook(wb);
     }
 
     out_keystore.attach_to_workbook(wb);

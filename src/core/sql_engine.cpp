@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 
 namespace aegis {
 
@@ -417,7 +418,17 @@ private:
                 error = "Expected column name after '.'";
                 return std::nullopt;
             }
-            return ColRef{first, advance().text};
+            std::string rest = advance().text;
+            while (peek().kind == SqlTokKind::Dot) {
+                advance();
+                if (peek().kind != SqlTokKind::Ident) {
+                    error = "Expected column name after '.'";
+                    return std::nullopt;
+                }
+                rest.push_back('.');
+                rest += advance().text;
+            }
+            return ColRef{first, std::move(rest)};
         }
         return ColRef{"", first};
     }
@@ -609,6 +620,18 @@ int resolve_col_index(const std::vector<SchemaEntry>& schema, const ColRef& ref,
             return -1;
         }
         found = static_cast<int>(i);
+    }
+    // Fallback for flattened dot-notation column names (e.g. user.id or meta.user.id from JSONL)
+    if (found == -1 && !target_tbl.empty()) {
+        std::string full_upper = ascii_upper(ref.full_name());
+        for (size_t i = 0; i < schema.size(); ++i) {
+            if (ascii_upper(schema[i].meta.name) != full_upper) continue;
+            if (found != -1) {
+                err = "Ambiguous SQL column reference: " + ref.full_name();
+                return -1;
+            }
+            found = static_cast<int>(i);
+        }
     }
     if (found == -1) {
         err = "Unknown SQL column reference: " + ref.full_name();
@@ -818,6 +841,284 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
     }
 
     std::string err;
+
+    // Check if aggregation mode early so single-table aggregates can stream directly
+    // from columnar chunks in O(groups) memory without materializing 500k+ row vectors.
+    bool has_agg = !parsed->group_by.empty();
+    for (const auto& item : parsed->select_items) {
+        if (!item.agg_func.empty()) has_agg = true;
+    }
+
+    if (parsed->joins.empty() && has_agg) {
+        if (!check_sheet_allowed(parsed->from_sheet, opts)) {
+            res.ok = false;
+            res.error = "Access denied to sheet: " + parsed->from_sheet;
+            return res;
+        }
+        const Sheet* sh = wb.get_sheet(parsed->from_sheet);
+        if (!sh) {
+            res.ok = false;
+            res.error = "Sheet not found: " + parsed->from_sheet;
+            return res;
+        }
+
+        std::string eff_alias = parsed->from_alias.empty() ? sh->name : parsed->from_alias;
+        std::vector<SchemaEntry> schema;
+        schema.reserve(sh->columns.size());
+        for (const auto& col : sh->columns) {
+            schema.push_back(SchemaEntry{
+                eff_alias,
+                sh->name,
+                SqlColumnMeta{col.schema.name, col.schema.type, col.schema.unit, col.schema.encrypted}
+            });
+        }
+
+        for (const auto& item : parsed->select_items) {
+            if (item.is_star) {
+                res.ok = false;
+                res.error = "SELECT * cannot be combined with aggregates/GROUP BY";
+                return res;
+            }
+        }
+        const auto& proj = parsed->select_items;
+
+        std::vector<int> gb_idxs;
+        gb_idxs.reserve(parsed->group_by.size());
+        for (const auto& gb : parsed->group_by) {
+            int idx = resolve_col_index(schema, gb, err);
+            if (idx < 0) { res.ok = false; res.error = err; return res; }
+            if (opts.forbid_encrypted_predicates && schema[static_cast<size_t>(idx)].meta.encrypted) {
+                res.ok = false;
+                res.error = "Security policy forbids GROUP BY on encrypted column";
+                return res;
+            }
+            gb_idxs.push_back(idx);
+        }
+
+        std::vector<int> proj_idxs(proj.size(), -1);
+        for (size_t i = 0; i < proj.size(); ++i) {
+            if (!proj[i].count_star) {
+                int idx = resolve_col_index(schema, proj[i].ref, err);
+                if (idx < 0) { res.ok = false; res.error = err; return res; }
+                if (!proj[i].agg_func.empty() && schema[static_cast<size_t>(idx)].meta.encrypted &&
+                    (opts.mask_encrypted || opts.forbid_encrypted_predicates)) {
+                    res.ok = false;
+                    res.error = "Security policy forbids aggregate functions on encrypted column";
+                    return res;
+                }
+                proj_idxs[i] = idx;
+            }
+        }
+
+        res.columns.clear();
+        res.columns.reserve(proj.size());
+        for (size_t i = 0; i < proj.size(); ++i) {
+            SqlColumnMeta meta;
+            if (!proj[i].alias.empty()) meta.name = proj[i].alias;
+            else if (proj[i].count_star) meta.name = "COUNT(*)";
+            else if (!proj[i].agg_func.empty()) meta.name = proj[i].agg_func + "(" + proj[i].ref.col + ")";
+            else meta.name = proj[i].ref.col;
+
+            if (proj[i].agg_func == "COUNT") {
+                meta.type = StrongType::Int64;
+            } else if (!proj[i].agg_func.empty()) {
+                const auto& src_meta = schema[static_cast<size_t>(proj_idxs[i])].meta;
+                meta.type = (proj[i].agg_func == "AVG") ? StrongType::Double : src_meta.type;
+                if (meta.type == StrongType::Int64 && proj[i].agg_func == "SUM") meta.type = StrongType::Double;
+                meta.unit = src_meta.unit;
+            } else {
+                meta.type = schema[static_cast<size_t>(proj_idxs[i])].meta.type;
+                meta.unit = schema[static_cast<size_t>(proj_idxs[i])].meta.unit;
+                meta.encrypted = schema[static_cast<size_t>(proj_idxs[i])].meta.encrypted;
+            }
+            res.columns.push_back(std::move(meta));
+        }
+
+        struct AggSlot {
+            int64_t non_empty = 0;
+            double sum = 0.0;
+            double mn = 0.0;
+            double mx = 0.0;
+            uint64_t num_cnt = 0;
+            bool has_val = false;
+            Decimal128 dec_sum{};
+        };
+        struct StreamGroup {
+            std::vector<CellValue> first_vals;
+            uint64_t row_count = 0;
+            std::vector<AggSlot> aggs;
+        };
+
+        std::unordered_map<std::string, size_t> key_to_group;
+        std::vector<StreamGroup> groups;
+        std::vector<CellValue> row(sh->columns.size());
+        std::string gkey;
+        gkey.reserve(64);
+
+        const uint64_t rows_to_read = std::min<uint64_t>(sh->max_row, opts.max_scan_rows);
+        const size_t ncols = sh->columns.size();
+
+        for (uint64_t r = 0; r < rows_to_read; ++r) {
+            bool any_present = false;
+            for (size_t c = 0; c < ncols; ++c) {
+                const auto& col = sh->columns[c];
+                if (col.schema.encrypted && opts.mask_encrypted) {
+                    if (col.get_encrypted_blob(r) != nullptr || !col.get_value(r).is_empty()) {
+                        row[c] = CellValue::from_string("<REDACTED:ENCRYPTED>");
+                        any_present = true;
+                    } else {
+                        row[c] = CellValue::empty();
+                    }
+                } else if (col.schema.encrypted) {
+                    CellValue v = wb.get_cell_value(sh->name, CellCoord{r, static_cast<uint32_t>(c)}, false);
+                    if (!v.is_empty()) any_present = true;
+                    row[c] = std::move(v);
+                } else {
+                    CellValue v = col.get_value(r);
+                    if (!v.is_empty()) any_present = true;
+                    row[c] = std::move(v);
+                }
+            }
+            if (!any_present) continue;
+            ++res.rows_scanned;
+
+            if (parsed->where) {
+                bool pass = eval_where(*parsed->where, schema, row, opts, err);
+                if (!err.empty()) {
+                    res.ok = false;
+                    res.error = err;
+                    return res;
+                }
+                if (!pass) continue;
+            }
+
+            gkey.clear();
+            for (int gi : gb_idxs) {
+                const std::string part = row[static_cast<size_t>(gi)].to_raw_string();
+                gkey.append(std::to_string(part.size()));
+                gkey.push_back(':');
+                gkey.append(part);
+                gkey.push_back('\x1f');
+            }
+
+            auto [it, inserted] = key_to_group.emplace(gkey, groups.size());
+            if (inserted) {
+                StreamGroup sg;
+                sg.first_vals.resize(proj.size());
+                sg.aggs.resize(proj.size());
+                for (size_t i = 0; i < proj.size(); ++i) {
+                    if (proj[i].agg_func.empty()) {
+                        sg.first_vals[i] = row[static_cast<size_t>(proj_idxs[i])];
+                    }
+                }
+                groups.push_back(std::move(sg));
+            }
+            StreamGroup& grp = groups[it->second];
+            ++grp.row_count;
+
+            for (size_t i = 0; i < proj.size(); ++i) {
+                const auto& si = proj[i];
+                if (si.agg_func.empty() || si.count_star) continue;
+                const size_t col_i = static_cast<size_t>(proj_idxs[i]);
+                const CellValue& cv = row[col_i];
+                if (cv.is_empty()) continue;
+                AggSlot& slot = grp.aggs[i];
+                ++slot.non_empty;
+                if (si.agg_func == "COUNT") continue;
+                if (schema[col_i].meta.type == StrongType::Decimal128 && si.agg_func == "SUM" && cv.as_decimal()) {
+                    slot.dec_sum = slot.dec_sum + *cv.as_decimal();
+                }
+                if (auto dv = cv.as_double(); dv.has_value()) {
+                    slot.sum += *dv;
+                    if (!slot.has_val) { slot.mn = slot.mx = *dv; slot.has_val = true; }
+                    else { slot.mn = std::min(slot.mn, *dv); slot.mx = std::max(slot.mx, *dv); }
+                    ++slot.num_cnt;
+                }
+            }
+        }
+
+        if (groups.empty() && gb_idxs.empty()) {
+            StreamGroup sg;
+            sg.first_vals.resize(proj.size(), CellValue::empty());
+            sg.aggs.resize(proj.size());
+            groups.push_back(std::move(sg));
+        }
+
+        res.rows.reserve(groups.size());
+        for (const auto& grp : groups) {
+            std::vector<CellValue> out_row;
+            out_row.reserve(proj.size());
+            for (size_t i = 0; i < proj.size(); ++i) {
+                const auto& si = proj[i];
+                if (si.agg_func.empty()) {
+                    out_row.push_back(grp.first_vals[i]);
+                } else if (si.count_star) {
+                    out_row.push_back(CellValue::from_int(static_cast<int64_t>(grp.row_count)));
+                } else if (si.agg_func == "COUNT") {
+                    out_row.push_back(CellValue::from_int(grp.aggs[i].non_empty));
+                } else {
+                    const size_t col_i = static_cast<size_t>(proj_idxs[i]);
+                    const Unit& u = schema[col_i].meta.unit;
+                    const AggSlot& slot = grp.aggs[i];
+                    const bool use_dec = (schema[col_i].meta.type == StrongType::Decimal128);
+                    if (si.agg_func == "SUM") {
+                        out_row.push_back(use_dec
+                            ? CellValue::from_decimal(slot.dec_sum, u)
+                            : CellValue::from_double(slot.sum, u));
+                    } else if (si.agg_func == "AVG") {
+                        out_row.push_back(slot.num_cnt == 0
+                            ? CellValue::empty()
+                            : CellValue::from_double(slot.sum / static_cast<double>(slot.num_cnt), u));
+                    } else if (si.agg_func == "MIN") {
+                        out_row.push_back(!slot.has_val ? CellValue::empty() : CellValue::from_double(slot.mn, u));
+                    } else {
+                        out_row.push_back(!slot.has_val ? CellValue::empty() : CellValue::from_double(slot.mx, u));
+                    }
+                }
+            }
+            res.rows.push_back(std::move(out_row));
+        }
+
+        if (!parsed->order_by.empty()) {
+            std::vector<std::pair<int, bool>> sort_keys;
+            for (const auto& ob : parsed->order_by) {
+                int found = -1;
+                for (size_t i = 0; i < res.columns.size(); ++i) {
+                    if (ascii_upper(res.columns[i].name) == ascii_upper(ob.ref.col) ||
+                        ascii_upper(res.columns[i].name) == ascii_upper(ob.ref.full_name())) {
+                        found = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    res.ok = false;
+                    res.error = "ORDER BY column must appear in aggregated SELECT list: " + ob.ref.full_name();
+                    return res;
+                }
+                sort_keys.push_back({found, ob.desc});
+            }
+            std::sort(res.rows.begin(), res.rows.end(), [&](const auto& a, const auto& b) {
+                for (auto [idx, desc] : sort_keys) {
+                    int c = compare_cell_values(a[static_cast<size_t>(idx)], b[static_cast<size_t>(idx)]);
+                    if (c != 0) return desc ? (c > 0) : (c < 0);
+                }
+                return false;
+            });
+        }
+
+        if (parsed->offset > 0) {
+            if (parsed->offset >= res.rows.size()) res.rows.clear();
+            else res.rows.erase(res.rows.begin(), res.rows.begin() + static_cast<ptrdiff_t>(parsed->offset));
+        }
+        if (parsed->limit.has_value() && res.rows.size() > *parsed->limit) {
+            res.rows.resize(*parsed->limit);
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return res;
+    }
+
     JoinedTable table = load_sheet_table(wb, parsed->from_sheet, parsed->from_alias, opts, res.rows_scanned, err);
     if (!err.empty()) {
         res.ok = false;
@@ -905,12 +1206,6 @@ SqlResult SqlEngine::execute(const Workbook& wb, std::string_view sql, const Sql
             }
         }
         table.rows = std::move(filtered);
-    }
-
-    // Check if aggregation mode
-    bool has_agg = !parsed->group_by.empty();
-    for (const auto& item : parsed->select_items) {
-        if (!item.agg_func.empty()) has_agg = true;
     }
 
     // Expand '*' into explicit schema items when non-aggregate
@@ -1185,6 +1480,67 @@ SqlResult SqlEngine::materialize_query_sheet(
         "Materialized SQL query into sheet '" + target_sheet + "' (" + std::to_string(res.rows.size()) + " rows)",
         std::move(changes));
     return res;
+}
+
+SqlResult SqlEngine::bind_query_sheet(
+    Workbook& wb,
+    const std::string& target_sheet,
+    std::string_view sql,
+    const SqlExecOptions& opts,
+    const std::string& author) {
+    SqlResult res = materialize_query_sheet(wb, target_sheet, sql, opts, author);
+    if (!res.ok) return res;
+    if (Sheet* sh = wb.get_sheet(target_sheet)) {
+        sh->sql_binding.active = true;
+        sh->sql_binding.sql = std::string(sql);
+        sh->sql_binding.last_rows = res.rows.size();
+    }
+    return res;
+}
+
+SqlResult SqlEngine::refresh_bound_view(
+    Workbook& wb,
+    const std::string& target_sheet,
+    const SqlExecOptions& opts,
+    const std::string& author) {
+    SqlResult res;
+    const Sheet* sh = wb.get_sheet(target_sheet);
+    if (!sh) {
+        res.ok = false;
+        res.error = "Bound view sheet not found: " + target_sheet;
+        return res;
+    }
+    if (!sh->sql_binding.active || sh->sql_binding.sql.empty()) {
+        res.ok = false;
+        res.error = "Sheet '" + target_sheet + "' is not dynamically bound to a SQL query";
+        return res;
+    }
+    std::string query = sh->sql_binding.sql;
+    return bind_query_sheet(wb, target_sheet, query, opts, author);
+}
+
+SqlRefreshReport SqlEngine::refresh_all_bound_views(
+    Workbook& wb,
+    const SqlExecOptions& opts,
+    const std::string& author) {
+    SqlRefreshReport report;
+    std::vector<std::string> targets;
+    for (const auto& sname : wb.sheet_names()) {
+        const Sheet* sh = wb.get_sheet(sname);
+        if (sh && sh->sql_binding.active && !sh->sql_binding.sql.empty()) {
+            targets.push_back(sname);
+        }
+    }
+    for (const auto& target : targets) {
+        SqlResult r = refresh_bound_view(wb, target, opts, author);
+        if (r.ok) {
+            ++report.refreshed_sheets;
+        } else {
+            ++report.failed_sheets;
+            report.errors.push_back(target + ": " + r.error);
+        }
+    }
+    return report;
 }
 
 } // namespace aegis

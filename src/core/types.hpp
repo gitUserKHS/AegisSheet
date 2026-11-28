@@ -87,6 +87,7 @@ enum class ErrorCode : uint8_t {
     ValueError,
     NameError,
     WasmTrap,
+    WasmLimit,
     SecurityBlocked,
     NA,
     Num,

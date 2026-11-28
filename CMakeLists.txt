@@ -87,6 +87,7 @@ add_library(aegis_mcp STATIC
     src/mcp/mcp_server.cpp
     src/mcp/aegis_file.cpp
     src/io/xlsx.cpp
+    src/io/jsonl.cpp
 )
 target_link_libraries(aegis_mcp PUBLIC aegis_security)
 if(WIN32)

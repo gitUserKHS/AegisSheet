@@ -442,6 +442,7 @@ std::string_view to_string(ErrorCode e) noexcept {
         case ErrorCode::ValueError: return "#VALUE!";
         case ErrorCode::NameError: return "#NAME!";
         case ErrorCode::WasmTrap: return "#WASM!";
+        case ErrorCode::WasmLimit: return "#WASM_LIMIT!";
         case ErrorCode::SecurityBlocked: return "#SEC!";
         case ErrorCode::NA: return "#N/A";
         case ErrorCode::Num: return "#NUM!";
@@ -460,6 +461,7 @@ std::optional<ErrorCode> parse_error_literal(std::string_view s) noexcept {
     if (u == "#VALUE!") return ErrorCode::ValueError;
     if (u == "#NAME!" || u == "#NAME?") return ErrorCode::NameError;
     if (u == "#WASM!") return ErrorCode::WasmTrap;
+    if (u == "#WASM_LIMIT!") return ErrorCode::WasmLimit;
     if (u == "#SEC!") return ErrorCode::SecurityBlocked;
     if (u == "#N/A") return ErrorCode::NA;
     if (u == "#NUM!") return ErrorCode::Num;

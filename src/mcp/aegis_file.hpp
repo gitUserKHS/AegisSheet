@@ -2,6 +2,7 @@
 
 #include "core/workbook.hpp"
 #include "security/crypto.hpp"
+#include "security/wasm_sandbox.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -36,13 +37,15 @@ bool save_aegis_file(
     const security::CryptoKeyStore& keystore,
     const std::string& utf8_path,
     std::string& out_error,
-    std::filesystem::file_time_type* expected_version = nullptr);
+    std::filesystem::file_time_type* expected_version = nullptr,
+    const security::WasmSandbox* wasm = nullptr);
 
 bool load_aegis_file(
     Workbook& out_wb,
     security::CryptoKeyStore& out_keystore,
     const std::string& utf8_path,
-    std::string& out_error);
+    std::string& out_error,
+    security::WasmSandbox* out_wasm = nullptr);
 
 // Exports the workbook's versioned audit trail as JSON or CSV.
 // Fail-closed: encrypted columns are always masked ("<ENCRYPTED>") with hash metadata only.

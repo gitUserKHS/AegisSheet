@@ -3,6 +3,7 @@
 #include "core/simd_kernels.hpp"
 #include "core/sql_engine.hpp"
 #include "core/workbook.hpp"
+#include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -185,7 +186,10 @@ void print_usage() {
                  "  aegis_cli export-audit <file.aegis> [--format json|csv] [--output <path>] [--actor User|AI|System]\n"
                  "                                          export the workbook audit trail (encrypted columns redacted)\n"
                  "  aegis_cli optimize <input.xlsx|.aegis> [--dry-run] [--output <out.aegis>]\n"
-                 "                                          clean ghost styles/bloat and optimize bottleneck formulas\n";
+                 "                                          clean ghost styles/bloat and optimize bottleneck formulas\n"
+                 "  aegis_cli import-jsonl <in.jsonl|.ndjson> [--output <out.aegis>] [--sheet NAME]\n"
+                 "            [--no-flatten] [--sql \"SELECT ...\"] [--sql-sheet NAME]\n"
+                 "                                          stream-import JSONL/NDJSON and optionally bind a SQL view\n";
 }
 
 std::wstring cli_wide(const std::string& s) {
@@ -559,6 +563,73 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
     return 0;
 }
 
+int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
+    if (first >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string in_path = args[first];
+    std::string output;
+    std::string sheet_name;
+    std::string sql_query;
+    std::string sql_sheet = "SqlView";
+    aegis::io::JsonlImportOptions opts;
+
+    for (size_t i = first + 1; i < args.size(); ++i) {
+        if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
+        else if (args[i] == "--sheet" && i + 1 < args.size()) sheet_name = args[++i];
+        else if (args[i] == "--no-flatten") opts.flatten_nested = false;
+        else if (args[i] == "--sql" && i + 1 < args.size()) sql_query = args[++i];
+        else if (args[i] == "--sql-sheet" && i + 1 < args.size()) sql_sheet = args[++i];
+        else {
+            std::cout << "Unknown option: " << args[i] << "\n";
+            return 1;
+        }
+    }
+    if (sheet_name.empty()) {
+        const auto stem = std::filesystem::path(cli_wide(in_path)).stem().u8string();
+        sheet_name.assign(stem.begin(), stem.end());
+        if (sheet_name.empty()) sheet_name = "JsonlData";
+    }
+
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    auto rep = aegis::io::import_jsonl_file(wb, sheet_name, in_path, opts);
+    if (!rep.ok) {
+        std::cout << "JSONL import failed: " << rep.error << "\n";
+        return 1;
+    }
+    std::cout << "Stream-imported JSONL '" << in_path << "' -> [" << rep.sheet << "]\n"
+              << std::fixed << std::setprecision(1)
+              << "  rows loaded      : " << rep.rows_loaded << "\n"
+              << "  columns created  : " << rep.cols_created << "\n"
+              << "  malformed skipped: " << rep.malformed_lines_skipped << "\n"
+              << "  elapsed          : " << rep.elapsed_ms << " ms\n";
+    for (const auto& w : rep.warnings) std::cout << "  warning: " << w << "\n";
+
+    if (!sql_query.empty()) {
+        auto sr = aegis::SqlEngine::bind_query_sheet(wb, sql_sheet, sql_query);
+        if (!sr.ok) {
+            std::cout << "SQL error: " << sr.error << "\n";
+            return 1;
+        }
+        std::cout << "\nSQL Bound View [" << sql_sheet << "] (" << sr.rows.size()
+                  << " rows, scanned " << sr.rows_scanned << " in " << sr.elapsed_ms << " ms):\n";
+        print_table(sr);
+    }
+
+    if (!output.empty()) {
+        std::string err;
+        ks.attach_to_workbook(wb);
+        if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
+            std::cout << "Save failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "Wrote " << output << "\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -575,6 +646,7 @@ int main(int argc, char** argv) {
         if (a == "--validate-schema") return cmd_validate_schema(args, i + 1);
         if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, i + 1);
         if (a == "optimize" || a == "--optimize") return cmd_optimize(args, i + 1);
+        if (a == "import-jsonl" || a == "--from-jsonl") return cmd_import_jsonl(args, i + 1);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }

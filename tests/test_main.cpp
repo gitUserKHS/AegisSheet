@@ -15,6 +15,7 @@
 #include "core/workbook.hpp"
 #include "fuzz/fuzz_util.hpp"
 #include "gui/func_signatures.hpp"
+#include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -3197,6 +3198,278 @@ bool test_smart_outline_kpi_and_mcp_briefing() {
     return true;
 }
 
+// 44. Phase 4.1: 500k-Row Streaming JSONL Import (Flatten / Raw JSON) & Dynamic SQL View Binding
+bool test_jsonl_streaming_and_sql_binding() {
+    namespace fs = std::filesystem;
+    const fs::path jsonl_path = fs::temp_directory_path() / "aegis_test_500k.jsonl";
+    const fs::path aegis_path = fs::temp_directory_path() / "aegis_test_sql_bind.aegis";
+    auto to_u8 = [](const fs::path& p) {
+        auto u = p.u8string();
+        return std::string(u.begin(), u.end());
+    };
+    const std::string jsonl_u8 = to_u8(jsonl_path);
+    const std::string aegis_u8 = to_u8(aegis_path);
+
+    // 1. Generate a 500,000-line JSONL file on disk (5 regions x 100,000 rows)
+    constexpr uint64_t kRows = 500'000;
+    const char* regions[5] = {"Seoul", "Busan", "Incheon", "Daegu", "Daejeon"};
+    {
+        std::vector<char> obuf(256 * 1024);
+        std::ofstream ofs;
+        ofs.rdbuf()->pubsetbuf(obuf.data(), static_cast<std::streamsize>(obuf.size()));
+        ofs.open(jsonl_path, std::ios::binary | std::ios::trunc);
+        EXPECT_TRUE(static_cast<bool>(ofs));
+        for (uint64_t i = 0; i < kRows; ++i) {
+            const uint64_t reg = i % 5;
+            const uint64_t amt = (reg + 1) * 10; // Seoul=10, Busan=20, Incheon=30, Daegu=40, Daejeon=50
+            ofs << "{\"user\":{\"id\":\"00123\",\"region\":\"" << regions[reg]
+                << "\"},\"code\":\"1-2\",\"amount\":" << amt << ",\"ok\":true}\n";
+        }
+        ofs.flush();
+        EXPECT_TRUE(static_cast<bool>(ofs));
+    }
+
+    // 2. Stream-import all 500,000 lines with dot-notation flattening
+    aegis::Workbook wb;
+    aegis::io::JsonlImportOptions flat_opts;
+    flat_opts.flatten_nested = true;
+    auto rep = aegis::io::import_jsonl_file(wb, "Events", jsonl_u8, flat_opts);
+    EXPECT_TRUE(rep.ok);
+    EXPECT_EQ(rep.rows_loaded, kRows);
+    EXPECT_EQ(rep.malformed_lines_skipped, 0ULL);
+    EXPECT_EQ(rep.cols_created, 5U);
+
+    const aegis::Sheet* sh = wb.get_sheet("Events");
+    EXPECT_TRUE(sh != nullptr);
+    EXPECT_EQ(sh->max_row, kRows);
+    int uid_col = sh->find_column_index("user.id");
+    int reg_col = sh->find_column_index("user.region");
+    int code_col = sh->find_column_index("code");
+    int amt_col = sh->find_column_index("amount");
+    EXPECT_TRUE(uid_col >= 0 && reg_col >= 0 && code_col >= 0 && amt_col >= 0);
+
+    // Anti-mangling invariant: "00123" and "1-2" stay exact strings
+    EXPECT_EQ(wb.get_display_value("Events", {0, static_cast<uint32_t>(uid_col)}), std::string("00123"));
+    EXPECT_EQ(wb.get_display_value("Events", {0, static_cast<uint32_t>(code_col)}), std::string("1-2"));
+    EXPECT_EQ(sh->columns[static_cast<size_t>(amt_col)].schema.type, aegis::StrongType::Int64);
+
+    // 3. Built-in SQL GROUP BY over all 500,000 rows (streaming O(groups) memory path!)
+    auto sr = aegis::SqlEngine::execute(
+        wb,
+        "SELECT user.region AS Region, COUNT(*) AS Cnt, SUM(amount) AS Total "
+        "FROM Events GROUP BY user.region ORDER BY Total DESC");
+    EXPECT_TRUE(sr.ok);
+    EXPECT_EQ(sr.rows_scanned, kRows);
+    EXPECT_EQ(sr.rows.size(), 5U);
+    // Daejeon = 50 * 100,000 = 5,000,000; Seoul = 10 * 100,000 = 1,000,000
+    EXPECT_EQ(sr.rows[0][0].to_raw_string(), std::string("Daejeon"));
+    EXPECT_EQ(sr.rows[0][1].as_double().value_or(0.0), 100'000.0);
+    EXPECT_TRUE(std::abs(sr.rows[0][2].as_double().value_or(0.0) - 5'000'000.0) < 1e-6);
+    EXPECT_EQ(sr.rows[4][0].to_raw_string(), std::string("Seoul"));
+    EXPECT_TRUE(std::abs(sr.rows[4][2].as_double().value_or(0.0) - 1'000'000.0) < 1e-6);
+
+    // Also verify quoted dot-notation column reference in SQL
+    auto sr_quoted = aegis::SqlEngine::execute(
+        wb,
+        "SELECT \"user.region\" AS Region, SUM(amount) AS Total FROM Events WHERE \"user.region\" = 'Busan' GROUP BY \"user.region\"");
+    EXPECT_TRUE(sr_quoted.ok);
+    EXPECT_EQ(sr_quoted.rows.size(), 1U);
+    EXPECT_TRUE(std::abs(sr_quoted.rows[0][1].as_double().value_or(0.0) - 2'000'000.0) < 1e-6);
+
+    // 4. Non-flattened mode: keep nested objects/arrays as raw JSON text
+    {
+        std::istringstream iss(
+            "{\"id\":\"0007\",\"user\":{\"name\":\"Alice\",\"tier\":2},\"tags\":[1,2,3]}\n"
+            "not-valid-json\n"
+            "{\"id\":\"0008\",\"user\":{\"name\":\"Bob\",\"tier\":1},\"tags\":[\"a\"]}\n");
+        aegis::io::JsonlImportOptions raw_opts;
+        raw_opts.flatten_nested = false;
+        auto r2 = aegis::io::import_jsonl_stream(wb, "RawJson", iss, raw_opts);
+        EXPECT_TRUE(r2.ok);
+        EXPECT_EQ(r2.rows_loaded, 2ULL);
+        EXPECT_EQ(r2.malformed_lines_skipped, 1ULL);
+        const aegis::Sheet* rsh = wb.get_sheet("RawJson");
+        EXPECT_TRUE(rsh != nullptr);
+        int user_c = rsh->find_column_index("user");
+        int tags_c = rsh->find_column_index("tags");
+        EXPECT_TRUE(user_c >= 0 && tags_c >= 0);
+        EXPECT_EQ(wb.get_display_value("RawJson", {0, static_cast<uint32_t>(user_c)}),
+                  std::string("{\"name\":\"Alice\",\"tier\":2}"));
+        EXPECT_EQ(wb.get_display_value("RawJson", {0, static_cast<uint32_t>(tags_c)}),
+                  std::string("[1,2,3]"));
+    }
+
+    // 5. Dynamic SQL view binding + live refresh + .aegis persistence
+    aegis::Workbook bwb;
+    bwb.create_sheet("Orders", {
+        aegis::ColumnSchema{"Region", aegis::StrongType::String, {}, false, ""},
+        aegis::ColumnSchema{"Amount", aegis::StrongType::Double, {}, false, ""}
+    });
+    bwb.set_cell("Orders", {0, 0}, "KR"); bwb.set_cell("Orders", {0, 1}, "100");
+    bwb.set_cell("Orders", {1, 0}, "US"); bwb.set_cell("Orders", {1, 1}, "250");
+    bwb.set_cell("Orders", {2, 0}, "KR"); bwb.set_cell("Orders", {2, 1}, "150");
+
+    auto bres = aegis::SqlEngine::bind_query_sheet(
+        bwb, "RegionView",
+        "SELECT Region, COUNT(*) AS Cnt, SUM(Amount) AS Total FROM Orders GROUP BY Region ORDER BY Region ASC");
+    EXPECT_TRUE(bres.ok);
+    EXPECT_EQ(bres.rows.size(), 2U);
+    EXPECT_TRUE(bwb.get_sheet("RegionView")->sql_binding.active);
+    EXPECT_TRUE(std::abs(*bwb.get_cell_value("RegionView", {0, 2}).as_double() - 250.0) < 1e-9);
+
+    // Mutate source sheet and refresh bound view
+    bwb.set_cell("Orders", {3, 0}, "KR"); bwb.set_cell("Orders", {3, 1}, "50");
+    auto rrep = aegis::SqlEngine::refresh_all_bound_views(bwb);
+    EXPECT_EQ(rrep.refreshed_sheets, 1U);
+    EXPECT_EQ(rrep.failed_sheets, 0U);
+    EXPECT_TRUE(std::abs(*bwb.get_cell_value("RegionView", {0, 2}).as_double() - 300.0) < 1e-9);
+
+    // Round-trip .aegis persistence of sql_binding
+    aegis::security::CryptoKeyStore ks;
+    std::string err;
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(bwb, ks, aegis_u8, err));
+    aegis::Workbook reloaded;
+    aegis::security::CryptoKeyStore ks2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(reloaded, ks2, aegis_u8, err));
+    const aegis::Sheet* rv = reloaded.get_sheet("RegionView");
+    EXPECT_TRUE(rv != nullptr && rv->sql_binding.active);
+    reloaded.set_cell("Orders", {4, 0}, "US"); reloaded.set_cell("Orders", {4, 1}, "100");
+    auto rrep2 = aegis::SqlEngine::refresh_bound_view(reloaded, "RegionView");
+    EXPECT_TRUE(rrep2.ok);
+    EXPECT_TRUE(std::abs(*reloaded.get_cell_value("RegionView", {1, 2}).as_double() - 350.0) < 1e-9);
+
+    std::error_code ec;
+    fs::remove(jsonl_path, ec);
+    fs::remove(aegis_path, ec);
+    return true;
+}
+
+// 45. Phase 4.2: WASM UDF (=WASM.FUNC), Decimal128 Scaled ABI, #WASM_LIMIT! & SHA-256 Persistence
+bool test_wasm_udf_workflow_and_sha256() {
+    namespace fs = std::filesystem;
+    const fs::path aegis_path = fs::temp_directory_path() / "aegis_test_wasm_udf.aegis";
+    auto u8s = aegis_path.u8string();
+    const std::string aegis_u8(u8s.begin(), u8s.end());
+
+    aegis::security::WasmSandbox wasm;
+    std::string err;
+
+    // 1. Register Float64, Decimal128Scaled, and Infinite-Loop WASM modules
+    const auto tax_bin = aegis::security::WasmModuleBuilder::build_tax_calculator();
+    const auto add_bin = aegis::security::WasmModuleBuilder::build_decimal_scaled_add();
+    const auto fee_bin = aegis::security::WasmModuleBuilder::build_decimal_fee_calculator();
+    const auto loop_bin = aegis::security::WasmModuleBuilder::build_infinite_loop();
+
+    EXPECT_TRUE(wasm.register_module("finance", tax_bin, err));
+    EXPECT_TRUE(wasm.register_module("dec_math", add_bin, err));
+    EXPECT_TRUE(wasm.register_module("dec_fin", fee_bin, err));
+    EXPECT_TRUE(wasm.register_module("bad_loop", loop_bin, err));
+
+    // Verify SHA-256 verification succeeds on exact hash and fails on wrong hash
+    const std::string tax_sha = wasm.module_sha256("finance");
+    EXPECT_EQ(tax_sha.size(), 64U);
+    EXPECT_TRUE(wasm.register_module_verified("finance_v", tax_bin, tax_sha, err));
+    EXPECT_TRUE(!wasm.register_module_verified("finance_bad", tax_bin, std::string(64, '0'), err));
+
+    // 2. Register named UDFs (Float64 & Decimal128Scaled ABI)
+    EXPECT_TRUE(wasm.register_udf("MY_TAX", "finance", "calc_tax", aegis::security::WasmAbi::Float64, err));
+    EXPECT_TRUE(wasm.register_udf("DEC_ADD", "dec_math", "dec_add", aegis::security::WasmAbi::Decimal128Scaled, err));
+    EXPECT_TRUE(wasm.register_udf("DEC_FEE", "dec_fin", "dec_fee", aegis::security::WasmAbi::Decimal128Scaled, err));
+    EXPECT_TRUE(wasm.register_udf("SPIN_FOREVER", "bad_loop", "spin", aegis::security::WasmAbi::Float64, err));
+
+    // Reject Decimal128Scaled ABI registration against an f64 WASM export
+    EXPECT_TRUE(!wasm.register_udf("BAD_ABI", "finance", "calc_tax", aegis::security::WasmAbi::Decimal128Scaled, err));
+
+    // 3. Evaluate formulas via =WASM.MY_TAX(...), =WASM.FINANCE.CALC_TAX(...), =WASM.DEC_ADD(...), =WASM.SPIN_FOREVER()
+    aegis::Workbook wb;
+    wb.create_sheet("Calc", {
+        aegis::ColumnSchema{"A", aegis::StrongType::Decimal128, {}, false, ""},
+        aegis::ColumnSchema{"B", aegis::StrongType::Decimal128, {}, false, ""},
+        aegis::ColumnSchema{"Out", aegis::StrongType::Any, {}, false, ""}
+    });
+    wasm.attach_to_workbook(wb);
+
+    wb.set_cell("Calc", {0, 0}, "0.1");
+    wb.set_cell("Calc", {0, 1}, "0.2");
+    wb.set_cell("Calc", {1, 0}, "1000");
+    wb.set_cell("Calc", {1, 1}, "0.075");
+
+    // Float64 UDF shorthand & module.func shorthand
+    wb.set_cell("Calc", {0, 2}, "=WASM.MY_TAX(A2, B2)");
+    EXPECT_TRUE(std::abs(*wb.get_cell_value("Calc", {0, 2}).as_double() - 75.0) < 1e-9);
+    wb.set_cell("Calc", {1, 2}, "=WASM.FINANCE.CALC_TAX(A2, B2)");
+    EXPECT_TRUE(std::abs(*wb.get_cell_value("Calc", {1, 2}).as_double() - 75.0) < 1e-9);
+
+    // Exact Decimal128Scaled ABI: 0.1 + 0.2 == exact Decimal128("0.3") (zero IEEE-754 drift!)
+    wb.set_cell("Calc", {2, 2}, "=WASM.DEC_ADD(A1, B1)");
+    aegis::CellValue dec_sum_val = wb.get_cell_value("Calc", {2, 2});
+    EXPECT_TRUE(dec_sum_val.is_decimal());
+    EXPECT_EQ(dec_sum_val.to_display_string(), std::string("0.3"));
+
+    // Exact Decimal128Scaled fee calculation: 1000 * 0.075 == exact 75
+    wb.set_cell("Calc", {3, 2}, "=WASM.DEC_FEE(A2, B2)");
+    aegis::CellValue dec_fee_val = wb.get_cell_value("Calc", {3, 2});
+    EXPECT_TRUE(dec_fee_val.is_decimal());
+    EXPECT_EQ(dec_fee_val.to_display_string(), std::string("75"));
+
+    // Infinite loop WASM must safely terminate with #WASM_LIMIT! (ErrorCode::WasmLimit)
+    wb.set_cell("Calc", {4, 2}, "=WASM.SPIN_FOREVER()");
+    aegis::CellValue loop_val = wb.get_cell_value("Calc", {4, 2});
+    EXPECT_TRUE(loop_val.is_error());
+    EXPECT_EQ(std::get<aegis::ErrorCode>(loop_val.data), aegis::ErrorCode::WasmLimit);
+    EXPECT_EQ(loop_val.to_display_string(), std::string("#WASM_LIMIT!"));
+
+    // #WASM_LIMIT! error literal and IFERROR handling
+    wb.set_cell("Calc", {5, 2}, "=IFERROR(WASM.SPIN_FOREVER(), -1)");
+    EXPECT_TRUE(std::abs(*wb.get_cell_value("Calc", {5, 2}).as_double() - (-1.0)) < 1e-9);
+
+    // 4. AI Gatekeeper blocks =WASM.MY_TAX(...) when allow_wasm == false
+    aegis::security::CryptoKeyStore ks;
+    aegis::security::SecurityGatekeeper gk(wb, ks, wasm);
+    aegis::security::CapabilityToken restricted_tok;
+    restricted_tok.session_id = "ai-no-wasm";
+    restricted_tok.allow_wasm = false;
+    auto blocked = gk.propose_batch_patch(restricted_tok, "draft/wasm-try", "Try wasm", {
+        {"Calc", {6, 2}, "=WASM.MY_TAX(100, 0.1)"}
+    });
+    EXPECT_TRUE(!blocked.ok);
+
+    // 5. Persist .wasm modules + SHA-256 + UDF bindings in .aegis and reload cleanly
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, aegis_u8, err, nullptr, &wasm));
+    aegis::Workbook reloaded_wb;
+    aegis::security::CryptoKeyStore reloaded_ks;
+    aegis::security::WasmSandbox reloaded_wasm;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(reloaded_wb, reloaded_ks, aegis_u8, err, &reloaded_wasm));
+
+    EXPECT_TRUE(reloaded_wasm.has_module("dec_math"));
+    EXPECT_TRUE(reloaded_wasm.find_udf("DEC_ADD") != nullptr);
+    EXPECT_EQ(reloaded_wasm.module_sha256("finance"), tax_sha);
+    EXPECT_EQ(reloaded_wb.get_cell_value("Calc", {2, 2}).to_display_string(), std::string("0.3"));
+    EXPECT_EQ(reloaded_wb.get_cell_value("Calc", {4, 2}).to_display_string(), std::string("#WASM_LIMIT!"));
+
+    // 6. Tamper with stored WASM SHA-256 on disk -> load_aegis_file MUST reject (Fail-Closed!)
+    {
+        std::ifstream ifs(aegis_path, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        size_t pos = content.find(tax_sha);
+        EXPECT_TRUE(pos != std::string::npos);
+        content[pos] = (content[pos] == '0') ? '1' : '0';
+        std::ofstream ofs(aegis_path, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    aegis::Workbook tampered_wb;
+    aegis::security::CryptoKeyStore tampered_ks;
+    aegis::security::WasmSandbox tampered_wasm;
+    std::string tamper_err;
+    EXPECT_TRUE(!aegis::mcp::load_aegis_file(tampered_wb, tampered_ks, aegis_u8, tamper_err, &tampered_wasm));
+    EXPECT_TRUE(tamper_err.find("SHA-256") != std::string::npos);
+
+    std::error_code ec;
+    fs::remove(aegis_path, ec);
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -3255,6 +3528,8 @@ int main() {
     run_test("41. Tidy Data Pipeline: Merged Headers, Subtotals, 12m Unpivot & 3-Layer", test_tidy_data_3layer_pipeline);
     run_test("42. AVX2 Scientific Profiler: 1M Rows, Outliers, Duplicates, Correlation & Crypto", test_avx2_scientific_profiler_and_security);
     run_test("43. Smart Explorer: Outline Folding, 500k KPI Bar & MCP Scientific Briefing", test_smart_outline_kpi_and_mcp_briefing);
+    run_test("44. Streaming JSONL (500k Rows), SQL GROUP BY & Dynamic View Binding", test_jsonl_streaming_and_sql_binding);
+    run_test("45. WASM UDF (=WASM.FUNC), Decimal128 ABI, #WASM_LIMIT! & SHA-256 Integrity", test_wasm_udf_workflow_and_sha256);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

@@ -157,7 +157,19 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 |---|---|
 | 로컬 빌드(+테스트) | `powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -RunTests` |
 | AddressSanitizer 빌드 | `cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_ENABLE_ASAN=ON -DAEGIS_DEPLOY_DIR=` → `cmake --build build-asan` → `ctest --test-dir build-asan` |
-| 퍼징 | `aegis_fuzz.exe --iterations N --seed S [--target json\|inflate\|xlsx-zip\|xlsx-sheet\|xlsx-strings\|xlsx-styles\|csv\|sql\|formula\|cell-input\|regex\|fx-table\|schema\|wasm\|aegis-file] [--max-ms M]` |
+| 퍼징 | `aegis_fuzz.exe --iterations N --seed S [--target json\|jsonl\|inflate\|xlsx-zip\|xlsx-sheet\|xlsx-strings\|xlsx-styles\|csv\|sql\|formula\|cell-input\|regex\|fx-table\|schema\|pii\|tidy-recipe\|wasm\|aegis-file] [--max-ms M]` |
+
+### 5.1 대용량 JSONL 스트리밍 & 동적 SQL 바인딩 (Phase 4.1)
+
+- `src/io/jsonl.hpp/.cpp` (`aegis_mcp`): 256 KiB 스트리밍 버퍼와 단일 패스 재사용 스크래치 버퍼 파서로 수백 MB `.jsonl`/`.ndjson` 파일을 전체 메모리 적재 없이 4096행 희소 열 청크(`Column`)로 직접 적재합니다.
+- 중첩 JSON 객체는 기본값으로 점 표기법(`user.id`)으로 평탄화하거나, 옵션(`flatten_nested = false`)으로 원본 JSON 문자열 열로 유지할 수 있으며 `"00123"`, `"1-2"` 같은 문자열은 절대 숫자/날짜로 강제 변환하지 않습니다.
+- `SqlEngine`은 단일 테이블 `GROUP BY`/집계 쿼리에 대해 O(그룹 수) 메모리의 스트리밍 집계 패스를 사용해 50만 행 이상에서도 메모리 급증 없이 고속 집계하며, `bind_query_sheet` / `refresh_bound_view` / `refresh_all_bound_views`로 동적 SQL 뷰 바인딩을 `.aegis` 파일에 영속화합니다.
+
+### 5.2 WASM UDF 워크플로 & SHA-256 무결성 검증 (Phase 4.2)
+
+- `WasmSandbox`는 `=WASM("mod", "func", ...)`뿐 아니라 단축 호출 `=WASM.MY_FUNC(A1, B1)` 및 `=WASM.MOD.FUNC(A1, B1)`을 지원하며, `Float64`와 부동소수점 오차가 없는 고정소수점($10^9$ 스케일 `i64`) `Decimal128Scaled` ABI를 모두 제공합니다.
+- 모든 호출은 `WasmPolicy`(연료 100,000, 메모리 1 MiB / 16페이지, 호출 깊이 64, 호스트 임포트 금지)를 강제하며, 정책 한도를 초과하면 `#WASM_LIMIT!` (`ErrorCode::WasmLimit`)를 반환합니다.
+- `.aegis` 저장 시 등록된 `.wasm` 바이너리와 UDF 바인딩이 SHA-256 해시와 함께 저장되며, 로드 시 SHA-256 무결성 불일치가 감지되면 Fail-Closed로 로드를 거부합니다.
 
 - `aegis_fuzz`는 외부 엔진 없이 고정 시드 PRNG로 시드 코퍼스를 변이시킵니다. 같은 시드와 반복 횟수로 실패를 그대로 재현할 수 있고, 실패한 입력은 `fuzz-failure-<대상>-<번호>.bin`으로 저장됩니다. 입력 하나가 크래시, 새어 나온 C++ 예외, 제한 시간(기본 3초) 초과 중 하나라도 일으키면 실패입니다. ctest는 대상마다 `AEGIS_FUZZ_ITERATIONS`(기본 400)번 실행합니다.
 - 실행 파일은 `/STACK:8388608`(8 MiB)로 링크합니다. 재귀 파서의 깊이 한도는 1 MiB 작업 스레드 스택에서도 안전하도록 정했고, 8 MiB는 그 위의 여유분입니다.

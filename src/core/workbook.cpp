@@ -158,6 +158,7 @@ Sheet Sheet::clone() const {
     Sheet s;
     s.name = name;
     s.layer_link = layer_link;
+    s.sql_binding = sql_binding;
     s.code_name = code_name;
     s.max_row = max_row;
     s.styles = styles;
@@ -497,7 +498,7 @@ EvalContext Workbook::make_eval_context(
         return res;
     };
 
-    ctx.call_wasm = [this](std::string_view mod, std::string_view fn, const std::vector<double>& args) -> CellValue {
+    ctx.call_wasm = [this](std::string_view mod, std::string_view fn, const std::vector<CellValue>& args) -> CellValue {
         if (!wasm_hook_) return CellValue::from_error(ErrorCode::SecurityBlocked);
         return wasm_hook_(mod, fn, args);
     };

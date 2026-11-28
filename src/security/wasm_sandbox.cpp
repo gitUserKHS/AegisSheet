@@ -1,7 +1,11 @@
 #include "security/wasm_sandbox.hpp"
+#include "security/crypto.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <variant>
 
 namespace aegis::security {
@@ -333,8 +337,36 @@ bool WasmSandbox::register_module(const std::string& name, std::span<const uint8
         return false;
     }
 
+    mod.raw_binary.assign(wasm_binary.begin(), wasm_binary.end());
+    mod.sha256_hex = sha256_hex(wasm_binary);
     out_error.clear();
     modules_[name] = std::move(mod);
+    return true;
+}
+
+bool WasmSandbox::register_module_verified(
+    const std::string& name,
+    std::span<const uint8_t> wasm_binary,
+    std::string_view expected_sha256_hex,
+    std::string& out_error) {
+    const std::string actual = sha256_hex(wasm_binary);
+    if (ascii_lower(expected_sha256_hex) != ascii_lower(actual)) {
+        out_error = "WASM SHA-256 mismatch for module '" + name +
+                    "' (expected " + std::string(expected_sha256_hex) +
+                    ", got " + actual + ")";
+        return false;
+    }
+    return register_module(name, wasm_binary, out_error);
+}
+
+bool WasmSandbox::unregister_module(const std::string& name) {
+    auto it = modules_.find(name);
+    if (it == modules_.end()) return false;
+    modules_.erase(it);
+    for (auto uit = udfs_.begin(); uit != udfs_.end();) {
+        if (uit->second.module_name == name) uit = udfs_.erase(uit);
+        else ++uit;
+    }
     return true;
 }
 
@@ -342,19 +374,187 @@ bool WasmSandbox::has_module(std::string_view name) const {
     return modules_.find(std::string(name)) != modules_.end();
 }
 
+const WasmModule* WasmSandbox::get_module(std::string_view name) const {
+    auto it = modules_.find(std::string(name));
+    if (it != modules_.end()) return &it->second;
+    const std::string target = ascii_upper(name);
+    for (const auto& [k, m] : modules_) {
+        if (ascii_upper(k) == target) return &m;
+    }
+    return nullptr;
+}
+
+std::vector<std::string> WasmSandbox::list_modules() const {
+    std::vector<std::string> out;
+    out.reserve(modules_.size());
+    for (const auto& [k, _] : modules_) out.push_back(k);
+    return out;
+}
+
+std::string WasmSandbox::module_sha256(std::string_view name) const {
+    const WasmModule* m = get_module(name);
+    return m ? m->sha256_hex : std::string{};
+}
+
+bool WasmSandbox::register_udf(
+    std::string_view udf_name,
+    const std::string& module_name,
+    const std::string& export_func,
+    WasmAbi abi,
+    std::string& out_error,
+    std::string description) {
+    std::string canonical = ascii_upper(trim_sv(udf_name));
+    if (canonical.empty()) {
+        out_error = "WASM UDF name cannot be empty";
+        return false;
+    }
+    for (char ch : canonical) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (!(std::isalnum(c) || ch == '_' || ch == '.')) {
+            out_error = "Invalid character in WASM UDF name: " + canonical;
+            return false;
+        }
+    }
+    const WasmModule* mod = get_module(module_name);
+    if (!mod) {
+        out_error = "WASM module not found: " + module_name;
+        return false;
+    }
+    auto fit = mod->exported_funcs.find(export_func);
+    std::string resolved_export = export_func;
+    if (fit == mod->exported_funcs.end()) {
+        const std::string target = ascii_upper(export_func);
+        for (const auto& [ek, idx] : mod->exported_funcs) {
+            if (ascii_upper(ek) == target) {
+                resolved_export = ek;
+                fit = mod->exported_funcs.find(ek);
+                break;
+            }
+        }
+    }
+    if (fit == mod->exported_funcs.end() || fit->second >= mod->funcs.size()) {
+        out_error = "WASM exported function not found: " + export_func;
+        return false;
+    }
+    if (abi == WasmAbi::Decimal128Scaled) {
+        const auto& ftype = mod->types[mod->funcs[fit->second].type_idx];
+        for (uint8_t pt : ftype.params) {
+            if (pt != VAL_I64) {
+                out_error = "Decimal128Scaled ABI requires all WASM parameters to be i64 (10^9 scaled)";
+                return false;
+            }
+        }
+        if (!ftype.results.empty() && ftype.results[0] != VAL_I64) {
+            out_error = "Decimal128Scaled ABI requires WASM return value to be i64 (10^9 scaled)";
+            return false;
+        }
+    }
+
+    WasmUdfInfo info;
+    info.udf_name = canonical;
+    info.module_name = mod->name;
+    info.export_func = resolved_export;
+    info.abi = abi;
+    info.description = std::move(description);
+    udfs_[canonical] = std::move(info);
+    out_error.clear();
+    return true;
+}
+
+bool WasmSandbox::unregister_udf(std::string_view udf_name) {
+    return udfs_.erase(ascii_upper(trim_sv(udf_name))) > 0;
+}
+
+const WasmUdfInfo* WasmSandbox::find_udf(std::string_view udf_name) const {
+    auto it = udfs_.find(ascii_upper(trim_sv(udf_name)));
+    return it == udfs_.end() ? nullptr : &it->second;
+}
+
+std::vector<WasmUdfInfo> WasmSandbox::list_udfs() const {
+    std::vector<WasmUdfInfo> out;
+    out.reserve(udfs_.size());
+    for (const auto& [_, u] : udfs_) out.push_back(u);
+    return out;
+}
+
+void WasmSandbox::clear() {
+    modules_.clear();
+    udfs_.clear();
+}
+
+namespace {
+
+bool decimal128_to_scaled_i64(const Decimal128& d, int64_t& out) noexcept {
+    if (d.hi != 0) return false;
+    if (!d.neg) {
+        if (d.lo > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        out = static_cast<int64_t>(d.lo);
+        return true;
+    }
+    if (d.lo == (1ULL << 63)) {
+        out = std::numeric_limits<int64_t>::min();
+        return true;
+    }
+    if (d.lo > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    out = -static_cast<int64_t>(d.lo);
+    return true;
+}
+
+Decimal128 scaled_i64_to_decimal128(int64_t v) noexcept {
+    bool neg = v < 0;
+    uint64_t mag = neg ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    return Decimal128{mag, 0, neg};
+}
+
+} // namespace
+
 WasmResult WasmSandbox::call(
     std::string_view module_name,
     std::string_view func_name,
     const std::vector<double>& args,
     uint64_t fuel_override) const {
+    std::vector<CellValue> vals;
+    vals.reserve(args.size());
+    for (double d : args) vals.push_back(CellValue::from_double(d));
+    return call_values(module_name, func_name, vals, WasmAbi::Float64, fuel_override);
+}
+
+WasmResult WasmSandbox::call_udf(
+    std::string_view udf_name,
+    const std::vector<CellValue>& args,
+    uint64_t fuel_override) const {
+    const WasmUdfInfo* info = find_udf(udf_name);
+    if (!info) {
+        WasmResult res;
+        res.error = "Registered WASM UDF not found: " + std::string(udf_name);
+        return res;
+    }
+    return call_values(info->module_name, info->export_func, args, info->abi, fuel_override);
+}
+
+WasmResult WasmSandbox::call_values(
+    std::string_view module_name,
+    std::string_view func_name,
+    const std::vector<CellValue>& args,
+    WasmAbi abi,
+    uint64_t fuel_override) const {
     WasmResult res;
-    auto mit = modules_.find(std::string(module_name));
-    if (mit == modules_.end()) {
+    const WasmModule* mod_ptr = get_module(module_name);
+    if (!mod_ptr) {
         res.error = "WASM module not found: " + std::string(module_name);
         return res;
     }
-    const WasmModule& mod = mit->second;
+    const WasmModule& mod = *mod_ptr;
     auto fit = mod.exported_funcs.find(std::string(func_name));
+    if (fit == mod.exported_funcs.end()) {
+        const std::string target = ascii_upper(func_name);
+        for (auto it = mod.exported_funcs.begin(); it != mod.exported_funcs.end(); ++it) {
+            if (ascii_upper(it->first) == target) {
+                fit = it;
+                break;
+            }
+        }
+    }
     if (fit == mod.exported_funcs.end() || fit->second >= mod.funcs.size()) {
         res.error = "WASM exported function not found: " + std::string(func_name);
         return res;
@@ -362,6 +562,12 @@ WasmResult WasmSandbox::call(
 
     const uint64_t fuel_max = (fuel_override > 0) ? fuel_override : policy_.default_fuel_limit;
     uint64_t fuel_left = fuel_max;
+    bool limit_hit = false;
+    if (mod.initial_pages > policy_.max_memory_pages) {
+        res.error = "WASM memory exceeds sandbox page limit";
+        res.limit_exceeded = true;
+        return res;
+    }
     std::vector<uint8_t> memory(static_cast<size_t>(mod.initial_pages) * 65536ULL, 0);
     std::vector<WasmVal> vstack;
     vstack.reserve(64);
@@ -378,6 +584,7 @@ WasmResult WasmSandbox::call(
     auto push_val = [&](WasmVal w) -> bool {
         if (vstack.size() >= policy_.max_value_stack) {
             stack_overflow = true;
+            limit_hit = true;
             return false;
         }
         vstack.push_back(w);
@@ -387,6 +594,7 @@ WasmResult WasmSandbox::call(
     std::function<bool(uint32_t, std::vector<WasmVal>, uint32_t, std::string&)> exec_func;
     exec_func = [&](uint32_t fidx, std::vector<WasmVal> call_args, uint32_t depth, std::string& trap_err) -> bool {
         if (depth >= policy_.max_call_depth) {
+            limit_hit = true;
             trap_err = "WASM call depth limit exceeded";
             return false;
         }
@@ -416,10 +624,12 @@ WasmResult WasmSandbox::call(
         BinReader br{fn.code, 0};
         while (!br.eof()) {
             if (stack_overflow) {
+                limit_hit = true;
                 trap_err = "WASM value stack overflow";
                 return false;
             }
             if (fuel_left == 0) {
+                limit_hit = true;
                 trap_err = "WASM fuel exhausted (infinite loop / timeout prevented)";
                 return false;
             }
@@ -577,10 +787,30 @@ WasmResult WasmSandbox::call(
                     push_val(WasmVal::make_i32(r ? 1 : 0));
                     break;
                 }
-                case 0x6A: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(a.v.i32 + b.v.i32)); break; }
-                case 0x6B: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(a.v.i32 - b.v.i32)); break; }
-                case 0x6C: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(a.v.i32 * b.v.i32)); break; }
-                case 0x6D: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; if (b.v.i32 == 0) { trap_err = "i32 div by zero"; return false; } push_val(WasmVal::make_i32(a.v.i32 / b.v.i32)); break; }
+                case 0x6A: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(a.v.i32) + static_cast<uint32_t>(b.v.i32)))); break; }
+                case 0x6B: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(a.v.i32) - static_cast<uint32_t>(b.v.i32)))); break; }
+                case 0x6C: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(static_cast<uint32_t>(a.v.i32) * static_cast<uint32_t>(b.v.i32)))); break; }
+                case 0x6D: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; if (b.v.i32 == 0 || (a.v.i32 == std::numeric_limits<int32_t>::min() && b.v.i32 == -1)) { trap_err = "i32 div trap"; return false; } push_val(WasmVal::make_i32(a.v.i32 / b.v.i32)); break; }
+
+                // i64 comparisons & arithmetic (used by Decimal128Scaled ABI)
+                case 0x50: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i32(a.v.i64 == 0 ? 1 : 0)); break; }
+                case 0x51: case 0x52: case 0x53: case 0x55: case 0x57: case 0x59: {
+                    WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false;
+                    bool r = false;
+                    if (op == 0x51) r = (a.v.i64 == b.v.i64);
+                    else if (op == 0x52) r = (a.v.i64 != b.v.i64);
+                    else if (op == 0x53) r = (a.v.i64 < b.v.i64);
+                    else if (op == 0x55) r = (a.v.i64 > b.v.i64);
+                    else if (op == 0x57) r = (a.v.i64 <= b.v.i64);
+                    else r = (a.v.i64 >= b.v.i64);
+                    push_val(WasmVal::make_i32(r ? 1 : 0));
+                    break;
+                }
+                case 0x7C: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(a.v.i64) + static_cast<uint64_t>(b.v.i64)))); break; }
+                case 0x7D: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(a.v.i64) - static_cast<uint64_t>(b.v.i64)))); break; }
+                case 0x7E: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(static_cast<uint64_t>(a.v.i64) * static_cast<uint64_t>(b.v.i64)))); break; }
+                case 0x7F: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; if (b.v.i64 == 0 || (a.v.i64 == std::numeric_limits<int64_t>::min() && b.v.i64 == -1)) { trap_err = "i64 div trap"; return false; } push_val(WasmVal::make_i64(a.v.i64 / b.v.i64)); break; }
+                case 0x81: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; if (b.v.i64 == 0) { trap_err = "i64 rem by zero"; return false; } push_val(WasmVal::make_i64((a.v.i64 == std::numeric_limits<int64_t>::min() && b.v.i64 == -1) ? 0 : (a.v.i64 % b.v.i64))); break; }
 
                 // f64 arithmetic & comparisons
                 case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: {
@@ -604,6 +834,9 @@ WasmResult WasmSandbox::call(
                 case 0xA3: { WasmVal b, a; if (!pop_val(b) || !pop_val(a)) return false; push_val(WasmVal::make_f64(a.v.f64 / b.v.f64)); break; }
 
                 // Conversions
+                case 0xA7: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(a.v.i64))); break; }
+                case 0xAD: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(a.v.i32))); break; }
+                case 0xB0: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i64(static_cast<int64_t>(a.v.f64))); break; }
                 case 0xB7: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_f64(static_cast<double>(a.v.i32))); break; }
                 case 0xB9: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_f64(static_cast<double>(a.v.i64))); break; }
                 case 0xAA: { WasmVal a; if (!pop_val(a)) return false; push_val(WasmVal::make_i32(static_cast<int32_t>(a.v.f64))); break; }
@@ -626,19 +859,44 @@ WasmResult WasmSandbox::call(
     init_args.reserve(args.size());
     for (size_t i = 0; i < args.size(); ++i) {
         uint8_t pt = ftype.params[i];
-        if (pt == VAL_I32) init_args.push_back(WasmVal::make_i32(static_cast<int32_t>(args[i])));
-        else if (pt == VAL_I64) init_args.push_back(WasmVal::make_i64(static_cast<int64_t>(args[i])));
-        else init_args.push_back(WasmVal::make_f64(args[i]));
+        const CellValue& cv = args[i];
+        if (abi == WasmAbi::Decimal128Scaled && pt == VAL_I64) {
+            std::optional<Decimal128> d = cv.as_decimal();
+            if (!d) {
+                if (auto dv = cv.as_double()) d = Decimal128::from_double(*dv);
+            }
+            if (!d) {
+                res.error = "WASM Decimal128Scaled argument is not numeric";
+                return res;
+            }
+            int64_t scaled = 0;
+            if (!decimal128_to_scaled_i64(*d, scaled)) {
+                res.error = "WASM Decimal128Scaled argument overflowed i64 range";
+                return res;
+            }
+            init_args.push_back(WasmVal::make_i64(scaled));
+        } else {
+            auto dv = cv.as_double();
+            if (!dv) {
+                res.error = "WASM numeric argument expected";
+                return res;
+            }
+            if (pt == VAL_I32) init_args.push_back(WasmVal::make_i32(static_cast<int32_t>(*dv)));
+            else if (pt == VAL_I64) init_args.push_back(WasmVal::make_i64(static_cast<int64_t>(*dv)));
+            else init_args.push_back(WasmVal::make_f64(*dv));
+        }
     }
 
     std::string trap_err;
     bool completed = exec_func(fit->second, std::move(init_args), 0, trap_err);
     if (completed && stack_overflow) { // the final instruction overflowed
         completed = false;
+        limit_hit = true;
         trap_err = "WASM value stack overflow";
     }
     if (!completed) {
         res.ok = false;
+        res.limit_exceeded = limit_hit;
         // Arithmetic opcodes report an empty operand stack without a message of their own
         res.error = trap_err.empty() ? "WASM value stack underflow" : trap_err;
         res.fuel_used = fuel_max - fuel_left;
@@ -649,6 +907,7 @@ WasmResult WasmSandbox::call(
     if (ftype.results.empty()) {
         res.ok = true;
         res.value = 0.0;
+        if (abi == WasmAbi::Decimal128Scaled) res.decimal_value = Decimal128::from_int64(0);
         return res;
     }
     if (vstack.empty()) {
@@ -658,16 +917,39 @@ WasmResult WasmSandbox::call(
     }
     WasmVal out = vstack.back();
     res.ok = true;
-    if (out.type == VAL_I32) res.value = static_cast<double>(out.v.i32);
-    else if (out.type == VAL_I64) res.value = static_cast<double>(out.v.i64);
-    else res.value = out.v.f64;
+    if (abi == WasmAbi::Decimal128Scaled && out.type == VAL_I64) {
+        Decimal128 dec = scaled_i64_to_decimal128(out.v.i64);
+        res.decimal_value = dec;
+        res.value = dec.to_double();
+    } else if (out.type == VAL_I32) {
+        res.value = static_cast<double>(out.v.i32);
+    } else if (out.type == VAL_I64) {
+        res.value = static_cast<double>(out.v.i64);
+    } else {
+        res.value = out.v.f64;
+    }
     return res;
 }
 
 void WasmSandbox::attach_to_workbook(Workbook& wb) const {
-    wb.set_wasm_hook([this](std::string_view mod, std::string_view fn, const std::vector<double>& args) -> CellValue {
-        WasmResult r = this->call(mod, fn, args);
-        if (!r.ok) return CellValue::from_error(ErrorCode::WasmTrap);
+    wb.set_wasm_hook([this](std::string_view mod, std::string_view fn, const std::vector<CellValue>& args) -> CellValue {
+        WasmResult r;
+        if (mod.empty()) {
+            r = this->call_udf(fn, args);
+        } else {
+            std::string dotted = ascii_upper(mod) + "." + ascii_upper(fn);
+            if (this->find_udf(dotted) != nullptr) {
+                r = this->call_udf(dotted, args);
+            } else {
+                r = this->call_values(mod, fn, args, WasmAbi::Float64);
+            }
+        }
+        if (!r.ok) {
+            return CellValue::from_error(r.limit_exceeded ? ErrorCode::WasmLimit : ErrorCode::WasmTrap);
+        }
+        if (r.decimal_value.has_value()) {
+            return CellValue::from_decimal(*r.decimal_value);
+        }
         return CellValue::from_double(r.value);
     });
 }
@@ -701,6 +983,21 @@ void push_f64(std::vector<uint8_t>& out, double d) {
     uint64_t bits = 0;
     std::memcpy(&bits, &d, sizeof(double));
     for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((bits >> (i * 8)) & 0xFF));
+}
+
+void push_sleb64(std::vector<uint8_t>& out, int64_t v) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = static_cast<uint8_t>(v & 0x7F);
+        v >>= 7;
+        bool sign_bit = (byte & 0x40) != 0;
+        if ((v == 0 && !sign_bit) || (v == -1 && sign_bit)) {
+            more = false;
+        } else {
+            byte |= 0x80;
+        }
+        out.push_back(byte);
+    }
 }
 
 std::vector<uint8_t> wasm_header() {
@@ -811,6 +1108,62 @@ std::vector<uint8_t> WasmModuleBuilder::build_memory_sum_demo() {
     body.insert(body.end(), {0x41, 0x00, 0x2B, 0x03, 0x00, 0x20, 0x01, 0xA0, 0x44});
     push_f64(body, 1.5);
     body.push_back(0xA0);
+    body.push_back(0x0B);
+
+    std::vector<uint8_t> code{1};
+    push_uleb(code, static_cast<uint32_t>(body.size()));
+    code.insert(code.end(), body.begin(), body.end());
+    push_section(bin, 10, code);
+    return bin;
+}
+
+std::vector<uint8_t> WasmModuleBuilder::build_decimal_scaled_add() {
+    // Function 0: dec_add(a: i64, b: i64) -> i64 { return a + b; } (exact 10^9 scaled Decimal128 ABI)
+    auto bin = wasm_header();
+    push_section(bin, 1, {1, 0x60, 2, VAL_I64, VAL_I64, 1, VAL_I64});
+    push_section(bin, 3, {1, 0});
+    std::vector<uint8_t> exp{1};
+    push_str(exp, "dec_add");
+    exp.push_back(0x00);
+    exp.push_back(0x00);
+    push_section(bin, 7, exp);
+    // local.get 0, local.get 1, i64.add (0x7C), end
+    std::vector<uint8_t> body{0x00, 0x20, 0x00, 0x20, 0x01, 0x7C, 0x0B};
+    std::vector<uint8_t> code{1};
+    push_uleb(code, static_cast<uint32_t>(body.size()));
+    code.insert(code.end(), body.begin(), body.end());
+    push_section(bin, 10, code);
+    return bin;
+}
+
+std::vector<uint8_t> WasmModuleBuilder::build_decimal_fee_calculator() {
+    // Function 0: dec_fee(amount_scaled: i64, rate_scaled: i64) -> i64
+    // Computes exact (amount_scaled / 1000) * (rate_scaled / 1000) / 1000 to avoid i64 overflow on large amounts,
+    // or direct (amount_scaled * rate_scaled) / 1_000_000_000 for amounts up to ~9,000,000,000.
+    // Here we compute: (amount_scaled * (rate_scaled / 1000)) / 1_000_000 (exact for basis-point / 6-decimal rates).
+    auto bin = wasm_header();
+    push_section(bin, 1, {1, 0x60, 2, VAL_I64, VAL_I64, 1, VAL_I64});
+    push_section(bin, 3, {1, 0});
+    std::vector<uint8_t> exp{1};
+    push_str(exp, "dec_fee");
+    exp.push_back(0x00);
+    exp.push_back(0x00);
+    push_section(bin, 7, exp);
+
+    std::vector<uint8_t> body{0x00};
+    // local.get 0
+    body.insert(body.end(), {0x20, 0x00});
+    // local.get 1; i64.const 1000; i64.div_s
+    body.insert(body.end(), {0x20, 0x01, 0x42});
+    push_sleb64(body, 1000);
+    body.push_back(0x7F);
+    // i64.mul
+    body.push_back(0x7E);
+    // i64.const 1000000; i64.div_s
+    body.push_back(0x42);
+    push_sleb64(body, 1'000'000);
+    body.push_back(0x7F);
+    // end
     body.push_back(0x0B);
 
     std::vector<uint8_t> code{1};

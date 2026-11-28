@@ -159,7 +159,7 @@ size_t scan_number(std::string_view src, size_t i) {
 
 size_t scan_error_literal(std::string_view src, size_t i) {
     size_t j = i + 1;
-    while (j < src.size() && (std::isalnum(static_cast<unsigned char>(src[j])) || src[j] == '/')) ++j;
+    while (j < src.size() && (std::isalnum(static_cast<unsigned char>(src[j])) || src[j] == '/' || src[j] == '_')) ++j;
     if (j < src.size() && (src[j] == '!' || src[j] == '?')) ++j;
     return j;
 }
@@ -938,6 +938,33 @@ public:
                         if (!emit_node(*ch)) return false;
                     }
                     out.code.push_back({Opcode::CallWasm, static_cast<uint32_t>(node.children.size()), 0});
+                    return true;
+                }
+
+                // Shorthand WASM UDF invocation: =WASM.MY_FUNC(A1, B1) or =WASM.MOD.FUNC(A1, B1)
+                if (node.op.size() > 5 && node.op.rfind("WASM.", 0) == 0) {
+                    std::string rest = node.op.substr(5);
+                    std::string mod_name;
+                    std::string fn_name;
+                    size_t dot = rest.find('.');
+                    if (dot == std::string::npos) {
+                        fn_name = rest;
+                    } else {
+                        mod_name = rest.substr(0, dot);
+                        fn_name = rest.substr(dot + 1);
+                    }
+                    if (fn_name.empty()) {
+                        out.error_msg = "Invalid WASM UDF name: " + node.op;
+                        return false;
+                    }
+                    uint32_t midx = add_const(CellValue::from_string(std::move(mod_name)));
+                    uint32_t fidx = add_const(CellValue::from_string(std::move(fn_name)));
+                    out.code.push_back({Opcode::PushConst, midx, 0});
+                    out.code.push_back({Opcode::PushConst, fidx, 0});
+                    for (const auto& ch : node.children) {
+                        if (!emit_node(*ch)) return false;
+                    }
+                    out.code.push_back({Opcode::CallWasm, static_cast<uint32_t>(node.children.size() + 2), 0});
                     return true;
                 }
 
@@ -3456,13 +3483,12 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                     stack.push_back(CellValue::from_error(ErrorCode::TypeError));
                     break;
                 }
-                std::vector<double> num_args;
+                std::vector<CellValue> val_args;
+                val_args.reserve(args.size() - 2);
                 bool arg_err = false;
                 for (size_t i = 2; i < args.size(); ++i) {
                     if (args[i].is_error()) { stack.push_back(args[i]); arg_err = true; break; }
-                    auto d = args[i].as_double();
-                    if (!d) { stack.push_back(CellValue::from_error(ErrorCode::TypeError)); arg_err = true; break; }
-                    num_args.push_back(*d);
+                    val_args.push_back(std::move(args[i]));
                 }
                 if (arg_err) break;
                 if (!ctx.call_wasm) {
@@ -3471,9 +3497,9 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 }
                 const auto& mod = std::get<std::string>(args[0].data);
                 const auto& fn = std::get<std::string>(args[1].data);
-                CellValue r = ctx.call_wasm(mod, fn, num_args);
+                CellValue r = ctx.call_wasm(mod, fn, val_args);
                 stack.push_back(r);
-                if (record_trace) detail = mod + "::" + fn + " -> " + r.to_display_string();
+                if (record_trace) detail = (mod.empty() ? ("WASM." + fn) : (mod + "::" + fn)) + " -> " + r.to_display_string();
                 break;
             }
             case Opcode::Halt: {

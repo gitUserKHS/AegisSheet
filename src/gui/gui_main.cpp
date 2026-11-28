@@ -30,6 +30,7 @@
 #include "core/workbook.hpp"
 #include "gui/dialogs.hpp"
 #include "gui/func_signatures.hpp"
+#include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
@@ -190,7 +191,10 @@ enum MenuCmd {
     CMD_DATA_OUTLINE_EXPAND,
     CMD_VIEW_PROFILE,
     CMD_VIEW_OUTLIERS,
-    CMD_VIEW_KPI_BAR
+    CMD_VIEW_KPI_BAR,
+    CMD_FILE_IMPORT_JSONL,
+    CMD_FILE_WASM_MANAGER,
+    CMD_DATA_SQL_REFRESH
 };
 
 enum HitId {
@@ -280,6 +284,11 @@ public:
           pipe_server_(mcp_server_) {
         std::string werr;
         wasm_.register_module("finance", aegis::security::WasmModuleBuilder::build_tax_calculator(), werr);
+        wasm_.register_udf("CALC_TAX", "finance", "calc_tax", aegis::security::WasmAbi::Float64, werr,
+                           "Built-in tax calculation: amount * rate");
+        wasm_.register_module("decimal_fin", aegis::security::WasmModuleBuilder::build_decimal_fee_calculator(), werr);
+        wasm_.register_udf("DEC_FEE", "decimal_fin", "dec_fee", aegis::security::WasmAbi::Decimal128Scaled, werr,
+                           "Exact Decimal128 fixed-scale fee calculator");
         keystore_.attach_to_workbook(wb_);
         active_sheet_ = "Sheet1";
         anchor_ = {0, 0};
@@ -722,6 +731,10 @@ public:
             import_csv_path(path);
             return true;
         }
+        if (has_ext(path, ".jsonl") || has_ext(path, ".ndjson")) {
+            import_jsonl_path(path, true);
+            return true;
+        }
         return open_aegis_path(path);
     }
 
@@ -730,7 +743,7 @@ public:
         std::string err;
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-            if (!aegis::mcp::load_aegis_file(loaded, keystore_, path, err)) {
+            if (!aegis::mcp::load_aegis_file(loaded, keystore_, path, err, &wasm_)) {
                 status_msg_ = "열기 실패: " + err;
                 if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열기 오류", MB_ICONERROR);
                 return false;
@@ -757,9 +770,9 @@ public:
         if (!maybe_prompt_save()) return;
         auto p = aegis::gui::open_file_dialog(
             hwnd_, L"통합 문서 열기",
-            L"지원되는 모든 파일 (*.aegis;*.xlsx;*.csv)\0*.aegis;*.xlsx;*.xlsm;*.csv\0"
+            L"지원되는 모든 파일 (*.aegis;*.xlsx;*.csv;*.jsonl;*.ndjson)\0*.aegis;*.xlsx;*.xlsm;*.csv;*.jsonl;*.ndjson\0"
             L"AegisSheet 통합 문서 (*.aegis)\0*.aegis\0Excel 통합 문서 (*.xlsx)\0*.xlsx;*.xlsm\0"
-            L"CSV (*.csv)\0*.csv\0모든 파일 (*.*)\0*.*\0");
+            L"CSV (*.csv)\0*.csv\0JSONL / NDJSON (*.jsonl;*.ndjson)\0*.jsonl;*.ndjson\0모든 파일 (*.*)\0*.*\0");
         if (p) open_any_path(*p);
     }
 
@@ -769,7 +782,7 @@ public:
         bool ok = false;
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-            ok = aegis::mcp::save_aegis_file(wb_, keystore_, path, err);
+            ok = aegis::mcp::save_aegis_file(wb_, keystore_, path, err, nullptr, &wasm_);
         }
         if (!ok) {
             status_msg_ = "저장 실패: " + err;
@@ -937,6 +950,51 @@ public:
         status_msg_ = "'" + active_sheet_ + "' 시트를 CSV로 내보냈습니다: " + *p;
     }
 
+    void import_jsonl_path(const std::string& path, bool flatten_nested) {
+        std::filesystem::path fp(utf8_to_wide(path));
+        std::string sheet = wide_to_utf8(fp.stem().wstring());
+        if (sheet.empty()) sheet = "JsonlData";
+        aegis::io::JsonlImportOptions opts;
+        opts.flatten_nested = flatten_nested;
+        aegis::io::JsonlImportReport rep;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            rep = aegis::io::import_jsonl_file(wb_, sheet, path, opts);
+            if (!rep.ok) {
+                status_msg_ = "JSONL 가져오기 실패: " + rep.error;
+                if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"JSONL 가져오기 오류", MB_ICONERROR);
+                return;
+            }
+            active_sheet_ = rep.sheet;
+            anchor_ = active_ = {0, 0};
+            scroll_row_ = 0;
+            scroll_col_ = 0;
+            dirty_ = true;
+            status_msg_ = "JSONL 스트리밍 로드 완료: " + std::to_string(rep.rows_loaded) + "행, " +
+                          std::to_string(rep.cols_created) + "열 (" +
+                          std::to_string(static_cast<int>(rep.elapsed_ms)) + "ms)";
+        }
+        sync_formula_bar();
+        update_title();
+        scan_pii_for_sheet(active_sheet_);
+    }
+
+    void import_jsonl_interactive() {
+        auto p = aegis::gui::open_file_dialog(
+            hwnd_, L"JSONL / NDJSON 스트리밍 가져오기",
+            L"JSON Lines (*.jsonl;*.ndjson)\0*.jsonl;*.ndjson\0모든 파일 (*.*)\0*.*\0");
+        if (!p) return;
+        int ans = MessageBoxW(
+            hwnd_,
+            L"중첩 JSON 객체 키를 점 표기법(예: user.id)으로 평탄화할까요?\n\n"
+            L"예(Y): 중첩 키 평탄화 (user.id)\n"
+            L"아니오(N): 원본 JSON 텍스트 열 유지",
+            L"JSONL 평탄화 옵션",
+            MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        import_jsonl_path(*p, ans == IDYES);
+    }
+
     void load_wasm_interactive() {
         auto p = aegis::gui::open_file_dialog(
             hwnd_, L"Load Sandboxed WebAssembly (.wasm) UDF Module",
@@ -955,13 +1013,89 @@ public:
 
         std::string mod_name = wide_to_utf8(fp.stem().wstring());
         std::string err;
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wasm_.register_module(mod_name, bytes, err)) {
-            status_msg_ = "WASM blocked: " + err;
-            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"WASM Security Sandbox", MB_ICONWARNING);
-            return;
+        std::string sha;
+        std::vector<std::string> exports;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (!wasm_.register_module(mod_name, bytes, err)) {
+                status_msg_ = "WASM blocked: " + err;
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"WASM Security Sandbox", MB_ICONWARNING);
+                return;
+            }
+            if (const auto* m = wasm_.get_module(mod_name)) {
+                sha = m->sha256_hex;
+                for (const auto& [ek, _] : m->exported_funcs) exports.push_back(ek);
+            }
+            dirty_ = true;
         }
-        status_msg_ = "Registered sandboxed WASM module '" + mod_name + "' (use =WASM(\"" + mod_name + "\", \"fn\", ...))";
+        if (!exports.empty()) {
+            const std::string default_fn = exports.front();
+            auto udf_in = aegis::gui::prompt_text_dialog(
+                hwnd_,
+                L"WASM UDF 등록 (=WASM.<이름>)",
+                utf8_to_wide("모듈 '" + mod_name + "' 등록 완료 (SHA-256: " + sha.substr(0, 16) + "...)\n"
+                             "내보낸 함수 '" + default_fn + "'을 수식에서 호출할 UDF 이름을 입력하세요 (예: MY_FUNC):"),
+                aegis::ascii_upper(default_fn));
+            if (udf_in && !aegis::trim_sv(*udf_in).empty()) {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                aegis::security::WasmAbi abi = aegis::security::WasmAbi::Float64;
+                if (const auto* m = wasm_.get_module(mod_name)) {
+                    auto fit = m->exported_funcs.find(default_fn);
+                    if (fit != m->exported_funcs.end() && fit->second < m->funcs.size()) {
+                        const auto& ft = m->types[m->funcs[fit->second].type_idx];
+                        bool all_i64 = !ft.results.empty() && ft.results[0] == 0x7E;
+                        for (uint8_t pt : ft.params) if (pt != 0x7E) all_i64 = false;
+                        if (all_i64) abi = aegis::security::WasmAbi::Decimal128Scaled;
+                    }
+                }
+                if (wasm_.register_udf(*udf_in, mod_name, default_fn, abi, err)) {
+                    wb_.rebuild_dag_and_recalc_all();
+                    status_msg_ = "WASM UDF 등록됨: =WASM." + aegis::ascii_upper(*udf_in) + "(...) [ABI=" +
+                                  std::string(aegis::security::to_string(abi)) + ", SHA256=" + sha.substr(0, 12) + "...]";
+                    update_title();
+                    return;
+                }
+            }
+        }
+        status_msg_ = "WASM 모듈 등록됨: '" + mod_name + "' (SHA256=" + sha.substr(0, 12) + "...)";
+        update_title();
+    }
+
+    void manage_wasm_udfs_interactive() {
+        std::ostringstream oss;
+        oss << "=== 등록된 WASM 샌드박스 모듈 (Policy: Fuel=" << wasm_.policy().default_fuel_limit
+            << ", Mem=" << wasm_.policy().max_memory_pages << " pages, Depth=" << wasm_.policy().max_call_depth
+            << ", NoImports) ===\n";
+        auto mods = wasm_.list_modules();
+        if (mods.empty()) {
+            oss << "  (없음)\n";
+        } else {
+            for (const auto& mname : mods) {
+                const auto* m = wasm_.get_module(mname);
+                if (!m) continue;
+                oss << "  - " << m->name << " | SHA-256: " << m->sha256_hex.substr(0, 16) << "... | exports: ";
+                bool first = true;
+                for (const auto& [ek, _] : m->exported_funcs) {
+                    if (!first) oss << ", ";
+                    oss << ek;
+                    first = false;
+                }
+                oss << "\n";
+            }
+        }
+        oss << "\n=== 등록된 수식 UDF (=WASM.<이름>(...)) ===\n";
+        auto udfs = wasm_.list_udfs();
+        if (udfs.empty()) {
+            oss << "  (없음)\n";
+        } else {
+            for (const auto& u : udfs) {
+                oss << "  - =WASM." << u.udf_name << "(...) -> " << u.module_name << "::" << u.export_func
+                    << " [" << aegis::security::to_string(u.abi) << "]\n";
+            }
+        }
+        oss << "\n새 .wasm 모듈을 추가로 등록하시겠습니까?";
+        int ans = MessageBoxW(hwnd_, utf8_to_wide(oss.str()).c_str(), L"WASM UDF 관리자", MB_YESNO | MB_ICONINFORMATION);
+        if (ans == IDYES) load_wasm_interactive();
     }
 
     // ------------------------------------------------------------------------
@@ -1864,7 +1998,7 @@ public:
     void materialize_sql() {
         run_sql_query();
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        sql_result_ = aegis::SqlEngine::materialize_query_sheet(wb_, "SqlView", sql_query_);
+        sql_result_ = aegis::SqlEngine::bind_query_sheet(wb_, "SqlView", sql_query_);
         if (sql_result_.ok) {
             active_sheet_ = "SqlView";
             anchor_ = active_ = {0, 0};
@@ -1873,7 +2007,24 @@ public:
             dirty_ = true;
             sync_formula_bar();
             update_title();
-            status_msg_ = "SQL 결과를 'SqlView' 시트로 만들었습니다";
+            status_msg_ = "SQL 결과를 동적 바인딩 시트 'SqlView'로 생성했습니다 (데이터 > SQL 뷰 새로 고침 지원)";
+        }
+    }
+
+    void refresh_sql_views_interactive() {
+        aegis::SqlRefreshReport rep;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            rep = aegis::SqlEngine::refresh_all_bound_views(wb_);
+            if (rep.refreshed_sheets > 0) dirty_ = true;
+        }
+        sync_formula_bar();
+        update_title();
+        if (rep.refreshed_sheets == 0 && rep.failed_sheets == 0) {
+            status_msg_ = "새로 고칠 동적 SQL 바인딩 시트가 없습니다";
+        } else {
+            status_msg_ = "SQL 동적 뷰 새로 고침 완료: " + std::to_string(rep.refreshed_sheets) + "개 성공" +
+                          (rep.failed_sheets > 0 ? (", " + std::to_string(rep.failed_sheets) + "개 실패") : "");
         }
     }
 
@@ -3948,8 +4099,11 @@ public:
             case CMD_FILE_SAVE: save_current(); break;
             case CMD_FILE_SAVE_AS: save_as_interactive(); break;
             case CMD_FILE_IMPORT_CSV: import_csv_interactive(); break;
+            case CMD_FILE_IMPORT_JSONL: import_jsonl_interactive(); break;
             case CMD_FILE_EXPORT_CSV: export_csv_interactive(); break;
             case CMD_FILE_LOAD_WASM: load_wasm_interactive(); break;
+            case CMD_FILE_WASM_MANAGER: manage_wasm_udfs_interactive(); break;
+            case CMD_DATA_SQL_REFRESH: refresh_sql_views_interactive(); break;
             case CMD_FILE_EXIT: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
 
             case CMD_EDIT_UNDO: do_undo(); break;
@@ -6328,9 +6482,11 @@ HMENU build_main_menu() {
     AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_XLSX, L"Excel 시트 가져오기 (현재 문서에 추가)(&X)...");
     AppendMenuW(file_m, MF_STRING, CMD_FILE_EXPORT_XLSX, L"Excel로 내보내기 (.xlsx)(&E)...");
     AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_CSV, L"CSV 가져오기(&I)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_IMPORT_JSONL, L"JSONL / NDJSON 고속 스트리밍 가져오기(&J)...");
     AppendMenuW(file_m, MF_STRING, CMD_FILE_EXPORT_CSV, L"현재 시트를 CSV로 내보내기(&C)...");
     AppendMenuW(file_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file_m, MF_STRING, CMD_FILE_LOAD_WASM, L"WASM 사용자 함수 불러오기 (.wasm)(&W)...");
+    AppendMenuW(file_m, MF_STRING, CMD_FILE_WASM_MANAGER, L"WASM UDF 관리자 (SHA-256·ABI)(&M)...");
     AppendMenuW(file_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file_m, MF_STRING, CMD_FILE_EXIT, L"끝내기(&X)");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(file_m), L"파일(&F)");
@@ -6470,6 +6626,7 @@ HMENU build_main_menu() {
     AppendMenuW(data_m, MF_STRING, CMD_DATA_OPTIMIZE, L"시트 최적화 진단 & 압축 (Bloat·VLOOKUP)(&Z)...");
     AppendMenuW(data_m, MF_STRING, CMD_DATA_TIDY, L"비정형 시트 정규화 (Tidy Data / 3-Layer)(&T)...");
     AppendMenuW(data_m, MF_STRING, CMD_DATA_DIGEST, L"과학적 프로파일 대시보드 생성 (_Digest_)(&G)");
+    AppendMenuW(data_m, MF_STRING, CMD_DATA_SQL_REFRESH, L"SQL 동적 바인딩 뷰 새로 고침(&R)");
     AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_TOGGLE, L"스마트 아웃라인 (현재 열 기준 그룹 접기/펼치기)(&O)");
     AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_COLLAPSE, L"스마트 아웃라인 - 모두 접기");
     AppendMenuW(data_m, MF_STRING, CMD_DATA_OUTLINE_EXPAND, L"스마트 아웃라인 - 모두 펼치기");
