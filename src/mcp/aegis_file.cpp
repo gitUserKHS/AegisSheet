@@ -321,7 +321,7 @@ bool save_aegis_file(
         root["fx"] = std::move(fx);
     }
 
-    // 3. Git commit history
+    // 3. Git commit history (with unified audit metadata)
     JsonArray commits_arr;
     for (const auto& c : wb.versioning().commits()) {
         JsonValue co = JsonValue::object();
@@ -331,6 +331,11 @@ bool save_aegis_file(
         co["branch"] = c.branch;
         co["author"] = c.author;
         co["actor_type"] = c.actor_type;
+        co["actor_kind"] = std::string(to_string(c.actor_kind));
+        co["actor_id"] = c.actor_id.empty() ? c.author : c.actor_id;
+        if (!c.capability_token_id.empty()) co["capability_token_id"] = c.capability_token_id;
+        co["timestamp_utc"] = c.timestamp_utc.empty() ? format_utc_timestamp(c.timestamp_ms) : c.timestamp_utc;
+        if (!c.rationale.empty()) co["rationale"] = c.rationale;
         co["message"] = c.message;
         co["timestamp_ms"] = c.timestamp_ms;
 
@@ -345,6 +350,11 @@ bool save_aegis_file(
             cho["ae"] = ch.after.exists;
             cho["af"] = ch.after.is_formula;
             cho["ar"] = ch.after.raw_input;
+            if (ch.encrypted) {
+                cho["enc"] = true;
+                if (!ch.before_hash.empty()) cho["bhash"] = ch.before_hash;
+                if (!ch.after_hash.empty()) cho["ahash"] = ch.after_hash;
+            }
             ch_arr.push_back(std::move(cho));
         }
         co["changes"] = std::move(ch_arr);
@@ -748,8 +758,19 @@ bool load_aegis_file(
             if (const auto* v = cv.get("branch"); v && v->as_string()) c.branch = *v->as_string();
             if (const auto* v = cv.get("author"); v && v->as_string()) c.author = *v->as_string();
             if (const auto* v = cv.get("actor_type"); v && v->as_string()) c.actor_type = *v->as_string();
+            if (const auto* v = cv.get("actor_kind"); v && v->as_string()) {
+                c.actor_kind = parse_actor_kind(*v->as_string()).value_or(classify_actor_type(c.actor_type, c.author));
+            } else {
+                c.actor_kind = classify_actor_type(c.actor_type, c.author);
+            }
+            if (const auto* v = cv.get("actor_id"); v && v->as_string()) c.actor_id = *v->as_string();
+            else c.actor_id = c.author;
+            if (const auto* v = cv.get("capability_token_id"); v && v->as_string()) c.capability_token_id = *v->as_string();
+            if (const auto* v = cv.get("rationale"); v && v->as_string()) c.rationale = *v->as_string();
             if (const auto* v = cv.get("message"); v && v->as_string()) c.message = *v->as_string();
             if (const auto* v = cv.get("timestamp_ms"); v && v->as_int()) c.timestamp_ms = *v->as_int();
+            if (const auto* v = cv.get("timestamp_utc"); v && v->as_string()) c.timestamp_utc = *v->as_string();
+            else c.timestamp_utc = format_utc_timestamp(c.timestamp_ms);
 
             if (const auto* chs = cv.get("changes"); chs && chs->as_array()) {
                 for (const auto& cho : *chs->as_array()) {
@@ -764,6 +785,9 @@ bool load_aegis_file(
                     if (const auto* v = cho.get("ae"); v && v->as_bool()) ch.after.exists = *v->as_bool();
                     if (const auto* v = cho.get("af"); v && v->as_bool()) ch.after.is_formula = *v->as_bool();
                     if (const auto* v = cho.get("ar"); v && v->as_string()) ch.after.raw_input = *v->as_string();
+                    if (const auto* v = cho.get("enc"); v && v->as_bool()) ch.encrypted = *v->as_bool();
+                    if (const auto* v = cho.get("bhash"); v && v->as_string()) ch.before_hash = *v->as_string();
+                    if (const auto* v = cho.get("ahash"); v && v->as_string()) ch.after_hash = *v->as_string();
                     c.changes.push_back(std::move(ch));
                 }
             }
@@ -877,6 +901,149 @@ std::optional<SchemaContractFile> load_schema_contract_file(const std::string& u
         static_cast<unsigned char>(text[2]) == 0xBF)
         text.erase(0, 3);
     return parse_schema_contract(text, out_error);
+}
+
+namespace {
+
+bool is_cell_encrypted_in_wb(const Workbook& wb, std::string_view sheet_name, uint32_t col) {
+    const Sheet* sh = wb.get_sheet(sheet_name);
+    return sh && col < sh->columns.size() && sh->columns[col].schema.encrypted;
+}
+
+std::string csv_escape_field(std::string_view s) {
+    bool need_quotes = false;
+    for (char c : s) {
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) return std::string(s);
+    std::string out;
+    out.reserve(s.size() + 4);
+    out.push_back('"');
+    for (char c : s) {
+        if (c == '"') out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+} // namespace
+
+std::string export_audit_trail_json(const Workbook& wb, std::optional<ActorKind> actor_filter) {
+    JsonValue root = JsonValue::object();
+    root["format"] = "AegisSheet-AuditTrail-v1";
+    root["chain_verified"] = wb.versioning().verify_commit_chain();
+    root["head_commit_id"] = static_cast<int64_t>(wb.versioning().head_commit_id());
+
+    JsonArray records;
+    for (const auto& c : wb.versioning().commits()) {
+        if (actor_filter.has_value() && c.actor_kind != *actor_filter) continue;
+        JsonValue co = JsonValue::object();
+        co["commit_id"] = static_cast<int64_t>(c.id);
+        co["commit_hash"] = c.hash;
+        co["parent_id"] = static_cast<int64_t>(c.parent_id);
+        co["branch"] = c.branch;
+        co["actor_type"] = std::string(to_string(c.actor_kind));
+        co["actor_detail"] = c.actor_type;
+        co["actor_id"] = c.actor_id.empty() ? c.author : c.actor_id;
+        co["author"] = c.author;
+        co["capability_token_id"] = c.capability_token_id;
+        co["timestamp_ms"] = c.timestamp_ms;
+        co["timestamp_utc"] = c.timestamp_utc.empty() ? format_utc_timestamp(c.timestamp_ms) : c.timestamp_utc;
+
+        bool any_encrypted = false;
+        JsonArray changes;
+        for (const auto& ch : c.changes) {
+            const bool enc = ch.encrypted || is_cell_encrypted_in_wb(wb, ch.sheet, ch.coord.col);
+            if (enc) any_encrypted = true;
+            JsonValue cho = JsonValue::object();
+            cho["sheet"] = ch.sheet;
+            cho["cell"] = ch.coord.to_a1();
+            cho["encrypted"] = enc;
+            if (enc) {
+                cho["before"] = ch.before.exists ? "<ENCRYPTED>" : "";
+                cho["after"] = ch.after.exists ? "<ENCRYPTED>" : "";
+                if (!ch.before_hash.empty()) cho["before_hash"] = ch.before_hash;
+                if (!ch.after_hash.empty()) cho["after_hash"] = ch.after_hash;
+            } else {
+                cho["before"] = ch.before.exists ? ch.before.raw_input : "";
+                cho["after"] = ch.after.exists ? ch.after.raw_input : "";
+            }
+            changes.push_back(std::move(cho));
+        }
+
+        // Fail-closed: if any change touched an encrypted column, never risk leaking plaintext via message/rationale
+        if (any_encrypted && c.message.find(" = ") != std::string::npos) {
+            co["message"] = "[redacted: encrypted column]";
+        } else {
+            co["message"] = c.message;
+        }
+        co["rationale"] = c.rationale;
+        co["changes"] = std::move(changes);
+        records.push_back(std::move(co));
+    }
+    root["count"] = static_cast<int64_t>(records.size());
+    root["records"] = std::move(records);
+    return root.dump(2);
+}
+
+std::string export_audit_trail_csv(const Workbook& wb, std::optional<ActorKind> actor_filter) {
+    std::ostringstream oss;
+    oss << "commit_id,commit_hash,timestamp_utc,branch,actor_type,actor_id,author,capability_token_id,"
+           "rationale,message,sheet,cell,encrypted,before,after,before_hash,after_hash\n";
+    for (const auto& c : wb.versioning().commits()) {
+        if (actor_filter.has_value() && c.actor_kind != *actor_filter) continue;
+        const std::string ts = c.timestamp_utc.empty() ? format_utc_timestamp(c.timestamp_ms) : c.timestamp_utc;
+        const std::string aid = c.actor_id.empty() ? c.author : c.actor_id;
+
+        auto write_row = [&](const std::string& sheet, const std::string& cell, bool enc,
+                             const std::string& before, const std::string& after,
+                             const std::string& bhash, const std::string& ahash,
+                             const std::string& msg) {
+            oss << c.id << ','
+                << csv_escape_field(c.hash) << ','
+                << csv_escape_field(ts) << ','
+                << csv_escape_field(c.branch) << ','
+                << csv_escape_field(to_string(c.actor_kind)) << ','
+                << csv_escape_field(aid) << ','
+                << csv_escape_field(c.author) << ','
+                << csv_escape_field(c.capability_token_id) << ','
+                << csv_escape_field(c.rationale) << ','
+                << csv_escape_field(msg) << ','
+                << csv_escape_field(sheet) << ','
+                << csv_escape_field(cell) << ','
+                << (enc ? "true" : "false") << ','
+                << csv_escape_field(before) << ','
+                << csv_escape_field(after) << ','
+                << csv_escape_field(bhash) << ','
+                << csv_escape_field(ahash) << '\n';
+        };
+
+        if (c.changes.empty()) {
+            write_row("", "", false, "", "", "", "", c.message);
+            continue;
+        }
+        for (const auto& ch : c.changes) {
+            const bool enc = ch.encrypted || is_cell_encrypted_in_wb(wb, ch.sheet, ch.coord.col);
+            const std::string msg = (enc && c.message.find(" = ") != std::string::npos)
+                ? "[redacted: encrypted column]" : c.message;
+            if (enc) {
+                write_row(ch.sheet, ch.coord.to_a1(), true,
+                          ch.before.exists ? "<ENCRYPTED>" : "",
+                          ch.after.exists ? "<ENCRYPTED>" : "",
+                          ch.before_hash, ch.after_hash, msg);
+            } else {
+                write_row(ch.sheet, ch.coord.to_a1(), false,
+                          ch.before.exists ? ch.before.raw_input : "",
+                          ch.after.exists ? ch.after.raw_input : "",
+                          "", "", msg);
+            }
+        }
+    }
+    return oss.str();
 }
 
 } // namespace aegis::mcp

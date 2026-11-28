@@ -19,12 +19,17 @@ namespace aegis::security {
 // ============================================================================
 struct CapabilityToken {
     std::string session_id = "agent-default";
+    std::string token_id; // Optional explicit capability token ID (defaults to session_id)
     bool read_only = false;
     std::vector<std::string> allowed_sheets; // empty = all sheets
     uint32_t max_cells_per_tx = 100;         // Blast radius cap
     bool allow_delete = false;
     bool allow_wasm = false;
     bool require_staging = false; // A restricted token can require review even when the host permits automatic changes.
+
+    [[nodiscard]] std::string effective_token_id() const {
+        return token_id.empty() ? session_id : token_id;
+    }
 };
 
 // ============================================================================
@@ -33,7 +38,12 @@ struct CapabilityToken {
 struct AuditEntry {
     uint64_t seq = 0;
     int64_t timestamp_ms = 0;
+    std::string timestamp_utc;
+    ActorKind actor_kind = ActorKind::System;
     std::string actor;
+    std::string actor_id;
+    std::string capability_token_id;
+    std::string rationale;
     std::string tool;
     std::string branch;
     std::string details;
@@ -49,7 +59,10 @@ public:
         std::string tool,
         std::string branch,
         std::string details,
-        bool allowed);
+        bool allowed,
+        ActorKind actor_kind = ActorKind::System,
+        std::string capability_token_id = {},
+        std::string rationale = {});
 
     [[nodiscard]] bool verify_integrity() const;
     [[nodiscard]] const std::vector<AuditEntry>& entries() const noexcept { return entries_; }
@@ -169,15 +182,35 @@ public:
     };
     [[nodiscard]] LineageView inspect_formula_lineage(const CapabilityToken& tok, const std::string& sheet, CellCoord coord, int max_depth = 6);
 
+    // Dry-run impact simulation without mutating workbook or creating a staging branch
+    [[nodiscard]] DiffReport simulate_proposal(
+        const CapabilityToken& tok,
+        const std::string& description,
+        const std::vector<CellPatch>& patches,
+        const std::string& rationale = "");
+
     [[nodiscard]] BatchPatchResponse propose_batch_patch(
         const CapabilityToken& tok,
         const std::string& branch_name,
         const std::string& description,
-        const std::vector<CellPatch>& patches);
+        const std::vector<CellPatch>& patches,
+        const std::string& rationale = "");
 
     [[nodiscard]] DiffReport get_staging_diff(const CapabilityToken& tok, const std::string& branch_name);
 
     bool approve_staging_branch(const std::string& human_reviewer, const std::string& branch_name, std::string& out_error);
+    bool approve_staging_partial(
+        const std::string& human_reviewer,
+        const std::string& branch_name,
+        const std::vector<FullCellKey>& selected_keys,
+        std::string& out_error,
+        bool reject_remaining = true);
+    bool reject_staging_partial(
+        const std::string& human_reviewer,
+        const std::string& branch_name,
+        const std::vector<FullCellKey>& rejected_keys,
+        const std::string& reason,
+        std::string& out_error);
     bool reject_staging_branch(const std::string& human_reviewer, const std::string& branch_name, const std::string& reason, std::string& out_error);
 
     [[nodiscard]] WasmResult run_wasm_udf(

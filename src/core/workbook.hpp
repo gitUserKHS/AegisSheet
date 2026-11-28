@@ -313,7 +313,8 @@ public:
         const std::string& author = "human",
         const std::string& actor_type = "human",
         const std::string& message = "",
-        bool record_commit = true);
+        bool record_commit = true,
+        AuditMetadata audit_meta = {});
 
     EditResult set_cells_batch(
         const std::string& sheet_name,

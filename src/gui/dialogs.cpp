@@ -747,4 +747,320 @@ int confirm_yes_no_cancel(
     return MessageBoxW(owner, message.c_str(), title.c_str(), MB_YESNOCANCEL | MB_ICONQUESTION);
 }
 
+ProposalReviewResult proposal_review_dialog(
+    HWND owner,
+    const Workbook& wb,
+    const StagingBranch& branch) {
+    struct ReviewState {
+        bool done = false;
+        bool updating = false;
+        ProposalReviewResult result{};
+        const Workbook* wb = nullptr;
+        const StagingBranch* branch = nullptr;
+        std::vector<FullCellKey> row_keys;
+        HWND direct_list = nullptr;
+        HWND cascade_list = nullptr;
+        HWND cascade_lbl = nullptr;
+        HWND range_edit = nullptr;
+
+        void refresh_cascade_preview() {
+            if (!wb || !branch || !direct_list || !cascade_list) return;
+            std::map<FullCellKey, RawCellState> sub_overlay;
+            for (size_t i = 0; i < row_keys.size(); ++i) {
+                if (ListView_GetCheckState(direct_list, static_cast<int>(i)) != 0) {
+                    if (auto it = branch->overlay.find(row_keys[i]); it != branch->overlay.end()) {
+                        sub_overlay.emplace(it->first, it->second);
+                    }
+                }
+            }
+            DiffReport sim = wb->versioning().simulate_proposal(*wb, sub_overlay, branch->name + "#preview");
+
+            std::string hdr = "연쇄 재계산 영향 미리보기 (선택된 " + std::to_string(sub_overlay.size()) +
+                              "셀 기준 -> 후행 수식 " + std::to_string(sim.cascaded_changes.size()) + "셀 변경" +
+                              (sim.has_cycle ? " · ⚠ 순환 참조 감지!" : "") + "):";
+            SetWindowTextW(cascade_lbl, utf8_to_wide(hdr).c_str());
+
+            SendMessageW(cascade_list, WM_SETREDRAW, FALSE, 0);
+            ListView_DeleteAllItems(cascade_list);
+            int idx = 0;
+            for (const auto& d : sim.cascaded_changes) {
+                std::wstring cell_w = utf8_to_wide(d.sheet + "!" + d.coord.to_a1());
+                std::wstring before_w = utf8_to_wide(d.before.value.to_display_string(true));
+                std::wstring after_w = utf8_to_wide(d.after.value.to_display_string(true));
+                std::wstring delta_w = utf8_to_wide(d.delta_display.value_or(""));
+
+                LVITEMW item{};
+                item.mask = LVIF_TEXT;
+                item.iItem = idx;
+                item.pszText = cell_w.data();
+                ListView_InsertItem(cascade_list, &item);
+                ListView_SetItemText(cascade_list, idx, 1, before_w.data());
+                ListView_SetItemText(cascade_list, idx, 2, after_w.data());
+                ListView_SetItemText(cascade_list, idx, 3, delta_w.data());
+                ++idx;
+            }
+            SendMessageW(cascade_list, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(cascade_list, nullptr, TRUE);
+        }
+
+        void select_by_range_text(std::string_view spec) {
+            std::string_view sv = trim_sv(spec);
+            if (sv.empty()) return;
+            std::string target_sheet;
+            if (auto bang = sv.find('!'); bang != std::string_view::npos) {
+                target_sheet = std::string(trim_sv(sv.substr(0, bang)));
+                sv = trim_sv(sv.substr(bang + 1));
+            }
+            std::optional<CellCoord> a, b;
+            if (auto colon = sv.find(':'); colon != std::string_view::npos) {
+                a = CellCoord::from_a1(trim_sv(sv.substr(0, colon)));
+                b = CellCoord::from_a1(trim_sv(sv.substr(colon + 1)));
+            } else {
+                a = CellCoord::from_a1(sv);
+                b = a;
+            }
+            if (!a || !b) {
+                MessageBoxW(GetParent(direct_list), L"유효한 셀/범위를 입력하세요. 예: C1:C5 또는 Sales!C1:E5",
+                            L"범위 선택", MB_ICONWARNING);
+                return;
+            }
+            CellBlock blk{{std::min(a->row, b->row), std::min(a->col, b->col)},
+                          {std::max(a->row, b->row), std::max(a->col, b->col)}};
+            updating = true;
+            for (size_t i = 0; i < row_keys.size(); ++i) {
+                bool sheet_ok = target_sheet.empty() || ascii_upper(row_keys[i].sheet) == ascii_upper(target_sheet);
+                bool hit = sheet_ok && blk.contains(row_keys[i].coord);
+                ListView_SetCheckState(direct_list, static_cast<int>(i), hit);
+            }
+            updating = false;
+            refresh_cascade_preview();
+        }
+
+        std::vector<FullCellKey> collect_checked() const {
+            std::vector<FullCellKey> out;
+            for (size_t i = 0; i < row_keys.size(); ++i) {
+                if (ListView_GetCheckState(direct_list, static_cast<int>(i)) != 0) {
+                    out.push_back(row_keys[i]);
+                }
+            }
+            return out;
+        }
+    };
+
+    auto proc = +[](HWND w, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m == WM_CREATE) {
+            SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+        }
+        auto* st = reinterpret_cast<ReviewState*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+        if (!st) return DefWindowProcW(w, m, wp, lp);
+
+        if (m == WM_CLOSE) {
+            st->result.action = ProposalReviewAction::Cancel;
+            st->done = true;
+            return 0;
+        }
+        if (m == WM_NOTIFY) {
+            auto* nm = reinterpret_cast<NMHDR*>(lp);
+            if (nm && nm->hwndFrom == st->direct_list && nm->code == LVN_ITEMCHANGED && !st->updating) {
+                auto* lv = reinterpret_cast<NMLISTVIEW*>(lp);
+                if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK)) {
+                    st->refresh_cascade_preview();
+                }
+            }
+            return 0;
+        }
+        if (m == WM_COMMAND) {
+            switch (LOWORD(wp)) {
+            case 3010: // Select all
+            case 3011: // Unselect all
+                st->updating = true;
+                for (int i = 0; i < ListView_GetItemCount(st->direct_list); ++i) {
+                    ListView_SetCheckState(st->direct_list, i, LOWORD(wp) == 3010);
+                }
+                st->updating = false;
+                st->refresh_cascade_preview();
+                return 0;
+            case 3012: { // Select range
+                int len = GetWindowTextLengthW(st->range_edit);
+                std::wstring buf(static_cast<size_t>(len + 1), L'\0');
+                GetWindowTextW(st->range_edit, buf.data(), len + 1);
+                buf.resize(static_cast<size_t>(len));
+                st->select_by_range_text(wide_to_utf8(buf));
+                return 0;
+            }
+            case 3020: // Approve selected & reject rest
+            case 3021: { // Approve selected & keep rest pending
+                auto sel = st->collect_checked();
+                if (sel.empty()) {
+                    MessageBoxW(w, L"승인할 셀을 하나 이상 선택하세요.", L"부분 승인", MB_ICONWARNING);
+                    return 0;
+                }
+                st->result.selected_keys = std::move(sel);
+                st->result.action = (LOWORD(wp) == 3020)
+                    ? ProposalReviewAction::ApproveSelectedAndRejectRest
+                    : ProposalReviewAction::ApproveSelectedKeepRest;
+                st->done = true;
+                return 0;
+            }
+            case 3022: // Reject all
+                st->result.action = ProposalReviewAction::RejectAll;
+                st->done = true;
+                return 0;
+            case IDCANCEL:
+                st->result.action = ProposalReviewAction::Cancel;
+                st->done = true;
+                return 0;
+            }
+        }
+        return DefWindowProcW(w, m, wp, lp);
+    };
+
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    INITCOMMONCONTROLSEX init{sizeof(init), ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&init);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = proc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = L"AegisProposalReviewDlg";
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    set_dialog_dpi(owner);
+    ReviewState st{};
+    st.wb = &wb;
+    st.branch = &branch;
+
+    const int DW = 840, DH = 620;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AegisProposalReviewDlg",
+        L"AI 제안 영향도 미리보기 및 부분 승인 (Dry-Run Diff)",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, S(DW), S(DH), owner, nullptr, hinst, &st);
+    if (!dlg) return {};
+
+    HFONT font = get_ui_font();
+    auto mk_btn = [&](int id, const wchar_t* label, int x, int y, int bw, int bh = 27) {
+        HWND h = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                 S(x), S(y), S(bw), S(bh), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst, nullptr);
+        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return h;
+    };
+
+    std::string meta_line = "제안: " + branch.name + "  |  작성자: " + branch.author +
+                            (branch.capability_token_id.empty() ? "" : ("  |  토큰: " + branch.capability_token_id));
+    std::string desc_line = "설명: " + branch.description +
+                            (branch.rationale.empty() ? "" : ("  (사유: " + branch.rationale + ")"));
+    HWND lbl1 = CreateWindowExW(0, L"STATIC", utf8_to_wide(meta_line).c_str(), WS_CHILD | WS_VISIBLE,
+                                S(14), S(10), S(800), S(20), dlg, nullptr, hinst, nullptr);
+    HWND lbl2 = CreateWindowExW(0, L"STATIC", utf8_to_wide(desc_line).c_str(), WS_CHILD | WS_VISIBLE,
+                                S(14), S(32), S(800), S(20), dlg, nullptr, hinst, nullptr);
+    SendMessageW(lbl1, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    SendMessageW(lbl2, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    mk_btn(3010, L"모두 선택", 14, 58, 84);
+    mk_btn(3011, L"모두 해제", 104, 58, 84);
+    HWND rlbl = CreateWindowExW(0, L"STATIC", L"범위 선택:", WS_CHILD | WS_VISIBLE,
+                                S(204), S(62), S(74), S(20), dlg, nullptr, hinst, nullptr);
+    SendMessageW(rlbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    st.range_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    S(280), S(59), S(180), S(25), dlg, nullptr, hinst, nullptr);
+    SendMessageW(st.range_edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    mk_btn(3012, L"범위만 선택", 468, 58, 96);
+
+    HWND dlbl = CreateWindowExW(0, L"STATIC", L"직접 변경 셀 (체크한 셀만 승인·반영됩니다):", WS_CHILD | WS_VISIBLE,
+                                S(14), S(92), S(800), S(20), dlg, nullptr, hinst, nullptr);
+    SendMessageW(dlbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    st.direct_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT,
+                                     S(14), S(114), S(798), S(196), dlg, nullptr, hinst, nullptr);
+    ListView_SetExtendedListViewStyle(st.direct_list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    SendMessageW(st.direct_list, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    auto add_col = [&](HWND lv, int idx, const wchar_t* title, int w) {
+        LVCOLUMNW c{};
+        c.mask = LVCF_TEXT | LVCF_WIDTH;
+        c.pszText = const_cast<wchar_t*>(title);
+        c.cx = S(w);
+        ListView_InsertColumn(lv, idx, &c);
+    };
+    add_col(st.direct_list, 0, L"셀", 145);
+    add_col(st.direct_list, 1, L"이전 (Before)", 220);
+    add_col(st.direct_list, 2, L"제안 (After)", 250);
+    add_col(st.direct_list, 3, L"변화량 (Delta)", 160);
+
+    st.cascade_lbl = CreateWindowExW(0, L"STATIC", L"연쇄 재계산 영향 미리보기:", WS_CHILD | WS_VISIBLE,
+                                     S(14), S(320), S(800), S(20), dlg, nullptr, hinst, nullptr);
+    SendMessageW(st.cascade_lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    st.cascade_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT,
+                                      S(14), S(342), S(798), S(186), dlg, nullptr, hinst, nullptr);
+    ListView_SetExtendedListViewStyle(st.cascade_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    SendMessageW(st.cascade_list, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    add_col(st.cascade_list, 0, L"후행 셀", 145);
+    add_col(st.cascade_list, 1, L"이전 값", 220);
+    add_col(st.cascade_list, 2, L"예상 값", 250);
+    add_col(st.cascade_list, 3, L"변화량 (Delta)", 160);
+
+    // Populate direct changes list with full dry-run deltas
+    DiffReport full_diff = wb.versioning().simulate_proposal(wb, branch.overlay, branch.name);
+    std::map<FullCellKey, DiffEntry> diff_by_key;
+    for (const auto& d : full_diff.direct_changes) {
+        diff_by_key[FullCellKey{d.sheet, d.coord}] = d;
+    }
+    st.updating = true;
+    int row_idx = 0;
+    for (const auto& [k, st_after] : branch.overlay) {
+        st.row_keys.push_back(k);
+        std::wstring cell_w = utf8_to_wide(k.label());
+        std::string before_s, after_s, delta_s;
+        if (auto dit = diff_by_key.find(k); dit != diff_by_key.end()) {
+            const auto& d = dit->second;
+            before_s = d.before.is_formula
+                ? (d.before.raw_input + " [" + d.before.value.to_display_string(true) + "]")
+                : d.before.raw_input;
+            after_s = d.after.is_formula
+                ? (d.after.raw_input + " [" + d.after.value.to_display_string(true) + "]")
+                : d.after.raw_input;
+            delta_s = d.delta_display.value_or("");
+        } else {
+            RawCellState b = wb.capture_raw_state(k.sheet, k.coord);
+            before_s = b.raw_input;
+            after_s = st_after.raw_input;
+        }
+        std::wstring before_w = utf8_to_wide(before_s);
+        std::wstring after_w = utf8_to_wide(after_s);
+        std::wstring delta_w = utf8_to_wide(delta_s);
+
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = row_idx;
+        item.pszText = cell_w.data();
+        ListView_InsertItem(st.direct_list, &item);
+        ListView_SetItemText(st.direct_list, row_idx, 1, before_w.data());
+        ListView_SetItemText(st.direct_list, row_idx, 2, after_w.data());
+        ListView_SetItemText(st.direct_list, row_idx, 3, delta_w.data());
+        ListView_SetCheckState(st.direct_list, row_idx, TRUE);
+        ++row_idx;
+    }
+    st.updating = false;
+    st.refresh_cascade_preview();
+
+    mk_btn(3020, L"선택 항목 승인 (나머지 거절)", 14, 540, 210, 30);
+    mk_btn(3021, L"선택 승인 (나머지 보류)", 232, 540, 175, 30);
+    mk_btn(3022, L"전체 거절", 618, 540, 92, 30);
+    mk_btn(IDCANCEL, L"닫기", 718, 540, 92, 30);
+
+    center_over_owner(dlg, owner, S(DW), S(DH));
+    SetFocus(st.direct_list);
+    run_modal_loop(dlg, owner, st.done);
+    return st.result;
+}
+
 } // namespace aegis::gui

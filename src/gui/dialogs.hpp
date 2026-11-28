@@ -16,6 +16,7 @@
 #include <windows.h>
 
 #include "core/storage.hpp"
+#include "core/workbook.hpp"
 
 #include <optional>
 #include <map>
@@ -75,5 +76,23 @@ int confirm_yes_no_cancel(
     HWND owner,
     const std::wstring& title,
     const std::wstring& message);
+
+enum class ProposalReviewAction : uint8_t {
+    Cancel = 0,
+    ApproveSelectedAndRejectRest,
+    ApproveSelectedKeepRest,
+    RejectAll
+};
+
+struct ProposalReviewResult {
+    ProposalReviewAction action = ProposalReviewAction::Cancel;
+    std::vector<FullCellKey> selected_keys;
+};
+
+// Interactive Dry-Run Diff & cell/range-level partial approval dialog for a staged AI proposal
+[[nodiscard]] ProposalReviewResult proposal_review_dialog(
+    HWND owner,
+    const Workbook& wb,
+    const StagingBranch& branch);
 
 } // namespace aegis::gui

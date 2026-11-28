@@ -180,7 +180,9 @@ void print_usage() {
                  "            [--sheet NAME] [--output out.aegis|out.xlsx] [--report report.json]\n"
                  "                                          check a column contract; rows that break it are\n"
                  "                                          moved to _Quarantine_<Sheet> in the output.\n"
-                 "                                          exit 0 = all rows valid, 2 = violations, 1 = error\n";
+                 "                                          exit 0 = all rows valid, 2 = violations, 1 = error\n"
+                 "  aegis_cli export-audit <file.aegis> [--format json|csv] [--output <path>] [--actor User|AI|System]\n"
+                 "                                          export the workbook audit trail (encrypted columns redacted)\n";
 }
 
 std::wstring cli_wide(const std::string& s) {
@@ -417,6 +419,64 @@ int cmd_from_xlsx(const std::string& in, const std::string& out) {
     return 0;
 }
 
+int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
+    if (first >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string in_path = args[first];
+    std::string fmt;
+    std::string output;
+    std::optional<aegis::ActorKind> actor_filter;
+    for (size_t i = first + 1; i < args.size(); ++i) {
+        if (args[i] == "--format" && i + 1 < args.size()) fmt = aegis::ascii_lower(args[++i]);
+        else if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
+        else if (args[i] == "--actor" && i + 1 < args.size()) {
+            actor_filter = aegis::parse_actor_kind(args[++i]);
+            if (!actor_filter) {
+                std::cout << "Unknown actor filter (use User, AI, or System)\n";
+                return 1;
+            }
+        } else {
+            std::cout << "Unknown option: " << args[i] << "\n";
+            return 1;
+        }
+    }
+    if (fmt.empty()) {
+        fmt = ends_with_ci(output, ".csv") ? "csv" : "json";
+    }
+    if (fmt != "json" && fmt != "csv") {
+        std::cout << "Unsupported audit format '" << fmt << "' (use json or csv)\n";
+        return 1;
+    }
+
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    std::string err;
+    if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err)) {
+        std::cout << "Load failed: " << err << "\n";
+        return 1;
+    }
+
+    const std::string payload = (fmt == "csv")
+        ? aegis::mcp::export_audit_trail_csv(wb, actor_filter)
+        : aegis::mcp::export_audit_trail_json(wb, actor_filter);
+
+    if (output.empty()) {
+        std::cout << payload << (payload.empty() || payload.back() == '\n' ? "" : "\n");
+        return 0;
+    }
+    std::ofstream out(std::filesystem::path(cli_wide(output)), std::ios::binary | std::ios::trunc);
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    if (payload.empty() || payload.back() != '\n') out.put('\n');
+    if (!out) {
+        std::cout << "Cannot write audit output: " << output << "\n";
+        return 1;
+    }
+    std::cout << "Exported audit trail (" << fmt << ") to " << output << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -431,6 +491,7 @@ int main(int argc, char** argv) {
         if (a == "--to-xlsx" && i + 2 < args.size()) return cmd_to_xlsx(args[i + 1], args[i + 2]);
         if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
         if (a == "--validate-schema") return cmd_validate_schema(args, i + 1);
+        if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, i + 1);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }

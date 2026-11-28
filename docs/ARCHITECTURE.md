@@ -15,7 +15,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | 계층 (CMake 타깃) | 파일 | 역할 | 허용되는 의존 |
 |---|---|---|---|
 | `aegis_core` | `types`, `storage`, `simd_kernels`, `formula`, `dag`, `versioning`, `sql_engine`, `workbook`, `currency`, `regex_lite`, `schema_contract`, `autofill.hpp` | 값 타입(Decimal128, 물리·ISO 4217 통화 단위, ISO 날짜), 환율 표, 희소 열 저장소, AVX2 커널, 수식 컴파일러·바이트코드 VM, 의존성 DAG(계보·재계산 시간), 셀 단위 버전 관리, SQL 엔진, 선형 시간 정규식, 열 데이터 계약, 워크북 모델(서식·필터·차트·유효성 검사·격리) | C++20 표준 라이브러리만. `<windows.h>` 금지(`simd_kernels.cpp`의 `<intrin.h>`만 예외) |
-| `aegis_security` | `crypto`, `gatekeeper`, `safe_io`, `wasm_sandbox` | Windows CNG AES-256-GCM, PBKDF2, `SecurityGatekeeper`·`CapabilityToken`, CSV/ZIP/XML 무신뢰 검사, 연료 제한 WASM 인터프리터 | core + Windows SDK(`bcrypt`, `advapi32`) |
+| `aegis_security` | `crypto`, `gatekeeper`, `pii_scanner`, `safe_io`, `wasm_sandbox` | Windows CNG AES-256-GCM, PBKDF2, `SecurityGatekeeper`·`CapabilityToken`(Dry-Run 시뮬레이션·부분 승인·해시 체인 감사), 경량 PII 스캐너(주민등록번호·Luhn 카드·이메일·전화번호·API 키), CSV/ZIP/XML 무신뢰 검사, 연료 제한 WASM 인터프리터 | core + Windows SDK(`bcrypt`, `advapi32`) |
 | `aegis_mcp` | `json`, `mcp_server`, `aegis_file`, `io/xlsx` | 자체 JSON, JSON-RPC 2.0 MCP 서버(stdio·Named Pipe), `.aegis` 저장/열기, `.xlsx`/`.xlsm` 읽기·쓰기(DEFLATE, VBA 바이너리 보존) | security + core |
 | 실행 파일 | `gui_main`, `dialogs`, `cli_main`, `mcp_main`, `tests/*` | Direct2D/DirectWrite GUI, CLI, 독립 MCP 서버, 테스트 | 모든 라이브러리 |
 
@@ -30,9 +30,9 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | 파일 | 설명 |
 |---|---|
 | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로 실행 |
-| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사 |
+| `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV) |
 | `aegis_mcp_server.exe` | `--stdio` 또는 실행 중인 GUI에 연결하는 `--connect-live <pid>` MCP 서버 |
-| `aegis_tests.exe` | 36개 C++ 테스트 묶음 |
+| `aegis_tests.exe` | 39개 C++ 테스트 묶음 |
 | `aegis_fuzz.exe` | 결정적 변이 퍼저(§4) |
 
 ## 2. 런타임 데이터 흐름
@@ -135,8 +135,9 @@ UTF-8 JSON 문서입니다. 현재 `version`은 2입니다(무손실 숫자 저�
 
 - **전송**: Named Pipe는 `FILE_FLAG_FIRST_PIPE_INSTANCE`와 `PIPE_REJECT_REMOTE_CLIENTS`로 만들고, 현재 사용자만 접근하는 DACL을 붙입니다. 실행 중 DACL은 SDDL로 확인할 수 있습니다.
 - **권한**: 모든 도구 호출은 `CapabilityToken`(허용 시트, 읽기 전용, 트랜잭션당 셀 수, 삭제·WASM 허용, 스테이징 강제)을 `SecurityGatekeeper`가 검사합니다.
-- **승인**: AI 변경은 기본적으로 스테이징 브랜치에 쌓이고, 사람이 GUI에서 검토해 승인해야 본 시트에 반영됩니다. "AI 변경 자동 적용"은 그 세션에서 사용자가 직접 켜야 합니다.
-- **감사**: 허용·차단된 모든 호출은 SHA-256 해시 체인 감사 로그에 남고, 체인 검증으로 변조를 감지합니다.
+- **승인**: AI 변경은 `simulate_proposal`로 커밋 전 연쇄 재계산 영향(Before → After, Delta)을 미리 볼 수 있으며, 기본적으로 스테이징 브랜치에 쌓인 뒤 사람이 GUI 검토 다이얼로그에서 전체 또는 셀/범위 단위로 부분 승인·거절해야 본 시트에 반영됩니다. "AI 변경 자동 적용"은 그 세션에서 사용자가 직접 켜야 합니다.
+- **감사**: 허용·차단된 모든 호출과 커밋 이력에 주체(`User`/`AI`/`System`), `actor_id`, `capability_token_id`, `timestamp_utc`, `rationale`이 SHA-256 해시 체인으로 기록되며, `aegis_cli export-audit`로 JSON/CSV로 내보낼 수 있습니다. 암호화 열은 평문 대신 `<ENCRYPTED>`와 해시 메타데이터만 남깁니다.
+- **PII 보호**: CSV/XLSX 가져오기 및 대량 붙여넣기 완료 시 `PiiScanner`가 평문 민감정보 비율(기본 30% 이상)을 탐지해 비차단 배너로 원클릭 AES-256-GCM 열 암호화를 제안합니다. 이미 암호화된 열은 복호화하지 않고 건너뜁니다.
 - **마스킹**: 에이전트에게 돌려주는 값(`for_agent = true`)에서 암호화 열은 키가 풀려 있어도 항상 `****`입니다.
 - **수식 계보(`inspect_formula_lineage`)**: 토큰이 읽을 수 없는 시트의 노드와 그 노드를 지나는 간선·순환 경로는 빼고 `redacted_nodes`로 개수만 알려 줍니다. 값은 `read_range`와 같은 규칙으로 가립니다.
 

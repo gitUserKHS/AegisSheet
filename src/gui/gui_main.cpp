@@ -33,6 +33,7 @@
 #include "mcp/mcp_server.hpp"
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
+#include "security/pii_scanner.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
@@ -174,7 +175,10 @@ enum MenuCmd {
     CMD_PASTE_TRANSPOSE,
     CMD_VIEW_XRAY,
     CMD_FX_RATES,
-    CMD_CONTRACT_CHECK
+    CMD_CONTRACT_CHECK,
+    CMD_SEC_SCAN_PII,
+    CMD_SEC_EXPORT_AUDIT,
+    CMD_AI_REVIEW
 };
 
 enum HitId {
@@ -201,12 +205,16 @@ enum HitId {
 
     HIT_APPROVE_DIFF = 30,
     HIT_REJECT_DIFF,
+    HIT_REVIEW_DIFF,
     HIT_RUN_SQL,
     HIT_MAT_SQL,
     HIT_HIST_PREV,
     HIT_HIST_NEXT,
     HIT_HIST_ROLLBACK,
     HIT_COPY_MCP_CFG,
+    HIT_EXPORT_AUDIT,
+    HIT_PII_ENCRYPT_ALL,
+    HIT_PII_DISMISS,
 
     HIT_SHEET_ADD = 50,
 
@@ -373,6 +381,7 @@ public:
         layout_child_controls();
         sync_formula_bar();
         update_title();
+        scan_pii_for_sheet(active_sheet_);
         return true;
     }
 
@@ -666,6 +675,7 @@ public:
         }
         sync_formula_bar();
         update_title();
+        scan_pii_for_sheet(active_sheet_);
         return true;
     }
 
@@ -702,6 +712,7 @@ public:
         }
         sync_formula_bar();
         update_title();
+        scan_pii_for_sheet(active_sheet_);
         return true;
     }
 
@@ -810,6 +821,7 @@ public:
         status_msg_ = "시트 " + std::to_string(rep.sheets.size()) + "개를 가져왔습니다 (셀 " + std::to_string(rep.cells) + "개)";
         sync_formula_bar();
         update_title();
+        scan_pii_for_sheet(active_sheet_);
     }
 
     bool save_current() {
@@ -859,6 +871,7 @@ public:
                            : "");
         sync_formula_bar();
         update_title();
+        scan_pii_for_sheet(sheet);
     }
 
     void import_csv_interactive() {
@@ -1257,6 +1270,12 @@ public:
         }
         if (!apply_edits(edits, styles, paste_label(mode))) return false;
         record_quarantine();
+        if (mode != PasteMode::Formats && edits.size() >= 3) {
+            std::vector<uint32_t> touched_cols;
+            touched_cols.reserve(edits.size());
+            for (const auto& [coord, _] : edits) touched_cols.push_back(coord.col);
+            scan_pii_for_sheet(active_sheet_, &touched_cols);
+        }
         // Select the pasted block with the active cell at its top-left, like Excel
         active_ = origin;
         anchor_ = {view_to_row(first + max_i), origin.col + max_j};
@@ -1897,7 +1916,9 @@ public:
 
         const float split_x = split_x_for(W);
         split_x_ = split_x;
-        const float grid_top = TOOLBAR_H + FORMULA_H;
+        const bool show_pii_banner = pii_banner_visible();
+        const float PII_BANNER_H = show_pii_banner ? 34.0f : 0.0f;
+        const float grid_top = TOOLBAR_H + FORMULA_H + PII_BANNER_H;
         const float grid_bottom = H - STATUS_H - SHEET_TAB_H - SB_SIZE;
         const float grid_right = split_x - SB_SIZE;
 
@@ -2000,6 +2021,35 @@ public:
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_grid_line_, 1.0f);
 
         if (inline_) draw_txt(editor_text(),fbox,br_text_,txt_small_);
+
+        // 2b. Non-blocking PII detection notification banner (between Formula Bar and Grid)
+        if (show_pii_banner) {
+            const float by0 = TOOLBAR_H + FORMULA_H;
+            const float by1 = grid_top;
+            rt_->FillRectangle(D2D1::RectF(0, by0, split_x, by1), dyn_brush(0x3B2A14));
+            rt_->DrawLine(D2D1::Point2F(0, by1 - 0.5f), D2D1::Point2F(split_x, by1 - 0.5f), br_amber_, 1.2f);
+            std::string summary = "⚠ 민감정보(PII) 감지: ";
+            const size_t shown = std::min<size_t>(pii_banner_.findings.size(), 3);
+            for (size_t i = 0; i < shown; ++i) {
+                const auto& f = pii_banner_.findings[i];
+                if (i > 0) summary += ", ";
+                int pct = static_cast<int>(std::round(f.match_ratio * 100.0));
+                summary += "'" + f.col_name + "' (" + std::string(aegis::security::display_name_ko(f.dominant_kind)) +
+                           " " + std::to_string(pct) + "%)";
+            }
+            if (pii_banner_.findings.size() > shown) {
+                summary += " 외 " + std::to_string(pii_banner_.findings.size() - shown) + "열";
+            }
+            const float dismiss_w = 54.0f;
+            const float enc_w = 132.0f;
+            const float right_pad = 10.0f;
+            const float dismiss_x = std::max(220.0f, split_x - right_pad - dismiss_w);
+            const float enc_x = std::max(80.0f, dismiss_x - 6.0f - enc_w);
+            draw_txt(utf8_to_wide(summary), D2D1::RectF(10.0f, by0 + 7.0f, enc_x - 8.0f, by1 - 4.0f), br_amber_, txt_small_);
+            draw_btn(HIT_PII_ENCRYPT_ALL, enc_x, by0 + 4.0f, enc_w, 26.0f, L"원클릭 열 암호화", br_amber_);
+            draw_btn(HIT_PII_DISMISS, dismiss_x, by0 + 4.0f, dismiss_w, 26.0f, L"닫기", br_btn_);
+        }
+
         // 3. Virtualized Grid
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         refresh_filter_view();
@@ -3878,9 +3928,15 @@ public:
             case CMD_SEC_UNLOCK: unlock_key_dialog(); break;
             case CMD_SEC_LOCK_ALL: lock_all_keys(); break;
             case CMD_SEC_VERIFY_AUDIT:
-                status_msg_ = gk_.verify_audit_integrity()
-                    ? "감사 로그 SHA-256 체인 검증 완료"
-                    : "경고: 감사 로그 변조가 감지되었습니다!";
+                status_msg_ = (gk_.verify_audit_integrity() && wb_.versioning().verify_commit_chain())
+                    ? "감사 로그 & 커밋 SHA-256 체인 검증 완료"
+                    : "경고: 감사 로그 또는 커밋 체인 변조가 감지되었습니다!";
+                break;
+            case CMD_SEC_SCAN_PII:
+                scan_pii_for_sheet(active_sheet_, nullptr, true);
+                break;
+            case CMD_SEC_EXPORT_AUDIT:
+                export_audit_interactive();
                 break;
 
             case CMD_AI_TOGGLE_PIPE: toggle_pipe_server(); break;
@@ -3892,6 +3948,7 @@ public:
                 status_msg_ = enabled ? "이 세션의 새 AI 제안을 자동 적용합니다" : "새 AI 제안에 사용자 승인이 필요합니다";
                 break;
             }
+            case CMD_AI_REVIEW: dispatch_hit(HIT_REVIEW_DIFF); break;
             case CMD_AI_APPROVE: dispatch_hit(HIT_APPROVE_DIFF); break;
             case CMD_AI_REJECT: dispatch_hit(HIT_REJECT_DIFF); break;
 
@@ -5286,6 +5343,138 @@ private:
     bool dragging_split_ = false;
     D2D1_RECT_F validation_btn_{};
 
+    aegis::security::PiiScanReport pii_banner_;
+    bool pii_banner_dismissed_ = false;
+
+    [[nodiscard]] bool pii_banner_visible() const {
+        return !pii_banner_dismissed_ && !pii_banner_.findings.empty() && pii_banner_.sheet == active_sheet_;
+    }
+
+    void scan_pii_for_sheet(const std::string& sheet, const std::vector<uint32_t>* cols = nullptr, bool interactive = false) {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        aegis::security::PiiScanReport rep = cols
+            ? aegis::security::PiiScanner::scan_columns(wb_, sheet, *cols)
+            : aegis::security::PiiScanner::scan_sheet(wb_, sheet);
+        if (!rep.findings.empty()) {
+            pii_banner_ = std::move(rep);
+            pii_banner_dismissed_ = false;
+            status_msg_ = "민감정보(PII) " + std::to_string(pii_banner_.findings.size()) +
+                          "개 열 감지됨 — 상단 배너에서 원클릭 AES-256-GCM 암호화를 적용할 수 있습니다";
+        } else if (interactive) {
+            pii_banner_ = {};
+            pii_banner_dismissed_ = true;
+            status_msg_ = "'" + sheet + "' 시트에서 임계치(30%) 이상의 평문 민감정보가 발견되지 않았습니다";
+        } else if (pii_banner_.sheet == sheet) {
+            pii_banner_ = {};
+        }
+    }
+
+    void encrypt_detected_pii_columns() {
+        if (pii_banner_.findings.empty()) return;
+        const std::string target_sheet = pii_banner_.sheet;
+        const auto findings = pii_banner_.findings;
+        const std::string key_id = "pii-key";
+        std::string passphrase;
+        if (!keystore_.is_unlocked(key_id)) {
+            if (smoke_test_) return;
+            auto p = aegis::gui::prompt_text_dialog(
+                hwnd_, L"원클릭 PII 열 암호화 (AES-256-GCM)",
+                L"감지된 민감정보 열에 적용할 암호를 입력하세요 (키 ID: pii-key):", "", true);
+            if (!p || p->empty()) return;
+            passphrase = *p;
+        }
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        size_t encrypted_count = 0;
+        std::string last_err;
+        for (const auto& f : findings) {
+            std::string err;
+            if (keystore_.encrypt_existing_column(wb_, target_sheet, f.col_idx, key_id, passphrase, err)) {
+                ++encrypted_count;
+            } else {
+                last_err = err;
+            }
+        }
+        if (encrypted_count > 0) {
+            dirty_ = true;
+            pii_banner_ = {};
+            pii_banner_dismissed_ = true;
+            sync_formula_bar();
+            update_title();
+            status_msg_ = "민감정보 " + std::to_string(encrypted_count) +
+                          "개 열을 AES-256-GCM으로 암호화했습니다 (키: " + key_id + ", 과거 변경 이력도 마스킹됨)";
+        } else {
+            status_msg_ = "열 암호화 실패: " + last_err;
+            if (!smoke_test_ && !last_err.empty()) {
+                MessageBoxW(hwnd_, utf8_to_wide(last_err).c_str(), L"암호화 오류", MB_ICONERROR);
+            }
+        }
+    }
+
+    void export_audit_interactive() {
+        auto p = aegis::gui::save_file_dialog(
+            hwnd_, L"감사 로그 내보내기",
+            L"JSON 감사 로그 (*.json)\0*.json\0CSV 감사 로그 (*.csv)\0*.csv\0모든 파일 (*.*)\0*.*\0", L"json");
+        if (!p) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const bool is_csv = has_ext(*p, ".csv");
+        const std::string payload = is_csv
+            ? aegis::mcp::export_audit_trail_csv(wb_)
+            : aegis::mcp::export_audit_trail_json(wb_);
+        std::ofstream ofs(std::filesystem::path(utf8_to_wide(*p)), std::ios::binary | std::ios::trunc);
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (payload.empty() || payload.back() != '\n') ofs.put('\n');
+        if (!ofs) {
+            status_msg_ = "감사 로그 내보내기 실패: 파일을 쓸 수 없습니다";
+            return;
+        }
+        status_msg_ = "감사 로그를 내보냈습니다 (" + std::string(is_csv ? "CSV" : "JSON") + "): " + *p;
+    }
+
+    void review_pending_proposal_dialog() {
+        auto pending = gk_.list_pending_branches();
+        if (pending.empty()) {
+            status_msg_ = "검토할 대기 중인 AI 제안이 없습니다";
+            return;
+        }
+        const auto br = pending.front();
+        aegis::gui::ProposalReviewResult res;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            res = aegis::gui::proposal_review_dialog(hwnd_, wb_, br);
+        }
+        std::string err;
+        switch (res.action) {
+            case aegis::gui::ProposalReviewAction::ApproveSelectedAndRejectRest:
+                if (gk_.approve_staging_partial("HumanGUI", br.name, res.selected_keys, err, true)) {
+                    dirty_ = true;
+                    sync_formula_bar();
+                    update_title();
+                    status_msg_ = "AI 제안 부분 승인 완료 (" + std::to_string(res.selected_keys.size()) +
+                                  "셀 반영, 나머지 거절 · Ctrl+Z로 되돌리기)";
+                } else {
+                    status_msg_ = "부분 승인 실패: " + err;
+                }
+                break;
+            case aegis::gui::ProposalReviewAction::ApproveSelectedKeepRest:
+                if (gk_.approve_staging_partial("HumanGUI", br.name, res.selected_keys, err, false)) {
+                    dirty_ = true;
+                    sync_formula_bar();
+                    update_title();
+                    status_msg_ = "AI 제안 부분 승인 완료 (" + std::to_string(res.selected_keys.size()) +
+                                  "셀 반영, 나머지 보류)";
+                } else {
+                    status_msg_ = "부분 승인 실패: " + err;
+                }
+                break;
+            case aegis::gui::ProposalReviewAction::RejectAll:
+                gk_.reject_staging_branch("HumanGUI", br.name, "Rejected in review dialog", err);
+                status_msg_ = "AI 제안을 거절했습니다: " + br.name;
+                break;
+            case aegis::gui::ProposalReviewAction::Cancel:
+                break;
+        }
+    }
+
     static LRESULT CALLBACK formula_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* app = reinterpret_cast<AegisApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_KEYDOWN && app) {
@@ -5471,6 +5660,9 @@ private:
                 }
                 break;
             }
+            case HIT_REVIEW_DIFF:
+                review_pending_proposal_dialog();
+                break;
             case HIT_REJECT_DIFF: {
                 auto pending = gk_.list_pending_branches();
                 if (!pending.empty()) {
@@ -5480,6 +5672,11 @@ private:
                 }
                 break;
             }
+            case HIT_EXPORT_AUDIT: export_audit_interactive(); break;
+            case HIT_PII_ENCRYPT_ALL: encrypt_detected_pii_columns(); break;
+            case HIT_PII_DISMISS:
+                pii_banner_dismissed_ = true;
+                break;
             case HIT_RUN_SQL: run_sql_query(); break;
             case HIT_MAT_SQL: materialize_sql(); break;
             case HIT_HIST_PREV: ++hist_cursor_; break;
@@ -5624,7 +5821,9 @@ private:
                         }
                     }
                     std::string line = (is_sel ? "> " : "  ") + std::string("#") + std::to_string(c.id) +
-                                       " [" + c.hash.substr(0, 8) + "] " + c.author + ": " + change_desc;
+                                       " [" + std::string(aegis::to_string(c.actor_kind)) + "] " + c.author +
+                                       (c.capability_token_id.empty() ? "" : (" {" + c.capability_token_id + "}")) +
+                                       ": " + change_desc;
                     draw_txt(utf8_to_wide(line), D2D1::RectF(x0, y, x1, y + 18),
                              is_sel ? br_sel_border_ : br_text_, txt_mono_);
                     y += 20.0f;
@@ -5639,8 +5838,10 @@ private:
                 for (size_t i = commits.size(); i > 0; --i) {
                     if (y + 19 > rc.bottom) break;
                     const auto& c = commits[i - 1];
-                    std::string line = "#" + std::to_string(c.id) + " [" + c.hash.substr(0, 8) + "] " +
-                                       c.author + ": " + c.message;
+                    std::string line = "#" + std::to_string(c.id) + " [" + std::string(aegis::to_string(c.actor_kind)) +
+                                       "] " + c.author +
+                                       (c.capability_token_id.empty() ? "" : (" {" + c.capability_token_id + "}")) +
+                                       ": " + c.message;
                     draw_txt(utf8_to_wide(line), D2D1::RectF(x0, y, x1, y + 18), br_text_, txt_small_);
                     y += 19.0f;
                 }
@@ -5649,7 +5850,7 @@ private:
         }
 
         if (tab_ == InspectorTab::AiDiff) {
-            draw_txt(gk_.auto_apply() ? L"AI 변경 자동 적용 중" : L"AI 제안 검토 (사람 승인 후 반영)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
+            draw_txt(gk_.auto_apply() ? L"AI 변경 자동 적용 중" : L"AI 제안 검토 (영향도 미리보기 & 부분 승인)", D2D1::RectF(x0, y, x1, y + 20), br_sel_border_, txt_bold_);
             y += 26.0f;
             auto pending = gk_.list_pending_branches();
             if (pending.empty()) {
@@ -5661,30 +5862,39 @@ private:
             }
             const auto& br = pending.front();
             auto diff = wb_.versioning().diff_branch(wb_, br.name);
-            draw_txt(utf8_to_wide("제안: " + br.name + " (" + br.author + ")"), D2D1::RectF(x0, y, x1, y + 20), br_text_, txt_bold_);
+            std::string title_line = "제안: " + br.name + " (" + br.author +
+                                     (br.capability_token_id.empty() ? ")" : (", 토큰: " + br.capability_token_id + ")"));
+            draw_txt(utf8_to_wide(title_line), D2D1::RectF(x0, y, x1, y + 20), br_text_, txt_bold_);
             y += 20.0f;
-            draw_txt(utf8_to_wide("설명: " + br.description), D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
+            std::string desc_line = "설명: " + br.description +
+                                    (br.rationale.empty() ? "" : (" | 사유: " + br.rationale));
+            draw_txt(utf8_to_wide(desc_line), D2D1::RectF(x0, y, x1, y + 20), br_muted_, txt_small_);
             y += 26.0f;
 
-            draw_btn(HIT_APPROVE_DIFF, x0, y, 134, 27, L"승인 후 반영", br_green_);
-            draw_btn(HIT_REJECT_DIFF, x0 + 142, y, 90, 27, L"거절", br_red_);
+            draw_btn(HIT_REVIEW_DIFF, x0, y, 160, 27, L"상세 검토 / 부분 승인…", br_accent_);
+            draw_btn(HIT_APPROVE_DIFF, x0 + 166, y, 88, 27, L"전체 승인", br_green_);
+            draw_btn(HIT_REJECT_DIFF, x0 + 260, y, 64, 27, L"거절", br_red_);
             y += 36.0f;
 
-            draw_txt(L"직접 변경되는 셀:", D2D1::RectF(x0, y, x1, y + 18), br_amber_, txt_bold_);
+            draw_txt(utf8_to_wide("직접 변경되는 셀 (" + std::to_string(diff.direct_changes.size()) + "건):"),
+                     D2D1::RectF(x0, y, x1, y + 18), br_amber_, txt_bold_);
             y += 20.0f;
             for (const auto& d : diff.direct_changes) {
                 if (y + 18 > rc.bottom) break;
-                std::string s = "  " + d.sheet + "!" + d.coord.to_a1() + ": " + d.before.raw_input + " -> " + d.after.raw_input;
+                std::string s = "  " + d.sheet + "!" + d.coord.to_a1() + ": " + d.before.raw_input + " -> " + d.after.raw_input +
+                                (d.delta_display ? (" (" + *d.delta_display + ")") : "");
                 draw_txt(utf8_to_wide(s), D2D1::RectF(x0, y, x1, y + 18), br_text_, txt_mono_);
                 y += 19.0f;
             }
             y += 6.0f;
-            draw_txt(L"연쇄적으로 바뀌는 수식:", D2D1::RectF(x0, y, x1, y + 18), br_sel_border_, txt_bold_);
+            draw_txt(utf8_to_wide("연쇄적으로 바뀌는 수식 (" + std::to_string(diff.cascaded_changes.size()) + "건):"),
+                     D2D1::RectF(x0, y, x1, y + 18), br_sel_border_, txt_bold_);
             y += 20.0f;
             for (const auto& d : diff.cascaded_changes) {
                 if (y + 18 > rc.bottom) break;
                 std::string s = "  " + d.sheet + "!" + d.coord.to_a1() + ": " +
-                                d.before.value.to_display_string(true) + " -> " + d.after.value.to_display_string(true);
+                                d.before.value.to_display_string(true) + " -> " + d.after.value.to_display_string(true) +
+                                (d.delta_display ? (" (" + *d.delta_display + ")") : "");
                 draw_txt(utf8_to_wide(s), D2D1::RectF(x0, y, x1, y + 18), br_green_, txt_mono_);
                 y += 19.0f;
             }
@@ -5743,7 +5953,8 @@ private:
             : "MCP 파이프: 중지됨 (도구 모음의 'MCP 파이프' 또는 아래 설정 복사 사용)";
         draw_txt(utf8_to_wide(pipe_line), D2D1::RectF(x0, y, x1, y + 18), br_muted_, txt_small_);
         y += 24.0f;
-        draw_btn(HIT_COPY_MCP_CFG, x0, y, 190, 26, L"MCP 설정 복사", br_accent_);
+        draw_btn(HIT_COPY_MCP_CFG, x0, y, 146, 26, L"MCP 설정 복사", br_accent_);
+        draw_btn(HIT_EXPORT_AUDIT, x0 + 154, y, 160, 26, L"감사 로그 내보내기…", br_btn_);
         y += 34.0f;
 
         auto entries = gk_.audit_entries();
@@ -5751,8 +5962,11 @@ private:
         for (size_t i = entries.size(); i > start; --i) {
             if (y + 18 > rc.bottom) break;
             const auto& e = entries[i - 1];
-            std::string line = "#" + std::to_string(e.seq) + " [" + (e.allowed ? "ALLOW" : "BLOCK") + "] " +
-                               e.actor + " " + e.tool + " -> " + e.details;
+            std::string line = "#" + std::to_string(e.seq) + " [" + std::string(aegis::to_string(e.actor_kind)) +
+                               "/" + (e.allowed ? "ALLOW" : "BLOCK") + "] " +
+                               e.actor +
+                               (e.capability_token_id.empty() ? "" : (" {" + e.capability_token_id + "}")) +
+                               " " + e.tool + " -> " + e.details;
             draw_txt(utf8_to_wide(line), D2D1::RectF(x0, y, x1, y + 18),
                      e.allowed ? br_text_ : br_red_, txt_small_);
             y += 19.0f;
@@ -5818,7 +6032,10 @@ HMENU build_main_menu() {
     HMENU sec_m = CreatePopupMenu();
     AppendMenuW(sec_m, MF_STRING, CMD_SEC_UNLOCK, L"암호화 열 잠금 해제(&U)...");
     AppendMenuW(sec_m, MF_STRING, CMD_SEC_LOCK_ALL, L"모든 키 잠그기(&L)");
+    AppendMenuW(sec_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sec_m, MF_STRING, CMD_SEC_SCAN_PII, L"민감정보(PII) 스캔(&P)");
     AppendMenuW(sec_m, MF_STRING, CMD_SEC_VERIFY_AUDIT, L"감사 로그 무결성 검사(&V)");
+    AppendMenuW(sec_m, MF_STRING, CMD_SEC_EXPORT_AUDIT, L"감사 로그 내보내기 (JSON/CSV)(&E)...");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(sec_m), L"보안(&C)");
 
     HMENU ai_m = CreatePopupMenu();
@@ -5826,7 +6043,8 @@ HMENU build_main_menu() {
     AppendMenuW(ai_m, MF_STRING, CMD_AI_COPY_MCP_CFG, L"MCP 설정 JSON 복사(&C)");
     AppendMenuW(ai_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(ai_m, MF_STRING, CMD_AI_AUTO, L"이 세션에서 AI 변경 자동 적용");
-    AppendMenuW(ai_m, MF_STRING, CMD_AI_APPROVE, L"대기 중인 AI 제안 승인(&A)");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_REVIEW, L"대기 중인 AI 제안 상세 검토 / 부분 승인(&D)...");
+    AppendMenuW(ai_m, MF_STRING, CMD_AI_APPROVE, L"대기 중인 AI 제안 전체 승인(&A)");
     AppendMenuW(ai_m, MF_STRING, CMD_AI_REJECT, L"대기 중인 AI 제안 거절(&R)");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(ai_m), L"AI / MCP(&A)");
 

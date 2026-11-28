@@ -18,6 +18,7 @@
 #include "mcp/mcp_server.hpp"
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
+#include "security/pii_scanner.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
@@ -2404,6 +2405,370 @@ bool test_formula_xray() {
     return true;
 }
 
+// 37. Phase 2 / Task 2.1: Dry-Run Proposal Simulation (Cascaded Deltas) & Partial Approval
+bool test_proposal_dry_run_and_partial_approval() {
+    using namespace aegis;
+    Workbook wb;
+    wb.create_sheet("Budget", {
+        {"Rate", StrongType::Decimal128, {}, false, ""},
+        {"LineVal", StrongType::Decimal128, {}, false, ""},
+        {"Agg", StrongType::Decimal128, {}, false, ""},
+        {"Notes", StrongType::Any, {}, false, ""}
+    });
+    wb.create_sheet("Secret", {
+        {"Hidden", StrongType::Decimal128, {}, false, ""}
+    });
+
+    // Base parameter A1 = 10; B1..B5 derive from A1; C1..C5 aggregate B1:B5 (total 10 downstream cells!)
+    wb.set_cell("Budget", {0, 0}, "10", "alice", "human");
+    wb.set_cell("Budget", {1, 0}, "100", "alice", "human"); // independent cell for partial approval
+    wb.set_cell("Budget", {2, 0}, "200", "alice", "human"); // independent cell for partial approval
+    for (uint64_t r = 0; r < 5; ++r) {
+        wb.set_cell("Budget", {r, 1}, "=A1*" + std::to_string(r + 1), "alice", "human");
+    }
+    // 5 aggregate/derived cells depending on B1:B5 (total 5 + 5 = 10 cascaded cells)
+    wb.set_cell("Budget", {0, 2}, "=SUM(B1:B5)", "alice", "human");       // 150
+    wb.set_cell("Budget", {1, 2}, "=AVERAGE(B1:B5)", "alice", "human");   // 30
+    wb.set_cell("Budget", {2, 2}, "=MIN(B1:B5)", "alice", "human");       // 10
+    wb.set_cell("Budget", {3, 2}, "=MAX(B1:B5)", "alice", "human");       // 50
+    wb.set_cell("Budget", {4, 2}, "=C1*2", "alice", "human");             // 300
+    // Cross-sheet formula on restricted sheet
+    wb.set_cell("Secret", {0, 0}, "=Budget!C1+1", "alice", "human");      // 151
+
+    // Capture exact serialized state before any dry-run or rejected proposal
+    security::CryptoKeyStore ks;
+    security::WasmSandbox wasm;
+    ks.attach_to_workbook(wb);
+    security::SecurityGatekeeper gk(wb, ks, wasm);
+
+    const auto tmp_before = std::filesystem::temp_directory_path() / "aegis_p2_before.aegis";
+    const auto tmp_after = std::filesystem::temp_directory_path() / "aegis_p2_after.aegis";
+    auto to_u8 = [](const std::filesystem::path& p) {
+        auto u = p.u8string();
+        return std::string(u.begin(), u.end());
+    };
+    auto read_all = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    std::string io_err;
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, to_u8(tmp_before), io_err));
+    const std::string bytes_before = read_all(tmp_before);
+
+    // Scoped AI token allowed only on Budget
+    security::CapabilityToken tok;
+    tok.session_id = "planner-ai";
+    tok.token_id = "cap-tok-001";
+    tok.allowed_sheets = {"Budget"};
+    tok.max_cells_per_tx = 20;
+
+    // 1. Dry-run simulate_proposal: change A1 from 10 -> =20 (formula change!) impacting 10 downstream Budget cells
+    auto sim = gk.simulate_proposal(tok, "Double base rate", {
+        {"Budget", {0, 0}, "=10+10"}
+    }, "Scenario test for Q4 rate doubling");
+    EXPECT_TRUE(sim.ok && !sim.has_cycle);
+    EXPECT_EQ(sim.direct_changes.size(), size_t(1));
+    EXPECT_EQ(sim.cascaded_changes.size(), size_t(10)); // 5 B-cells + 5 C-cells; Secret!A1 redacted!
+    EXPECT_TRUE(sim.direct_changes[0].delta_display.has_value());
+    EXPECT_EQ(*sim.direct_changes[0].delta_display, std::string("+10"));
+
+    // Verify exact cascaded values & deltas for SUM/AVERAGE/MIN/MAX/C1*2
+    auto find_casc = [&](const char* a1) -> const DiffEntry* {
+        for (const auto& d : sim.cascaded_changes) {
+            if (d.sheet == "Budget" && d.coord.to_a1() == a1) return &d;
+        }
+        return nullptr;
+    };
+    auto* c1 = find_casc("C1");
+    auto* c2 = find_casc("C2");
+    auto* c3 = find_casc("C3");
+    auto* c4 = find_casc("C4");
+    auto* c5 = find_casc("C5");
+    EXPECT_TRUE(c1 && c2 && c3 && c4 && c5);
+    EXPECT_EQ(c1->after.value.to_display_string(), std::string("300"));
+    EXPECT_EQ(c1->delta_display.value_or(""), std::string("+150"));
+    EXPECT_EQ(c2->after.value.to_display_string(), std::string("60"));
+    EXPECT_EQ(c2->delta_display.value_or(""), std::string("+30"));
+    EXPECT_EQ(c3->after.value.to_display_string(), std::string("20"));
+    EXPECT_EQ(c3->delta_display.value_or(""), std::string("+10"));
+    EXPECT_EQ(c4->after.value.to_display_string(), std::string("100"));
+    EXPECT_EQ(c4->delta_display.value_or(""), std::string("+50"));
+    EXPECT_EQ(c5->after.value.to_display_string(), std::string("600"));
+    EXPECT_EQ(c5->delta_display.value_or(""), std::string("+300"));
+    // Secret sheet must not appear in scoped simulation
+    for (const auto& d : sim.cascaded_changes) EXPECT_TRUE(d.sheet != "Secret");
+
+    // Dry-run must NOT create a staging branch and must NOT mutate even 1 byte of the workbook
+    EXPECT_TRUE(gk.list_pending_branches().empty());
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, to_u8(tmp_after), io_err));
+    EXPECT_EQ(read_all(tmp_after), bytes_before);
+
+    // 2. MCP JSON-RPC simulate_proposal tool exposure & response
+    mcp::McpServer srv(gk, tok);
+    std::string tools_json = srv.process_json_message(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+    EXPECT_TRUE(tools_json.find("simulate_proposal") != std::string::npos);
+    std::string sim_resp = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"simulate_proposal","arguments":{"description":"Preview","rationale":"Check SUM","patches":[{"sheet":"Budget","cell":"A1","value":"=10+10"}]}}})");
+    EXPECT_TRUE(sim_resp.find("+150") != std::string::npos);
+    EXPECT_TRUE(sim_resp.find("Secret") == std::string::npos);
+
+    // 3. Stage proposal then reject -> workbook still identical byte-for-byte
+    auto staged_rej = gk.propose_batch_patch(tok, "draft/reject-me", "Will be rejected", {
+        {"Budget", {0, 0}, "50"}
+    }, "Test rejection");
+    EXPECT_TRUE(staged_rej.ok && !staged_rej.applied);
+    std::string err;
+    EXPECT_TRUE(gk.reject_staging_branch("Reviewer", staged_rej.branch_name, "Not needed", err));
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, to_u8(tmp_after), io_err));
+    EXPECT_EQ(read_all(tmp_after), bytes_before);
+
+    // 4. Partial approval: stage 3 edits (A1, A2, A3), approve only A2 (keep rest pending), then reject A3, then approve A1
+    auto staged = gk.propose_batch_patch(tok, "draft/partial-ops", "Three edits", {
+        {"Budget", {0, 0}, "20"},
+        {"Budget", {1, 0}, "150"},
+        {"Budget", {2, 0}, "999"}
+    }, "Selective review test");
+    EXPECT_TRUE(staged.ok && !staged.applied);
+
+    EXPECT_TRUE(gk.approve_staging_partial("Reviewer", staged.branch_name, {{"Budget", {1, 0}}}, err, false));
+    EXPECT_EQ(wb.get_display_value("Budget", {1, 0}), std::string("150")); // approved
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 0}), std::string("10"));  // still untouched
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 0}), std::string("200")); // still untouched
+    EXPECT_EQ(gk.list_pending_branches().size(), size_t(1));
+
+    // Reject only A3 from remaining pending branch, then approve remaining A1 (reject_remaining = true)
+    EXPECT_TRUE(gk.reject_staging_partial("Reviewer", staged.branch_name, {{"Budget", {2, 0}}}, "Too high", err));
+    EXPECT_TRUE(gk.approve_staging_partial("Reviewer", staged.branch_name, {{"Budget", {0, 0}}}, err, true));
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 0}), std::string("20"));
+    EXPECT_EQ(wb.get_display_value("Budget", {0, 2}), std::string("300")); // cascaded SUM updated
+    EXPECT_EQ(wb.get_display_value("Budget", {2, 0}), std::string("200")); // rejected cell never changed
+    EXPECT_TRUE(gk.list_pending_branches().empty());
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_before, ec);
+    std::filesystem::remove(tmp_after, ec);
+    return true;
+}
+
+// 38. Phase 2 / Task 2.2: Unified Audit Trail (User vs AI, Token ID, Rationale, Encrypted Redaction & Export)
+bool test_unified_audit_trail_and_export() {
+    using namespace aegis;
+    Workbook wb;
+    wb.create_sheet("HR", {
+        {"Employee", StrongType::String, {}, false, ""},
+        {"Salary", StrongType::Decimal128, {}, false, ""},
+        {"Bonus", StrongType::Decimal128, {}, false, ""}
+    });
+
+    // User direct edit (including sensitive salary before encryption)
+    const std::string secret_salary = "987654321";
+    const std::string secret_salary_after = "555444333";
+    wb.set_cell("HR", {0, 0}, "Kim", "alice", "human", "Add employee");
+    wb.set_cell("HR", {0, 1}, secret_salary, "alice", "human", "Set Salary = " + secret_salary);
+    wb.set_cell("HR", {0, 2}, "1000000", "alice", "human", "Initial bonus");
+
+    security::CryptoKeyStore ks;
+    security::WasmSandbox wasm;
+    ks.attach_to_workbook(wb);
+    security::SecurityGatekeeper gk(wb, ks, wasm);
+
+    // AI proposal via MCP with explicit token ID & rationale
+    security::CapabilityToken tok;
+    tok.session_id = "comp-agent";
+    tok.token_id = "tok-fin-2026-09";
+    tok.max_cells_per_tx = 10;
+    auto prop = gk.propose_batch_patch(tok, "draft/bonus-bump", "Adjust Q4 bonus", {
+        {"HR", {0, 2}, "1500000"}
+    }, "Approved Q4 performance multiplier 1.5x");
+    EXPECT_TRUE(prop.ok);
+    std::string err;
+    EXPECT_TRUE(gk.approve_staging_branch("ManagerBob", prop.branch_name, err));
+
+    // Encrypt Salary column in-place -> must scrub historical plaintext from commits & rationale
+    EXPECT_TRUE(ks.encrypt_existing_column(wb, "HR", 1, "hr-audit-key", "StrongPass#2026", err));
+
+    // Edit encrypted column while unlocked -> commit must store only <ENCRYPTED> + hash metadata
+    auto er = wb.set_cell("HR", {0, 1}, secret_salary_after, "alice", "human",
+                          "Updated secret " + secret_salary_after, true,
+                          AuditMetadata{ActorKind::User, "alice", "", "Raise to " + secret_salary_after});
+    EXPECT_TRUE(er.ok);
+
+    // Lock all keys
+    ks.lock_all();
+    EXPECT_EQ(wb.get_display_value("HR", {0, 1}, false), std::string("****"));
+
+    // Verify commit chain integrity and User vs AI distinction
+    EXPECT_TRUE(wb.versioning().verify_commit_chain());
+    EXPECT_TRUE(gk.verify_audit_integrity());
+
+    bool saw_system = false, saw_user = false, saw_ai = false, saw_enc_hash = false;
+    for (const auto& c : wb.versioning().commits()) {
+        EXPECT_TRUE(!c.timestamp_utc.empty() && c.timestamp_utc.back() == 'Z');
+        if (c.actor_kind == ActorKind::System) saw_system = true;
+        if (c.actor_kind == ActorKind::User) saw_user = true;
+        if (c.actor_kind == ActorKind::AI) {
+            saw_ai = true;
+            EXPECT_EQ(c.capability_token_id, std::string("tok-fin-2026-09"));
+            EXPECT_TRUE(c.rationale.find("performance multiplier") != std::string::npos);
+        }
+        for (const auto& ch : c.changes) {
+            if (ch.sheet == "HR" && ch.coord.col == 1) {
+                EXPECT_TRUE(ch.encrypted);
+                if (!ch.after_hash.empty()) saw_enc_hash = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_system && saw_user && saw_ai && saw_enc_hash);
+
+    // Save -> reload .aegis and verify audit metadata + chain + zero plaintext on disk
+    const auto path = std::filesystem::temp_directory_path() / "aegis_p2_audit.aegis";
+    auto u8 = path.u8string();
+    const std::string path_u8(u8.begin(), u8.end());
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
+
+    std::ifstream ifs(path, std::ios::binary);
+    std::string disk_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(disk_bytes.find(secret_salary), std::string::npos);
+    EXPECT_EQ(disk_bytes.find(secret_salary_after), std::string::npos);
+
+    Workbook reloaded;
+    security::CryptoKeyStore ks2;
+    EXPECT_TRUE(mcp::load_aegis_file(reloaded, ks2, path_u8, err));
+    EXPECT_TRUE(reloaded.versioning().verify_commit_chain());
+
+    // Export audit trail to JSON and CSV (full + filtered by AI / User)
+    const std::string audit_json = mcp::export_audit_trail_json(reloaded);
+    const std::string audit_csv = mcp::export_audit_trail_csv(reloaded);
+    const std::string audit_ai_only = mcp::export_audit_trail_json(reloaded, ActorKind::AI);
+    const std::string audit_user_only = mcp::export_audit_trail_json(reloaded, ActorKind::User);
+
+    // Zero plaintext leaks anywhere in exported audit logs!
+    EXPECT_EQ(audit_json.find(secret_salary), std::string::npos);
+    EXPECT_EQ(audit_json.find(secret_salary_after), std::string::npos);
+    EXPECT_EQ(audit_csv.find(secret_salary), std::string::npos);
+    EXPECT_EQ(audit_csv.find(secret_salary_after), std::string::npos);
+
+    // Token ID, rationale, UTC timestamps, ActorKind distinction, and encrypted markers are present
+    EXPECT_TRUE(audit_json.find("\"actor_type\": \"AI\"") != std::string::npos);
+    EXPECT_TRUE(audit_json.find("\"actor_type\": \"User\"") != std::string::npos);
+    EXPECT_TRUE(audit_json.find("tok-fin-2026-09") != std::string::npos);
+    EXPECT_TRUE(audit_json.find("performance multiplier") != std::string::npos);
+    EXPECT_TRUE(audit_json.find("<ENCRYPTED>") != std::string::npos);
+    EXPECT_TRUE(audit_csv.find(",AI,") != std::string::npos);
+    EXPECT_TRUE(audit_csv.find(",User,") != std::string::npos);
+    EXPECT_TRUE(audit_csv.find("tok-fin-2026-09") != std::string::npos);
+    EXPECT_TRUE(audit_ai_only.find("\"actor_type\": \"User\"") == std::string::npos);
+    EXPECT_TRUE(audit_ai_only.find("tok-fin-2026-09") != std::string::npos);
+    EXPECT_TRUE(audit_user_only.find("\"actor_type\": \"AI\"") == std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return true;
+}
+
+// 39. Phase 2 / Task 2.3: PII Auto-Detection (No False Positives) & One-Click Column Encryption
+bool test_pii_scanner_and_one_click_encrypt() {
+    using namespace aegis;
+    using namespace aegis::security;
+
+    // 1. Unit checks for each PII detector + negative (no false positive) cases
+    EXPECT_TRUE(PiiScanner::has_korean_rrn("900115-1234567"));
+    EXPECT_TRUE(PiiScanner::has_korean_rrn("010228-3456789"));
+    EXPECT_TRUE(!PiiScanner::has_korean_rrn("901345-1234567")); // invalid month 13
+    EXPECT_TRUE(!PiiScanner::has_korean_rrn("900115-9234567")); // invalid gender digit 9
+    EXPECT_TRUE(!PiiScanner::has_korean_rrn("1234567890123"));  // random 13-digit barcode
+
+    EXPECT_TRUE(PiiScanner::luhn_valid("4532015112830366"));
+    EXPECT_TRUE(!PiiScanner::luhn_valid("4532015112830367")); // bad check digit
+    EXPECT_TRUE(!PiiScanner::luhn_valid("0000000000000000")); // all zeros
+    EXPECT_TRUE(PiiScanner::has_credit_card("4532-0151-1283-0366"));
+    EXPECT_TRUE(PiiScanner::has_credit_card("5425 2334 3010 9903"));
+    EXPECT_TRUE(!PiiScanner::has_credit_card("4532-0151-1283-0367")); // Luhn fails
+    EXPECT_TRUE(!PiiScanner::has_credit_card("ORD-4532-0151-1283-0366")); // order ID prefix
+
+    EXPECT_TRUE(PiiScanner::has_email("alice.kim@example.co.kr"));
+    EXPECT_TRUE(!PiiScanner::has_email("not-an-email"));
+    EXPECT_TRUE(!PiiScanner::has_email("user@localhost"));
+
+    EXPECT_TRUE(PiiScanner::has_phone_number("010-1234-5678"));
+    EXPECT_TRUE(PiiScanner::has_phone_number("01012345678"));
+    EXPECT_TRUE(PiiScanner::has_phone_number("02-345-6789"));
+    EXPECT_TRUE(PiiScanner::has_phone_number("+82-10-9876-5432"));
+    EXPECT_TRUE(!PiiScanner::has_phone_number("2026-11-29")); // ISO date must NOT match!
+    EXPECT_TRUE(!PiiScanner::has_phone_number("00123"));      // zero-padded code must NOT match!
+    EXPECT_TRUE(!PiiScanner::has_phone_number("1-2"));
+
+    EXPECT_TRUE(PiiScanner::has_api_key("sk-proj-AbCdEf1234567890XyZwVu9876"));
+    EXPECT_TRUE(PiiScanner::has_api_key("ghp_1234567890abcdefghijklmnopQRSTUV"));
+    EXPECT_TRUE(PiiScanner::has_api_key("AKIAIOSFODNN7EXAMPLE"));
+    EXPECT_TRUE(PiiScanner::has_api_key("AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"));
+    EXPECT_TRUE(!PiiScanner::has_api_key("sk-short"));
+    EXPECT_TRUE(!PiiScanner::has_api_key("normal-hyphenated-product-description"));
+
+    // 2. Import sample CSV mixing 5 PII columns, 1 below-threshold column (10%), and 4 clean columns
+    std::ostringstream csv;
+    csv << "OrderCode,OrderDate,Amount,Notes,RRN,CardNo,Email,Phone,ApiKey,MostlyClean\n";
+    for (int i = 1; i <= 10; ++i) {
+        char ord[16]{};
+        std::snprintf(ord, sizeof(ord), "001%02d", i);
+        csv << ord << ","
+            << "2026-01-" << (i < 10 ? "0" : "") << i << ","
+            << (i * 15000) << ","
+            << "Region-Seoul-" << i << ","
+            << "90011" << (i % 9) << "-" << (1000000 + i * 137) << ","
+            << (i % 2 == 0 ? "4532-0151-1283-0366" : "5425-2334-3010-9903") << ","
+            << "user" << i << "@company.kr,"
+            << "010-1234-56" << (10 + i) << ","
+            << "sk-proj-AbCdEf1234567890KeyVal" << (10 + i) << ","
+            << (i == 1 ? "single@hit.kr" : "plain-memo") << "\n";
+    }
+
+    Workbook wb;
+    auto imp = import_csv_safe(wb, "Customers", csv.str());
+    EXPECT_TRUE(imp.ok && imp.rows_loaded == 10);
+
+    auto report = PiiScanner::scan_sheet(wb, "Customers");
+    EXPECT_EQ(report.findings.size(), size_t(5)); // exact 5 PII cols; 0 false positives; MostlyClean (10%) excluded!
+
+    std::map<std::string, PiiKind> found;
+    for (const auto& f : report.findings) {
+        found[f.col_name] = f.dominant_kind;
+        EXPECT_TRUE(f.match_ratio >= 0.99);
+    }
+    EXPECT_EQ(found["RRN"], PiiKind::KoreanRrn);
+    EXPECT_EQ(found["CardNo"], PiiKind::CreditCard);
+    EXPECT_EQ(found["Email"], PiiKind::Email);
+    EXPECT_EQ(found["Phone"], PiiKind::PhoneNumber);
+    EXPECT_EQ(found["ApiKey"], PiiKind::ApiKey);
+    EXPECT_TRUE(found.find("OrderCode") == found.end());
+    EXPECT_TRUE(found.find("OrderDate") == found.end());
+    EXPECT_TRUE(found.find("Amount") == found.end());
+    EXPECT_TRUE(found.find("Notes") == found.end());
+    EXPECT_TRUE(found.find("MostlyClean") == found.end());
+
+    // 3. One-click encryption pipeline integration with CryptoKeyStore
+    CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    std::string err;
+    for (const auto& f : report.findings) {
+        EXPECT_TRUE(ks.encrypt_existing_column(wb, f.sheet, f.col_idx, "pii-key", "PiiMaster#2026", err));
+    }
+    ks.lock_all();
+
+    // Locked PII columns display ****, and re-scanning returns 0 findings (fail-closed)
+    EXPECT_EQ(wb.get_display_value("Customers", {0, 4}, false), std::string("****"));
+    EXPECT_EQ(wb.get_display_value("Customers", {0, 5}, false), std::string("****"));
+    EXPECT_EQ(wb.get_display_value("Customers", {0, 8}, false), std::string("****"));
+    auto rescan = PiiScanner::scan_sheet(wb, "Customers");
+    EXPECT_TRUE(rescan.findings.empty());
+
+    // Unlocking restores exact original values
+    EXPECT_TRUE(ks.unlock_with_passphrase_verified("pii-key", "PiiMaster#2026"));
+    EXPECT_EQ(wb.get_display_value("Customers", {0, 6}, false), std::string("user1@company.kr"));
+    EXPECT_EQ(wb.get_display_value("Customers", {0, 7}, false), std::string("010-1234-5611"));
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -2455,6 +2820,9 @@ int main() {
     run_test("34. ISO 4217 currencies, exchange rates and CONVERT_FX", test_currency_and_fx);
     run_test("35. Column contracts, linear-time regex and quarantine import", test_schema_contracts_and_quarantine);
     run_test("36. Formula X-Ray: lineage, cycles, timings and MCP", test_formula_xray);
+    run_test("37. AI Proposal Dry-Run Diff (Cascaded Deltas) & Partial Approval", test_proposal_dry_run_and_partial_approval);
+    run_test("38. Unified Audit Trail (Actor/Token/Rationale/Redaction/Export)", test_unified_audit_trail_and_export);
+    run_test("39. PII Auto-Detection & One-Click Column Encryption", test_pii_scanner_and_one_click_encrypt);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

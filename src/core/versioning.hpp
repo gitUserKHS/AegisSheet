@@ -13,6 +13,25 @@ namespace aegis {
 
 class Workbook;
 
+enum class ActorKind : uint8_t {
+    User = 0,
+    AI,
+    System
+};
+
+[[nodiscard]] std::string_view to_string(ActorKind k) noexcept;
+[[nodiscard]] std::optional<ActorKind> parse_actor_kind(std::string_view s) noexcept;
+[[nodiscard]] ActorKind classify_actor_type(std::string_view actor_type, std::string_view author = {}) noexcept;
+[[nodiscard]] std::string format_utc_timestamp(int64_t timestamp_ms);
+[[nodiscard]] std::string core_sha256_hex(std::string_view data);
+
+struct AuditMetadata {
+    std::optional<ActorKind> actor_kind;
+    std::string actor_id;
+    std::string capability_token_id;
+    std::string rationale;
+};
+
 struct RawCellState {
     bool exists = false;
     bool is_formula = false;
@@ -32,6 +51,9 @@ struct CellChange {
     CellCoord coord{};
     RawCellState before{};
     RawCellState after{};
+    bool encrypted = false;
+    std::string before_hash; // SHA-256 metadata for encrypted columns (never plaintext)
+    std::string after_hash;
 };
 
 struct Commit {
@@ -41,6 +63,11 @@ struct Commit {
     std::string branch = "main";
     std::string author = "human";
     std::string actor_type = "human";
+    ActorKind actor_kind = ActorKind::User;
+    std::string actor_id;
+    std::string capability_token_id;
+    std::string timestamp_utc;
+    std::string rationale;
     std::string message;
     int64_t timestamp_ms = 0;
     std::vector<CellChange> changes;
@@ -51,6 +78,8 @@ struct StagingBranch {
     uint64_t base_commit_id = 0;
     std::string author;
     std::string description;
+    std::string capability_token_id;
+    std::string rationale;
     int64_t created_ms = 0;
     bool merged = false;
     bool rejected = false;
@@ -63,10 +92,13 @@ struct DiffEntry {
     RawCellState before{};
     RawCellState after{};
     bool is_cascaded_formula = false;
+    std::optional<std::string> delta_display;
+    std::optional<double> delta_numeric;
 };
 
 struct DiffReport {
     bool ok = true;
+    bool has_cycle = false;
     std::string error;
     std::string base_ref;
     std::string target_ref;
@@ -83,13 +115,15 @@ public:
         std::string author,
         std::string actor_type,
         std::string message,
-        std::vector<CellChange> changes);
+        std::vector<CellChange> changes,
+        AuditMetadata audit_meta = {});
 
     [[nodiscard]] const std::vector<Commit>& commits() const noexcept { return commits_; }
     [[nodiscard]] uint64_t head_commit_id() const noexcept {
         return commits_.empty() ? 0 : commits_.back().id;
     }
     void restore_commits(std::vector<Commit> commits);
+    [[nodiscard]] bool verify_commit_chain() const;
 
     // Staging branches for AI-Native Human-in-the-Loop (HITL)
     bool create_staging_branch(
@@ -97,21 +131,43 @@ public:
         const std::string& author,
         const std::string& description,
         std::map<FullCellKey, RawCellState> overlay,
-        std::string& out_error);
+        std::string& out_error,
+        std::string capability_token_id = {},
+        std::string rationale = {});
 
     [[nodiscard]] const StagingBranch* find_branch(const std::string& name) const noexcept;
     [[nodiscard]] StagingBranch* find_branch_mut(const std::string& name) noexcept;
     [[nodiscard]] std::vector<StagingBranch> list_branches(bool pending_only = false) const;
 
-    // Diff between main and a staging branch (including cascaded formula recalculations!)
+    // Dry-run simulation of an overlay without mutating main (direct edits + cascaded formulas + deltas)
+    [[nodiscard]] DiffReport simulate_proposal(
+        const Workbook& wb,
+        const std::map<FullCellKey, RawCellState>& overlay,
+        const std::string& label = "dry-run") const;
+
+    // Diff between main and a staging branch (including cascaded formula recalculations and deltas)
     [[nodiscard]] DiffReport diff_branch(const Workbook& wb, const std::string& branch_name) const;
 
-    // Merge or reject staging branch
+    // Merge or reject staging branch (full or partial cell/range selection)
     bool approve_and_merge(
         Workbook& wb,
         const std::string& branch_name,
         const std::string& human_reviewer,
         std::string& out_error, bool automatic = false);
+
+    bool approve_partial(
+        Workbook& wb,
+        const std::string& branch_name,
+        const std::vector<FullCellKey>& selected_keys,
+        const std::string& human_reviewer,
+        std::string& out_error,
+        bool reject_remaining = true);
+
+    bool reject_partial(
+        const std::string& branch_name,
+        const std::vector<FullCellKey>& rejected_keys,
+        const std::string& reason,
+        std::string& out_error);
 
     bool reject_branch(const std::string& branch_name, const std::string& reason, std::string& out_error);
 

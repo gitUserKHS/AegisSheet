@@ -95,6 +95,7 @@ JsonValue diff_to_json(const DiffReport& diff) {
     }
     obj["base_ref"] = diff.base_ref;
     obj["target_ref"] = diff.target_ref;
+    obj["has_cycle"] = diff.has_cycle;
 
     auto convert_entries = [](const std::vector<DiffEntry>& list) {
         JsonArray arr;
@@ -106,6 +107,8 @@ JsonValue diff_to_json(const DiffReport& diff) {
             d["before_val"] = e.before.value.to_display_string(true);
             d["after_raw"] = e.after.raw_input;
             d["after_val"] = e.after.value.to_display_string(true);
+            if (e.delta_display.has_value()) d["delta"] = *e.delta_display;
+            if (e.delta_numeric.has_value()) d["delta_numeric"] = *e.delta_numeric;
             d["cascaded"] = e.is_cascaded_formula;
             arr.push_back(std::move(d));
         }
@@ -114,6 +117,10 @@ JsonValue diff_to_json(const DiffReport& diff) {
 
     obj["direct_changes"] = convert_entries(diff.direct_changes);
     obj["cascaded_changes"] = convert_entries(diff.cascaded_changes);
+    JsonValue summary = JsonValue::object();
+    summary["direct_count"] = static_cast<int64_t>(diff.direct_changes.size());
+    summary["cascaded_count"] = static_cast<int64_t>(diff.cascaded_changes.size());
+    obj["summary"] = std::move(summary);
     return obj;
 }
 
@@ -243,8 +250,18 @@ JsonValue McpServer::build_tools_list() const {
     }
     {
         JsonValue p = JsonValue::object();
+        p["description"] = make_prop("string", "Optional label for the dry-run simulation");
+        p["rationale"] = make_prop("string", "Optional rationale recorded in the audit log");
+        p["patches"] = make_prop("array", "Array of {sheet, cell, value} candidate patch items");
+        tools.push_back(make_tool("simulate_proposal",
+            "Dry-run impact preview: simulates direct edits and all cascaded downstream formula recalculations (Before -> After + Delta) on an overlay without mutating the workbook or creating a staging branch.",
+            std::move(p), {"patches"}));
+    }
+    {
+        JsonValue p = JsonValue::object();
         p["branch_name"] = make_prop("string", "Draft branch name (prefixed with draft/)");
         p["description"] = make_prop("string", "Human-readable explanation of proposed edits");
+        p["rationale"] = make_prop("string", "Optional business/audit rationale recorded on commit");
         p["patches"] = make_prop("array", "Array of {sheet, cell, value} atomic patch items");
         tools.push_back(make_tool("propose_batch_patch",
             "Validates a batch of edits. The host approval setting determines whether it is staged for review or applied immediately.",
@@ -491,11 +508,11 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
         return make_tool_response(obj, false);
     }
 
-    if (name == "propose_batch_patch") {
-        std::string bname = (args.get("branch_name") && args.get("branch_name")->as_string())
-            ? *args.get("branch_name")->as_string() : "";
+    if (name == "simulate_proposal") {
         std::string desc = (args.get("description") && args.get("description")->as_string())
-            ? *args.get("description")->as_string() : "AI proposed batch update";
+            ? *args.get("description")->as_string() : "dry-run";
+        std::string rationale = (args.get("rationale") && args.get("rationale")->as_string())
+            ? *args.get("rationale")->as_string() : "";
         const auto* patches_v = args.get("patches");
         if (!patches_v || !patches_v->as_array()) {
             JsonValue e = JsonValue::object(); e["error"] = "Missing 'patches' array";
@@ -517,7 +534,39 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             }
             patches.push_back(security::CellPatch{*sh->as_string(), *coord, *val->as_string()});
         }
-        auto resp = gk_.propose_batch_patch(token_, bname, desc, patches);
+        auto diff = gk_.simulate_proposal(token_, desc, patches, rationale);
+        return make_tool_response(diff_to_json(diff), !diff.ok);
+    }
+
+    if (name == "propose_batch_patch") {
+        std::string bname = (args.get("branch_name") && args.get("branch_name")->as_string())
+            ? *args.get("branch_name")->as_string() : "";
+        std::string desc = (args.get("description") && args.get("description")->as_string())
+            ? *args.get("description")->as_string() : "AI proposed batch update";
+        std::string rationale = (args.get("rationale") && args.get("rationale")->as_string())
+            ? *args.get("rationale")->as_string() : "";
+        const auto* patches_v = args.get("patches");
+        if (!patches_v || !patches_v->as_array()) {
+            JsonValue e = JsonValue::object(); e["error"] = "Missing 'patches' array";
+            return make_tool_response(e, true);
+        }
+        std::vector<security::CellPatch> patches;
+        for (const auto& pv : *patches_v->as_array()) {
+            const auto* sh = pv.get("sheet");
+            const auto* cell = pv.get("cell");
+            const auto* val = pv.get("value");
+            if (!sh || !sh->as_string() || !cell || !cell->as_string() || !val || !val->as_string()) {
+                JsonValue e = JsonValue::object(); e["error"] = "Each patch requires {sheet, cell, value} strings";
+                return make_tool_response(e, true);
+            }
+            auto coord = CellCoord::from_a1(*cell->as_string());
+            if (!coord) {
+                JsonValue e = JsonValue::object(); e["error"] = "Invalid cell coordinate: " + *cell->as_string();
+                return make_tool_response(e, true);
+            }
+            patches.push_back(security::CellPatch{*sh->as_string(), *coord, *val->as_string()});
+        }
+        auto resp = gk_.propose_batch_patch(token_, bname, desc, patches, rationale);
         JsonValue obj = JsonValue::object();
         obj["ok"] = resp.ok;
         if (!resp.ok) {
@@ -562,7 +611,12 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             const auto& e = entries[i];
             JsonValue eo = JsonValue::object();
             eo["seq"] = static_cast<int64_t>(e.seq);
+            eo["timestamp_utc"] = e.timestamp_utc;
+            eo["actor_type"] = std::string(to_string(e.actor_kind));
             eo["actor"] = e.actor;
+            eo["actor_id"] = e.actor_id;
+            if (!e.capability_token_id.empty()) eo["capability_token_id"] = e.capability_token_id;
+            if (!e.rationale.empty()) eo["rationale"] = e.rationale;
             eo["tool"] = e.tool;
             eo["branch"] = e.branch;
             eo["details"] = e.details;

@@ -34,6 +34,17 @@ void redact_state(RawCellState& st) {
     }
 }
 
+std::string hash_encrypted_blob(const EncryptedCellBlob* blob) {
+    if (!blob) return {};
+    std::string raw;
+    raw.reserve(blob->nonce.size() + blob->ciphertext.size() + blob->tag.size() + 8);
+    raw.append("encblob:");
+    raw.append(reinterpret_cast<const char*>(blob->nonce.data()), blob->nonce.size());
+    raw.append(reinterpret_cast<const char*>(blob->ciphertext.data()), blob->ciphertext.size());
+    raw.append(reinterpret_cast<const char*>(blob->tag.data()), blob->tag.size());
+    return "enc:" + core_sha256_hex(raw).substr(0, 32);
+}
+
 // Excel sort order: numbers & dates < text (case-insensitive) < logical < errors; blanks always last
 int sort_rank(const CellValue& v) {
     if (v.is_numeric() || v.is_date()) return 0;
@@ -388,7 +399,7 @@ EvalContext Workbook::make_eval_context(
         return rows;
     };
 
-    ctx.agg_range = [this, overlay](std::string_view sheet, uint32_t col_idx, uint64_t r0, uint64_t r1, AggOp op) -> RangeAggResult {
+    ctx.agg_range = [this, overlay, overlay_computed](std::string_view sheet, uint32_t col_idx, uint64_t r0, uint64_t r1, AggOp op) -> RangeAggResult {
         const Sheet* sh = get_sheet(sheet);
         if (!sh) {
             RangeAggResult err;
@@ -400,42 +411,68 @@ EvalContext Workbook::make_eval_context(
         }
         const Column& col = sh->columns[col_idx];
         RangeAggResult res = col.aggregate_range(r0, r1, true);
-        if (res.error != ErrorCode::None || !overlay || overlay->empty()) {
+        if (res.error != ErrorCode::None) {
+            return res;
+        }
+        const bool has_ov = (overlay && !overlay->empty()) || (overlay_computed && !overlay_computed->empty());
+        if (!has_ov) {
             return res;
         }
 
-        // Apply staging overlay delta on top of AVX2 column aggregate
-        bool any_hit = false;
-        for (const auto& [k, new_state] : *overlay) {
-            if (!iequals(k.sheet, sh->name) || k.coord.col != col_idx) continue;
-            if (k.coord.row < r0 || k.coord.row > r1) continue;
-            any_hit = true;
+        // Collect effective overlay values for this (sheet, col_idx, r0..r1) slice,
+        // giving overlay_computed precedence over direct overlay values.
+        std::map<uint64_t, CellValue> effective;
+        if (overlay) {
+            for (const auto& [k, st] : *overlay) {
+                if (!iequals(k.sheet, sh->name) || k.coord.col != col_idx) continue;
+                if (k.coord.row < r0 || k.coord.row > r1) continue;
+                effective[k.coord.row] = st.exists ? st.value : CellValue::empty();
+            }
+        }
+        if (overlay_computed) {
+            for (const auto& [k, val] : *overlay_computed) {
+                if (!iequals(k.sheet, sh->name) || k.coord.col != col_idx) continue;
+                if (k.coord.row < r0 || k.coord.row > r1) continue;
+                effective[k.coord.row] = val;
+            }
+        }
+        if (effective.empty()) {
+            return res;
+        }
+
+        // Apply staging + cascaded overlay delta on top of AVX2 column aggregate
+        for (const auto& [row, new_val] : effective) {
+            if (new_val.is_error()) {
+                res.error = new_val.error();
+                return res;
+            }
             if (op == AggOp::Min || op == AggOp::Max) continue;
 
-            CellValue old_val = col.get_value(k.coord.row);
+            CellValue old_val = col.get_value(row);
             if (!old_val.is_empty() && old_val.is_numeric()) {
                 if (res.used_decimal && old_val.as_decimal()) res.dec_sum = res.dec_sum - *old_val.as_decimal();
                 res.sum -= old_val.as_double().value_or(0.0);
                 if (res.count > 0) --res.count;
             }
-            if (new_state.exists && !new_state.value.is_empty() && new_state.value.is_numeric()) {
-                if (res.used_decimal && new_state.value.as_decimal()) res.dec_sum = res.dec_sum + *new_state.value.as_decimal();
-                res.sum += new_state.value.as_double().value_or(0.0);
+            if (!new_val.is_empty() && new_val.is_numeric()) {
+                if (res.used_decimal && new_val.as_decimal()) res.dec_sum = res.dec_sum + *new_val.as_decimal();
+                else if (res.used_decimal) res.used_decimal = false;
+                res.sum += new_val.as_double().value_or(0.0);
                 ++res.count;
             }
         }
 
-        if (any_hit && (op == AggOp::Min || op == AggOp::Max)) {
-            const uint64_t last = std::min<uint64_t>(r1, sh->max_row + overlay->size());
+        if (op == AggOp::Min || op == AggOp::Max) {
+            const uint64_t max_ov_row = effective.rbegin()->first;
+            const uint64_t last = std::min<uint64_t>(r1, std::max(sh->max_row, max_ov_row + 1));
             const uint64_t span = (last >= r0) ? last - r0 + 1 : 0;
             if (span <= 100'000) {
                 double mn = std::numeric_limits<double>::infinity();
                 double mx = -std::numeric_limits<double>::infinity();
                 uint64_t cnt = 0;
                 for (uint64_t r = r0; r <= last && span > 0; ++r) {
-                    FullCellKey fk{sh->name, CellCoord{r, col_idx}};
-                    auto oit = overlay->find(fk);
-                    CellValue v = (oit != overlay->end()) ? oit->second.value : col.get_value(r);
+                    auto eit = effective.find(r);
+                    CellValue v = (eit != effective.end()) ? eit->second : col.get_value(r);
                     if (v.is_numeric()) {
                         double dv = *v.as_double();
                         mn = std::min(mn, dv);
@@ -447,12 +484,11 @@ EvalContext Workbook::make_eval_context(
                 res.min_val = (cnt > 0) ? mn : 0.0;
                 res.max_val = (cnt > 0) ? mx : 0.0;
             } else {
-                for (const auto& [k, new_state] : *overlay) {
-                    if (iequals(k.sheet, sh->name) && k.coord.col == col_idx &&
-                        k.coord.row >= r0 && k.coord.row <= r1 && new_state.value.is_numeric()) {
-                        double v = *new_state.value.as_double();
-                        res.min_val = std::min(res.min_val, v);
-                        res.max_val = std::max(res.max_val, v);
+                for (const auto& [_, v] : effective) {
+                    if (v.is_numeric()) {
+                        double dv = *v.as_double();
+                        res.min_val = std::min(res.min_val, dv);
+                        res.max_val = std::max(res.max_val, dv);
                     }
                 }
             }
@@ -624,7 +660,8 @@ EditResult Workbook::set_cell(
     const std::string& author,
     const std::string& actor_type,
     const std::string& message,
-    bool record_commit) {
+    bool record_commit,
+    AuditMetadata audit_meta) {
     EditResult res;
     Sheet* sh = get_sheet(sheet_name);
     if (!sh) {
@@ -680,6 +717,7 @@ EditResult Workbook::set_cell(
     }
 
     RawCellState before = capture_raw_state(sh->name, coord);
+    const std::string before_blob_hash = col().schema.encrypted ? hash_encrypted_blob(col().get_encrypted_blob(coord.row)) : std::string{};
     std::string_view trimmed = trim_sv(raw_input);
     FullCellKey fkey{sh->name, coord};
 
@@ -786,11 +824,21 @@ EditResult Workbook::set_cell(
         RawCellState commit_before = before;
         RawCellState commit_after = after;
         std::string msg = message;
+        CellChange ch{sh->name, coord, std::move(commit_before), std::move(commit_after)};
         if (col().schema.encrypted) {
-            redact_state(commit_before);
-            redact_state(commit_after);
+            redact_state(ch.before);
+            redact_state(ch.after);
+            ch.encrypted = true;
+            ch.before_hash = before_blob_hash;
+            ch.after_hash = hash_encrypted_blob(col().get_encrypted_blob(coord.row));
             if (msg.empty()) {
                 msg = "Set encrypted " + sh->name + "!" + coord.to_a1();
+            }
+            if (!trimmed.empty() && msg.find(trimmed) != std::string::npos) {
+                msg = "Set encrypted " + sh->name + "!" + coord.to_a1();
+            }
+            if (!trimmed.empty() && audit_meta.rationale.find(trimmed) != std::string::npos) {
+                audit_meta.rationale = "[redacted: encrypted column]";
             }
         } else if (msg.empty()) {
             msg = "Set " + sh->name + "!" + coord.to_a1() + " = " + std::string(raw_input);
@@ -800,7 +848,8 @@ EditResult Workbook::set_cell(
             author,
             actor_type,
             std::move(msg),
-            {CellChange{sh->name, coord, std::move(commit_before), std::move(commit_after)}});
+            {std::move(ch)},
+            std::move(audit_meta));
     }
     return res;
 }
@@ -1767,6 +1816,9 @@ EditResult Workbook::set_cells_batch(
 
     for (const auto& [coord, raw] : edits) {
         RawCellState before = capture_raw_state(sh->name, coord);
+        const std::string before_blob_hash = (coord.col < sh->columns.size() && sh->columns[coord.col].schema.encrypted)
+            ? hash_encrypted_blob(sh->columns[coord.col].get_encrypted_blob(coord.row))
+            : std::string{};
         auto er = set_cell(sh->name, coord, raw, author, "human", "", false);
         if (!er.ok) {
             // Roll back what was applied so far: the batch is all-or-nothing
@@ -1780,12 +1832,15 @@ EditResult Workbook::set_cells_batch(
         undo_changes.push_back(CellChange{sh->name, coord, before, after});
 
         const Column& col = sh->columns[coord.col];
-        RawCellState cb = before, ca = after;
+        CellChange ch{sh->name, coord, before, after};
         if (col.schema.encrypted) {
-            redact_state(cb);
-            redact_state(ca);
+            redact_state(ch.before);
+            redact_state(ch.after);
+            ch.encrypted = true;
+            ch.before_hash = before_blob_hash;
+            ch.after_hash = hash_encrypted_blob(col.get_encrypted_blob(coord.row));
         }
-        commit_changes.push_back(CellChange{sh->name, coord, std::move(cb), std::move(ca)});
+        commit_changes.push_back(std::move(ch));
         res.value = er.value;
     }
 

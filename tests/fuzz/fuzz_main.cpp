@@ -17,6 +17,7 @@
 #include "mcp/aegis_file.hpp"
 #include "mcp/json.hpp"
 #include "security/crypto.hpp"
+#include "security/pii_scanner.hpp"
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 #include "fuzz_util.hpp"
@@ -419,6 +420,15 @@ int main(int argc, char** argv) {
                    if (!sandbox.register_module("m", in, err)) return false;
                    for (const char* fn : {"f", "calc_tax", "spin", "read_oob", "sum"}) (void)sandbox.call("m", fn, {2.0, 3.0});
                    return true;
+               });
+
+    // PII scanner: arbitrary cell strings must complete in linear time without crashing
+    f.campaign("pii",
+               {to_bytes("900115-1234567"), to_bytes("4532-0151-1283-0366"), to_bytes("alice@example.co.kr"),
+                to_bytes("010-1234-5678"), to_bytes("+82-10-9876-5432"), to_bytes("sk-proj-AbCdEf1234567890XyZwVu9876"),
+                to_bytes("AKIAIOSFODNN7EXAMPLE"), to_bytes("2026-11-29")},
+               1 << 14, [](const Bytes& in) {
+                   return security::PiiScanner::detect_cell_pii(to_string(in)).has_value();
                });
 
     // .aegis documents (JSON on disk)

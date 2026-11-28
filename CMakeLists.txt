@@ -69,6 +69,7 @@ add_library(aegis_security STATIC
     src/security/safe_io.cpp
     src/security/wasm_sandbox.cpp
     src/security/gatekeeper.cpp
+    src/security/pii_scanner.cpp
 )
 target_link_libraries(aegis_security PUBLIC aegis_core)
 if(WIN32)

@@ -44,4 +44,14 @@ bool load_aegis_file(
     const std::string& utf8_path,
     std::string& out_error);
 
+// Exports the workbook's versioned audit trail as JSON or CSV.
+// Fail-closed: encrypted columns are always masked ("<ENCRYPTED>") with hash metadata only.
+[[nodiscard]] std::string export_audit_trail_json(
+    const Workbook& wb,
+    std::optional<ActorKind> actor_filter = std::nullopt);
+
+[[nodiscard]] std::string export_audit_trail_csv(
+    const Workbook& wb,
+    std::optional<ActorKind> actor_filter = std::nullopt);
+
 } // namespace aegis::mcp
