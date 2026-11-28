@@ -1,5 +1,7 @@
 #include "gui/dialogs.hpp"
 
+#include "core/schema_contract.hpp"
+
 #include <commdlg.h>
 #include <commctrl.h>
 
@@ -200,6 +202,11 @@ struct ColDlgState {
     HWND edit_key = nullptr;
     HWND edit_pass = nullptr;
     HWND edit_pass2 = nullptr;
+    HWND chk_not_null = nullptr;
+    HWND chk_unique = nullptr;
+    HWND edit_regex = nullptr;
+    HWND edit_min = nullptr;
+    HWND edit_max = nullptr;
     ColumnDialogResult result{};
 };
 
@@ -284,10 +291,28 @@ LRESULT CALLBACK col_dlg_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     }
                 }
 
+                ColumnSchema contract_probe = st->result.schema;
+                contract_probe.type = chosen_type;
+                contract_probe.unit = parsed_unit;
+                contract_probe.not_null = SendMessageW(st->chk_not_null, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                contract_probe.unique = SendMessageW(st->chk_unique, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                contract_probe.regex_pattern = std::string(trim_sv(read_win_str(st->edit_regex)));
+                contract_probe.min_val = std::string(trim_sv(read_win_str(st->edit_min)));
+                contract_probe.max_val = std::string(trim_sv(read_win_str(st->edit_max)));
+                if (auto why = validate_contract_definition(contract_probe)) {
+                    MessageBoxW(hwnd, utf8_to_wide(*why).c_str(), L"데이터 계약 오류", MB_ICONWARNING);
+                    return 0;
+                }
+
                 st->result.accepted = true;
                 st->result.schema.name = cname;
                 st->result.schema.type = chosen_type;
                 st->result.schema.unit = parsed_unit;
+                st->result.schema.not_null = contract_probe.not_null;
+                st->result.schema.unique = contract_probe.unique;
+                st->result.schema.regex_pattern = contract_probe.regex_pattern;
+                st->result.schema.min_val = contract_probe.min_val;
+                st->result.schema.max_val = contract_probe.max_val;
                 st->result.schema.encrypted = want_enc;
                 st->result.schema.key_id = want_enc ? kid : "";
                 st->result.encryption_changed = (want_enc != st->orig_encrypted);
@@ -391,6 +416,61 @@ std::optional<std::string> prompt_text_dialog(
     run_modal_loop(dlg, owner, st.done);
     if (!st.accepted) return std::nullopt;
     return st.text;
+}
+
+std::optional<std::string> prompt_multiline_dialog(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& label,
+    const std::string& initial) {
+    static bool registered = false;
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = prompt_wnd_proc;
+        wc.hInstance = hinst;
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.lpszClassName = L"AegisMultiPromptModalClass";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    set_dialog_dpi(owner);
+    PromptState st;
+    const int DW = 740, DH = 470;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AegisMultiPromptModalClass", title.c_str(),
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(DW), S(DH), owner, nullptr, hinst, &st);
+    if (!dlg) return std::nullopt;
+
+    // Edit controls want CRLF line breaks
+    std::string crlf;
+    for (char c : initial) {
+        if (c == '\n') crlf += "\r\n";
+        else if (c != '\r') crlf.push_back(c);
+    }
+    HFONT font = get_ui_font();
+    HWND lbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE, S(16), S(12), S(692), S(84), dlg,
+                               nullptr, hinst, nullptr);
+    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(crlf).c_str(),
+                              WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
+                                  ES_AUTOVSCROLL | ES_WANTRETURN,
+                              S(16), S(102), S(692), S(270), dlg, nullptr, hinst, nullptr);
+    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"확인", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  S(532), S(384), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                      S(624), S(384), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+    for (HWND h : {lbl, st.edit, ok_btn, cancel_btn}) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+    center_over_owner(dlg, owner, S(DW), S(DH));
+    SetFocus(st.edit);
+    run_modal_loop(dlg, owner, st.done);
+    if (!st.accepted) return std::nullopt;
+    std::string out;
+    for (char c : st.text)
+        if (c != '\r') out.push_back(c);
+    return out;
 }
 
 FilterChoice filter_checklist(HWND owner, const std::wstring& title, std::map<std::string, bool>& values) {
@@ -548,7 +628,7 @@ ColumnDialogResult column_schema_dialog(
     st.orig_encrypted = current.encrypted;
     st.result.schema = current;
 
-    const int DW = 470, DH = 400;
+    const int DW = 470, DH = 590;
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         L"AegisColSchemaModalClass",
@@ -614,12 +694,39 @@ ColumnDialogResult column_schema_dialog(
                                 L"⚠ 암호를 잊으면 암호화된 데이터는 누구도 복구할 수 없습니다.\n   이미 있는 키 ID를 입력하면 그 키의 암호로 확인합니다.",
                                 WS_CHILD | WS_VISIBLE, S(16), S(270), S(430), S(40), dlg, nullptr, hinst, nullptr);
 
-    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"적용", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                  S(264), S(318), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
-    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                      S(356), S(318), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+    // ---- Data contract (rows that break it are rejected on edit and quarantined on import/paste) ----
+    HWND contract_hdr = CreateWindowExW(0, L"STATIC",
+                                        L"데이터 계약 (위반 행은 _Quarantine_ 시트로 격리)",
+                                        WS_CHILD | WS_VISIBLE, S(16), S(318), S(430), S(40), dlg, nullptr, hinst, nullptr);
+    st.chk_not_null = CreateWindowExW(0, L"BUTTON", L"빈 값 금지 (not null)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      S(16), S(364), S(200), S(24), dlg, nullptr, hinst, nullptr);
+    SendMessageW(st.chk_not_null, BM_SETCHECK, current.not_null ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.chk_unique = CreateWindowExW(0, L"BUTTON", L"중복 금지 (unique)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                    S(230), S(364), S(210), S(24), dlg, nullptr, hinst, nullptr);
+    SendMessageW(st.chk_unique, BM_SETCHECK, current.unique ? BST_CHECKED : BST_UNCHECKED, 0);
+    mk_lbl(L"정규식:", 396);
+    st.edit_regex = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.regex_pattern).c_str(),
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    S(150), S(396), S(290), S(24), dlg, nullptr, hinst, nullptr);
+    mk_lbl(L"최소 / 최대:", 432);
+    st.edit_min = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.min_val).c_str(),
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                  S(150), S(432), S(140), S(24), dlg, nullptr, hinst, nullptr);
+    st.edit_max = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.max_val).c_str(),
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                  S(300), S(432), S(140), S(24), dlg, nullptr, hinst, nullptr);
+    HWND contract_hint = CreateWindowExW(0, L"STATIC",
+                                         L"예) 정규식 ORD-\\d{6}  ·  숫자 0 ~ 1000000\n     날짜 2020-01-01 ~ 2030-12-31  ·  비우면 제한 없음",
+                                         WS_CHILD | WS_VISIBLE, S(16), S(464), S(430), S(40), dlg, nullptr, hinst, nullptr);
 
-    for (HWND h : {st.edit_name, st.combo_type, st.combo_unit, st.chk_enc, st.edit_key, st.edit_pass, st.edit_pass2, warn, ok_btn, cancel_btn}) {
+    HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"적용", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  S(264), S(510), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+    HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                      S(356), S(510), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+
+    for (HWND h : {st.edit_name, st.combo_type, st.combo_unit, st.chk_enc, st.edit_key, st.edit_pass, st.edit_pass2, warn,
+                   contract_hdr, st.chk_not_null, st.chk_unique, st.edit_regex, st.edit_min, st.edit_max, contract_hint,
+                   ok_btn, cancel_btn}) {
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
     sync_enc_controls(&st);

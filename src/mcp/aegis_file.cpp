@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 namespace aegis::mcp {
@@ -66,6 +67,32 @@ CellStyle style_from_json(const JsonValue& o) {
     if (const auto* v = o.get("nf"); v && v->as_string()) st.num_format = *v->as_string();
     if (const auto* v = o.get("wrap"); v && v->as_bool()) st.wrap = *v->as_bool();
     return st;
+}
+
+void contract_fields_to_json(const ColumnSchema& cs, JsonValue& co) {
+    if (cs.not_null) co["not_null"] = true;
+    if (cs.unique) co["unique"] = true;
+    if (!cs.regex_pattern.empty()) co["regex"] = cs.regex_pattern;
+    if (!cs.min_val.empty()) co["min"] = cs.min_val;
+    if (!cs.max_val.empty()) co["max"] = cs.max_val;
+}
+
+// Bounds may be written as JSON numbers in hand-made schema files; keep their exact text
+std::string bound_text(const JsonValue* v) {
+    if (!v) return {};
+    if (auto s = v->as_string()) return std::string(trim_sv(*s));
+    if (auto i = v->as_int()) return std::to_string(*i);
+    if (auto d = v->as_double()) return format_double_roundtrip(*d);
+    return {};
+}
+
+void contract_fields_from_json(const JsonValue& cv, ColumnSchema& cs) {
+    if (const auto* v = cv.get("not_null"); v && v->as_bool()) cs.not_null = *v->as_bool();
+    if (const auto* v = cv.get("unique"); v && v->as_bool()) cs.unique = *v->as_bool();
+    if (const auto* v = cv.get("regex"); v && v->as_string()) cs.regex_pattern = *v->as_string();
+    else if (const auto* v2 = cv.get("regex_pattern"); v2 && v2->as_string()) cs.regex_pattern = *v2->as_string();
+    cs.min_val = bound_text(cv.get("min") ? cv.get("min") : cv.get("min_val"));
+    cs.max_val = bound_text(cv.get("max") ? cv.get("max") : cv.get("max_val"));
 }
 
 JsonValue coord_json(CellCoord c) {
@@ -128,6 +155,7 @@ bool save_aegis_file(
             co["key_id"] = col.schema.key_id;
             if (!col.schema.enc_uid.empty()) co["enc_uid"] = col.schema.enc_uid;
             co["width_px"] = static_cast<int64_t>(col.schema.width_px);
+            contract_fields_to_json(col.schema, co);
 
             JsonArray vals_arr;
             JsonArray forms_arr;
@@ -275,6 +303,23 @@ bool save_aegis_file(
         sheets_arr.push_back(std::move(sh_obj));
     }
     root["sheets"] = std::move(sheets_arr);
+
+    // Workbook exchange rates (absent in files without currency conversion)
+    if (!wb.fx_rates().empty() || wb.fx_rates().valuation_date) {
+        JsonValue fx = JsonValue::object();
+        if (wb.fx_rates().valuation_date) fx["valuation_date"] = wb.fx_rates().valuation_date->to_string();
+        JsonArray rates;
+        for (const auto& r : wb.fx_rates().rates()) {
+            JsonValue o = JsonValue::object();
+            o["date"] = r.date.to_string();
+            o["base"] = std::string(to_string(r.base));
+            o["quote"] = std::string(to_string(r.quote));
+            o["rate"] = r.rate.to_string(); // exact Decimal128 text, never a JSON double
+            rates.push_back(std::move(o));
+        }
+        fx["rates"] = std::move(rates);
+        root["fx"] = std::move(fx);
+    }
 
     // 3. Git commit history
     JsonArray commits_arr;
@@ -477,6 +522,14 @@ bool load_aegis_file(
             if (const auto* u2 = cv.get("enc_uid"); u2 && u2->as_string()) cs.enc_uid = *u2->as_string();
             if (const auto* w = cv.get("width_px"); w && w->as_int()) {
                 cs.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*w->as_int(), 40, 1790));
+            }
+            contract_fields_from_json(cv, cs);
+            if (validate_contract_definition(cs)) {
+                // A damaged contract must not block opening the data: drop the rules, keep the cells
+                cs.not_null = cs.unique = false;
+                cs.regex_pattern.clear();
+                cs.min_val.clear();
+                cs.max_val.clear();
             }
             schemas.push_back(std::move(cs));
         }
@@ -727,10 +780,103 @@ bool load_aegis_file(
         }
     }
 
+    if (const auto* fx = root.get("fx"); fx && fx->is_object()) {
+        ExchangeRateTable table;
+        if (const auto* vd = fx->get("valuation_date"); vd && vd->as_string()) table.valuation_date = IsoDate::parse(*vd->as_string());
+        if (const auto* rates = fx->get("rates"); rates && rates->as_array()) {
+            for (const auto& o : *rates->as_array()) {
+                const auto *d = o.get("date"), *b = o.get("base"), *q = o.get("quote"), *r = o.get("rate");
+                if (!d || !d->as_string() || !b || !b->as_string() || !q || !q->as_string() || !r || !r->as_string()) continue;
+                auto date = IsoDate::parse(*d->as_string());
+                auto base = parse_currency(*b->as_string());
+                auto quote = parse_currency(*q->as_string());
+                auto rate = Decimal128::parse(*r->as_string());
+                if (!date || !base || !quote || !rate) continue;
+                std::string ignored;
+                table.set_rate(FxRate{*date, *base, *quote, *rate}, ignored);
+            }
+        }
+        wb.load_fx_rates(std::move(table));
+    }
+
     out_keystore.attach_to_workbook(wb);
     wb.rebuild_dag_and_recalc_all();
     out_wb = std::move(wb);
     return true;
+}
+
+std::optional<SchemaContractFile> parse_schema_contract(std::string_view json_text, std::string& out_error) {
+    std::string perr;
+    auto root = JsonValue::parse(json_text, perr);
+    if (!root || !root->is_object()) {
+        out_error = "Malformed schema JSON: " + perr;
+        return std::nullopt;
+    }
+    SchemaContractFile f;
+    if (const auto* s = root->get("sheet"); s && s->as_string()) f.sheet = *s->as_string();
+    if (const auto* h = root->get("header_rows"); h && h->as_int()) f.header_rows = static_cast<uint64_t>(std::clamp<int64_t>(*h->as_int(), 0, 100));
+    const auto* cols = root->get("columns");
+    if (!cols || !cols->as_array() || cols->as_array()->empty()) {
+        out_error = "Schema needs a non-empty \"columns\" array";
+        return std::nullopt;
+    }
+    for (const auto& cv : *cols->as_array()) {
+        ColumnSchema cs;
+        const auto* n = cv.get("name");
+        if (!n || !n->as_string() || trim_sv(*n->as_string()).empty()) {
+            out_error = "Every schema column needs a \"name\"";
+            return std::nullopt;
+        }
+        cs.name = std::string(trim_sv(*n->as_string()));
+        bool unit_type = false;
+        if (const auto* t = cv.get("type"); t && t->as_string()) {
+            const std::string up = ascii_upper(trim_sv(*t->as_string()));
+            if (up == "UNIT" || up == "CURRENCY") {
+                cs.type = StrongType::Decimal128;
+                unit_type = true;
+            } else if (auto st = parse_strong_type(up)) {
+                cs.type = *st;
+            } else {
+                out_error = cs.name + ": unknown type '" + *t->as_string() + "' (Text, Decimal128, Int64, Double, Date, Bool, Unit, Any)";
+                return std::nullopt;
+            }
+        }
+        if (const auto* u = cv.get("unit"); u && u->as_string() && !trim_sv(*u->as_string()).empty()) {
+            auto parsed = Unit::parse(*u->as_string());
+            if (!parsed) {
+                out_error = cs.name + ": unknown unit '" + *u->as_string() + "'";
+                return std::nullopt;
+            }
+            cs.unit = *parsed;
+        } else if (unit_type) {
+            out_error = cs.name + ": type Unit needs a \"unit\" (e.g. \"USD\", \"kg\")";
+            return std::nullopt;
+        }
+        contract_fields_from_json(cv, cs);
+        if (auto why = validate_contract_definition(cs)) {
+            out_error = cs.name + ": " + *why;
+            return std::nullopt;
+        }
+        f.columns.push_back(std::move(cs));
+    }
+    return f;
+}
+
+std::optional<SchemaContractFile> load_schema_contract_file(const std::string& utf8_path, std::string& out_error) {
+    std::ifstream in(std::filesystem::path(utf8_to_wide_path(utf8_path)), std::ios::binary);
+    if (!in) {
+        out_error = "Cannot open schema file: " + utf8_path;
+        return std::nullopt;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text.size() > 4 * 1024 * 1024) {
+        out_error = "Schema file too large";
+        return std::nullopt;
+    }
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF)
+        text.erase(0, 3);
+    return parse_schema_contract(text, out_error);
 }
 
 } // namespace aegis::mcp

@@ -183,13 +183,77 @@ CsvImportReport import_csv_safe(
             " potential CSV formula injection payload(s).");
     }
 
-    // Infer strict column types if requested
+    // ---- Schema contract: split rows into loaded and quarantined ----
+    std::vector<ColumnSchema> contract = opts.contract;
+    if (contract.empty() && opts.reuse_sheet_contract) {
+        if (const Sheet* existing = wb.get_sheet(sheet_name)) {
+            for (const auto& col : existing->columns) {
+                if (!col.schema.has_contract()) continue;
+                ColumnSchema rule = col.schema;
+                rule.encrypted = false; // an import never inherits encryption state
+                rule.key_id.clear();
+                rule.enc_uid.clear();
+                contract.push_back(std::move(rule));
+            }
+        }
+    }
+    std::vector<int> contract_of(ncols, -1);
+    std::vector<char> keep(rows.size(), 1);
+    if (!contract.empty()) {
+        rep.contract_applied = true;
+        std::vector<std::string> missing;
+        contract_of = bind_contract_columns(contract, headers, missing);
+        for (const auto& m : missing) {
+            auto it = std::find_if(contract.begin(), contract.end(), [&](const ColumnSchema& r) { return r.name == m; });
+            if (it != contract.end() && it->not_null) {
+                // Quarantining every row for a missing required column would only hide the real problem
+                rep.ok = false;
+                rep.error = "Required (not_null) contract column missing from CSV header: " + m;
+                return rep;
+            }
+            rep.warnings.push_back("Contract column not found in CSV header: " + m);
+        }
+        ContractValidator validator(contract);
+        if (!validator.ok()) {
+            rep.ok = false;
+            rep.error = "Invalid column contract: " + validator.error();
+            return rep;
+        }
+        std::vector<std::string_view> fields(contract.size());
+        for (size_t r = start_row; r < rows.size(); ++r) {
+            std::fill(fields.begin(), fields.end(), std::string_view{});
+            for (uint32_t c = 0; c < ncols; ++c) {
+                if (contract_of[c] >= 0 && c < rows[r].size()) fields[static_cast<size_t>(contract_of[c])] = rows[r][c];
+            }
+            auto reasons = validator.check_row(fields);
+            if (reasons.empty()) continue;
+            keep[r] = 0;
+            QuarantineRow q;
+            q.source_row = r + 1;
+            for (size_t i = 0; i < reasons.size(); ++i) {
+                q.reason += (i ? "; " : "") + reasons[i];
+                ++rep.violation_counts[reasons[i].substr(0, reasons[i].find(':'))];
+            }
+            q.fields = rows[r];
+            q.fields.resize(ncols);
+            rep.quarantined.push_back(std::move(q));
+        }
+        rep.rows_quarantined = rep.quarantined.size();
+    }
+
+    // Infer strict column types if requested (contract columns use the contract's type)
     std::vector<ColumnSchema> schemas;
     schemas.reserve(ncols);
     for (uint32_t c = 0; c < ncols; ++c) {
         ColumnSchema cs;
         cs.name = headers[c];
         cs.type = StrongType::Any;
+        if (contract_of[c] >= 0) {
+            cs = contract[static_cast<size_t>(contract_of[c])];
+            cs.name = headers[c];
+            schemas.push_back(std::move(cs));
+            continue;
+        }
 
         if (opts.infer_schema && start_row < rows.size()) {
             bool all_empty = true;
@@ -199,7 +263,7 @@ CsvImportReport import_csv_safe(
             bool any_leading_zero_code = false;
 
             for (size_t r = start_row; r < rows.size(); ++r) {
-                if (c >= rows[r].size()) continue;
+                if (!keep[r] || c >= rows[r].size()) continue;
                 std::string_view v = trim_sv(rows[r][c]);
                 if (v.empty()) continue;
                 all_empty = false;
@@ -234,7 +298,8 @@ CsvImportReport import_csv_safe(
     }
 
     uint64_t out_r = 0;
-    for (size_t r = start_row; r < rows.size(); ++r, ++out_r) {
+    for (size_t r = start_row; r < rows.size(); ++r) {
+        if (!keep[r]) continue;
         for (uint32_t c = 0; c < rows[r].size(); ++c) {
             const std::string& cell_str = rows[r][c];
             if (cell_str.empty()) continue;
@@ -245,10 +310,21 @@ CsvImportReport import_csv_safe(
                 sh->columns[c].set_value(out_r, CellValue::from_string(cell_str));
             }
         }
+        ++out_r;
     }
     sh->max_row = out_r;
     rep.rows_loaded = out_r;
     rep.cols_loaded = ncols;
+    if (rep.contract_applied) {
+        const std::string loaded_name = sh->name; // write_quarantine may add a sheet and move `sh`
+        std::string qerr;
+        if (!wb.write_quarantine(loaded_name, headers, rep.quarantined, true, qerr)) {
+            rep.ok = false;
+            rep.error = qerr;
+            return rep;
+        }
+        if (rep.rows_quarantined > 0) rep.quarantine_sheet = quarantine_sheet_name(loaded_name);
+    }
     return rep;
 }
 

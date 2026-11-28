@@ -44,6 +44,17 @@ struct ColumnSchema {
     // "sheet:column:row" AAD it survives renames, row inserts/deletes and sorting.
     // Empty on an encrypted column = legacy v1 AAD (migrated on first unlock).
     std::string enc_uid;
+
+    // ---- Data contract (enforced on edits, imports and pastes; see core/schema_contract.hpp) ----
+    bool not_null = false;      // blank values are rejected
+    bool unique = false;        // no two non-blank values may be equal
+    std::string regex_pattern;  // whole-value match (RegexLite syntax); empty = none
+    std::string min_val;        // inclusive bound: Decimal128 for numbers, YYYY-MM-DD for dates
+    std::string max_val;
+
+    [[nodiscard]] bool has_contract() const noexcept {
+        return not_null || unique || !regex_pattern.empty() || !min_val.empty() || !max_val.empty();
+    }
 };
 
 // Generates a random 128-bit hex identifier (not secret; uniqueness only)

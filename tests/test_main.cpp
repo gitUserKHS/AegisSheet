@@ -1,4 +1,7 @@
 #include "core/autofill.hpp"
+#include "core/currency.hpp"
+#include "core/regex_lite.hpp"
+#include "core/schema_contract.hpp"
 #include "core/dag.hpp"
 #include "core/formula.hpp"
 #include "core/simd_kernels.hpp"
@@ -1922,6 +1925,485 @@ bool test_hostile_inputs() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 1: currency / FX, column contracts + quarantine, formula X-Ray
+// ---------------------------------------------------------------------------
+aegis::CellValue val(const aegis::Workbook& wb, std::string_view sh, const char* a1) {
+    return wb.get_cell_value(sh, *aegis::CellCoord::from_a1(a1), false);
+}
+
+bool dec_is(const aegis::CellValue& v, const char* expect) {
+    auto d = v.as_decimal();
+    return v.is_numeric() && d && *d == aegis::Decimal128::from_string(expect);
+}
+
+// 34. ISO 4217 currencies, exchange-rate table, CONVERT_FX and currency-safe arithmetic
+bool test_currency_and_fx() {
+    using namespace aegis;
+    // ISO 4217 codes: every code round-trips; upper case required except the original four
+    for (auto code : iso4217_codes()) {
+        auto c = parse_currency(code);
+        EXPECT_TRUE(c.has_value());
+        EXPECT_EQ(to_string(*c), code);
+    }
+    EXPECT_TRUE(iso4217_codes().size() > 150);
+    EXPECT_TRUE(parse_currency("CHF").has_value());
+    EXPECT_TRUE(!parse_currency("chf").has_value());
+    EXPECT_TRUE(parse_currency("usd").has_value()); // legacy spelling still accepted
+    EXPECT_TRUE(!parse_currency("XXX").has_value());
+    EXPECT_TRUE(!parse_currency("ABC").has_value());
+    EXPECT_TRUE(!Unit::parse("all").has_value()); // "ALL" is a currency only in upper case
+    EXPECT_EQ(currency_minor_units(*parse_currency("KRW")), 0);
+    EXPECT_EQ(currency_minor_units(*parse_currency("USD")), 2);
+    EXPECT_EQ(currency_minor_units(*parse_currency("KWD")), 3);
+    auto gbp = Unit::parse("GBP");
+    EXPECT_TRUE(gbp && gbp->is_pure_currency() && gbp->to_string() == "GBP");
+    auto krw_kg = Unit::parse("KRW/kg");
+    EXPECT_TRUE(krw_kg && !krw_kg->is_pure_currency());
+
+    Workbook wb;
+    wb.create_sheet("FX");
+    wb.set_cell("FX", {0, 0}, "1000 KRW");
+    wb.set_cell("FX", {0, 1}, "10 USD");
+    wb.set_cell("FX", {0, 2}, "=A1+B1");
+    wb.set_cell("FX", {0, 3}, "=CONVERT_FX(10, \"USD\", \"KRW\")");
+    wb.set_cell("FX", {0, 4}, "100 EUR");
+    wb.set_cell("FX", {0, 5}, "=CONVERT_FX(E1, \"USD\", \"KRW\")");
+    // Without a table: mixing currencies is #UNIT!, conversion has no rate
+    EXPECT_EQ(val(wb, "FX", "C1").error(), ErrorCode::UnitMismatch);
+    EXPECT_EQ(val(wb, "FX", "D1").error(), ErrorCode::NA);
+    EXPECT_EQ(val(wb, "FX", "F1").error(), ErrorCode::UnitMismatch); // EUR amount declared as USD
+
+    std::string err;
+    auto table = ExchangeRateTable::parse_text(
+        "# rates\n기준일 2026-01-31\n2026-01-31 USD KRW 1350.25\n2026-02-28 USD KRW 1400\n2026-01-31 EUR USD 1.08\n", err);
+    EXPECT_TRUE(table.has_value());
+    EXPECT_EQ(table->rates().size(), size_t(3));
+    wb.set_fx_rates(*table);
+
+    // KRW + USD converts the right operand into the left currency at the valuation date
+    auto c1 = val(wb, "FX", "C1");
+    EXPECT_TRUE(dec_is(c1, "14502.5"));
+    EXPECT_EQ(c1.unit.to_string(), "KRW");
+    auto d1 = val(wb, "FX", "D1");
+    EXPECT_TRUE(dec_is(d1, "13502.5") && d1.unit.currency == *parse_currency("KRW"));
+
+    // Exchange-rate edits are undoable and recalculate dependents
+    EXPECT_TRUE(wb.undo());
+    EXPECT_TRUE(wb.fx_rates().empty());
+    EXPECT_EQ(val(wb, "FX", "C1").error(), ErrorCode::UnitMismatch);
+    EXPECT_TRUE(wb.redo());
+    EXPECT_TRUE(dec_is(val(wb, "FX", "C1"), "14502.5"));
+
+    auto eval = [&](const char* f) {
+        wb.set_cell("FX", {5, 0}, f);
+        return val(wb, "FX", "A6");
+    };
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(10, \"USD\", \"KRW\", \"2026-02-28\")"), "14000"));
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(10, \"USD\", \"KRW\", DATE(2026,3,15))"), "14000")); // latest quote on/before
+    EXPECT_EQ(eval("=CONVERT_FX(10, \"USD\", \"KRW\", \"2026-01-01\")").error(), ErrorCode::NA); // no quote yet
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(13502.5, \"KRW\", \"USD\")"), "10"));                 // inverse divides exactly
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(100, \"KRW\", \"USD\")"), "0.074060359"));            // half-up at 9 digits
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(100, \"EUR\", \"KRW\")"), "145827"));                 // EUR->USD->KRW
+    {
+        ColumnSchema dcol;
+        dcol.name = "amt";
+        dcol.type = StrongType::Decimal128;
+        wb.create_sheet("Dec", {dcol});
+        wb.set_cell("Dec", {0, 0}, "1000000000.123456789");
+        auto big = eval("=CONVERT_FX(Dec!A1, \"USD\", \"KRW\")");
+        EXPECT_TRUE(big.is_decimal() && dec_is(big, "1350250000166.697529347")); // exact Decimal128 path
+    }
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(5, \"JPY\", \"JPY\")"), "5"));
+    EXPECT_EQ(eval("=CONVERT_FX(5, \"JPY\", \"CHF\")").error(), ErrorCode::NA);
+    EXPECT_EQ(eval("=CONVERT_FX(5, \"US\", \"KRW\")").error(), ErrorCode::ValueError);
+    EXPECT_EQ(eval("=CONVERT_FX(\"abc\", \"USD\", \"KRW\")").error(), ErrorCode::ValueError);
+    EXPECT_TRUE(dec_is(eval("=CONVERT_FX(B1, \"USD\", \"EUR\")"), "9.259259259")); // 10 / 1.08
+    EXPECT_EQ(eval("=A1-B1").unit.to_string(), "KRW");
+    EXPECT_TRUE(dec_is(eval("=A1-B1"), "-12502.5"));
+    EXPECT_EQ(eval("=A1*B1").error(), ErrorCode::UnitMismatch); // KRW*USD is never meaningful
+
+    // Table validation
+    for (const char* bad : {"2026-01-31 USD USD 1", "2026-01-31 USD KRW -1", "2026-01-31 USD KRW 0", "hello",
+                            "2026-02-30 USD KRW 1", "2026-01-31 USD KRW 1 extra", "기준일 31-01-2026"}) {
+        EXPECT_TRUE(!ExchangeRateTable::parse_text(bad, err).has_value());
+    }
+    EXPECT_TRUE(!ExchangeRateTable::parse_text("2026-01-31 USD KRW 1350\n2026-01-31 KRW USD 0.00074", err).has_value());
+
+    // .aegis round-trip keeps the exact rates and the valuation date
+    const std::string path = temp_path_u8(L"aegis_fx_roundtrip.aegis");
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path, err));
+    Workbook loaded;
+    security::CryptoKeyStore ks2;
+    EXPECT_TRUE(mcp::load_aegis_file(loaded, ks2, path, err));
+    EXPECT_TRUE(loaded.fx_rates() == wb.fx_rates());
+    EXPECT_TRUE(loaded.fx_rates().valuation_date.has_value());
+    EXPECT_TRUE(dec_is(val(loaded, "FX", "C1"), "14502.5"));
+    EXPECT_TRUE(dec_is(val(loaded, "FX", "D1"), "13502.5"));
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+    return true;
+}
+
+// 35. Linear-time regex, column contracts, quarantine imports and the schema file format
+bool test_schema_contracts_and_quarantine() {
+    using namespace aegis;
+    std::string err;
+    // ---- RegexLite ----
+    auto re = RegexLite::compile("ORD-\\d{6}", err);
+    EXPECT_TRUE(re && re->full_match("ORD-123456") && !re->full_match("ORD-12345") && !re->full_match("xORD-123456"));
+    auto alt = RegexLite::compile("(a|b)*c", err);
+    EXPECT_TRUE(alt && alt->full_match("ababc") && alt->full_match("c") && !alt->full_match("abd"));
+    auto ko = RegexLite::compile("[가-힣]+시", err);
+    EXPECT_TRUE(ko && ko->full_match("서울특별시") && !ko->full_match("Seoul"));
+    auto ic = RegexLite::compile("(?i)abc[x-z]", err);
+    EXPECT_TRUE(ic && ic->full_match("ABCY") && !ic->full_match("ABCA"));
+    auto tel = RegexLite::compile("\\d{3}-\\d{4}", err);
+    EXPECT_TRUE(tel && tel->search("tel 555-1234 x") && !tel->search("tel 55-1234") && !tel->full_match("tel 555-1234"));
+    auto anchors = RegexLite::compile("^a.c$", err);
+    EXPECT_TRUE(anchors && anchors->search("abc") && !anchors->search("xabc"));
+    auto opt = RegexLite::compile("colou?r{1,2}s?", err);
+    EXPECT_TRUE(opt && opt->full_match("color") && opt->full_match("colourrs") && !opt->full_match("colourrr"));
+    auto email = RegexLite::compile("[^@\\s]+@[^@\\s]+\\.[a-z]{2,}", err);
+    EXPECT_TRUE(email && email->full_match("kim@example.co") && !email->full_match("kim@@example.co"));
+    // Catastrophic-backtracking patterns run in linear time
+    {
+        auto evil = RegexLite::compile("(a+)+$", err);
+        EXPECT_TRUE(evil.has_value());
+        std::string text(20000, 'a');
+        text.push_back('!');
+        const auto t0 = std::chrono::steady_clock::now();
+        EXPECT_TRUE(!evil->full_match(text));
+        EXPECT_TRUE(evil->search(std::string(20000, 'a')));
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(ms < 2000.0);
+    }
+    for (const char* bad : {"(", "[a", "a{2,1}", "*a", "a{1001}", "\\q", "a)", "(?=x)", "a**"}) {
+        EXPECT_TRUE(!RegexLite::compile(bad, err).has_value());
+    }
+    EXPECT_TRUE(!RegexLite::compile(std::string(100, '(') + "a" + std::string(100, ')'), err).has_value());
+    EXPECT_TRUE(!RegexLite::compile("(a{1000}){1000}", err).has_value()); // program size cap
+
+    // ---- Contract definitions ----
+    ColumnSchema text_col;
+    text_col.name = "code";
+    text_col.type = StrongType::String;
+    text_col.min_val = "1";
+    EXPECT_TRUE(validate_contract_definition(text_col).has_value());
+    ColumnSchema num_col;
+    num_col.name = "amount";
+    num_col.type = StrongType::Decimal128;
+    num_col.min_val = "10";
+    num_col.max_val = "5";
+    EXPECT_TRUE(validate_contract_definition(num_col).has_value());
+    num_col.max_val = "100";
+    EXPECT_TRUE(!validate_contract_definition(num_col).has_value());
+    ColumnSchema bad_re;
+    bad_re.name = "x";
+    bad_re.regex_pattern = "([";
+    EXPECT_TRUE(validate_contract_definition(bad_re).has_value());
+
+    // ---- Interactive edits respect the contract ----
+    Workbook wb;
+    ColumnSchema id;
+    id.name = "id";
+    id.type = StrongType::String;
+    id.not_null = true;
+    id.unique = true;
+    id.regex_pattern = "ORD-\\d{6}";
+    ColumnSchema amount;
+    amount.name = "amount";
+    amount.type = StrongType::Decimal128;
+    amount.unit = *Unit::parse("USD");
+    amount.min_val = "0";
+    amount.max_val = "1000000";
+    ColumnSchema day;
+    day.name = "ordered";
+    day.type = StrongType::IsoDate;
+    day.min_val = "2020-01-01";
+    wb.create_sheet("Orders", {id, amount, day});
+    EXPECT_TRUE(wb.set_cell("Orders", {0, 0}, "ORD-000001").ok);
+    EXPECT_TRUE(!wb.set_cell("Orders", {1, 0}, "ORD-000001").ok); // unique
+    EXPECT_TRUE(!wb.set_cell("Orders", {1, 0}, "ORD-1").ok);      // regex
+    EXPECT_TRUE(wb.set_cell("Orders", {1, 0}, "ORD-000002").ok);
+    EXPECT_TRUE(wb.set_cell("Orders", {0, 0}, "ORD-000001").ok);  // re-entering its own value is fine
+    EXPECT_TRUE(!wb.set_cell("Orders", {0, 1}, "-1").ok);         // min
+    EXPECT_TRUE(!wb.set_cell("Orders", {0, 1}, "2000000").ok);    // max
+    EXPECT_TRUE(wb.set_cell("Orders", {0, 1}, "12.50").ok);
+    EXPECT_TRUE(!wb.set_cell("Orders", {0, 2}, "2019-12-31").ok); // date bound
+    EXPECT_TRUE(wb.set_cell("Orders", {0, 2}, "2026-01-31").ok);
+    EXPECT_TRUE(!wb.set_cell("Orders", {0, 0}, "").ok);           // not null
+    EXPECT_TRUE(wb.undo());                                        // undo replays without contract re-checks
+    auto bad_schema = wb.get_sheet("Orders")->columns[0].schema;
+    bad_schema.regex_pattern = "(";
+    EXPECT_TRUE(!wb.update_column_schema("Orders", 0, bad_schema, err));
+
+    // ---- 100,000-row CSV with 50 deliberate violations ----
+    std::string csv = "id,email,amount,ordered\n";
+    csv.reserve(5'000'000);
+    std::vector<uint64_t> bad_records;
+    for (int i = 0; i < 100000; ++i) {
+        char idbuf[32];
+        std::snprintf(idbuf, sizeof idbuf, "ORD-%06d", i);
+        std::string idv = idbuf, mail = "user" + std::to_string(i) + "@example.com", amt = std::to_string(i % 1000) + ".25",
+                    date = "2026-01-15";
+        if (i % 2000 == 1999) {
+            switch ((i / 2000) % 5) {
+                case 0: idv = "ORD-" + std::to_string(i); break;   // regex
+                case 1: idv = "ORD-000000"; break;                  // duplicate of row 0
+                case 2: mail.clear(); break;                        // not null
+                case 3: amt = "-5"; break;                          // below min
+                default: date = "2026-13-01"; break;                // not a date
+            }
+            bad_records.push_back(static_cast<uint64_t>(i) + 2); // record number, header = 1
+        }
+        csv += idv + "," + mail + "," + amt + "," + date + "\n";
+    }
+    EXPECT_EQ(bad_records.size(), size_t(50));
+    ColumnSchema mail_col;
+    mail_col.name = "Email"; // matched to the header case-insensitively
+    mail_col.type = StrongType::String;
+    mail_col.not_null = true;
+    mail_col.regex_pattern = "[^@]+@[^@]+";
+    security::CsvImportOptions opts;
+    opts.contract = {id, mail_col, amount, day};
+    opts.contract[1].name = "Email";
+    opts.contract[2].unit = Unit{}; // CSV amounts carry no currency
+    Workbook imp;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto rep = security::import_csv_safe(imp, "Orders", std::span<const char>(csv.data(), csv.size()), opts);
+    const double import_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(rep.ok);
+    EXPECT_TRUE(rep.contract_applied);
+    EXPECT_EQ(rep.rows_loaded, uint64_t(99950));
+    EXPECT_EQ(rep.rows_quarantined, uint64_t(50));
+    EXPECT_EQ(rep.quarantine_sheet, std::string("_Quarantine_Orders"));
+    EXPECT_TRUE(import_ms < 30000.0);
+    const Sheet* orders = imp.get_sheet("Orders");
+    const Sheet* quarantine = imp.get_sheet("_Quarantine_Orders");
+    EXPECT_TRUE(orders && quarantine);
+    EXPECT_EQ(orders->max_row, uint64_t(99950));
+    EXPECT_EQ(quarantine->max_row, uint64_t(50));
+    EXPECT_EQ(quarantine->columns[0].schema.name, std::string("_src_row"));
+    EXPECT_EQ(quarantine->columns[1].schema.name, std::string("_reason"));
+    for (uint64_t r = 0; r < 50; ++r) {
+        auto src = imp.get_cell_value("_Quarantine_Orders", {r, 0});
+        EXPECT_TRUE(src.is_int() && static_cast<uint64_t>(std::get<int64_t>(src.data)) == bad_records[r]);
+        EXPECT_TRUE(!imp.get_display_value("_Quarantine_Orders", {r, 1}).empty());
+    }
+    // Every quarantined value is kept as exact text (nothing coerced)
+    EXPECT_EQ(imp.get_display_value("_Quarantine_Orders", {1, 2}), std::string("ORD-000000"));
+    EXPECT_EQ(imp.get_display_value("_Quarantine_Orders", {3, 4}), std::string("-5"));
+    EXPECT_EQ(imp.get_display_value("_Quarantine_Orders", {4, 5}), std::string("2026-13-01"));
+    // Valid rows are strongly typed
+    EXPECT_TRUE(imp.get_cell_value("Orders", {0, 2}).is_decimal());
+    EXPECT_TRUE(imp.get_cell_value("Orders", {0, 3}).is_date());
+    EXPECT_EQ(rep.violation_counts["id"], uint64_t(20));
+    EXPECT_EQ(rep.violation_counts["Email"], uint64_t(10));
+
+    // Re-importing into the same sheet reuses its contract and replaces the quarantine
+    auto rep2 = security::import_csv_safe(imp, "Orders", std::span<const char>(csv.data(), csv.size()));
+    EXPECT_TRUE(rep2.ok && rep2.contract_applied);
+    EXPECT_EQ(rep2.rows_quarantined, uint64_t(50));
+    EXPECT_EQ(imp.get_sheet("_Quarantine_Orders")->max_row, uint64_t(50));
+
+    // Re-checking the imported sheet with a header_rows=1 contract binds by column names (CSV
+    // headers become column names, not a row) and finds nothing left to quarantine
+    ContractReport recheck;
+    EXPECT_TRUE(imp.enforce_contract("Orders", 1, false, recheck, err, &opts.contract));
+    EXPECT_EQ(recheck.checked, uint64_t(99950));
+    EXPECT_EQ(recheck.quarantined, uint64_t(0));
+    // A missing required column is an error, never "quarantine every row"
+    std::vector<ColumnSchema> needs_phone{mail_col};
+    needs_phone[0].name = "phone";
+    EXPECT_TRUE(!imp.enforce_contract("Orders", 1, false, recheck, err, &needs_phone));
+    security::CsvImportOptions phone_opts;
+    phone_opts.contract = needs_phone;
+    Workbook imp2;
+    auto rep3 = security::import_csv_safe(imp2, "Orders", std::span<const char>(csv.data(), 2000), phone_opts);
+    EXPECT_TRUE(!rep3.ok && rep3.error.find("phone") != std::string::npos);
+    needs_phone[0].not_null = false; // optional missing column: only a warning
+    phone_opts.contract = needs_phone;
+    auto rep4 = security::import_csv_safe(imp2, "Orders", std::span<const char>(csv.data(), 2000), phone_opts);
+    EXPECT_TRUE(rep4.ok && !rep4.warnings.empty());
+
+    // ---- Checking an existing sheet and quarantining in place (one undo step) ----
+    Workbook sw;
+    sw.create_sheet("Data");
+    sw.set_cell("Data", {0, 0}, "code");
+    sw.set_cell("Data", {0, 1}, "qty");
+    const char* codes[] = {"A-1", "A-2", "bad", "A-4", "A-2", "A-6"};
+    const char* qtys[] = {"1", "2", "3", "4", "5", "=1-2"};
+    for (uint64_t r = 0; r < 6; ++r) {
+        sw.set_cell("Data", {r + 1, 0}, codes[r]);
+        sw.set_cell("Data", {r + 1, 1}, qtys[r]);
+    }
+    ColumnSchema code_rule;
+    code_rule.name = "CODE";
+    code_rule.unique = true;
+    code_rule.regex_pattern = "A-\\d";
+    ColumnSchema qty_rule;
+    qty_rule.name = "qty";
+    qty_rule.type = StrongType::Int64;
+    qty_rule.min_val = "0";
+    std::vector<ColumnSchema> rules{code_rule, qty_rule};
+    ContractReport cr;
+    EXPECT_TRUE(sw.enforce_contract("Data", 1, false, cr, err, &rules));
+    EXPECT_EQ(cr.checked, uint64_t(6));
+    EXPECT_EQ(cr.quarantined, uint64_t(3)); // "bad" (regex), second A-2 (unique), formula result -1 (min)
+    EXPECT_EQ(sw.get_sheet("Data")->max_row, uint64_t(7)); // dry run changes nothing
+    EXPECT_TRUE(sw.enforce_contract("Data", 1, true, cr, err, &rules));
+    EXPECT_EQ(sw.get_sheet("Data")->max_row, uint64_t(4));
+    EXPECT_EQ(disp(sw, "Data", 3, 0), std::string("A-4"));
+    const Sheet* q = sw.get_sheet("_Quarantine_Data");
+    EXPECT_TRUE(q && q->max_row == 3);
+    EXPECT_EQ(sw.get_display_value("_Quarantine_Data", {0, 0}), std::string("4"));
+    EXPECT_EQ(sw.get_display_value("_Quarantine_Data", {2, 3}), std::string("=1-2")); // formula text kept
+    EXPECT_TRUE(sw.undo());
+    EXPECT_EQ(sw.get_sheet("Data")->max_row, uint64_t(7));
+    EXPECT_TRUE(sw.get_sheet("_Quarantine_Data") == nullptr);
+
+    // ---- Schema file format ----
+    auto sf = mcp::parse_schema_contract(
+        R"({"sheet":"Orders","header_rows":1,"columns":[
+            {"name":"id","type":"Text","not_null":true,"unique":true,"regex":"ORD-\\d{6}"},
+            {"name":"amount","type":"Unit","unit":"USD","min":0,"max":"1000000.5"},
+            {"name":"ordered","type":"Date","min":"2020-01-01"}]})", err);
+    EXPECT_TRUE(sf.has_value());
+    EXPECT_EQ(sf->columns.size(), size_t(3));
+    EXPECT_EQ(sf->columns[1].type, StrongType::Decimal128);
+    EXPECT_EQ(sf->columns[1].unit.to_string(), std::string("USD"));
+    EXPECT_EQ(sf->columns[1].min_val, std::string("0"));
+    EXPECT_TRUE(sf->columns[0].unique && sf->columns[0].not_null);
+    EXPECT_TRUE(!mcp::parse_schema_contract(R"({"columns":[{"name":"a","type":"Unit"}]})", err).has_value());
+    EXPECT_TRUE(!mcp::parse_schema_contract(R"({"columns":[{"name":"a","type":"Money"}]})", err).has_value());
+    EXPECT_TRUE(!mcp::parse_schema_contract(R"({"columns":[{"name":"a","regex":"("}]})", err).has_value());
+    EXPECT_TRUE(!mcp::parse_schema_contract(R"({"columns":[]})", err).has_value());
+
+    // ---- Contracts survive .aegis save/load ----
+    const std::string path = temp_path_u8(L"aegis_contract_roundtrip.aegis");
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path, err));
+    Workbook loaded;
+    security::CryptoKeyStore ks2;
+    EXPECT_TRUE(mcp::load_aegis_file(loaded, ks2, path, err));
+    const auto& ls = loaded.get_sheet("Orders")->columns[0].schema;
+    EXPECT_TRUE(ls.not_null && ls.unique && ls.regex_pattern == "ORD-\\d{6}");
+    EXPECT_EQ(loaded.get_sheet("Orders")->columns[1].schema.max_val, std::string("1000000"));
+    EXPECT_TRUE(!loaded.set_cell("Orders", {5, 0}, "ORD-000002").ok); // still enforced after reload
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+    return true;
+}
+
+// 36. Formula X-Ray: lineage, cycle paths, recalculation timings and the MCP tool
+bool test_formula_xray() {
+    using namespace aegis;
+    Workbook wb;
+    wb.create_sheet("Main");
+    wb.create_sheet("Secret");
+    wb.set_cell("Main", {0, 0}, "1");             // A1
+    wb.set_cell("Main", {0, 1}, "=A1*2");         // B1
+    wb.set_cell("Main", {0, 2}, "=B1+1");         // C1
+    wb.set_cell("Main", {0, 3}, "=SUM(A1:C1)");   // D1
+    wb.set_cell("Main", {0, 4}, "=D1*2+Secret!A1"); // E1
+    wb.set_cell("Secret", {0, 0}, "=40+2");
+
+    auto lin = wb.formula_lineage("Main", *CellCoord::from_a1("E1"));
+    EXPECT_TRUE(lin.center_has_formula);
+    EXPECT_TRUE(lin.center_eval_us >= 0.0);
+    auto has = [](const std::vector<LineageNode>& v, const std::string& label, int depth) {
+        return std::any_of(v.begin(), v.end(), [&](const LineageNode& n) { return n.label == label && (depth < 0 || n.depth == depth); });
+    };
+    EXPECT_TRUE(has(lin.precedents, "Main!D1", 1));
+    EXPECT_TRUE(has(lin.precedents, "Secret!A1", 1));
+    EXPECT_TRUE(has(lin.precedents, "Main!A1:C1", 2)); // the range argument itself
+    EXPECT_TRUE(has(lin.precedents, "Main!B1", 2));    // formulas inside the range are followed
+    EXPECT_TRUE(has(lin.precedents, "Main!C1", 2));
+    EXPECT_TRUE(has(lin.precedents, "Main!A1", -1));
+    EXPECT_TRUE(!lin.in_cycle && lin.cycle_path.empty());
+    auto range_node = std::find_if(lin.precedents.begin(), lin.precedents.end(), [](const LineageNode& n) { return n.is_range; });
+    EXPECT_TRUE(range_node != lin.precedents.end() && range_node->range_end == *CellCoord::from_a1("C1"));
+
+    auto down = wb.formula_lineage("Main", *CellCoord::from_a1("A1"));
+    EXPECT_TRUE(!down.center_has_formula);
+    EXPECT_TRUE(has(down.dependents, "Main!B1", 1));
+    EXPECT_TRUE(has(down.dependents, "Main!D1", 1)); // through the range A1:C1
+    EXPECT_TRUE(has(down.dependents, "Main!C1", 2));
+    EXPECT_TRUE(has(down.dependents, "Main!E1", 2));
+    auto shallow = wb.formula_lineage("Main", *CellCoord::from_a1("A1"), 1);
+    EXPECT_TRUE(!has(shallow.dependents, "Main!E1", -1));
+    auto tiny = wb.formula_lineage("Main", *CellCoord::from_a1("A1"), 8, 2);
+    EXPECT_TRUE(tiny.truncated && tiny.dependents.size() + tiny.precedents.size() <= 2);
+
+    // Cycle through the center: X1 -> Y1 -> Z1 -> X1
+    wb.set_cell("Main", {9, 0}, "=C10+1"); // A10
+    wb.set_cell("Main", {9, 1}, "=A10+1"); // B10
+    wb.set_cell("Main", {9, 2}, "=B10+1"); // C10
+    auto cyc = wb.formula_lineage("Main", *CellCoord::from_a1("A10"));
+    EXPECT_TRUE(cyc.in_cycle);
+    EXPECT_EQ(cyc.cycle_path.size(), size_t(4));
+    EXPECT_TRUE(cyc.cycle_path.front() == cyc.cycle_path.back());
+    EXPECT_EQ(cyc.cycle_path[1].coord.to_a1(), std::string("B10"));
+    EXPECT_EQ(cyc.cycle_path[2].coord.to_a1(), std::string("C10"));
+    EXPECT_EQ(val(wb, "Main", "A10").error(), ErrorCode::Cycle);
+    wb.set_cell("Main", {9, 3}, "=A10*2"); // D10 depends on the cycle: no cycle through it, one downstream of A10
+    auto via = wb.formula_lineage("Main", *CellCoord::from_a1("D10"));
+    EXPECT_TRUE(!via.in_cycle);
+    wb.set_cell("Main", {9, 0}, "1"); // breaking the cycle clears it
+    EXPECT_TRUE(!wb.formula_lineage("Main", *CellCoord::from_a1("A10")).in_cycle);
+    EXPECT_TRUE(!wb.formula_lineage("Main", *CellCoord::from_a1("B10")).in_cycle);
+
+    // Bottlenecks: one expensive formula among many cheap ones is in the slowest 5%
+    std::vector<double> big(200000);
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<double>(i % 10);
+    wb.set_cell("Main", {0, 20}, "0"); // create column U
+    EXPECT_TRUE(wb.bulk_load_doubles("Main", 20, 0, big));
+    for (uint64_t r = 0; r < 60; ++r) wb.set_cell("Main", {r + 20, 6}, "=" + std::to_string(r) + "+1");
+    wb.set_cell("Main", {0, 7}, "=COUNTIF(U1:U200000, \">4\")+SUMPRODUCT(U1:U200000, U1:U200000)");
+    wb.rebuild_dag_and_recalc_all(); // every formula timed in one pass
+    auto slow = wb.dag().slowest(0.05);
+    EXPECT_TRUE(!slow.empty());
+    EXPECT_EQ(slow.front().key.coord.to_a1(), std::string("H1"));
+    EXPECT_TRUE(slow.size() <= size_t(std::ceil(wb.dag().timed_count() * 0.05)));
+    EXPECT_TRUE(wb.dag().last_eval_us(FullCellKey{"Main", *CellCoord::from_a1("H1")}).value_or(0) > 0);
+    EXPECT_TRUE(!wb.dag().last_eval_us(FullCellKey{"Main", *CellCoord::from_a1("A1")}).has_value()); // values are not timed
+    wb.set_cell("Main", {0, 7}, ""); // removing the formula drops its timing
+    EXPECT_TRUE(!wb.dag().last_eval_us(FullCellKey{"Main", *CellCoord::from_a1("H1")}).has_value());
+
+    // ---- MCP inspect_formula_lineage: sheet permissions and masking ----
+    security::CryptoKeyStore ks;
+    security::WasmSandbox wasm;
+    ks.attach_to_workbook(wb);
+    security::SecurityGatekeeper gk(wb, ks, wasm);
+    security::CapabilityToken tok;
+    tok.session_id = "xray-agent";
+    tok.allowed_sheets = {"Main"};
+    mcp::McpServer srv(gk, tok);
+    std::string list = srv.process_json_message(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+    EXPECT_TRUE(list.find("inspect_formula_lineage") != std::string::npos);
+    std::string resp = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_formula_lineage","arguments":{"sheet":"Main","cell":"E1"}}})");
+    EXPECT_TRUE(resp.find("Main!D1") != std::string::npos);
+    EXPECT_TRUE(resp.find("Main!A1:C1") != std::string::npos);
+    EXPECT_TRUE(resp.find("eval_us") != std::string::npos);
+    EXPECT_TRUE(resp.find("redacted_nodes\\\":1") != std::string::npos || resp.find("redacted_nodes\":1") != std::string::npos);
+    // Cells on a sheet outside the token never appear as nodes, and their formulas never leak
+    EXPECT_TRUE(resp.find("cell\\\":\\\"Secret") == std::string::npos && resp.find("cell\":\"Secret") == std::string::npos);
+    EXPECT_TRUE(resp.find("40+2") == std::string::npos);
+    std::string cyc_resp = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_formula_lineage","arguments":{"sheet":"Main","cell":"B1","max_depth":2}}})");
+    EXPECT_TRUE(cyc_resp.find("in_cycle") != std::string::npos);
+    std::string denied = srv.process_json_message(
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect_formula_lineage","arguments":{"sheet":"Secret","cell":"A1"}}})");
+    EXPECT_TRUE(denied.find("not permitted") != std::string::npos);
+    EXPECT_TRUE(denied.find("42") == std::string::npos);
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -1970,6 +2452,9 @@ int main() {
     run_test("31. Opt-in AI application and permission checks", test_auto_apply_policy);
     run_test("32. Multi-row ops, row heights, wrap, validation, fill codes", test_rows_validation_and_editing);
     run_test("33. Hostile inputs: UTF-8, JSON depth, ZIP bombs, XXE, WASM limits", test_hostile_inputs);
+    run_test("34. ISO 4217 currencies, exchange rates and CONVERT_FX", test_currency_and_fx);
+    run_test("35. Column contracts, linear-time regex and quarantine import", test_schema_contracts_and_quarantine);
+    run_test("36. Formula X-Ray: lineage, cycles, timings and MCP", test_formula_xray);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

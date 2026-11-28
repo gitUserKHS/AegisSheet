@@ -100,16 +100,27 @@ enum class ErrorCode : uint8_t {
 // ============================================================================
 // Physical & Currency Unit Dimensional Analysis
 // ============================================================================
-enum class CurrencyCode : uint8_t {
+// ISO 4217 alphabetic code packed into 15 bits ('AAA' = 1 ... 'ZZZ' = 17576)
+[[nodiscard]] constexpr uint16_t currency_key(char a, char b, char c) noexcept {
+    return static_cast<uint16_t>(1 + (a - 'A') * 676 + (b - 'A') * 26 + (c - 'A'));
+}
+
+enum class CurrencyCode : uint16_t {
     None = 0,
-    KRW,
-    USD,
-    EUR,
-    JPY
+    KRW = currency_key('K', 'R', 'W'),
+    USD = currency_key('U', 'S', 'D'),
+    EUR = currency_key('E', 'U', 'R'),
+    JPY = currency_key('J', 'P', 'Y')
+    // every other active ISO 4217 code is a valid value too (see parse_currency)
 };
 
 [[nodiscard]] std::string_view to_string(CurrencyCode c) noexcept;
+// Accepts any active ISO 4217 code in upper case ("CHF", "GBP"); the original
+// four (KRW, USD, EUR, JPY) are also accepted in any case for compatibility.
 [[nodiscard]] std::optional<CurrencyCode> parse_currency(std::string_view s) noexcept;
+// ISO 4217 minor units (KRW/JPY 0, USD 2, KWD 3); 2 when the code has none
+[[nodiscard]] int currency_minor_units(CurrencyCode c) noexcept;
+[[nodiscard]] std::vector<std::string_view> iso4217_codes();
 
 struct Unit {
     int8_t mass = 0;         // kg
@@ -132,6 +143,13 @@ struct Unit {
     [[nodiscard]] bool is_percent() const noexcept {
         return is_dimensionless() && symbol == "%";
     }
+
+    // Exactly one currency to the first power and nothing else (e.g. "USD", not "USD/h")
+    [[nodiscard]] bool is_pure_currency() const noexcept {
+        return mass == 0 && length == 0 && time == 0 && temp == 0 && currency_exp == 1 &&
+               currency != CurrencyCode::None;
+    }
+    static Unit currency_unit(CurrencyCode c);
 
     [[nodiscard]] bool same_dimensions(const Unit& other) const noexcept;
     [[nodiscard]] bool is_compatible_for_add(const Unit& other) const noexcept;

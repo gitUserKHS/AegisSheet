@@ -123,6 +123,7 @@ inline const std::unordered_map<std::string, std::wstring>& function_signatures(
         {"FILTER", L"배열, 포함_조건, [없을_때]"},
         {"UNIQUE", L"배열, [열_비교], [한_번만]"},
         {"TRANSPOSE", L"배열"},
+        {"CONVERT_FX", L"금액, 원래_통화, 바꿀_통화, [날짜]"},
         {"WASM", L"모듈, 함수, [인수1], ..."},
     };
     return k;

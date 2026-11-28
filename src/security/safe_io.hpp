@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +22,11 @@ struct CsvImportOptions {
     bool has_header = true;
     bool neutralize_formula_injection = true;
     bool infer_schema = true;
+    // Column contracts, matched to the CSV header by name. When empty and reuse_sheet_contract is
+    // set, the contracts of an existing sheet with the same name are used. Rows that break a
+    // contract are not loaded; they go to `_Quarantine_<Sheet>` with their record number and reason.
+    std::vector<ColumnSchema> contract;
+    bool reuse_sheet_contract = true;
 };
 
 struct CsvImportReport {
@@ -30,6 +36,12 @@ struct CsvImportReport {
     uint32_t cols_loaded = 0;
     uint64_t neutralized_injections = 0;
     std::vector<std::string> warnings;
+    // Schema contract results (zero / empty when no contract applied)
+    bool contract_applied = false;
+    uint64_t rows_quarantined = 0;
+    std::string quarantine_sheet;
+    std::vector<QuarantineRow> quarantined;           // record numbers are 1-based, header = 1
+    std::map<std::string, uint64_t> violation_counts; // per contract column
 };
 
 [[nodiscard]] bool is_formula_injection_payload(std::string_view field) noexcept;

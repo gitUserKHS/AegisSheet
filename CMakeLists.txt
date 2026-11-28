@@ -48,6 +48,9 @@ add_library(aegis_core STATIC
     src/core/versioning.cpp
     src/core/sql_engine.cpp
     src/core/workbook.cpp
+    src/core/currency.cpp
+    src/core/regex_lite.cpp
+    src/core/schema_contract.cpp
 )
 target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 

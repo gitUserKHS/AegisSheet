@@ -222,6 +222,62 @@ DagInspection SecurityGatekeeper::inspect_dag(const CapabilityToken& tok, const 
     return wb_.inspect_dag(sheet, coord);
 }
 
+SecurityGatekeeper::LineageView SecurityGatekeeper::inspect_formula_lineage(
+    const CapabilityToken& tok, const std::string& sheet, CellCoord coord, int max_depth) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    LineageView view;
+    if (!is_sheet_allowed(tok, sheet) || !wb_.get_sheet(sheet)) {
+        audit_.append("agent:" + tok.session_id, "inspect_formula_lineage", "main", "Denied sheet " + sheet, false);
+        return view;
+    }
+    view.allowed = true;
+    view.lineage = wb_.formula_lineage(sheet, coord, max_depth, 500);
+
+    std::unordered_set<FullCellKey, FullCellKeyHash> slow;
+    for (const auto& t : wb_.dag().slowest(0.05)) {
+        slow.insert(t.key);
+        if (view.bottleneck_threshold_us < 0 || t.us < view.bottleneck_threshold_us) view.bottleneck_threshold_us = t.us;
+    }
+    auto encrypted = [&](const FullCellKey& k) {
+        const Sheet* sh = wb_.get_sheet(k.sheet);
+        return sh && k.coord.col < sh->columns.size() && sh->columns[k.coord.col].schema.encrypted;
+    };
+    auto describe = [&](const FullCellKey& k, std::string& formula, std::string& value) {
+        if (encrypted(k)) {
+            value = "****"; // fail closed: never decrypt for an agent, never show ciphertext metadata
+            return;
+        }
+        RawCellState st = wb_.capture_raw_state(k.sheet, k.coord);
+        if (st.is_formula) formula = st.raw_input;
+        value = wb_.get_display_value(k.sheet, k.coord, true);
+    };
+    auto visible = [&](const FullCellKey& k) { return is_sheet_allowed(tok, k.sheet); };
+
+    describe(view.lineage.center, view.center_formula, view.center_value);
+    view.center_bottleneck = slow.count(view.lineage.center) > 0;
+    auto project = [&](const std::vector<LineageNode>& in, std::vector<LineageNodeView>& out) {
+        for (const auto& n : in) {
+            if (!visible(n.key)) {
+                ++view.redacted_nodes;
+                continue;
+            }
+            LineageNodeView v;
+            v.node = n;
+            if (!n.is_range) describe(n.key, v.formula, v.value);
+            v.bottleneck = !n.is_range && slow.count(n.key) > 0;
+            out.push_back(std::move(v));
+        }
+    };
+    project(view.lineage.precedents, view.precedents);
+    project(view.lineage.dependents, view.dependents);
+    std::erase_if(view.lineage.edges, [&](const DagEdge& e) { return !visible(e.from) || !visible(e.to); });
+    if (std::any_of(view.lineage.cycle_path.begin(), view.lineage.cycle_path.end(), [&](const FullCellKey& k) { return !visible(k); })) {
+        view.lineage.cycle_path.clear(); // the cycle exists, but its route crosses a hidden sheet
+    }
+    audit_.append("agent:" + tok.session_id, "inspect_formula_lineage", "main", sheet + "!" + coord.to_a1(), true);
+    return view;
+}
+
 DebugEvalResult SecurityGatekeeper::debug_formula(const CapabilityToken& tok, const std::string& sheet, CellCoord coord) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!is_sheet_allowed(tok, sheet)) {

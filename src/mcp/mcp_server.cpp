@@ -4,6 +4,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <sstream>
 
@@ -224,6 +225,17 @@ JsonValue McpServer::build_tools_list() const {
     {
         JsonValue p = JsonValue::object();
         p["sheet"] = make_prop("string", "Sheet name");
+        p["cell"] = make_prop("string", "A1 coordinate (e.g. E1)");
+        p["max_depth"] = make_prop("integer", "Levels to follow in each direction (1-16, default 6)");
+        tools.push_back(make_tool("inspect_formula_lineage",
+            "Formula X-Ray: precedent and dependent trees (ranges expanded to the formulas inside them), "
+            "the reference-cycle path through the cell, and per-cell last recalculation time in microseconds "
+            "with the slowest 5% flagged as bottlenecks. Encrypted values are masked as ****.",
+            std::move(p), {"sheet", "cell"}));
+    }
+    {
+        JsonValue p = JsonValue::object();
+        p["sheet"] = make_prop("string", "Sheet name");
         p["cell"] = make_prop("string", "A1 formula cell coordinate");
         tools.push_back(make_tool("debug_formula",
             "Runs step-by-step bytecode VM evaluation trace on a formula cell.",
@@ -382,6 +394,72 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
         }
         obj["edges"] = std::move(edges);
         obj["dot"] = insp.to_dot();
+        return make_tool_response(obj, false);
+    }
+
+    if (name == "inspect_formula_lineage") {
+        const auto* sh_v = args.get("sheet");
+        const auto* cell_v = args.get("cell");
+        if (!sh_v || !sh_v->as_string() || !cell_v || !cell_v->as_string()) {
+            JsonValue e = JsonValue::object(); e["error"] = "Missing 'sheet' or 'cell'";
+            return make_tool_response(e, true);
+        }
+        auto coord = CellCoord::from_a1(*cell_v->as_string());
+        if (!coord) {
+            JsonValue e = JsonValue::object(); e["error"] = "Invalid A1 coordinate";
+            return make_tool_response(e, true);
+        }
+        int depth = 6;
+        if (const auto* d = args.get("max_depth"); d && d->as_int()) depth = static_cast<int>(std::clamp<int64_t>(*d->as_int(), 1, 16));
+        auto view = gk_.inspect_formula_lineage(token_, *sh_v->as_string(), *coord, depth);
+        if (!view.allowed) {
+            JsonValue e = JsonValue::object(); e["error"] = "Sheet not found or not permitted by capability token";
+            return make_tool_response(e, true);
+        }
+        auto us_json = [](double us) { return us < 0 ? JsonValue{} : JsonValue(std::round(us * 10.0) / 10.0); };
+        auto nodes_json = [&](const std::vector<security::SecurityGatekeeper::LineageNodeView>& in) {
+            JsonArray arr;
+            for (const auto& v : in) {
+                JsonValue o = JsonValue::object();
+                o["cell"] = v.node.label;
+                o["depth"] = static_cast<int64_t>(v.node.depth);
+                if (v.node.is_range) {
+                    o["range"] = true;
+                } else {
+                    if (!v.formula.empty()) o["formula"] = v.formula;
+                    o["value"] = v.value;
+                    if (v.node.last_eval_us >= 0) o["eval_us"] = us_json(v.node.last_eval_us);
+                    if (v.bottleneck) o["bottleneck"] = true;
+                }
+                arr.push_back(std::move(o));
+            }
+            return arr;
+        };
+        const auto& L = view.lineage;
+        JsonValue obj = JsonValue::object();
+        obj["center"] = L.center.label();
+        if (!view.center_formula.empty()) obj["formula"] = view.center_formula;
+        obj["value"] = view.center_value;
+        obj["eval_us"] = us_json(L.center_eval_us);
+        obj["bottleneck"] = view.center_bottleneck;
+        obj["bottleneck_threshold_us"] = us_json(view.bottleneck_threshold_us);
+        obj["in_cycle"] = L.in_cycle;
+        JsonArray cyc;
+        for (const auto& k : L.cycle_path) cyc.emplace_back(k.label());
+        obj["cycle_path"] = std::move(cyc);
+        obj["precedents"] = nodes_json(view.precedents);
+        obj["dependents"] = nodes_json(view.dependents);
+        JsonArray edges;
+        for (const auto& ed : L.edges) {
+            JsonValue eo = JsonValue::object();
+            eo["from"] = ed.from.label();
+            eo["to"] = ed.to.label();
+            if (ed.is_range) eo["via_range"] = ed.range_label;
+            edges.push_back(std::move(eo));
+        }
+        obj["edges"] = std::move(edges);
+        obj["truncated"] = L.truncated;
+        obj["redacted_nodes"] = static_cast<int64_t>(view.redacted_nodes);
         return make_tool_response(obj, false);
     }
 

@@ -6,7 +6,10 @@
 // -DAEGIS_ENABLE_ASAN=ON to turn silent memory errors into hard failures.
 //
 //   aegis_fuzz [--iterations N] [--seed S] [--target name] [--max-ms M]
+#include "core/currency.hpp"
 #include "core/formula.hpp"
+#include "core/regex_lite.hpp"
+#include "core/schema_contract.hpp"
 #include "core/sql_engine.hpp"
 #include "core/types.hpp"
 #include "core/workbook.hpp"
@@ -35,6 +38,7 @@
 #include <functional>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -350,6 +354,57 @@ int main(int argc, char** argv) {
                    (void)is_valid_utf8(s);
                    (void)utf8_to_u32(s);
                    return parse_cell_input(s, StrongType::Any, Unit{}).ok;
+               });
+
+    // Regex patterns from data contracts: compile, then match the pattern text against itself.
+    // The first byte picks the subject length, so long subjects exercise the linear-time VM.
+    f.campaign("regex",
+               {to_bytes("ORD-\\d{6}"), to_bytes("(a|b)*c+[^x-z]{2,5}"), to_bytes("(?i)^[가-힣]+(시|군)$"),
+                to_bytes("(a+)+$"), to_bytes("[\\d\\s.-]{3,}@\\w+\\.(?:com|kr)"), to_bytes("x{0,1000}y?z*")},
+               4096, [](const Bytes& in) {
+                   const std::string pat = to_string(in);
+                   std::string err;
+                   auto re = RegexLite::compile(pat, err);
+                   if (!re) return false;
+                   std::string subject = pat;
+                   const size_t reps = in.empty() ? 1 : 1 + in[0] % 64;
+                   for (size_t i = 1; i < reps; ++i) subject += pat;
+                   (void)re->full_match(subject);
+                   (void)re->search(subject);
+                   (void)re->search(std::string(512, 'a') + "!");
+                   return true;
+               });
+
+    // Exchange-rate tables (GUI text form) and the conversions they drive
+    f.campaign("fx-table",
+               {to_bytes("기준일 2026-01-31\n2026-01-31 USD KRW 1350.25\n2026-01-31 EUR USD 1.08\n# c\n"),
+                to_bytes("valuation 2026-02-28\n2026-02-28 JPY KRW 9.1\n2026-02-27 KRW CHF 0.00065\n")},
+               1 << 14, [](const Bytes& in) {
+                   std::string err;
+                   auto t = ExchangeRateTable::parse_text(to_string(in), err);
+                   if (!t) return false;
+                   for (const char* a : {"USD", "KRW", "EUR", "JPY", "CHF"})
+                       for (const char* b : {"KRW", "USD", "EUR"})
+                           (void)t->convert(Decimal128::from_string("123456789.123456789"), *parse_currency(a), *parse_currency(b));
+                   auto again = ExchangeRateTable::parse_text(t->to_text(), err);
+                   if (!again || !(*again == *t)) throw std::runtime_error("exchange-rate text does not round-trip: " + err);
+                   return true;
+               });
+
+    // Column-contract schema files and the validator they configure
+    f.campaign("schema",
+               {to_bytes(R"({"sheet":"S","header_rows":1,"columns":[{"name":"id","type":"Text","not_null":true,"unique":true,"regex":"ID-\\d+"},{"name":"amt","type":"Unit","unit":"USD","min":"0","max":100},{"name":"d","type":"Date","min":"2020-01-01"}]})")},
+               1 << 15, [](const Bytes& in) {
+                   std::string err;
+                   auto sf = mcp::parse_schema_contract(to_string(in), err);
+                   if (!sf) return false;
+                   ContractValidator v(sf->columns);
+                   if (!v.ok()) return false;
+                   for (const char* row : {"ID-1", "", "ID-1", "x", "2026-01-01", "-1", "1e400"}) {
+                       std::vector<std::string_view> fields(sf->columns.size(), row);
+                       (void)v.check_row(fields);
+                   }
+                   return true;
                });
 
     // WASM: register mutated binaries and call every accepted export under the default policy

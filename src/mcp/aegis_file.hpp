@@ -3,10 +3,33 @@
 #include "core/workbook.hpp"
 #include "security/crypto.hpp"
 
-#include <string>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace aegis::mcp {
+
+// Column-contract file used by `aegis_cli --validate-schema` and contract imports:
+// {
+//   "sheet": "Orders",          (optional: sheet to check inside an .xlsx/.aegis workbook)
+//   "header_rows": 1,           (optional, default 1)
+//   "columns": [
+//     {"name": "order_id", "type": "Text", "not_null": true, "unique": true, "regex": "ORD-\\d{6}"},
+//     {"name": "amount", "type": "Unit", "unit": "USD", "min": "0", "max": "1000000"},
+//     {"name": "ordered", "type": "Date", "min": "2020-01-01"}
+//   ]
+// }
+// type: Text | Decimal128 | Int64 | Double | Date | Bool | Unit (Decimal128 + unit) | Any
+struct SchemaContractFile {
+    std::string sheet;
+    uint64_t header_rows = 1;
+    std::vector<ColumnSchema> columns;
+};
+
+[[nodiscard]] std::optional<SchemaContractFile> parse_schema_contract(std::string_view json_text, std::string& out_error);
+[[nodiscard]] std::optional<SchemaContractFile> load_schema_contract_file(const std::string& utf8_path, std::string& out_error);
 
 bool save_aegis_file(
     const Workbook& wb,

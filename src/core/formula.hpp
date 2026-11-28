@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/currency.hpp"
 #include "core/storage.hpp"
 #include "core/types.hpp"
 
@@ -117,7 +118,16 @@ struct EvalContext {
     std::function<RangeAggResult(std::string_view sheet, uint32_t col, uint64_t r0, uint64_t r1, AggOp op)> agg_range;
     std::function<CellValue(std::string_view module, std::string_view func, const std::vector<double>& args)> call_wasm;
     std::function<uint64_t(std::string_view sheet)> sheet_rows; // used rows, for whole-column refs
+    // Workbook exchange rates: CONVERT_FX and KRW+USD style arithmetic. Without a table
+    // (or without a quote for the pair) mixing currencies stays a #UNIT! error.
+    const ExchangeRateTable* fx = nullptr;
 };
+
+// Converts a currency amount into `to` (Decimal128 when the amount is exact, double otherwise).
+// Returns nullopt when the amount is not a plain currency number or no quote is available.
+[[nodiscard]] std::optional<CellValue> convert_currency_value(
+    const CellValue& amount, CurrencyCode from, CurrencyCode to,
+    const ExchangeRateTable& table, std::optional<IsoDate> on = std::nullopt);
 
 struct DebugEvalResult {
     CellValue value{};

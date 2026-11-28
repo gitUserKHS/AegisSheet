@@ -4,6 +4,7 @@
 #include "core/workbook.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
+#include "mcp/json.hpp"
 #include "security/crypto.hpp"
 #include "security/gatekeeper.hpp"
 #include "security/safe_io.hpp"
@@ -17,6 +18,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -172,7 +175,179 @@ void print_usage() {
                  "  aegis_cli --bench                       2,000,000-row SIMD benchmark & showcase\n"
                  "  aegis_cli --xlsx-info <file.xlsx>       import an Excel file and print a summary\n"
                  "  aegis_cli --to-xlsx <in.aegis|--demo> <out.xlsx>   export to Excel\n"
-                 "  aegis_cli --from-xlsx <in.xlsx> <out.aegis>        convert Excel to .aegis\n";
+                 "  aegis_cli --from-xlsx <in.xlsx> <out.aegis>        convert Excel to .aegis\n"
+                 "  aegis_cli --validate-schema <schema.json> <data.csv|.xlsx|.xlsm|.aegis>\n"
+                 "            [--sheet NAME] [--output out.aegis|out.xlsx] [--report report.json]\n"
+                 "                                          check a column contract; rows that break it are\n"
+                 "                                          moved to _Quarantine_<Sheet> in the output.\n"
+                 "                                          exit 0 = all rows valid, 2 = violations, 1 = error\n";
+}
+
+std::wstring cli_wide(const std::string& s) {
+#ifdef _WIN32
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+#else
+    return std::wstring(s.begin(), s.end());
+#endif
+}
+
+int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
+    if (first + 1 >= args.size()) {
+        print_usage();
+        return 1;
+    }
+    const std::string schema_path = args[first];
+    const std::string data_path = args[first + 1];
+    std::string sheet_opt, output, report_path;
+    for (size_t i = first + 2; i < args.size(); ++i) {
+        if (args[i] == "--sheet" && i + 1 < args.size()) sheet_opt = args[++i];
+        else if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
+        else if (args[i] == "--report" && i + 1 < args.size()) report_path = args[++i];
+        else {
+            std::cout << "Unknown option: " << args[i] << "\n";
+            return 1;
+        }
+    }
+
+    std::string err;
+    auto contract = aegis::mcp::load_schema_contract_file(schema_path, err);
+    if (!contract) {
+        std::cout << "Schema error: " << err << "\n";
+        return 1;
+    }
+    if (!sheet_opt.empty()) contract->sheet = sheet_opt;
+
+    aegis::Workbook wb;
+    aegis::security::CryptoKeyStore ks;
+    aegis::ContractReport rep;
+    std::string sheet;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (ends_with_ci(data_path, ".csv")) {
+        if (!contract->sheet.empty()) {
+            sheet = contract->sheet;
+        } else {
+            const auto stem = std::filesystem::path(cli_wide(data_path)).stem().u8string();
+            sheet.assign(stem.begin(), stem.end());
+        }
+        if (sheet.empty()) sheet = "Data";
+        aegis::security::CsvImportOptions opts;
+        opts.contract = contract->columns;
+        opts.has_header = contract->header_rows > 0;
+        if (contract->header_rows > 1) {
+            std::cout << "CSV input supports at most one header row\n";
+            return 1;
+        }
+        auto csv = aegis::security::import_csv_file_safe(wb, sheet, data_path, opts);
+        if (!csv.ok) {
+            std::cout << "Import failed: " << csv.error << "\n";
+            return 1;
+        }
+        rep.passed = csv.rows_loaded;
+        rep.quarantined = csv.rows_quarantined;
+        rep.checked = rep.passed + rep.quarantined;
+        rep.rows = std::move(csv.quarantined);
+        rep.column_counts = std::move(csv.violation_counts);
+        rep.quarantine_sheet = csv.quarantine_sheet;
+        for (const auto& w : csv.warnings) rep.warnings.push_back(w);
+    } else {
+        if (ends_with_ci(data_path, ".aegis")) {
+            if (!aegis::mcp::load_aegis_file(wb, ks, data_path, err)) {
+                std::cout << "Load failed: " << err << "\n";
+                return 1;
+            }
+        } else {
+            auto x = aegis::io::import_xlsx_file(wb, data_path);
+            if (!x.ok) {
+                std::cout << "Import failed: " << x.error << "\n";
+                return 1;
+            }
+            ks.attach_to_workbook(wb);
+        }
+        sheet = contract->sheet;
+        if (sheet.empty()) {
+            auto names = wb.sheet_names();
+            if (names.empty()) {
+                std::cout << "Workbook has no sheets\n";
+                return 1;
+            }
+            sheet = names.front();
+        }
+        if (!wb.get_sheet(sheet)) {
+            std::cout << "Sheet not found: " << sheet << "\n";
+            return 1;
+        }
+        if (!wb.enforce_contract(sheet, contract->header_rows, true, rep, err, &contract->columns)) {
+            std::cout << "Validation failed: " << err << "\n";
+            return 1;
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::cout << "Schema contract check: " << data_path << " [" << sheet << "]\n";
+    for (const auto& c : contract->columns) std::cout << "  " << c.name << ": " << aegis::describe_contract(c) << "\n";
+    for (const auto& w : rep.warnings) std::cout << "  warning: " << w << "\n";
+    std::cout << "  rows checked     : " << rep.checked << "\n"
+              << "  rows valid       : " << rep.passed << "\n"
+              << "  rows quarantined : " << rep.quarantined << "\n"
+              << "  elapsed          : " << std::fixed << std::setprecision(1) << ms << " ms\n";
+    for (const auto& [col, n] : rep.column_counts) std::cout << "    " << col << ": " << n << " violation(s)\n";
+    const size_t shown = std::min<size_t>(rep.rows.size(), 20);
+    for (size_t i = 0; i < shown; ++i) std::cout << "  row " << rep.rows[i].source_row << ": " << rep.rows[i].reason << "\n";
+    if (rep.rows.size() > shown) std::cout << "  ... " << (rep.rows.size() - shown) << " more\n";
+
+    if (!report_path.empty()) {
+        aegis::mcp::JsonValue root = aegis::mcp::JsonValue::object();
+        root["input"] = data_path;
+        root["sheet"] = sheet;
+        root["checked"] = static_cast<int64_t>(rep.checked);
+        root["valid"] = static_cast<int64_t>(rep.passed);
+        root["quarantined"] = static_cast<int64_t>(rep.quarantined);
+        aegis::mcp::JsonValue counts = aegis::mcp::JsonValue::object();
+        for (const auto& [col, n] : rep.column_counts) counts[col] = static_cast<int64_t>(n);
+        root["violations_by_column"] = std::move(counts);
+        aegis::mcp::JsonArray rows;
+        for (const auto& q : rep.rows) {
+            aegis::mcp::JsonValue o = aegis::mcp::JsonValue::object();
+            o["source_row"] = static_cast<int64_t>(q.source_row);
+            o["reason"] = q.reason;
+            rows.push_back(std::move(o));
+        }
+        root["violations"] = std::move(rows);
+        aegis::mcp::JsonArray warns;
+        for (const auto& w : rep.warnings) warns.emplace_back(w);
+        root["warnings"] = std::move(warns);
+        std::ofstream out(std::filesystem::path(cli_wide(report_path)), std::ios::binary);
+        out << root.dump(2) << "\n";
+        if (!out) {
+            std::cout << "Cannot write report: " << report_path << "\n";
+            return 1;
+        }
+    }
+
+    if (!output.empty()) {
+        if (ends_with_ci(output, ".xlsx") || ends_with_ci(output, ".xlsm")) {
+            auto x = aegis::io::export_xlsx_file(wb, output);
+            if (!x.ok) {
+                std::cout << "Export failed: " << x.error << "\n";
+                return 1;
+            }
+        } else {
+            ks.attach_to_workbook(wb);
+            if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
+                std::cout << "Save failed: " << err << "\n";
+                return 1;
+            }
+        }
+        std::cout << "  wrote " << output;
+        if (!rep.quarantine_sheet.empty()) std::cout << " (quarantine sheet: " << rep.quarantine_sheet << ")";
+        std::cout << "\n";
+    }
+    return rep.quarantined > 0 ? 2 : 0;
 }
 
 int cmd_xlsx_info(const std::string& path) {
@@ -255,6 +430,7 @@ int main(int argc, char** argv) {
         if (a == "--xlsx-info" && i + 1 < args.size()) return cmd_xlsx_info(args[i + 1]);
         if (a == "--to-xlsx" && i + 2 < args.size()) return cmd_to_xlsx(args[i + 1], args[i + 2]);
         if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
+        if (a == "--validate-schema") return cmd_validate_schema(args, i + 1);
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
     }

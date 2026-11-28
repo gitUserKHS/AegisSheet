@@ -49,8 +49,10 @@
 #include <optional>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -169,7 +171,10 @@ enum MenuCmd {
     CMD_PASTE_VALUES,
     CMD_PASTE_FORMULAS,
     CMD_PASTE_FORMATS,
-    CMD_PASTE_TRANSPOSE
+    CMD_PASTE_TRANSPOSE,
+    CMD_VIEW_XRAY,
+    CMD_FX_RATES,
+    CMD_CONTRACT_CHECK
 };
 
 enum HitId {
@@ -848,6 +853,9 @@ public:
                       std::to_string(rep.cols_loaded) + "열을 가져왔습니다" +
                       (rep.neutralized_injections > 0
                            ? (" (수식 주입 " + std::to_string(rep.neutralized_injections) + "건 무력화)")
+                           : "") +
+                      (rep.rows_quarantined > 0
+                           ? (" · 계약 위반 " + std::to_string(rep.rows_quarantined) + "행은 '" + rep.quarantine_sheet + "' 시트로 격리")
                            : "");
         sync_formula_bar();
         update_title();
@@ -1228,7 +1236,27 @@ public:
                 edits.emplace_back(dest, raw);
             }
         }
+        // Rows that break a column contract are not pasted: they go to _Quarantine_<Sheet>
+        std::vector<aegis::QuarantineRow> quarantined;
+        std::vector<std::string> q_headers;
+        if (mode != PasteMode::Formats) quarantine_paste(edits, styles, quarantined, q_headers);
+        auto record_quarantine = [&]() {
+            if (quarantined.empty()) return;
+            std::string qerr;
+            if (wb_.write_quarantine(active_sheet_, q_headers, quarantined, false, qerr)) {
+                dirty_ = true;
+                status_msg_ += " · 계약 위반 " + std::to_string(quarantined.size()) + "행은 '" +
+                               aegis::quarantine_sheet_name(active_sheet_) + "' 시트로 격리";
+            }
+        };
+        if (edits.empty() && styles.empty() && !quarantined.empty()) {
+            status_msg_ = "붙여넣은 행이 모두 열 계약을 위반했습니다";
+            record_quarantine();
+            update_title();
+            return false;
+        }
         if (!apply_edits(edits, styles, paste_label(mode))) return false;
+        record_quarantine();
         // Select the pasted block with the active cell at its top-left, like Excel
         active_ = origin;
         anchor_ = {view_to_row(first + max_i), origin.col + max_j};
@@ -1555,6 +1583,10 @@ public:
         sync_formula_bar();
         update_title();
         status_msg_ = "열 설정을 변경했습니다: '" + next.name + "'";
+        const bool contract_changed = next.not_null != cur.not_null || next.unique != cur.unique ||
+                                      next.regex_pattern != cur.regex_pattern || next.min_val != cur.min_val ||
+                                      next.max_val != cur.max_val;
+        if (contract_changed && next.has_contract()) contract_check_dialog(true);
     }
 
     void unlock_key_dialog() {
@@ -2162,6 +2194,7 @@ public:
             }
         }
 
+        if (xray_ && sh) draw_xray(grid_right, grid_bottom);
         if (show_sel) draw_fill();
         if (ref_mark_ && GetFocus()==formula_edit_ && ref_sheet_ == active_sheet_) {
             Coord s{std::min(ref_start_.row,ref_end_.row),std::min(ref_start_.col,ref_end_.col)};
@@ -3593,6 +3626,7 @@ public:
             if (vk == 'H') { find_dialog(true); return; }
             if (vk == 'F') { find_dialog(); return; }
             if (vk == 'G') { goto_dialog(); return; }
+            if (vk == 'D' && shift) { toggle_xray(); return; }
             if (vk == 'D') { fill_selection(true); return; }
             if (vk == 'R') { fill_selection(false); return; }
             if (vk == 'B') { on_command(CMD_FMT_BOLD); return; }
@@ -3863,6 +3897,9 @@ public:
 
             case CMD_FREEZE_TOP: case CMD_FREEZE_CELL: case CMD_UNFREEZE: freeze_at(id); break;
             case CMD_VIEW_TOGGLE_INSP: set_inspector(!inspector_open_, tab_); break;
+            case CMD_VIEW_XRAY: toggle_xray(); break;
+            case CMD_FX_RATES: fx_rates_dialog(); break;
+            case CMD_CONTRACT_CHECK: contract_check_dialog(); break;
             case CMD_VIEW_TAB_DAG: set_inspector(true, InspectorTab::DagAndDebug); break;
             case CMD_VIEW_TAB_HISTORY: set_inspector(true, InspectorTab::GitHistory); break;
             case CMD_VIEW_TAB_DIFF: set_inspector(true, InspectorTab::AiDiff); break;
@@ -4533,6 +4570,318 @@ public:
 
     // Function argument hint under the formula editor: "VLOOKUP(찾을_값, 범위, 열_번호, [정확히_일치])"
     // with the argument at the caret in bold
+    // ================= Formula X-Ray =================
+    void toggle_xray() {
+        xray_ = !xray_;
+        xray_rev_ = 0;
+        status_msg_ = xray_ ? "수식 X-Ray 켜짐: 선행 셀(파랑) · 후행 셀(초록) · 순환(빨간 선) · 병목(빨간 칸, 재계산 상위 5%)"
+                            : "수식 X-Ray 꺼짐";
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void refresh_xray() {
+        if (xray_rev_ == wb_.revision() && xray_sheet_ == active_sheet_ && xray_cell_ == active_) return;
+        xray_rev_ = wb_.revision();
+        xray_sheet_ = active_sheet_;
+        xray_cell_ = active_;
+        xray_lin_ = wb_.formula_lineage(active_sheet_, active_, 3, 600);
+        xray_slow_.clear();
+        xray_threshold_us_ = -1.0;
+        for (const auto& t : wb_.dag().slowest(0.05)) {
+            xray_slow_.insert(t.key);
+            if (xray_threshold_us_ < 0 || t.us < xray_threshold_us_) xray_threshold_us_ = t.us;
+        }
+    }
+
+    ID2D1SolidColorBrush* alpha_brush(uint32_t rgb, float a) {
+        br_dyn_->SetColor(D2D1::ColorF(rgb, a));
+        return br_dyn_;
+    }
+
+    // Arc from a to b. Arrows bend to the left of their direction (rightward ones arc up,
+    // leftward ones arc down), so A->B and B->A never overlap and a cycle reads as a loop.
+    void draw_arrow(D2D1_POINT_2F a, D2D1_POINT_2F b, uint32_t rgb, float w, const D2D1_RECT_F& area) {
+        float dx = b.x - a.x, dy = b.y - a.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 2.0f) return;
+        const float ux = dx / len, uy = dy / len;
+        const float bend = std::clamp(len * 0.22f, 10.0f, 70.0f);
+        D2D1_POINT_2F ctrl{(a.x + b.x) / 2 + uy * bend, (a.y + b.y) / 2 - ux * bend};
+        // An arc whose apex (half-way to the control point) would leave the grid, e.g. above
+        // row 1, bends the other way instead
+        const float apex_x = (a.x + b.x) / 4 + ctrl.x / 2, apex_y = (a.y + b.y) / 4 + ctrl.y / 2;
+        if (apex_y < area.top + 3 || apex_y > area.bottom - 3 || apex_x < area.left + 3 || apex_x > area.right - 3)
+            ctrl = D2D1::Point2F((a.x + b.x) / 2 - uy * bend, (a.y + b.y) / 2 + ux * bend);
+        auto* br = alpha_brush(rgb, 0.9f);
+        rt_->FillEllipse(D2D1::Ellipse(a, 3.5f, 3.5f), br);
+        ID2D1PathGeometry* geo = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        bool drawn = false;
+        if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&geo)) && geo && SUCCEEDED(geo->Open(&sink)) && sink) {
+            sink->BeginFigure(a, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(ctrl, b));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+                rt_->DrawGeometry(geo, br, w);
+                drawn = true;
+            }
+        }
+        if (sink) sink->Release();
+        if (geo) geo->Release();
+        if (!drawn) rt_->DrawLine(a, b, br, w);
+        // Head follows the curve's tangent at b (from the control point)
+        float tx = b.x - (drawn ? ctrl.x : a.x), ty = b.y - (drawn ? ctrl.y : a.y);
+        const float tl = std::max(0.001f, std::sqrt(tx * tx + ty * ty));
+        tx /= tl;
+        ty /= tl;
+        const D2D1_POINT_2F l{b.x - tx * 10 - ty * 5, b.y - ty * 10 + tx * 5};
+        const D2D1_POINT_2F r{b.x - tx * 10 + ty * 5, b.y - ty * 10 - tx * 5};
+        rt_->DrawLine(b, l, br, w + 0.4f);
+        rt_->DrawLine(b, r, br, w + 0.4f);
+    }
+
+    void draw_xray(float grid_right, float grid_bottom) {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        refresh_xray();
+        const auto& L = xray_lin_;
+        const std::string here = aegis::ascii_lower(active_sheet_);
+        auto on_sheet = [&](const aegis::FullCellKey& k) { return aegis::ascii_lower(k.sheet) == here; };
+        // Keep far-away rows from turning into enormous rectangles (whole-column ranges)
+        const uint64_t row_cap = std::max<uint64_t>(sh->max_row, scroll_row_ + last_vis_rows_) + 2;
+        auto rect_of = [&](Coord s, Coord e) {
+            e.row = std::max(s.row, std::min(e.row, row_cap));
+            return range_rect(s, e);
+        };
+        auto centre = [&](Coord c) {
+            const auto rc = rect_of(c, c);
+            return D2D1::Point2F((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+        };
+        const D2D1_RECT_F body = D2D1::RectF(64.0f, body_top(), grid_right, grid_bottom); // 64 = row header width
+        rt_->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // Bottleneck cells: slowest 5% of formula recalculations
+        for (const auto& k : xray_slow_) {
+            if (!on_sheet(k)) continue;
+            const auto rc = rect_of(k.coord, k.coord);
+            if (rc.bottom < body.top || rc.top > body.bottom || rc.right < body.left || rc.left > body.right) continue;
+            rt_->FillRectangle(rc, alpha_brush(0xDC2626, 0.20f));
+            rt_->DrawRectangle(rc, alpha_brush(0xDC2626, 0.85f), 1.5f);
+        }
+
+        std::unordered_set<aegis::FullCellKey, aegis::FullCellKeyHash> upstream{L.center};
+        for (const auto& n : L.precedents) {
+            if (!n.is_range) upstream.insert(n.key);
+            if (n.is_range && on_sheet(n.key)) {
+                const auto rc = rect_of(n.key.coord, n.range_end);
+                rt_->FillRectangle(rc, alpha_brush(0x2563EB, 0.07f));
+                rt_->DrawRectangle(rc, alpha_brush(0x2563EB, 0.85f), 1.5f, dash_stroke_);
+            }
+        }
+        std::set<std::pair<aegis::FullCellKey, aegis::FullCellKey>> cyc_edges;
+        for (size_t i = 0; i + 1 < L.cycle_path.size(); ++i) cyc_edges.insert({L.cycle_path[i], L.cycle_path[i + 1]});
+
+        size_t off_sheet = 0;
+        std::set<std::pair<aegis::FullCellKey, aegis::FullCellKey>> drawn;
+        for (const auto& e : L.edges) {
+            if (!drawn.insert({e.from, e.to}).second) continue;
+            if (!on_sheet(e.from) || !on_sheet(e.to)) {
+                ++off_sheet;
+                continue;
+            }
+            const bool cyc = cyc_edges.count({e.from, e.to}) > 0;
+            const bool up = upstream.count(e.to) > 0;
+            const uint32_t color = cyc ? 0xDC2626 : up ? 0x2563EB : 0x16A34A;
+            draw_arrow(centre(e.from.coord), centre(e.to.coord), color, cyc ? 2.4f : 1.6f, body);
+        }
+        const auto crc = rect_of(L.center.coord, L.center.coord);
+        rt_->DrawRectangle(crc, alpha_brush(0x7C3AED, 1.0f), 2.5f);
+        rt_->PopAxisAlignedClip();
+
+        // Summary card in the top-right corner of the grid
+        auto fmt_us = [](double us) {
+            char b[32];
+            std::snprintf(b, sizeof b, us < 10 ? "%.2fµs" : us < 1000 ? "%.1fµs" : "%.0fµs", us);
+            return std::string(b);
+        };
+        std::vector<std::string> lines;
+        lines.push_back("수식 X-Ray · " + L.center.coord.to_a1() + (L.center_has_formula ? "" : " (값 셀)"));
+        std::string l2 = "선행 " + std::to_string(L.precedents.size()) + " · 후행 " + std::to_string(L.dependents.size());
+        if (L.center_eval_us >= 0) l2 = "재계산 " + fmt_us(L.center_eval_us) + " · " + l2;
+        if (off_sheet) l2 += " · 다른 시트 " + std::to_string(off_sheet);
+        lines.push_back(l2);
+        if (!L.cycle_path.empty()) {
+            std::string p;
+            for (size_t i = 0; i < L.cycle_path.size() && i < 6; ++i) p += (i ? " → " : "") + L.cycle_path[i].coord.to_a1();
+            if (L.cycle_path.size() > 6) p += " → …";
+            lines.push_back((L.in_cycle ? "순환 참조: " : "후행 순환: ") + p);
+        } else {
+            lines.push_back("순환 참조 없음");
+        }
+        lines.push_back(xray_threshold_us_ >= 0 ? "병목(상위 5%) ≥ " + fmt_us(xray_threshold_us_) + " · 빨간 칸"
+                                                 : "아직 재계산 시간 기록 없음");
+        if (L.truncated) lines.push_back("노드가 많아 일부만 표시");
+        // Bottom-right corner, or top-right when the selected cell sits in the lower half
+        const float cw = 330.f, ch = 12.f + 19.f * float(lines.size());
+        const bool low = (crc.top + crc.bottom) / 2 > (body.top + body.bottom) / 2;
+        const float top = low ? body.top + 8 : body.bottom - ch - 10;
+        const D2D1_RECT_F card = D2D1::RectF(grid_right - cw - 12, top, grid_right - 12, top + ch);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(card, 6, 6), alpha_brush(0x111827, 0.86f));
+        float y = card.top + 6;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const auto w = utf8_to_wide(lines[i]);
+            rt_->DrawText(w.c_str(), static_cast<UINT32>(w.size()), txt_small_, D2D1::RectF(card.left + 10, y, card.right - 8, y + 19),
+                          alpha_brush(i == 0 ? 0xFFFFFF : (L.in_cycle && i == 2) ? 0xFCA5A5 : 0xE5E7EB, 1.0f),
+                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            y += 19;
+        }
+    }
+
+    // ================= Exchange rates & column contracts =================
+    void fx_rates_dialog() {
+        std::string text;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            text = wb_.fx_rates().to_text();
+        }
+        if (text.empty()) text = "# 예시 (맨 앞의 #을 지우면 적용됩니다)\n# 기준일 2026-01-31\n# 2026-01-31 USD KRW 1350.25\n";
+        while (true) {
+            auto edited = aegis::gui::prompt_multiline_dialog(
+                hwnd_, L"환율 표 (ISO 4217 통화)",
+                L"한 줄에 하나씩: 날짜 기준통화 상대통화 환율   (예: 2026-01-31 USD KRW 1350.25 → 1 USD = 1350.25 KRW)\n"
+                L"'기준일 YYYY-MM-DD' = 날짜 없이 환산할 때 쓰는 날짜  ·  #으로 시작하는 줄은 무시\n"
+                L"수식 =CONVERT_FX(금액, \"USD\", \"KRW\", [날짜])  ·  환율이 있으면 KRW+USD도 왼쪽 통화로 환산",
+                text);
+            if (!edited) return;
+            std::string err;
+            auto table = aegis::ExchangeRateTable::parse_text(*edited, err);
+            if (!table) {
+                MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"환율 표 오류", MB_ICONWARNING);
+                text = *edited;
+                continue;
+            }
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            const size_t n = table->rates().size();
+            wb_.set_fx_rates(std::move(*table));
+            dirty_ = true;
+            update_title();
+            sync_formula_bar();
+            status_msg_ = "환율 표를 적용했습니다 (" + std::to_string(n) + "개 환율, 모든 수식 재계산)";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
+    // Checks the active sheet against its column contracts and offers to quarantine violations.
+    // Frozen header rows (View > freeze) are treated as headers and skipped.
+    void contract_check_dialog(bool after_schema_edit = false) {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        if (std::none_of(sh->columns.begin(), sh->columns.end(), [](const aegis::Column& c) { return c.schema.has_contract(); })) {
+            if (!after_schema_edit)
+                MessageBoxW(hwnd_, L"이 시트에는 데이터 계약이 있는 열이 없습니다.\n열 머리글을 오른쪽 클릭 > 열 설정에서 빈 값 금지·중복 금지·정규식·최소/최대를 지정하세요.",
+                            L"열 계약 검사", MB_ICONINFORMATION);
+            return;
+        }
+        const uint64_t header_rows = sh->frozen_rows;
+        aegis::ContractReport rep;
+        std::string err;
+        if (!wb_.enforce_contract(active_sheet_, header_rows, false, rep, err)) {
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"열 계약 검사", MB_ICONWARNING);
+            return;
+        }
+        if (rep.quarantined == 0) {
+            status_msg_ = "열 계약 검사: " + std::to_string(rep.checked) + "행 모두 계약을 만족합니다";
+            if (!after_schema_edit && !smoke_test_)
+                MessageBoxW(hwnd_, utf8_to_wide(status_msg_).c_str(), L"열 계약 검사", MB_ICONINFORMATION);
+            return;
+        }
+        std::string msg = std::to_string(rep.checked) + "행 중 " + std::to_string(rep.quarantined) + "행이 데이터 계약을 위반합니다.\n\n";
+        for (size_t i = 0; i < rep.rows.size() && i < 5; ++i)
+            msg += std::to_string(rep.rows[i].source_row) + "행: " + rep.rows[i].reason + "\n";
+        if (rep.rows.size() > 5) msg += "...\n";
+        msg += "\n위반 행을 '" + aegis::quarantine_sheet_name(active_sheet_) +
+               "' 시트로 옮길까요? (원래 행 번호와 사유가 함께 기록되며, 실행 취소할 수 있습니다)";
+        if (smoke_test_ || MessageBoxW(hwnd_, utf8_to_wide(msg).c_str(), L"열 계약 검사", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            status_msg_ = "열 계약 위반 " + std::to_string(rep.quarantined) + "행 (격리하지 않음)";
+            return;
+        }
+        if (!wb_.enforce_contract(active_sheet_, header_rows, true, rep, err)) {
+            MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"격리 실패", MB_ICONWARNING);
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        sync_formula_bar();
+        status_msg_ = std::to_string(rep.quarantined) + "행을 '" + rep.quarantine_sheet + "' 시트로 격리했습니다";
+    }
+
+    // Removes pasted rows that break a column contract and returns them for the quarantine sheet.
+    size_t quarantine_paste(Edits& edits, aegis::CellStyles& styles, std::vector<aegis::QuarantineRow>& out,
+                            std::vector<std::string>& headers) {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || edits.empty()) return 0;
+        std::map<uint32_t, size_t> idx;
+        std::vector<aegis::ColumnSchema> rules;
+        uint32_t c_lo = UINT32_MAX, c_hi = 0;
+        for (const auto& [dest, raw] : edits) {
+            c_lo = std::min(c_lo, dest.col);
+            c_hi = std::max(c_hi, dest.col);
+            if (dest.col >= sh->columns.size() || idx.count(dest.col)) continue;
+            const auto& schema = sh->columns[dest.col].schema;
+            if (!schema.has_contract() || schema.encrypted) continue;
+            idx[dest.col] = rules.size();
+            rules.push_back(schema);
+        }
+        if (rules.empty()) return 0;
+        aegis::ContractValidator validator(rules);
+        if (!validator.ok()) return 0;
+        std::set<uint64_t> dest_rows;
+        for (const auto& e : edits) dest_rows.insert(e.first.row);
+        for (const auto& [col, i] : idx) {
+            if (!rules[i].unique) continue;
+            for (uint64_t r : sh->columns[col].occupied_rows())
+                if (!dest_rows.count(r)) validator.seed_unique(i, sh->columns[col].get_value(r));
+        }
+        std::map<uint64_t, std::vector<size_t>> by_row;
+        for (size_t k = 0; k < edits.size(); ++k) by_row[edits[k].first.row].push_back(k);
+        std::vector<char> drop(edits.size(), 0);
+        uint64_t ordinal = 0;
+        for (const auto& [row, ks] : by_row) {
+            ++ordinal;
+            std::vector<std::string_view> fields(rules.size());
+            for (size_t k : ks)
+                if (auto it = idx.find(edits[k].first.col); it != idx.end()) fields[it->second] = edits[k].second;
+            auto reasons = validator.check_row(fields);
+            if (reasons.empty()) continue;
+            aegis::QuarantineRow q;
+            q.source_row = ordinal;
+            for (size_t i = 0; i < reasons.size(); ++i) q.reason += (i ? "; " : "") + reasons[i];
+            q.fields.assign(c_hi - c_lo + 1, std::string());
+            for (size_t k : ks) {
+                q.fields[edits[k].first.col - c_lo] = edits[k].second;
+                drop[k] = 1;
+                styles.erase(edits[k].first);
+            }
+            out.push_back(std::move(q));
+        }
+        if (out.empty()) return 0;
+        Edits kept;
+        for (size_t k = 0; k < edits.size(); ++k)
+            if (!drop[k]) kept.push_back(std::move(edits[k]));
+        edits = std::move(kept);
+        for (uint32_t c = c_lo; c <= c_hi; ++c)
+            headers.push_back(c < sh->columns.size() ? sh->columns[c].schema.name : default_col_name(c));
+        return out.size();
+    }
+
+    static std::string default_col_name(uint32_t c) {
+        std::string s = aegis::CellCoord{0, c}.to_a1();
+        while (!s.empty() && s.back() >= '0' && s.back() <= '9') s.pop_back();
+        return s;
+    }
+
     void draw_call_tip() {
         if (!formula_edit_ || GetFocus() != formula_edit_) return;
         const auto text = editor_text();
@@ -4829,6 +5178,15 @@ private:
     HBRUSH edit_bg_brush_ = nullptr;
     HFONT edit_font_ = nullptr;
     bool smoke_test_ = false;
+
+    // ---- Formula X-Ray (Ctrl+Shift+D): lineage of the active cell, cached per revision ----
+    bool xray_ = false;
+    aegis::FormulaLineage xray_lin_;
+    std::unordered_set<aegis::FullCellKey, aegis::FullCellKeyHash> xray_slow_;
+    double xray_threshold_us_ = -1.0;
+    std::string xray_sheet_;
+    aegis::CellCoord xray_cell_{};
+    uint64_t xray_rev_ = 0;
 
     ID2D1Factory* d2d_factory_ = nullptr;
     IDWriteFactory* dw_factory_ = nullptr;
@@ -5477,6 +5835,7 @@ HMENU build_main_menu() {
     AppendMenuW(view_m, MF_STRING, CMD_FREEZE_CELL,L"현재 셀 기준 틀 고정");
     AppendMenuW(view_m, MF_STRING, CMD_UNFREEZE,L"틀 고정 해제");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"검사기 패널 표시/숨기기(&T)");
+    AppendMenuW(view_m, MF_STRING, CMD_VIEW_XRAY, L"수식 X-Ray (의존성 화살표·순환·병목)(&X)\tCtrl+Shift+D");
     AppendMenuW(view_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_DAG, L"수식 의존성 & 디버거(&D)");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록(&H)");
@@ -5542,6 +5901,8 @@ HMENU build_main_menu() {
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_VALIDATION, L"데이터 유효성 검사 (드롭다운 목록·숫자 범위)(&V)...");
     AppendMenuW(data_m, MF_STRING, CMD_VALIDATION_CLEAR, L"선택 영역 유효성 검사 지우기");
+    AppendMenuW(data_m, MF_STRING, CMD_CONTRACT_CHECK, L"열 데이터 계약 검사 · 위반 행 격리(&Q)...");
+    AppendMenuW(data_m, MF_STRING, CMD_FX_RATES, L"환율 표 (통화 환산)(&X)...");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬");
     AppendMenuW(data_m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");

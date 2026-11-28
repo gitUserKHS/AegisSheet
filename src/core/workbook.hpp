@@ -1,8 +1,10 @@
 #pragma once
 #include <set>
 
+#include "core/currency.hpp"
 #include "core/dag.hpp"
 #include "core/formula.hpp"
+#include "core/schema_contract.hpp"
 #include "core/storage.hpp"
 #include "core/types.hpp"
 #include "core/versioning.hpp"
@@ -204,6 +206,18 @@ struct Sheet {
 // Full copy of every sheet, captured before a structural edit so it can be undone
 struct WorkbookSnapshot {
     std::vector<Sheet> sheets;
+    std::optional<ExchangeRateTable> fx; // workbook exchange rates at capture time
+};
+
+// Outcome of checking a sheet (or an import) against its column contracts
+struct ContractReport {
+    uint64_t checked = 0;
+    uint64_t passed = 0;
+    uint64_t quarantined = 0;
+    std::string quarantine_sheet;                   // empty when nothing was quarantined
+    std::vector<QuarantineRow> rows;                // rejected rows (source row numbers are 1-based)
+    std::map<std::string, uint64_t> column_counts;  // violations per contract column
+    std::vector<std::string> warnings;              // e.g. contract columns missing from the data
 };
 
 struct StyleChange { CellCoord coord; CellStyle before, after; };
@@ -413,6 +427,29 @@ public:
     // Formula debugging & DAG inspection
     [[nodiscard]] DebugEvalResult debug_formula_cell(std::string_view sheet_name, CellCoord coord) const;
     [[nodiscard]] DagInspection inspect_dag(std::string_view sheet_name, CellCoord coord, int max_depth = 3) const;
+    // Formula X-Ray: precedents, dependents, cycle path and recalculation timings
+    [[nodiscard]] FormulaLineage formula_lineage(std::string_view sheet_name, CellCoord coord, int max_depth = 8, size_t max_nodes = 2000) const;
+
+    // ---- Currency (ISO 4217) exchange rates ----
+    [[nodiscard]] const ExchangeRateTable& fx_rates() const noexcept { return fx_; }
+    // Replaces the table as one undo step and recalculates every formula
+    void set_fx_rates(ExchangeRateTable table, const std::string& label = "환율 표 변경");
+    // Loader-only: installs the table without undo or recalculation (the caller recalculates)
+    void load_fx_rates(ExchangeRateTable table) { fx_ = std::move(table); }
+
+    // ---- Column data contracts ----
+    // nullopt when raw input satisfies the column's contract (type is checked by the caller)
+    [[nodiscard]] std::optional<std::string> check_contract(std::string_view sheet_name, CellCoord coord, std::string_view raw_input) const;
+    // Checks every row below `header_rows` against `contract` (nullptr = the sheet's own column
+    // schemas; otherwise columns are matched to the header row by name). With move_violations the
+    // rejected rows are removed from the sheet and appended to `_Quarantine_<Sheet>` as one undo step.
+    bool enforce_contract(const std::string& sheet_name, uint64_t header_rows, bool move_violations,
+                          ContractReport& out, std::string& out_error,
+                          const std::vector<ColumnSchema>* contract = nullptr);
+    // Writes rejected rows to `_Quarantine_<Sheet>`: _src_row, _reason, then the original columns
+    // (all text, so nothing is coerced). replace = start the sheet over (re-import), else append.
+    bool write_quarantine(const std::string& sheet_name, const std::vector<std::string>& headers,
+                          const std::vector<QuarantineRow>& rows, bool replace, std::string& out_error);
 
     // Simulate overlay recalc on top of main without mutating main (used by VersionControl::diff_branch)
     [[nodiscard]] std::map<FullCellKey, CellValue> simulate_overlay_recalc(
@@ -437,6 +474,7 @@ private:
     mutable std::unique_ptr<ThreadPool> pool_;
     CryptoHooks crypto_hooks_{};
     WasmHook wasm_hook_{};
+    ExchangeRateTable fx_{};
     std::vector<UndoEntry> undo_stack_;
     std::vector<UndoEntry> redo_stack_;
 

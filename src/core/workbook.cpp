@@ -319,6 +319,7 @@ EvalContext Workbook::make_eval_context(
     EvalContext ctx;
     ctx.current_sheet = current_sheet;
     ctx.current_cell = current_cell;
+    ctx.fx = &fx_;
 
     // Per-evaluation cache of the last resolved sheet (range scans hit the same sheet repeatedly)
     struct SheetCache {
@@ -758,6 +759,14 @@ EditResult Workbook::set_cell(
             res.error = pr.error_message;
             return res;
         }
+        if (col().schema.has_contract() && actor_type != "human_undo" && actor_type != "human_redo") {
+            if (auto why = check_contract(sh->name, coord, raw_input)) {
+                res.ok = false;
+                res.value = CellValue::from_error(ErrorCode::ValueError);
+                res.error = *why;
+                return res;
+            }
+        }
         dag_.remove_formula(fkey);
         drop_own_spill();
         col().set_value(coord.row, pr.value);
@@ -883,6 +892,208 @@ DagInspection Workbook::inspect_dag(std::string_view sheet_name, CellCoord coord
     const Sheet* sh = get_sheet(sheet_name);
     std::string canonical = sh ? sh->name : std::string(sheet_name);
     return dag_.inspect_node(FullCellKey{canonical, coord}, max_depth);
+}
+
+FormulaLineage Workbook::formula_lineage(std::string_view sheet_name, CellCoord coord, int max_depth, size_t max_nodes) const {
+    const Sheet* sh = get_sheet(sheet_name);
+    std::string canonical = sh ? sh->name : std::string(sheet_name);
+    return dag_.lineage(FullCellKey{canonical, coord}, std::clamp(max_depth, 1, 64), std::clamp<size_t>(max_nodes, 1, 20000));
+}
+
+// ============================================================================
+// Column data contracts
+// ============================================================================
+std::optional<std::string> Workbook::check_contract(std::string_view sheet_name, CellCoord coord, std::string_view raw_input) const {
+    const Sheet* sh = get_sheet(sheet_name);
+    if (!sh || coord.col >= sh->columns.size()) return std::nullopt;
+    const ColumnSchema& schema = sh->columns[coord.col].schema;
+    if (!schema.has_contract()) return std::nullopt;
+    std::string_view text = trim_sv(raw_input);
+    if (!text.empty() && text.front() == '=') return std::nullopt; // formulas are judged by their inputs
+    ContractValidator v({schema});
+    if (!v.ok()) return v.error();
+    auto pr = parse_cell_input(raw_input, schema.type, schema.unit);
+    if (!pr.ok) return schema.name + ": " + pr.error_message;
+    if (auto why = v.check_parsed(0, raw_input, pr.value)) return why;
+    if (schema.unique && !pr.value.is_empty() && !schema.encrypted) {
+        const Column& col = sh->columns[coord.col];
+        const std::string key = ContractValidator::unique_key(pr.value);
+        for (uint64_t r : col.occupied_rows()) {
+            if (r == coord.row) continue;
+            if (ContractValidator::unique_key(col.get_value(r)) == key)
+                return schema.name + ": 중복 값입니다 (" + CellCoord{r, coord.col}.to_a1() + "에 이미 있음)";
+        }
+    }
+    return std::nullopt;
+}
+
+bool Workbook::write_quarantine(const std::string& sheet_name, const std::vector<std::string>& headers,
+                                const std::vector<QuarantineRow>& rows, bool replace, std::string& out_error) {
+    const std::string qname = quarantine_sheet_name(sheet_name);
+    auto text_col = [](std::string name) {
+        ColumnSchema cs;
+        cs.name = std::move(name);
+        cs.type = StrongType::String;
+        return cs;
+    };
+    std::vector<ColumnSchema> cols;
+    ColumnSchema src_row;
+    src_row.name = "_src_row";
+    src_row.type = StrongType::Int64;
+    cols.push_back(src_row);
+    cols.push_back(text_col("_reason"));
+    for (const auto& h : headers) cols.push_back(text_col(h));
+
+    Sheet* q = get_sheet(qname);
+    if (!q || replace) {
+        if (rows.empty()) {
+            if (q && replace) {
+                std::string err;
+                delete_sheet(q->name, err); // a clean re-import leaves no stale quarantine behind
+            }
+            return true;
+        }
+        create_or_replace_sheet(qname, std::move(cols));
+        q = get_sheet(qname);
+    } else {
+        // Appending: make room for columns the existing quarantine sheet does not have yet
+        while (q->columns.size() < cols.size()) q->columns.emplace_back(text_col(cols[q->columns.size()].name));
+    }
+    if (!q) {
+        out_error = "Cannot create quarantine sheet " + qname;
+        return false;
+    }
+    uint64_t r = q->max_row;
+    for (const auto& row : rows) {
+        q->columns[0].set_value(r, CellValue::from_int(static_cast<int64_t>(row.source_row)));
+        q->columns[1].set_value(r, CellValue::from_string(row.reason));
+        for (size_t c = 0; c < row.fields.size() && c + 2 < q->columns.size(); ++c) {
+            if (!row.fields[c].empty()) q->columns[c + 2].set_value(r, CellValue::from_string(row.fields[c]));
+        }
+        ++r;
+    }
+    q->max_row = r;
+    q->frozen_rows = 0;
+    ++revision_;
+    return true;
+}
+
+bool Workbook::enforce_contract(const std::string& sheet_name, uint64_t header_rows, bool move_violations,
+                                ContractReport& out, std::string& out_error,
+                                const std::vector<ColumnSchema>* contract) {
+    out = ContractReport{};
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    const std::string target = sh->name;
+    const uint32_t ncols = static_cast<uint32_t>(sh->columns.size());
+
+    // Header names: the first header row's text, or the column names
+    std::vector<std::string> headers(ncols);
+    for (uint32_t c = 0; c < ncols; ++c) {
+        headers[c] = header_rows > 0 ? sh->columns[c].get_value(0).to_display_string(false) : sh->columns[c].schema.name;
+        if (trim_sv(headers[c]).empty()) headers[c] = sh->columns[c].schema.name;
+    }
+
+    // Data column -> contract column
+    std::vector<ColumnSchema> rules;
+    std::vector<int> map(ncols, -1);
+    if (contract) {
+        rules = *contract;
+        std::vector<std::string> missing;
+        map = bind_contract_columns(rules, headers, missing);
+        if (header_rows > 0 && !missing.empty()) {
+            // Sheets imported from CSV keep their header as column names, not as a row:
+            // fall back to the column names when they match the contract better
+            std::vector<std::string> names(ncols), missing_by_name;
+            for (uint32_t c = 0; c < ncols; ++c) names[c] = sh->columns[c].schema.name;
+            auto by_name = bind_contract_columns(rules, names, missing_by_name);
+            if (missing_by_name.size() < missing.size()) {
+                map = std::move(by_name);
+                missing = std::move(missing_by_name);
+                headers = std::move(names);
+                header_rows = 0;
+                out.warnings.push_back("머리글 행 대신 열 이름으로 계약 열을 맞췄습니다");
+            }
+        }
+        for (const auto& m : missing) {
+            auto it = std::find_if(rules.begin(), rules.end(), [&](const ColumnSchema& r) { return r.name == m; });
+            if (it != rules.end() && it->not_null) {
+                out_error = "필수(not_null) 계약 열이 데이터에 없습니다: " + m;
+                return false;
+            }
+            out.warnings.push_back("데이터에 없는 계약 열: " + m);
+        }
+    } else {
+        for (uint32_t c = 0; c < ncols; ++c) {
+            if (!sh->columns[c].schema.has_contract()) continue;
+            ColumnSchema rule = sh->columns[c].schema;
+            rule.encrypted = false;
+            map[c] = static_cast<int>(rules.size());
+            rules.push_back(std::move(rule));
+        }
+    }
+    for (uint32_t c = 0; c < ncols; ++c) {
+        // Encrypted cells are never decrypted for a contract scan; they are skipped and masked
+        if (map[c] >= 0 && sh->columns[c].schema.encrypted) {
+            out.warnings.push_back("암호화된 열은 계약 검사에서 제외됩니다: " + sh->columns[c].schema.name);
+            map[c] = -1;
+        }
+    }
+    ContractValidator validator(rules);
+    if (!validator.ok()) {
+        out_error = validator.error();
+        return false;
+    }
+
+    std::vector<uint64_t> bad_rows;
+    std::vector<std::string_view> fields(rules.size());
+    std::vector<std::string> raw(ncols), checked_text(ncols);
+    for (uint64_t r = header_rows; r < sh->max_row; ++r) {
+        bool any = false;
+        for (uint32_t c = 0; c < ncols; ++c) {
+            RawCellState st = capture_raw_state(target, CellCoord{r, c});
+            raw[c] = st.exists ? st.raw_input : std::string();
+            if (sh->columns[c].schema.encrypted && st.exists) raw[c] = "****";
+            // A formula is judged by its current result; the quarantine keeps the formula text
+            checked_text[c] = st.is_formula ? cell_input_text(st.value) : raw[c];
+            any = any || st.exists;
+        }
+        if (!any) continue; // fully blank rows are layout, not records
+        ++out.checked;
+        std::fill(fields.begin(), fields.end(), std::string_view{});
+        for (uint32_t c = 0; c < ncols; ++c)
+            if (map[c] >= 0) fields[static_cast<size_t>(map[c])] = checked_text[c];
+        auto reasons = validator.check_row(fields);
+        if (reasons.empty()) {
+            ++out.passed;
+            continue;
+        }
+        QuarantineRow q;
+        q.source_row = r + 1;
+        for (size_t i = 0; i < reasons.size(); ++i) {
+            q.reason += (i ? "; " : "") + reasons[i];
+            auto colon = reasons[i].find(':');
+            ++out.column_counts[reasons[i].substr(0, colon)];
+        }
+        q.fields = raw;
+        out.rows.push_back(std::move(q));
+        bad_rows.push_back(r);
+    }
+    out.quarantined = out.rows.size();
+    if (!move_violations || bad_rows.empty()) return true;
+
+    // One undo step: the snapshot is taken before both the deletion and the quarantine write
+    auto snap = capture_snapshot();
+    const size_t undo_depth = undo_stack_.size();
+    if (!delete_rows(target, bad_rows, out_error)) return false;
+    if (!write_quarantine(target, headers, out.rows, false, out_error)) return false;
+    undo_stack_.resize(std::min(undo_stack_.size(), undo_depth));
+    push_structural_undo(std::move(snap), "계약 위반 행 격리 (" + std::to_string(bad_rows.size()) + "행)");
+    out.quarantine_sheet = quarantine_sheet_name(target);
+    return true;
 }
 
 std::map<FullCellKey, CellValue> Workbook::simulate_overlay_recalc(
@@ -1027,6 +1238,7 @@ std::shared_ptr<WorkbookSnapshot> Workbook::capture_snapshot() const {
     auto snap = std::make_shared<WorkbookSnapshot>();
     snap->sheets.reserve(sheets_.size());
     for (const auto& s : sheets_) snap->sheets.push_back(s.clone());
+    snap->fx = fx_;
     return snap;
 }
 
@@ -1044,6 +1256,15 @@ void Workbook::push_structural_undo(std::shared_ptr<WorkbookSnapshot> before, st
 
 void Workbook::restore_snapshot(WorkbookSnapshot&& snap) {
     sheets_ = std::move(snap.sheets);
+    if (snap.fx) fx_ = std::move(*snap.fx);
+    rebuild_dag_and_recalc_all();
+}
+
+void Workbook::set_fx_rates(ExchangeRateTable table, const std::string& label) {
+    if (table == fx_) return;
+    auto snap = capture_snapshot();
+    fx_ = std::move(table);
+    push_structural_undo(std::move(snap), label);
     rebuild_dag_and_recalc_all();
 }
 
@@ -1155,6 +1376,10 @@ bool Workbook::update_column_schema(
         new_schema.encrypted = false;
         new_schema.key_id.clear();
         new_schema.enc_uid.clear();
+    }
+    if (auto why = validate_contract_definition(new_schema)) {
+        out_error = *why;
+        return false;
     }
 
     if (old_col.cell_count() > 250'000) {
@@ -1676,6 +1901,7 @@ bool Workbook::undo(const std::string& author) {
     if (tx.snapshot) {
         auto current = std::make_shared<WorkbookSnapshot>();
         current->sheets = std::move(sheets_);
+        current->fx = fx_;
         sheets_.clear();
         restore_snapshot(std::move(*tx.snapshot));
         redo_stack_.push_back(UndoEntry{{}, std::move(current), std::move(tx.label)});
@@ -1715,6 +1941,7 @@ bool Workbook::redo(const std::string& author) {
     if (tx.snapshot) {
         auto current = std::make_shared<WorkbookSnapshot>();
         current->sheets = std::move(sheets_);
+        current->fx = fx_;
         sheets_.clear();
         restore_snapshot(std::move(*tx.snapshot));
         undo_stack_.push_back(UndoEntry{{}, std::move(current), std::move(tx.label)});

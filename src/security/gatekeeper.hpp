@@ -149,6 +149,26 @@ public:
     [[nodiscard]] DagInspection inspect_dag(const CapabilityToken& tok, const std::string& sheet, CellCoord coord);
     [[nodiscard]] DebugEvalResult debug_formula(const CapabilityToken& tok, const std::string& sheet, CellCoord coord);
 
+    // Formula X-Ray for agents. Nodes on sheets the token may not read are removed
+    // (counted in redacted_nodes); values are masked exactly like read_range.
+    struct LineageNodeView {
+        LineageNode node;
+        std::string formula;   // formula text (formula cells only)
+        std::string value;     // agent-visible display value ("****" for encrypted columns)
+        bool bottleneck = false;
+    };
+    struct LineageView {
+        bool allowed = false;
+        FormulaLineage lineage;
+        std::string center_formula;
+        std::string center_value;
+        bool center_bottleneck = false;
+        std::vector<LineageNodeView> precedents, dependents;
+        size_t redacted_nodes = 0;
+        double bottleneck_threshold_us = -1.0; // slowest 5% of timed formulas start here
+    };
+    [[nodiscard]] LineageView inspect_formula_lineage(const CapabilityToken& tok, const std::string& sheet, CellCoord coord, int max_depth = 6);
+
     [[nodiscard]] BatchPatchResponse propose_batch_patch(
         const CapabilityToken& tok,
         const std::string& branch_name,

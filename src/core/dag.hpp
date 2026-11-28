@@ -116,6 +116,34 @@ struct DagInspection {
     [[nodiscard]] std::string to_dot() const;
 };
 
+// ---- Formula X-Ray ----
+struct LineageNode {
+    FullCellKey key;              // the cell, or the top-left cell of a range precedent
+    int depth = 1;                // 1 = direct precedent / dependent
+    bool is_range = false;        // a range argument (A1:C10) rather than a single cell
+    CellCoord range_end{};        // bottom-right cell when is_range
+    std::string label;            // "Sheet!B2" or "Sheet!A1:C10"
+    bool has_formula = false;
+    double last_eval_us = -1.0;   // last recalculation time of this formula, -1 = not timed
+};
+
+struct FormulaLineage {
+    FullCellKey center;
+    bool center_has_formula = false;
+    double center_eval_us = -1.0;
+    std::vector<LineageNode> precedents; // BFS order (nearest first)
+    std::vector<LineageNode> dependents;
+    std::vector<DagEdge> edges;          // provider -> consumer
+    bool in_cycle = false;               // center itself lies on a reference cycle
+    std::vector<FullCellKey> cycle_path; // closed path (first == last): through center, else a cycle downstream
+    bool truncated = false;              // node budget reached
+};
+
+struct EvalTiming {
+    FullCellKey key;
+    double us = 0.0;
+};
+
 class DependencyGraph {
 public:
     void set_formula_deps(
@@ -141,6 +169,19 @@ public:
     [[nodiscard]] size_t formula_node_count() const noexcept { return forward_point_.size(); }
     [[nodiscard]] size_t edge_count() const noexcept;
 
+    // Precedent / dependent trees around `center` (both directions, up to max_depth levels),
+    // range arguments expanded to the formula cells inside them, the cycle through center
+    // and per-cell recalculation timings.
+    [[nodiscard]] FormulaLineage lineage(const FullCellKey& center, int max_depth = 8, size_t max_nodes = 2000) const;
+    // Shortest reference cycle that contains `cell` (first == last), empty when none
+    [[nodiscard]] std::vector<FullCellKey> cycle_through(const FullCellKey& cell) const;
+    [[nodiscard]] bool is_formula(const FullCellKey& cell) const { return forward_point_.count(cell) > 0; }
+    // Wall time of the formula's last evaluation during a recalculation pass
+    [[nodiscard]] std::optional<double> last_eval_us(const FullCellKey& cell) const;
+    // Slowest formulas: the top `fraction` (0.05 = 5%) of all timed cells, at least one, slowest first
+    [[nodiscard]] std::vector<EvalTiming> slowest(double fraction) const;
+    [[nodiscard]] size_t timed_count() const noexcept { return eval_ns_.size(); }
+
 private:
     struct FormulaDeps {
         std::vector<FullCellKey> points;
@@ -156,6 +197,8 @@ private:
     std::unordered_map<FullCellKey, FormulaDeps, FullCellKeyHash> forward_point_;
     std::unordered_map<FullCellKey, std::vector<FullCellKey>, FullCellKeyHash> point_dependents_;
     std::unordered_map<SheetColKey, std::vector<RangeDependent>, SheetColKeyHash> range_dependents_;
+    // Last evaluation time per formula cell (ns), written by recalculate_parallel on the calling thread
+    mutable std::unordered_map<FullCellKey, uint64_t, FullCellKeyHash> eval_ns_;
 
     void collect_direct_dependents(const FullCellKey& cell, std::vector<FullCellKey>& out) const;
 };

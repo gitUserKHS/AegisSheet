@@ -49,6 +49,13 @@ bool clipboard_set_text(HWND owner, std::string_view utf8);
     const std::string& initial,
     bool password_mode = false);
 
+// Multi-line text entry (lines separated by '\n' in the result)
+[[nodiscard]] std::optional<std::string> prompt_multiline_dialog(
+    HWND owner,
+    const std::wstring& title,
+    const std::wstring& label,
+    const std::string& initial);
+
 enum class FilterChoice { Cancel, Apply, Custom };
 FilterChoice filter_checklist(HWND owner, const std::wstring& title, std::map<std::string,bool>& values);
 

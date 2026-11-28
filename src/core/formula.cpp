@@ -694,7 +694,8 @@ enum class Fn : uint32_t {
     SumIf, CountIf, AverageIf, SumIfs, CountIfs, AverageIfs, MaxIfs, MinIfs,
     VLookup, HLookup, XLookup, Match, Index, Row, Column, Rows, Columns,
     Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days,
-    Sequence, Sort, SortBy, Filter, Unique, Transpose
+    Sequence, Sort, SortBy, Filter, Unique, Transpose,
+    ConvertFx
 };
 
 constexpr uint8_t kVar = 255;
@@ -828,6 +829,9 @@ const FnSpec kFunctions[] = {
     {"FILTER", Fn::Filter, 2, 3, RangeMode::All, false},
     {"UNIQUE", Fn::Unique, 1, 3, RangeMode::All, true},
     {"TRANSPOSE", Fn::Transpose, 1, 1, RangeMode::All, true},
+
+    // Currency conversion through the workbook exchange-rate table
+    {"CONVERT_FX", Fn::ConvertFx, 3, 4, RangeMode::None, true},
 };
 
 const FnSpec* find_function(std::string_view upper_name) {
@@ -2928,6 +2932,39 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
             if (!s || !e) return err(ErrorCode::ValueError);
             return CellValue::from_int(e->to_days() - s->to_days());
         }
+
+        // ---------------- Currency ----------------
+        case Fn::ConvertFx: {
+            CellValue amount = a.v(0);
+            if (amount.is_empty()) amount = CellValue::from_int(0);
+            if (amount.is_string()) {
+                if (auto num = parse_number_text(std::get<std::string>(amount.data))) amount = CellValue::from_double(*num);
+                else return err(ErrorCode::ValueError);
+            }
+            if (!amount.is_numeric()) return err(ErrorCode::ValueError);
+            const CellValue from_v = a.v(1), to_v = a.v(2);
+            if (!from_v.is_string() || !to_v.is_string()) return err(ErrorCode::ValueError);
+            auto from = parse_currency(std::get<std::string>(from_v.data));
+            auto to = parse_currency(std::get<std::string>(to_v.data));
+            if (!from || !to) return err(ErrorCode::ValueError);
+            // An amount that already carries a unit must be exactly the source currency
+            if (!amount.unit.is_empty() && !(amount.unit.is_pure_currency() && amount.unit.currency == *from))
+                return err(ErrorCode::UnitMismatch);
+            std::optional<IsoDate> on;
+            if (n >= 4) {
+                CellValue dv = a.v(3);
+                if (!dv.is_empty()) {
+                    on = to_date(dv);
+                    if (!on) return err(ErrorCode::ValueError);
+                }
+            }
+            amount.unit = Unit::currency_unit(*from);
+            if (*from == *to) return amount;
+            if (!ctx.fx) return err(ErrorCode::NA);
+            auto out = convert_currency_value(amount, *from, *to, *ctx.fx, on);
+            if (!out) return err(ErrorCode::NA);
+            return *out;
+        }
     }
     return err(ErrorCode::NameError);
 }
@@ -3121,8 +3158,18 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 CellValue a = std::move(stack.back()); stack.pop_back();
                 // Text that looks like a number participates in arithmetic like in Excel
                 const bool is_sub = ins.op == Opcode::Sub;
-                stack.push_back(lift2(a, b, [is_sub](const CellValue& x, const CellValue& y) {
-                    return eval_add_sub(coerce_numeric_text(x), coerce_numeric_text(y), is_sub);
+                const ExchangeRateTable* fx = ctx.fx;
+                stack.push_back(lift2(a, b, [is_sub, fx](const CellValue& x, const CellValue& y) {
+                    CellValue lhs = coerce_numeric_text(x);
+                    CellValue rhs = coerce_numeric_text(y);
+                    // KRW + USD: with an exchange-rate table the right operand is converted into the
+                    // left operand's currency at the valuation date; without one it stays #UNIT!.
+                    if (fx && !fx->empty() && lhs.is_numeric() && rhs.is_numeric() && lhs.unit.is_pure_currency() &&
+                        rhs.unit.is_pure_currency() && lhs.unit.currency != rhs.unit.currency) {
+                        if (auto conv = convert_currency_value(rhs, rhs.unit.currency, lhs.unit.currency, *fx))
+                            rhs = std::move(*conv);
+                    }
+                    return eval_add_sub(lhs, rhs, is_sub);
                 }));
                 if (record_trace) detail = a.to_display_string() + (ins.op == Opcode::Sub ? " - " : " + ") + b.to_display_string();
                 break;
@@ -3638,6 +3685,28 @@ std::string offset_formula(std::string_view formula, int64_t drow, int64_t dcol)
         if (o.is_range && !shift(o.b)) return std::nullopt;
         return o;
     });
+}
+
+std::optional<CellValue> convert_currency_value(
+    const CellValue& amount, CurrencyCode from, CurrencyCode to,
+    const ExchangeRateTable& table, std::optional<IsoDate> on) {
+    if (!amount.is_numeric()) return std::nullopt;
+    const Unit target = Unit::currency_unit(to);
+    if (amount.is_double()) {
+        // Inexact input stays inexact (a double result), but the rate math still runs in Decimal128
+        const double x = *amount.as_double();
+        if (auto dx = Decimal128::from_double(x)) {
+            if (auto conv = table.convert(*dx, from, to, on)) return CellValue::from_double(conv->amount.to_double(), target);
+        }
+        auto unit_rate = table.convert(Decimal128::from_int64(1000000000), from, to, on);
+        if (!unit_rate) return std::nullopt;
+        return CellValue::from_double(x * (unit_rate->amount.to_double() / 1e9), target);
+    }
+    auto exact = amount.as_decimal();
+    if (!exact) return std::nullopt;
+    auto conv = table.convert(*exact, from, to, on);
+    if (!conv) return std::nullopt;
+    return CellValue::from_decimal(conv->amount, target);
 }
 
 std::vector<std::string> builtin_function_names() {
