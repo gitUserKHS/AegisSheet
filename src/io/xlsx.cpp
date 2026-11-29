@@ -1248,6 +1248,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         };
         std::unordered_map<std::string, SharedFormula> shared;
         std::map<uint32_t, uint32_t> widths;
+        std::set<uint64_t> hidden_rows_seen;
 
         // Per-cell state
         CellCoord cur{};
@@ -1369,16 +1370,13 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     val = CellValue::from_string(v);
                 } else if (style >= 0 && static_cast<size_t>(style) < xf_is_date.size() && xf_is_date[static_cast<size_t>(style)]) {
                     const double serial = date1904 ? d + 1462.0 : d;
-                    if (serial != std::floor(serial)) {
-                        // A date with a time of day: dates have no time part here, so keep the exact
-                        // serial number and show it with its format (was: the time was dropped)
-                        val = CellValue::from_double(serial);
-                        const auto si = static_cast<size_t>(style);
-                        if (si < xf_date_code.size() && !xf_date_code[si].empty()) sh->styles[cur].num_format = xf_date_code[si];
-                    } else {
-                        auto dt = IsoDate::from_excel_serial(serial);
-                        val = dt ? CellValue::from_date(*dt) : CellValue::from_double(d);
-                    }
+                    // A fractional serial is a date-time (its time of day is kept to the second);
+                    // its format code comes along so it displays the way Excel showed it
+                    auto dt = IsoDate::from_excel_serial(serial);
+                    val = dt ? CellValue::from_date(*dt) : CellValue::from_double(d);
+                    const auto si = static_cast<size_t>(style);
+                    if (dt && dt->has_time() && si < xf_date_code.size() && !xf_date_code[si].empty())
+                        sh->styles[cur].num_format = xf_date_code[si];
                 } else {
                     Unit u{};
                     if (style >= 0 && static_cast<size_t>(style) < xf_unit.size() && xf_unit[static_cast<size_t>(style)]) {
@@ -1410,6 +1408,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 else
                     ++row_cursor;
                 col_cursor = 0;
+                if (const auto* hd = attr(a, "hidden"); hd && (*hd == "1" || *hd == "true") && row_cursor >= 1 && row_cursor <= 1048576)
+                    hidden_rows_seen.insert(row_cursor - 1);
                 if (const auto* ht = attr(a, "ht"); ht && row_cursor >= 1 && row_cursor <= 1048576) {
                     const double pt = std::atof(ht->c_str());
                     const auto* custom = attr(a, "customHeight");
@@ -1534,6 +1534,11 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     uint32_t hi = static_cast<uint32_t>(std::min(std::atoi(mx->c_str()), 1024));
                     for (uint32_t c = lo; c <= hi && c - lo < 1024; ++c)
                         widths[c - 1] = column_px_from_width(std::atof(w->c_str()));
+                }
+                if (const auto* hd = attr(a, "hidden"); mn && mx && hd && (*hd == "1" || *hd == "true")) {
+                    uint32_t lo = static_cast<uint32_t>(std::max(1, std::atoi(mn->c_str())));
+                    uint32_t hi = static_cast<uint32_t>(std::min(std::atoi(mx->c_str()), 1024));
+                    for (uint32_t c = lo; c <= hi && c - lo < 1024; ++c) sh->hidden_cols.insert(c - 1);
                 }
             }
         };
@@ -1662,6 +1667,11 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         }
 
         sh->max_row = max_row;
+        // Hidden rows below an AutoFilter header are the filter's own; the others were hidden by hand
+        for (uint64_t r : hidden_rows_seen) {
+            if (sh->filter.active && r > sh->filter.header_row) continue;
+            sh->hidden_rows.insert(r);
+        }
         for (const auto& [c, w] : widths) {
             if (c < sh->columns.size()) sh->columns[c].schema.width_px = w;
         }
@@ -2021,7 +2031,7 @@ public:
     int for_cell(const CellStyle* st, const CellValue& v, bool header = false) {
         int nf = 0;
         if (st && !st->num_format.empty()) nf = numfmt(st->num_format);
-        else if (v.is_date()) nf = numfmt("yyyy\\-mm\\-dd");
+        else if (v.is_date()) nf = numfmt(std::get<IsoDate>(v.data).has_time() ? "yyyy\\-mm\\-dd\\ hh:mm:ss" : "yyyy\\-mm\\-dd");
         else if (v.is_numeric() && !v.unit.to_string().empty()) {
             std::string esc;
             for (char ch : v.unit.to_string()) esc += (ch == '"') ? std::string("\\\"") : std::string(1, ch);
@@ -2668,13 +2678,15 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         if (truncated) rep.warnings.push_back("Sheet '" + sh->name + "' exceeds Excel's 1,048,576-row limit; extra rows were not exported");
         if (redacted) rep.warnings.push_back("Encrypted columns in '" + sh->name + "' were exported as [ENCRYPTED]");
 
-        // Rows hidden by the AutoFilter
+        // Rows hidden by the AutoFilter or by the user
         std::set<uint64_t> hidden;
         if (sh->filter.active && !sh->filter.criteria.empty()) {
             for (uint64_t r = sh->filter.header_row + 1; r < sh->max_row && r + shift < kExcelMaxRows; ++r) {
                 if (wb.row_hidden(*sh, r)) hidden.insert(r + shift);
             }
         }
+        for (uint64_t r : sh->hidden_rows)
+            if (r + shift < kExcelMaxRows) hidden.insert(r + shift);
 
         std::string x;
         x.reserve(1024 + grid.size() * 64);
@@ -2697,7 +2709,8 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             for (uint32_t c = 0; c < sh->columns.size(); ++c) {
                 double w = std::max(1.0, (static_cast<double>(sh->columns[c].schema.width_px) - 5.0) / 7.0);
                 char buf[96];
-                std::snprintf(buf, sizeof(buf), "<col min=\"%u\" max=\"%u\" width=\"%.2f\" customWidth=\"1\"/>", c + 1, c + 1, w);
+                std::snprintf(buf, sizeof(buf), "<col min=\"%u\" max=\"%u\" width=\"%.2f\" customWidth=\"1\"%s/>", c + 1, c + 1, w,
+                              sh->hidden_cols.count(c) ? " hidden=\"1\"" : "");
                 x += buf;
             }
             x += "</cols>";

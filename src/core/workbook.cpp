@@ -55,7 +55,7 @@ int sort_rank(const CellValue& v) {
 }
 
 double sort_number(const CellValue& v) {
-    if (v.is_date()) return static_cast<double>(std::get<IsoDate>(v.data).to_days());
+    if (v.is_date()) return std::get<IsoDate>(v.data).to_days_fraction();
     return v.as_double().value_or(0.0);
 }
 
@@ -188,6 +188,8 @@ Sheet Sheet::clone() const {
     s.spills = spills;
     s.row_heights = row_heights;
     s.validations = validations;
+    s.hidden_rows = hidden_rows;
+    s.hidden_cols = hidden_cols;
     s.columns.reserve(columns.size());
     for (const auto& c : columns) s.columns.push_back(c.clone());
     return s;
@@ -404,6 +406,18 @@ EvalContext Workbook::make_eval_context(
         return sh->columns[coord.col].get_value(coord.row);
     };
 
+    ctx.row_visibility = [this, find_sheet](std::string_view sheet, uint64_t row) -> int {
+        const Sheet* sh = find_sheet(sheet);
+        if (!sh) return 0;
+        if (row_hidden(*sh, row)) return 1;
+        return sh->hidden_rows.count(row) ? 2 : 0;
+    };
+    ctx.is_subtotal_cell = [find_sheet](std::string_view sheet, CellCoord coord) -> bool {
+        const Sheet* sh = find_sheet(sheet);
+        if (!sh || coord.col >= sh->columns.size()) return false;
+        auto cf = sh->columns[coord.col].get_compiled_formula(coord.row);
+        return cf && cf->uses_visibility;
+    };
     ctx.sheet_rows = [find_sheet, overlay](std::string_view sheet) -> uint64_t {
         const Sheet* sh = find_sheet(sheet);
         if (!sh) return 0;
@@ -2291,6 +2305,14 @@ bool Workbook::can_shift_pivots(const std::string& name, uint64_t at, bool row, 
 }
 
 void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool move_cell_formats) {
+    {
+        std::set<uint64_t> moved_hidden;
+        for (uint64_t h : sh.hidden_rows) {
+            if (!insert && h == at) continue;
+            moved_hidden.insert(insert && h >= at ? h + 1 : !insert && h > at ? h - 1 : h);
+        }
+        sh.hidden_rows = std::move(moved_hidden);
+    }
     for (auto& owner : sheets_) {
         std::erase_if(owner.pivots, [&](PivotTable& p) {
             if (iequals(p.source_sheet, sh.name)) {
@@ -2380,6 +2402,14 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool 
 }
 
 void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
+    {
+        std::set<uint32_t> moved_hidden;
+        for (uint32_t h : sh.hidden_cols) {
+            if (!insert && h == at) continue;
+            moved_hidden.insert(insert && h >= at ? h + 1 : !insert && h > at ? h - 1 : h);
+        }
+        sh.hidden_cols = std::move(moved_hidden);
+    }
     for (auto& owner : sheets_) {
         std::erase_if(owner.pivots, [&](PivotTable& p) {
             if (iequals(p.source_sheet, sh.name)) {
@@ -3066,6 +3096,7 @@ bool Workbook::set_filter(const std::string& sheet_name, uint64_t header_row, ui
     auto snap = capture_snapshot();
     sh->filter = AutoFilter{true, header_row, c0, c1, {}};
     push_structural_undo(std::move(snap), "Turn on filter");
+    recalc_visibility_dependents();
     return true;
 }
 
@@ -3087,6 +3118,7 @@ bool Workbook::set_filter_criterion(const std::string& sheet_name, uint32_t col,
     else if (criterion.empty()) sh->filter.criteria.erase(col);
     else sh->filter.criteria[col] = criterion;
     push_structural_undo(std::move(snap), "Filter column " + default_column_label(col));
+    recalc_visibility_dependents();
     return true;
 }
 
@@ -3100,7 +3132,68 @@ bool Workbook::clear_filter(const std::string& sheet_name, std::string& out_erro
     auto snap = capture_snapshot();
     sh->filter = AutoFilter{};
     push_structural_undo(std::move(snap), "Turn off filter");
+    recalc_visibility_dependents();
     return true;
+}
+
+bool Workbook::set_rows_hidden(const std::string& sheet_name, const std::vector<uint64_t>& rows, bool hidden, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    if (rows.size() > 2'000'000) {
+        out_error = "Hide at most 2,000,000 rows at once";
+        return false;
+    }
+    bool changes = false;
+    for (uint64_t r : rows) changes = changes || (sh->hidden_rows.count(r) > 0) != hidden;
+    if (!changes) return true;
+    auto snap = capture_snapshot();
+    for (uint64_t r : rows) {
+        if (hidden) sh->hidden_rows.insert(r);
+        else sh->hidden_rows.erase(r);
+    }
+    push_structural_undo(std::move(snap), hidden ? "행 숨기기" : "행 숨기기 취소");
+    recalc_visibility_dependents();
+    return true;
+}
+
+bool Workbook::set_cols_hidden(const std::string& sheet_name, const std::vector<uint32_t>& cols, bool hidden, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    bool changes = false;
+    for (uint32_t c : cols) {
+        if (c >= 1024) {
+            out_error = "Column index exceeds limit";
+            return false;
+        }
+        changes = changes || (sh->hidden_cols.count(c) > 0) != hidden;
+    }
+    if (!changes) return true;
+    auto snap = capture_snapshot();
+    for (uint32_t c : cols) {
+        if (hidden) sh->hidden_cols.insert(c);
+        else sh->hidden_cols.erase(c);
+    }
+    push_structural_undo(std::move(snap), hidden ? "열 숨기기" : "열 숨기기 취소");
+    return true;
+}
+
+void Workbook::recalc_visibility_dependents() {
+    std::vector<FullCellKey> roots;
+    for (const auto& sh : sheets_) {
+        for (uint32_t c = 0; c < sh.columns.size(); ++c) {
+            for (const auto& [r, _] : sh.columns[c].formulas_map()) {
+                auto cf = sh.columns[c].get_compiled_formula(r);
+                if (cf && cf->uses_visibility) roots.push_back(FullCellKey{sh.name, CellCoord{r, c}});
+            }
+        }
+    }
+    if (!roots.empty()) recalc_with_spills(std::move(roots));
 }
 
 bool Workbook::row_hidden(const Sheet& sh, uint64_t row) const {

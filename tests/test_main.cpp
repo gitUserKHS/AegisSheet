@@ -4584,15 +4584,15 @@ bool test_review3_p2_xlsx_and_formulas() {
         auto rep = io::import_xlsx(wb, aegis_fuzz::make_zip(parts));
         EXPECT_TRUE(rep.ok);
         EXPECT_EQ(wb.formatted_display("Fuzz", {0, 0}), std::string("2023-03-15 18:00"));
-        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 0}, false).as_double().value_or(0) == 45000.75);
+        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 0}, false).is_date() && std::get<IsoDate>(wb.get_cell_value("Fuzz", {0, 0}, false).data).to_excel_serial() == 45000.75);
         EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 1}, false).is_date()); // a whole day stays a date
-        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 2}, false).as_double().value_or(0) == 45000.5);
+        EXPECT_TRUE(wb.get_display_value("Fuzz", {0, 2}) == "2023-03-15 12:00");
         // ...and survives a round trip
         std::vector<uint8_t> out;
         EXPECT_TRUE(io::export_xlsx(wb, out).ok);
         Workbook back;
         EXPECT_TRUE(io::import_xlsx(back, out).ok);
-        EXPECT_TRUE(back.get_cell_value("Fuzz", {0, 0}, false).as_double().value_or(0) == 45000.75);
+        EXPECT_TRUE(std::get<IsoDate>(back.get_cell_value("Fuzz", {0, 0}, false).data).to_excel_serial() == 45000.75);
         EXPECT_EQ(back.formatted_display("Fuzz", {0, 0}), std::string("2023-03-15 18:00"));
 
         // TEXT() knows hours, minutes (m after h / before s), seconds and AM/PM
@@ -4736,6 +4736,148 @@ bool test_platform_crypto_fail_closed() {
     }
     return true;
 }
+// 57. Roadmap: date-time values, time functions, SUBTOTAL/AGGREGATE with filters and hidden rows,
+//     order statistics and finance functions (Excel reference values)
+bool test_roadmap_functions() {
+    using namespace aegis;
+    std::string err;
+    auto num = [](Workbook& wb, const char* sheet, CellCoord at) {
+        return wb.get_cell_value(sheet, at, false).as_double().value_or(std::nan(""));
+    };
+    auto close_to = [](double a, double b, double tol) { return std::abs(a - b) <= tol; };
+
+    // --- Date-times are a value of their own ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {0, 0}, "2026-03-15 18:00");
+        wb.set_cell("Sheet1", {1, 0}, "2026-03-15 06:00");
+        EXPECT_TRUE(wb.get_cell_value("Sheet1", {0, 0}, false).is_date());
+        EXPECT_EQ(wb.get_display_value("Sheet1", {0, 0}), std::string("2026-03-15 18:00"));
+        wb.set_cell("Sheet1", {0, 1}, "=A1-A2");
+        EXPECT_TRUE(close_to(num(wb, "Sheet1", {0, 1}), 0.5, 1e-12));
+        wb.set_cell("Sheet1", {1, 1}, "=DATE(2026,3,15)+TIME(18,30,0)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 1}), std::string("2026-03-15 18:30"));
+        wb.set_cell("Sheet1", {2, 1}, "=A1+0.25");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {2, 1}), std::string("2026-03-16 00:00"));
+        wb.set_cell("Sheet1", {3, 1}, "=HOUR(A1)*100+MINUTE(B2)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {3, 1}), std::string("1830"));
+        wb.set_cell("Sheet1", {4, 1}, "=SECOND(TIMEVALUE(\"6:30:15 PM\"))+HOUR(\"6:30 PM\")");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {4, 1}), std::string("33"));
+        wb.set_cell("Sheet1", {5, 1}, "=NOW()-TODAY()");
+        const double frac = num(wb, "Sheet1", {5, 1});
+        EXPECT_TRUE(frac >= 0.0 && frac < 1.0);
+        wb.set_cell("Sheet1", {6, 1}, "=TEXT(A1,\"hh:mm AM/PM\")");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {6, 1}), std::string("06:00 PM"));
+        // Work days: 2026-03-02 is a Monday
+        wb.set_cell("Sheet1", {0, 3}, "2026-03-04");
+        wb.set_cell("Sheet1", {7, 1}, "=NETWORKDAYS(DATE(2026,3,2),DATE(2026,3,13))");
+        wb.set_cell("Sheet1", {8, 1}, "=NETWORKDAYS(DATE(2026,3,2),DATE(2026,3,13),D1)");
+        wb.set_cell("Sheet1", {9, 1}, "=WORKDAY(DATE(2026,3,13),1)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {7, 1}), std::string("10"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {8, 1}), std::string("9"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {9, 1}), std::string("2026-03-16"));
+        // Sorting orders date-times by their time too
+        wb.create_sheet("T", {{"When", StrongType::Any, {}, false, ""}});
+        wb.set_cell("T", {0, 0}, "2026-03-15 18:00");
+        wb.set_cell("T", {1, 0}, "2026-03-15 06:00");
+        wb.set_cell("T", {2, 0}, "2026-03-15");
+        EXPECT_TRUE(wb.sort_sheet_by_column("T", 0, true, err));
+        EXPECT_EQ(wb.get_display_value("T", {0, 0}), std::string("2026-03-15"));
+        EXPECT_EQ(wb.get_display_value("T", {2, 0}), std::string("2026-03-15 18:00"));
+    }
+
+    // --- SUBTOTAL / AGGREGATE follow the filter, hidden rows, nested totals and errors ---
+    {
+        Workbook wb;
+        wb.create_sheet("S", {{"Amount", StrongType::Any, {}, false, ""}, {"City", StrongType::Any, {}, false, ""}});
+        const char* city[] = {"", "서울", "부산", "서울", "대구"};
+        const char* amount[] = {"Amount", "10", "20", "30", "40"};
+        for (uint64_t r = 0; r < 5; ++r) {
+            wb.set_cell("S", {r, 0}, amount[r]);
+            wb.set_cell("S", {r, 1}, r == 0 ? "City" : city[r]);
+        }
+        wb.set_cell("S", {6, 0}, "=SUBTOTAL(9,A2:A5)");
+        wb.set_cell("S", {7, 0}, "=SUBTOTAL(9,A2:A7)"); // skips the nested SUBTOTAL in A7
+        wb.set_cell("S", {8, 0}, "=SUM(A2:A5)");
+        EXPECT_EQ(wb.get_display_value("S", {6, 0}), std::string("100"));
+        EXPECT_EQ(wb.get_display_value("S", {7, 0}), std::string("100"));
+        EXPECT_TRUE(wb.set_filter("S", 0, 0, 1, err));
+        EXPECT_TRUE(wb.set_filter_criterion("S", 1, "서울", err));
+        EXPECT_EQ(wb.get_display_value("S", {6, 0}), std::string("40"));  // 10 + 30
+        EXPECT_EQ(wb.get_display_value("S", {8, 0}), std::string("100")); // SUM ignores the filter
+        EXPECT_TRUE(wb.clear_filter("S", err));
+        EXPECT_EQ(wb.get_display_value("S", {6, 0}), std::string("100"));
+        wb.set_cell("S", {9, 0}, "=SUBTOTAL(109,A2:A5)");
+        EXPECT_TRUE(wb.set_rows_hidden("S", {2}, true, err)); // hide the 20
+        EXPECT_EQ(wb.get_display_value("S", {9, 0}), std::string("80"));
+        EXPECT_EQ(wb.get_display_value("S", {6, 0}), std::string("100")); // 9 counts hidden rows
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_TRUE(wb.get_sheet("S")->hidden_rows.empty());
+        EXPECT_EQ(wb.get_display_value("S", {9, 0}), std::string("100"));
+        // Hidden rows move with row edits
+        EXPECT_TRUE(wb.set_rows_hidden("S", {3}, true, err));
+        EXPECT_TRUE(wb.insert_row("S", 1, err));
+        EXPECT_TRUE(wb.get_sheet("S")->hidden_rows.count(4) == 1);
+
+        Workbook ag = create_blank_workbook();
+        const char* vals[] = {"5", "=1/0", "9", "2", "7"};
+        for (uint64_t r = 0; r < 5; ++r) ag.set_cell("Sheet1", {r, 0}, vals[r]);
+        ag.set_cell("Sheet1", {0, 1}, "=AGGREGATE(9,6,A1:A5)");
+        ag.set_cell("Sheet1", {1, 1}, "=AGGREGATE(14,6,A1:A5,2)");
+        ag.set_cell("Sheet1", {2, 1}, "=AGGREGATE(9,4,A1:A5)");
+        ag.set_cell("Sheet1", {3, 1}, "=AGGREGATE(12,6,A1:A5)");
+        EXPECT_EQ(ag.get_display_value("Sheet1", {0, 1}), std::string("23"));
+        EXPECT_EQ(ag.get_display_value("Sheet1", {1, 1}), std::string("7"));
+        EXPECT_EQ(ag.get_display_value("Sheet1", {2, 1}), std::string("#DIV/0!"));
+        EXPECT_EQ(ag.get_display_value("Sheet1", {3, 1}), std::string("6"));
+    }
+
+    // --- Order statistics ---
+    {
+        Workbook wb = create_blank_workbook();
+        const char* v[] = {"1", "2", "3", "4", "2"};
+        for (uint64_t r = 0; r < 5; ++r) wb.set_cell("Sheet1", {r, 0}, v[r]);
+        wb.set_cell("Sheet1", {0, 1}, "=PERCENTILE.INC(A1:A4,0.3)");
+        wb.set_cell("Sheet1", {1, 1}, "=QUARTILE(A1:A4,1)");
+        wb.set_cell("Sheet1", {2, 1}, "=MODE.SNGL(A1:A5)");
+        wb.set_cell("Sheet1", {3, 1}, "=PERCENTILE.EXC(A1:A4,0.25)");
+        EXPECT_TRUE(close_to(num(wb, "Sheet1", {0, 1}), 1.9, 1e-12));
+        EXPECT_TRUE(close_to(num(wb, "Sheet1", {1, 1}), 1.75, 1e-12));
+        EXPECT_TRUE(close_to(num(wb, "Sheet1", {2, 1}), 2.0, 1e-12));
+        EXPECT_TRUE(close_to(num(wb, "Sheet1", {3, 1}), 1.25, 1e-12));
+    }
+
+    // --- Finance (values from Excel's documentation) ---
+    {
+        Workbook wb = create_blank_workbook();
+        auto f = [&](uint64_t row, const char* formula) {
+            wb.set_cell("Sheet1", {row, 1}, formula);
+            return num(wb, "Sheet1", {row, 1});
+        };
+        EXPECT_TRUE(close_to(f(0, "=PMT(0.08/12,10,10000)"), -1037.03208935915, 1e-6));
+        EXPECT_TRUE(close_to(f(1, "=FV(0.06/12,10,-200,-500,1)"), 2581.40337406012, 1e-6));
+        EXPECT_TRUE(close_to(f(2, "=PV(0.08/12,12*20,500)"), -59777.1458511878, 1e-6));
+        EXPECT_TRUE(close_to(f(3, "=NPER(0.12/12,-100,-1000,10000,1)"), 59.6738656742946, 1e-6));
+        EXPECT_TRUE(close_to(f(4, "=RATE(4*12,-200,8000)"), 0.00770147248820165, 1e-9));
+        EXPECT_TRUE(close_to(f(5, "=NPV(0.1,-10000,3000,4200,6800)"), 1188.44341233522, 1e-6));
+        EXPECT_TRUE(close_to(f(6, "=IPMT(0.1/12,1,3*12,8000)"), -66.6666666666667, 1e-6));
+        EXPECT_TRUE(close_to(f(7, "=PPMT(0.1/12,1,2*12,2000)"), -75.6231860083221, 1e-6));
+        const char* flows[] = {"-70000", "12000", "15000", "18000", "21000", "26000"};
+        for (uint64_t r = 0; r < 6; ++r) wb.set_cell("Sheet1", {r, 3}, flows[r]);
+        EXPECT_TRUE(close_to(f(8, "=IRR(D1:D6)"), 0.0866309480365315, 1e-8));
+        const char* xv[] = {"-10000", "2750", "4250", "3250", "2750"};
+        const char* xd[] = {"2008-01-01", "2008-03-01", "2008-10-30", "2009-02-15", "2009-04-01"};
+        for (uint64_t r = 0; r < 5; ++r) {
+            wb.set_cell("Sheet1", {r, 4}, xv[r]);
+            wb.set_cell("Sheet1", {r, 5}, xd[r]);
+        }
+        EXPECT_TRUE(close_to(f(9, "=XNPV(0.09,E1:E5,F1:F5)"), 2086.64760203378, 1e-6));
+        EXPECT_TRUE(close_to(f(10, "=XIRR(E1:E5,F1:F5)"), 0.373362534844474, 1e-8));
+        wb.set_cell("Sheet1", {11, 1}, "=IRR(E2:E5)"); // no negative flow
+        EXPECT_EQ(wb.get_display_value("Sheet1", {11, 1}), std::string("#NUM!"));
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     if (!aegis::security::platform_crypto_available() && needs_platform_crypto(name)) {
         std::cout << "[SKIP] " << name << " (no AES-256-GCM backend on this platform; encryption fails closed)\n";
@@ -4812,6 +4954,7 @@ int main() {
     run_test("54. Review round 3 (perf): batched row delete == row-by-row, format rules keep their anchor", test_review3_perf_equivalence);
     run_test("55. Review round 3 (P2): xlsx headers/times/streamed ZIP/WASM, sort, #SPILL! recovery, XLOOKUP", test_review3_p2_xlsx_and_formulas);
     run_test("56. Platform crypto: AES-256-GCM where available, fail-closed elsewhere", test_platform_crypto_fail_closed);
+    run_test("57. Roadmap: date-time values, time/work-day functions, SUBTOTAL/AGGREGATE, statistics, finance", test_roadmap_functions);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

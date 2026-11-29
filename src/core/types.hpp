@@ -179,6 +179,18 @@ struct IsoDate {
     int32_t year = 1970;
     uint8_t month = 1;
     uint8_t day = 1;
+    // Time of day in whole seconds (0..86399), or -1 for a plain date. A value with a time is a
+    // date-time: "2026-03-15 18:30" in cells, a fractional serial in Excel files.
+    int32_t secs = -1;
+
+    [[nodiscard]] bool has_time() const noexcept { return secs >= 0; }
+    [[nodiscard]] IsoDate date_only() const noexcept { return IsoDate{year, month, day}; }
+    // Days since 1970-01-01 including the time of day as a fraction
+    [[nodiscard]] double to_days_fraction() const noexcept {
+        return static_cast<double>(to_days()) + (secs > 0 ? secs / 86400.0 : 0.0);
+    }
+    // Date-time from a day number plus seconds (seconds may be negative or exceed a day)
+    static IsoDate from_days_secs(int64_t days, int64_t secs) noexcept;
 
     static std::optional<IsoDate> parse(std::string_view s) noexcept;
     [[nodiscard]] std::string to_string() const;

@@ -100,6 +100,7 @@ struct CompiledFormula {
     bool compile_ok = false;
     bool may_spill = false; // result can resize even if the current evaluation is scalar or an error
     bool volatile_fn = false; // uses TODAY() etc.
+    bool uses_visibility = false; // SUBTOTAL / AGGREGATE: depends on which rows are filtered or hidden
     std::string error_msg;
 };
 
@@ -118,6 +119,10 @@ struct EvalContext {
     std::function<RangeAggResult(std::string_view sheet, uint32_t col, uint64_t r0, uint64_t r1, AggOp op)> agg_range;
     std::function<CellValue(std::string_view module, std::string_view func, const std::vector<CellValue>& args)> call_wasm;
     std::function<uint64_t(std::string_view sheet)> sheet_rows; // used rows, for whole-column refs
+    // SUBTOTAL / AGGREGATE: 0 = row shown, 1 = filtered out, 2 = hidden by the user
+    std::function<int(std::string_view sheet, uint64_t row)> row_visibility;
+    // SUBTOTAL / AGGREGATE skip cells that are themselves SUBTOTAL or AGGREGATE formulas
+    std::function<bool(std::string_view sheet, CellCoord coord)> is_subtotal_cell;
     // Workbook exchange rates: CONVERT_FX and KRW+USD style arithmetic. Without a table
     // (or without a quote for the pair) mixing currencies stays a #UNIT! error.
     const ExchangeRateTable* fx = nullptr;

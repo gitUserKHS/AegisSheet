@@ -385,6 +385,16 @@ bool save_aegis_file(
         for (const auto& [r, h] : sh->row_heights)
             heights_arr.emplace_back(JsonArray{static_cast<int64_t>(r), static_cast<int64_t>(h)});
         sh_obj["row_heights"] = std::move(heights_arr);
+        if (!sh->hidden_rows.empty()) {
+            JsonArray hr;
+            for (uint64_t r : sh->hidden_rows) hr.emplace_back(static_cast<int64_t>(r));
+            sh_obj["hidden_rows"] = std::move(hr);
+        }
+        if (!sh->hidden_cols.empty()) {
+            JsonArray hc;
+            for (uint32_t c : sh->hidden_cols) hc.emplace_back(static_cast<int64_t>(c));
+            sh_obj["hidden_cols"] = std::move(hc);
+        }
         JsonArray validations_arr;
         for (const auto& v : sh->validations) {
             JsonValue o = JsonValue::object();
@@ -878,6 +888,15 @@ bool load_aegis_file(
                 if (r < 0 || r > static_cast<int64_t>(kWholeColumnLastRow) || h < 8 || h > 600) continue;
                 sh->row_heights[static_cast<uint64_t>(r)] = static_cast<uint32_t>(h);
             }
+        }
+        if (const auto* hv = sh_v.get("hidden_rows"); hv && hv->as_array()) {
+            for (const auto& e : *hv->as_array())
+                if (auto r = e.as_int(); r && *r >= 0 && *r <= static_cast<int64_t>(kWholeColumnLastRow))
+                    sh->hidden_rows.insert(static_cast<uint64_t>(*r));
+        }
+        if (const auto* hv = sh_v.get("hidden_cols"); hv && hv->as_array()) {
+            for (const auto& e : *hv->as_array())
+                if (auto c = e.as_int(); c && *c >= 0 && *c < 1024) sh->hidden_cols.insert(static_cast<uint32_t>(*c));
         }
         if (const auto* vv = sh_v.get("validations"); vv && vv->as_array()) {
             for (const auto& o : *vv->as_array()) {

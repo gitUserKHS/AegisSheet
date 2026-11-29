@@ -835,6 +835,23 @@ std::optional<Unit> Unit::parse(std::string_view raw) {
 // ============================================================================
 std::optional<IsoDate> IsoDate::parse(std::string_view raw) noexcept {
     auto s = trim_sv(raw);
+    // "YYYY-MM-DD HH:MM[:SS]" or "YYYY-MM-DDTHH:MM[:SS]" is a date-time
+    int32_t time_secs = -1;
+    if (s.size() == 16 || s.size() == 19) {
+        const char sep = s[10];
+        if (sep != ' ' && sep != 'T') return std::nullopt;
+        auto two = [&](size_t at, int32_t& out) {
+            if (!(s[at] >= '0' && s[at] <= '9' && s[at + 1] >= '0' && s[at + 1] <= '9')) return false;
+            out = (s[at] - '0') * 10 + (s[at + 1] - '0');
+            return true;
+        };
+        int32_t hh = 0, mm = 0, ss = 0;
+        if (!two(11, hh) || s[13] != ':' || !two(14, mm)) return std::nullopt;
+        if (s.size() == 19 && (s[16] != ':' || !two(17, ss))) return std::nullopt;
+        if (hh > 23 || mm > 59 || ss > 59) return std::nullopt;
+        time_secs = hh * 3600 + mm * 60 + ss;
+        s = s.substr(0, 10);
+    }
     if (s.size() != 10 || s[4] != '-' || s[7] != '-') return std::nullopt;
 
     auto parse_digits = [](std::string_view d, int32_t& out) -> bool {
@@ -860,12 +877,28 @@ std::optional<IsoDate> IsoDate::parse(std::string_view raw) noexcept {
     }
     if (d > max_day) return std::nullopt;
 
-    return IsoDate{y, static_cast<uint8_t>(m), static_cast<uint8_t>(d)};
+    return IsoDate{y, static_cast<uint8_t>(m), static_cast<uint8_t>(d), time_secs};
+}
+
+IsoDate IsoDate::from_days_secs(int64_t days, int64_t secs) noexcept {
+    int64_t carry = secs >= 0 ? secs / 86400 : -((86399 - secs) / 86400);
+    secs -= carry * 86400;
+    IsoDate out = from_days(days + carry);
+    out.secs = static_cast<int32_t>(secs);
+    return out;
 }
 
 std::string IsoDate::to_string() const {
-    char buf[16]{};
-    std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u", year, static_cast<unsigned>(month), static_cast<unsigned>(day));
+    char buf[32]{};
+    if (secs < 0) {
+        std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u", year, static_cast<unsigned>(month), static_cast<unsigned>(day));
+    } else if (secs % 60 == 0) {
+        std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02d:%02d", year, static_cast<unsigned>(month),
+                      static_cast<unsigned>(day), secs / 3600, secs / 60 % 60);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u %02d:%02d:%02d", year, static_cast<unsigned>(month),
+                      static_cast<unsigned>(day), secs / 3600, secs / 60 % 60, secs % 60);
+    }
     return std::string(buf);
 }
 
@@ -913,16 +946,30 @@ double IsoDate::to_excel_serial() const noexcept {
     static const int64_t base = IsoDate{1899, 12, 30}.to_days();
     int64_t serial = to_days() - base;
     if (serial <= 60) serial -= 1;
-    return static_cast<double>(serial);
+    return static_cast<double>(serial) + (secs > 0 ? secs / 86400.0 : 0.0);
 }
 
 std::optional<IsoDate> IsoDate::from_excel_serial(double serial) noexcept {
     if (!std::isfinite(serial) || serial < 1.0 || serial > 2958465.0) return std::nullopt;
     int64_t s = static_cast<int64_t>(std::floor(serial));
+    // A fractional serial carries a time of day, rounded to the second
+    int64_t tsec = -1;
+    if (serial != std::floor(serial)) {
+        tsec = std::llround((serial - std::floor(serial)) * 86400.0);
+        if (tsec >= 86400) {
+            tsec -= 86400;
+            ++s;
+        }
+    }
     static const int64_t base = IsoDate{1899, 12, 30}.to_days();
-    if (s == 60) return IsoDate{1900, 2, 28}; // phantom 1900-02-29 maps to the nearest real day
-    if (s < 60) s += 1;
-    return from_days(base + s);
+    IsoDate out;
+    if (s == 60) out = IsoDate{1900, 2, 28}; // phantom 1900-02-29 maps to the nearest real day
+    else {
+        if (s < 60) s += 1;
+        out = from_days(base + s);
+    }
+    out.secs = static_cast<int32_t>(tsec);
+    return out;
 }
 
 // ============================================================================

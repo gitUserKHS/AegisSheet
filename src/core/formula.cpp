@@ -7,7 +7,10 @@
 #include <charconv>
 #include <cmath>
 #include <ctime>
+#include <functional>
 #include <limits>
+#include <map>
+#include <set>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -681,7 +684,9 @@ enum class RangeMode : uint8_t {
     Even,          // COUNTIFS(crit_range1, crit1, ...)
     Second,        // VLOOKUP / MATCH
     SecondAndThird,// XLOOKUP
-    FromThird      // TEXTJOIN
+    FromThird,     // TEXTJOIN
+    FromSecond,    // SUBTOTAL / NPV
+    FirstAndSecond // XIRR
 };
 
 bool accepts_range(RangeMode m, size_t i) {
@@ -695,6 +700,8 @@ bool accepts_range(RangeMode m, size_t i) {
         case RangeMode::Second: return i == 1;
         case RangeMode::SecondAndThird: return i == 1 || i == 2;
         case RangeMode::FromThird: return i >= 2;
+        case RangeMode::FromSecond: return i >= 1;
+        case RangeMode::FirstAndSecond: return i <= 1;
     }
     return false;
 }
@@ -710,6 +717,9 @@ enum class Fn : uint32_t {
     SumIf, CountIf, AverageIf, SumIfs, CountIfs, AverageIfs, MaxIfs, MinIfs,
     VLookup, HLookup, XLookup, Match, Index, Row, Column, Rows, Columns,
     Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days,
+    Now, Time, Hour, Minute, Second, TimeValue, NetworkDays, WorkDay,
+    Subtotal, Aggregate, ModeSngl, PercentileInc, PercentileExc, QuartileInc, QuartileExc,
+    Pmt, Pv, Fv, Nper, Rate, Npv, Irr, Xnpv, Xirr, Ipmt, Ppmt,
     Sequence, Sort, SortBy, Filter, Unique, Transpose,
     ConvertFx
 };
@@ -837,6 +847,39 @@ const FnSpec kFunctions[] = {
     {"EOMONTH", Fn::EoMonth, 2, 2, RangeMode::None, true},
     {"DATEDIF", Fn::DateDif, 3, 3, RangeMode::None, true},
     {"DAYS", Fn::Days, 2, 2, RangeMode::None, true},
+    {"NOW", Fn::Now, 0, 0, RangeMode::None, false},
+    {"TIME", Fn::Time, 3, 3, RangeMode::None, true},
+    {"HOUR", Fn::Hour, 1, 1, RangeMode::None, true},
+    {"MINUTE", Fn::Minute, 1, 1, RangeMode::None, true},
+    {"SECOND", Fn::Second, 1, 1, RangeMode::None, true},
+    {"TIMEVALUE", Fn::TimeValue, 1, 1, RangeMode::None, true},
+    {"NETWORKDAYS", Fn::NetworkDays, 2, 3, RangeMode::FromThird, true},
+    {"WORKDAY", Fn::WorkDay, 2, 3, RangeMode::FromThird, true},
+
+    // Filter-aware totals (rows hidden by a filter are skipped; 101-111 also skip hidden rows)
+    {"SUBTOTAL", Fn::Subtotal, 2, kVar, RangeMode::FromSecond, false},
+    {"AGGREGATE", Fn::Aggregate, 3, 4, RangeMode::FromThird, false},
+    {"MODE", Fn::ModeSngl, 1, kVar, RangeMode::All, true},
+    {"MODE.SNGL", Fn::ModeSngl, 1, kVar, RangeMode::All, true},
+    {"PERCENTILE", Fn::PercentileInc, 2, 2, RangeMode::First, true},
+    {"PERCENTILE.INC", Fn::PercentileInc, 2, 2, RangeMode::First, true},
+    {"PERCENTILE.EXC", Fn::PercentileExc, 2, 2, RangeMode::First, true},
+    {"QUARTILE", Fn::QuartileInc, 2, 2, RangeMode::First, true},
+    {"QUARTILE.INC", Fn::QuartileInc, 2, 2, RangeMode::First, true},
+    {"QUARTILE.EXC", Fn::QuartileExc, 2, 2, RangeMode::First, true},
+
+    // Time value of money (double precision, like Excel)
+    {"PMT", Fn::Pmt, 3, 5, RangeMode::None, true},
+    {"IPMT", Fn::Ipmt, 4, 6, RangeMode::None, true},
+    {"PPMT", Fn::Ppmt, 4, 6, RangeMode::None, true},
+    {"PV", Fn::Pv, 3, 5, RangeMode::None, true},
+    {"FV", Fn::Fv, 3, 5, RangeMode::None, true},
+    {"NPER", Fn::Nper, 3, 5, RangeMode::None, true},
+    {"RATE", Fn::Rate, 3, 6, RangeMode::None, true},
+    {"NPV", Fn::Npv, 2, kVar, RangeMode::FromSecond, true},
+    {"IRR", Fn::Irr, 1, 2, RangeMode::First, true},
+    {"XNPV", Fn::Xnpv, 3, 3, RangeMode::FromSecond, true},
+    {"XIRR", Fn::Xirr, 2, 3, RangeMode::FirstAndSecond, true},
 
     // Dynamic arrays (results spill into neighbouring cells)
     {"SEQUENCE", Fn::Sequence, 1, 4, RangeMode::None, true},
@@ -1015,7 +1058,8 @@ public:
                                     " argument(s), got " + std::to_string(argc);
                     return false;
                 }
-                if (spec->id == Fn::Today) out.volatile_fn = true;
+                if (spec->id == Fn::Today || spec->id == Fn::Now) out.volatile_fn = true;
+                if (spec->id == Fn::Subtotal || spec->id == Fn::Aggregate) out.uses_visibility = true;
 
                 FuncCallSite site;
                 site.func_id = static_cast<uint32_t>(spec->id);
@@ -1078,15 +1122,30 @@ CellValue eval_add_sub(const CellValue& a, const CellValue& b, bool is_sub) {
     if (a.is_date() || b.is_date()) {
         if (a.is_date() && b.is_date()) {
             if (!is_sub) return CellValue::from_error(ErrorCode::TypeError);
-            return CellValue::from_int(std::get<IsoDate>(a.data).to_days() - std::get<IsoDate>(b.data).to_days());
+            const IsoDate& x = std::get<IsoDate>(a.data);
+            const IsoDate& y = std::get<IsoDate>(b.data);
+            if (!x.has_time() && !y.has_time()) return CellValue::from_int(x.to_days() - y.to_days());
+            // Date-times subtract to days with the time as a fraction (18:00 - 06:00 = 0.5)
+            const int64_t secs = (x.to_days() - y.to_days()) * 86400 + std::max(x.secs, 0) - std::max(y.secs, 0);
+            if (secs % 86400 == 0) return CellValue::from_int(secs / 86400);
+            return CellValue::from_double(static_cast<double>(secs) / 86400.0);
         }
         const CellValue& dv = a.is_date() ? a : b;
         const CellValue& nv = a.is_date() ? b : a;
         if (is_sub && !a.is_date()) return CellValue::from_error(ErrorCode::TypeError);
         if (!nv.is_empty() && !is_plain_number(nv)) return CellValue::from_error(ErrorCode::TypeError);
         double days = nv.is_empty() ? 0.0 : *nv.as_double();
-        int64_t delta = static_cast<int64_t>(std::floor(days));
-        IsoDate out = IsoDate::from_days(std::get<IsoDate>(dv.data).to_days() + (is_sub ? -delta : delta));
+        const IsoDate& base = std::get<IsoDate>(dv.data);
+        if (!std::isfinite(days) || std::abs(days) > 4.0e6) return CellValue::from_error(ErrorCode::Num);
+        IsoDate out;
+        if (!base.has_time() && days == std::floor(days)) {
+            const int64_t delta = static_cast<int64_t>(days);
+            out = IsoDate::from_days(base.to_days() + (is_sub ? -delta : delta));
+        } else {
+            // A fraction of a day adds a time of day: DATE(2026,3,15) + 0.75 = 2026-03-15 18:00
+            const int64_t delta_secs = std::llround(days * 86400.0) * (is_sub ? -1 : 1);
+            out = IsoDate::from_days_secs(base.to_days(), std::max(base.secs, 0) + delta_secs);
+        }
         if (out.year < 1 || out.year > 9999) return CellValue::from_error(ErrorCode::Num);
         return CellValue::from_date(out);
     }
@@ -1176,6 +1235,14 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
             if (is_div) {
                 auto q = da->checked_div(*db);
                 if (!q) return CellValue::from_error(ErrorCode::DivZero);
+                // Decimal128 keeps 9 fraction digits. A quotient that does not end there (100/3,
+                // 0.08/12) would be cut at the 9th digit, so it is computed in double precision
+                // like Excel instead; exact quotients (19.99/2) stay Decimal.
+                if (!(*q * *db == *da)) {
+                    const double qd = *lhs.as_double() / *rhs.as_double() * unit_factor;
+                    if (!std::isfinite(qd)) return CellValue::from_error(ErrorCode::Num);
+                    return CellValue::from_double(qd, *res_unit);
+                }
                 raw = *q;
             } else {
                 raw = *da * *db;
@@ -1983,7 +2050,10 @@ CellValue fn_text(const CellValue& val, const std::string& fmt) {
                 d = day >= 1.0 ? IsoDate::from_excel_serial(day) : std::optional<IsoDate>(IsoDate{1899, 12, 31});
             }
         }
-        if (!d) d = to_date(val);
+        if (!d) {
+            d = to_date(val);
+            if (d && d->has_time()) secs = d->secs;
+        }
         if (!d) return val.is_string() ? CellValue::from_string(std::get<std::string>(val.data)) : err(ErrorCode::ValueError);
         return CellValue::from_string(format_date_pattern(*d, fmt, secs));
     }
@@ -2241,6 +2311,254 @@ Grid transpose_grid(const Grid& g) {
         for (size_t c = 0; c < g[r].size(); ++c) t[c][r] = g[r][c];
     }
     return t;
+}
+
+IsoDate now_local() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return IsoDate{tm.tm_year + 1900, static_cast<uint8_t>(tm.tm_mon + 1), static_cast<uint8_t>(tm.tm_mday),
+                   tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec};
+}
+
+// "18:30", "18:30:05", "6:30 PM" -> seconds of the day
+std::optional<int64_t> parse_time_text(std::string_view raw) {
+    std::string s(trim_sv(raw));
+    bool pm = false, am = false;
+    std::string up = ascii_upper(s);
+    if (up.size() > 2 && (up.ends_with("PM") || up.ends_with("AM"))) {
+        pm = up.ends_with("PM");
+        am = !pm;
+        s = std::string(trim_sv(std::string_view(s).substr(0, s.size() - 2)));
+    }
+    int64_t parts[3]{0, 0, 0};
+    int count = 0;
+    size_t i = 0;
+    while (i <= s.size() && count < 3) {
+        size_t j = s.find(':', i);
+        if (j == std::string::npos) j = s.size();
+        std::string_view piece = std::string_view(s).substr(i, j - i);
+        if (piece.empty() || piece.size() > 2) return std::nullopt;
+        int64_t v = 0;
+        for (char c : piece) {
+            if (c < '0' || c > '9') return std::nullopt;
+            v = v * 10 + (c - '0');
+        }
+        parts[count++] = v;
+        if (j == s.size()) break;
+        i = j + 1;
+    }
+    if (count < 2 || i > s.size()) return std::nullopt;
+    int64_t h = parts[0];
+    if (am || pm) {
+        if (h < 1 || h > 12) return std::nullopt;
+        h = h % 12 + (pm ? 12 : 0);
+    }
+    if (h > 23 || parts[1] > 59 || parts[2] > 59) return std::nullopt;
+    return h * 3600 + parts[1] * 60 + parts[2];
+}
+
+// Seconds of the day of a date-time, a day fraction (0.75) or a time text
+std::optional<int64_t> to_time_secs(const CellValue& v) {
+    if (v.is_date()) return std::max(std::get<IsoDate>(v.data).secs, 0);
+    if (v.is_string()) {
+        if (auto t = parse_time_text(std::get<std::string>(v.data))) return t;
+        if (auto d = IsoDate::parse(std::get<std::string>(v.data))) return std::max(d->secs, 0);
+    }
+    if (auto n = to_num(v)) {
+        if (*n < 0 || !std::isfinite(*n)) return std::nullopt;
+        int64_t secs = std::llround((*n - std::floor(*n)) * 86400.0);
+        return secs >= 86400 ? secs - 86400 : secs;
+    }
+    return std::nullopt;
+}
+
+bool is_weekend(const IsoDate& d) {
+    const int64_t wd = ((d.to_days() + 4) % 7 + 7) % 7; // 0 = Sunday
+    return wd == 0 || wd == 6;
+}
+
+// Numbers of one argument, cell by cell (text and blanks in ranges are skipped)
+std::vector<double> numbers_of(const Args& a, size_t i, std::optional<CellValue>& error) {
+    std::vector<double> out;
+    a.each(i, [&](const CellValue& v, bool from_range) {
+        if (v.is_error()) { error = v; return false; }
+        if (v.is_numeric() || v.is_date()) { out.push_back(*to_num(v)); return true; }
+        if (from_range || v.is_empty()) return true;
+        if (auto n = to_num(v)) { out.push_back(*n); return true; }
+        error = err(ErrorCode::ValueError);
+        return false;
+    });
+    return out;
+}
+
+double percentile_of(std::vector<double> v, double k, bool exclusive, bool& ok) {
+    ok = false;
+    if (v.empty() || !(k >= 0.0 && k <= 1.0)) return 0.0;
+    std::sort(v.begin(), v.end());
+    const double n = static_cast<double>(v.size());
+    double pos = 0.0;
+    if (exclusive) {
+        pos = k * (n + 1.0) - 1.0;
+        if (pos < 0.0 || pos > n - 1.0) return 0.0;
+    } else {
+        pos = k * (n - 1.0);
+    }
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = std::min(lo + 1, v.size() - 1);
+    ok = true;
+    return v[lo] + (pos - std::floor(pos)) * (v[hi] - v[lo]);
+}
+
+std::optional<double> mode_of(std::vector<double> v) {
+    if (v.empty()) return std::nullopt;
+    // Excel: the value that repeats most, the first such value in the data when tied
+    std::map<double, size_t> counts;
+    for (double x : v) ++counts[x];
+    size_t best = 1;
+    std::optional<double> out;
+    for (double x : v) {
+        const size_t c = counts[x];
+        if (c > best) {
+            best = c;
+            out = x;
+        }
+    }
+    return out;
+}
+
+// Future value factor helpers for the annuity functions
+double fv_of(double rate, double nper, double pmt, double pv, double type) {
+    if (rate == 0.0) return -(pv + pmt * nper);
+    const double g = std::pow(1.0 + rate, nper);
+    return -(pv * g + pmt * (1.0 + rate * type) * (g - 1.0) / rate);
+}
+double pmt_of(double rate, double nper, double pv, double fv, double type) {
+    if (rate == 0.0) return -(pv + fv) / nper;
+    const double g = std::pow(1.0 + rate, nper);
+    return -(rate * (fv + pv * g)) / ((1.0 + rate * type) * (g - 1.0));
+}
+
+CellValue finite_or_num(double v) {
+    return std::isfinite(v) ? CellValue::from_double(v) : CellValue::from_error(ErrorCode::Num);
+}
+
+// Newton's method with a bisection fallback for IRR / XIRR / RATE
+std::optional<double> solve_rate(const std::function<double(double)>& f, double guess) {
+    double r = guess;
+    for (int it = 0; it < 100; ++it) {
+        const double y = f(r);
+        if (!std::isfinite(y)) break;
+        if (std::abs(y) < 1e-10) return r;
+        const double h = std::max(1e-7, std::abs(r) * 1e-7);
+        const double d = (f(r + h) - f(r - h)) / (2.0 * h);
+        if (!std::isfinite(d) || d == 0.0) break;
+        double next = r - y / d;
+        if (next <= -0.999999999) next = (r - 0.999999999) / 2.0;
+        if (std::abs(next - r) < 1e-12) return next;
+        r = next;
+    }
+    // Bisection over (-0.99, 10) when Newton does not settle
+    double lo = -0.99, hi = 10.0;
+    double flo = f(lo), fhi = f(hi);
+    if (!std::isfinite(flo) || !std::isfinite(fhi) || (flo > 0) == (fhi > 0)) return std::nullopt;
+    for (int it = 0; it < 300; ++it) {
+        const double mid = (lo + hi) / 2.0;
+        const double fm = f(mid);
+        if (std::abs(fm) < 1e-10 || hi - lo < 1e-14) return mid;
+        if ((fm > 0) == (flo > 0)) { lo = mid; flo = fm; }
+        else hi = mid;
+    }
+    return (lo + hi) / 2.0;
+}
+
+CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx);
+
+// SUBTOTAL(function, ref...) and AGGREGATE(function, options, ref..., [k]): totals that skip rows a
+// filter hides (and, when asked, rows hidden by hand), nested SUBTOTAL/AGGREGATE cells and errors
+CellValue filtered_total(Fn id, Args& a, const EvalContext& ctx) {
+    int64_t fn = 0;
+    if (auto e = int_arg(a, 0, fn); e.is_error()) return e;
+    bool skip_manual = false, skip_nested = true, skip_errors = false;
+    size_t first_ref = 1;
+    std::optional<CellValue> k_arg;
+    if (id == Fn::Subtotal) {
+        if (fn > 100) {
+            skip_manual = true;
+            fn -= 100;
+        }
+        if (fn < 1 || fn > 11) return err(ErrorCode::ValueError);
+    } else {
+        int64_t opt = 0;
+        if (!a.v(1).is_empty())
+            if (auto e = int_arg(a, 1, opt); e.is_error()) return e;
+        if (fn < 1 || fn > 19 || opt < 0 || opt > 7) return err(ErrorCode::ValueError);
+        skip_nested = opt <= 3;
+        skip_manual = opt == 1 || opt == 3 || opt == 5 || opt == 7;
+        skip_errors = opt == 2 || opt == 3 || opt == 6 || opt == 7;
+        first_ref = 2;
+        if (fn >= 14) {
+            if (a.size() < 4) return err(ErrorCode::ValueError);
+            k_arg = a.v(3);
+        }
+    }
+    const size_t last_ref = (id == Fn::Aggregate && fn >= 14) ? 3 : a.size();
+
+    std::vector<CellValue> kept;
+    for (size_t i = first_ref; i < last_ref; ++i) {
+        const FnArg& f = a.raw(i);
+        if (!f.is_range) {
+            const CellValue& v = f.value;
+            if (v.is_array()) {
+                for (const auto& cv : v.array().cells) kept.push_back(cv);
+            } else {
+                kept.push_back(v);
+            }
+            continue;
+        }
+        const std::string& sheet = f.sheet.empty() ? ctx.current_sheet : f.sheet;
+        const uint64_t nr = a.scan_rows(i);
+        for (uint64_t r = 0; r < nr; ++r) {
+            const uint64_t row = f.r0 + r;
+            if (ctx.row_visibility) {
+                const int vis = ctx.row_visibility(sheet, row);
+                if (vis == 1 || (vis == 2 && skip_manual)) continue;
+            }
+            for (uint32_t c = f.c0; c <= f.c1; ++c) {
+                if (skip_nested && ctx.is_subtotal_cell && ctx.is_subtotal_cell(sheet, CellCoord{row, c})) continue;
+                kept.push_back(a.cell(i, r, c - f.c0));
+            }
+        }
+    }
+    std::vector<CellValue> clean;
+    clean.reserve(kept.size());
+    for (auto& v : kept) {
+        if (v.is_error()) {
+            if (skip_errors) continue;
+            return v;
+        }
+        clean.push_back(std::move(v));
+    }
+
+    static const Fn kMap[] = {Fn::Average, Fn::Count, Fn::CountA, Fn::Max, Fn::Min, Fn::Product, Fn::StdevS,
+                              Fn::StdevP, Fn::Sum, Fn::VarS, Fn::VarP, Fn::Median, Fn::ModeSngl, Fn::Large,
+                              Fn::Small, Fn::PercentileInc, Fn::QuartileInc, Fn::PercentileExc, Fn::QuartileExc};
+    const Fn target = kMap[fn - 1];
+    std::vector<FnArg> args(1);
+    const uint32_t rows = static_cast<uint32_t>(std::max<size_t>(clean.size(), 1));
+    if (clean.empty()) clean.push_back(CellValue::empty());
+    args[0].value = CellValue::from_array(ArrayValue::make(rows, 1, std::move(clean)));
+    if (k_arg) {
+        FnArg k;
+        k.value = *k_arg;
+        args.push_back(std::move(k));
+    }
+    Args inner(args, ctx);
+    return invoke_builtin(target, inner, ctx);
 }
 
 CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
@@ -3010,7 +3328,8 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
                         if (v.is_empty() || v.is_error() || v.is_array()) return std::nullopt;
                         if (v.is_string()) return "S:" + u32_to_utf8(lower_u32(std::get<std::string>(v.data)));
                         if (v.is_bool()) return std::get<bool>(v.data) ? "B:1" : "B:0";
-                        if (v.is_date()) return "D:" + std::to_string(std::get<IsoDate>(v.data).to_days());
+                        if (v.is_date()) return "D:" + std::to_string(std::get<IsoDate>(v.data).to_days()) + "." +
+                                               std::to_string(std::max(std::get<IsoDate>(v.data).secs, 0));
                         if (v.is_decimal() || v.is_int()) {
                             if (auto d = v.as_decimal()) return "N:" + d->to_string();
                         }
@@ -3094,6 +3413,266 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
 
         // ---------------- Dates ----------------
         case Fn::Today: return CellValue::from_date(today_local());
+        case Fn::Now: return CellValue::from_date(now_local());
+        case Fn::Time: {
+            int64_t h = 0, m = 0, s = 0;
+            if (auto e = int_arg(a, 0, h); e.is_error()) return e;
+            if (auto e = int_arg(a, 1, m); e.is_error()) return e;
+            if (auto e = int_arg(a, 2, s); e.is_error()) return e;
+            const int64_t total = h * 3600 + m * 60 + s;
+            if (total < 0 || h > 32767 || m > 32767 || s > 32767) return err(ErrorCode::Num);
+            return CellValue::from_double(static_cast<double>(total % 86400) / 86400.0); // a fraction of a day
+        }
+        case Fn::Hour:
+        case Fn::Minute:
+        case Fn::Second: {
+            auto t = to_time_secs(a.v(0));
+            if (!t) return err(ErrorCode::ValueError);
+            if (id == Fn::Hour) return CellValue::from_int(*t / 3600);
+            if (id == Fn::Minute) return CellValue::from_int(*t / 60 % 60);
+            return CellValue::from_int(*t % 60);
+        }
+        case Fn::TimeValue: {
+            const CellValue v = a.v(0);
+            if (!v.is_string()) return err(ErrorCode::ValueError);
+            auto t = to_time_secs(v);
+            if (!t) return err(ErrorCode::ValueError);
+            return CellValue::from_double(static_cast<double>(*t) / 86400.0);
+        }
+        case Fn::NetworkDays:
+        case Fn::WorkDay: {
+            auto start = to_date(a.v(0));
+            if (!start) return err(ErrorCode::ValueError);
+            std::set<int64_t> holidays;
+            if (n >= 3) {
+                std::optional<CellValue> error;
+                bool bad = false;
+                a.each(2, [&](const CellValue& v, bool) {
+                    if (v.is_empty()) return true;
+                    if (v.is_error()) { error = v; return false; }
+                    auto d = to_date(v);
+                    if (!d) { bad = true; return false; }
+                    holidays.insert(d->to_days());
+                    return true;
+                });
+                if (error) return *error;
+                if (bad) return err(ErrorCode::ValueError);
+            }
+            auto working = [&](int64_t day) {
+                return !is_weekend(IsoDate::from_days(day)) && !holidays.count(day);
+            };
+            if (id == Fn::NetworkDays) {
+                auto end = to_date(a.v(1));
+                if (!end) return err(ErrorCode::ValueError);
+                int64_t s0 = start->to_days(), e0 = end->to_days();
+                const int64_t sign = s0 <= e0 ? 1 : -1;
+                if (sign < 0) std::swap(s0, e0);
+                if (e0 - s0 > 4'000'000) return err(ErrorCode::Num);
+                int64_t count = 0;
+                for (int64_t d = s0; d <= e0; ++d) count += working(d) ? 1 : 0;
+                return CellValue::from_int(sign * count);
+            }
+            int64_t days = 0;
+            if (auto e = int_arg(a, 1, days); e.is_error()) return e;
+            if (std::abs(days) > 1'000'000) return err(ErrorCode::Num);
+            int64_t d = start->to_days();
+            const int64_t step = days >= 0 ? 1 : -1;
+            for (int64_t left = std::abs(days); left > 0;) {
+                d += step;
+                if (working(d)) --left;
+            }
+            IsoDate out = IsoDate::from_days(d);
+            if (out.year < 1 || out.year > 9999) return err(ErrorCode::Num);
+            return CellValue::from_date(out);
+        }
+
+        // ---------------- Filter-aware totals & order statistics ----------------
+        case Fn::Subtotal:
+        case Fn::Aggregate: return filtered_total(id, a, ctx);
+        case Fn::ModeSngl: {
+            std::vector<double> all;
+            for (size_t i = 0; i < n; ++i) {
+                std::optional<CellValue> error;
+                auto part = numbers_of(a, i, error);
+                if (error) return *error;
+                all.insert(all.end(), part.begin(), part.end());
+            }
+            auto m = mode_of(std::move(all));
+            if (!m) return err(ErrorCode::NA);
+            return CellValue::from_double(*m);
+        }
+        case Fn::PercentileInc:
+        case Fn::PercentileExc:
+        case Fn::QuartileInc:
+        case Fn::QuartileExc: {
+            std::optional<CellValue> error;
+            auto values = numbers_of(a, 0, error);
+            if (error) return *error;
+            auto kv = to_num(a.v(1));
+            if (!kv) return err(ErrorCode::ValueError);
+            double k = *kv;
+            const bool quartile = id == Fn::QuartileInc || id == Fn::QuartileExc;
+            if (quartile) {
+                const double q = std::floor(k);
+                if (q < 0 || q > 4) return err(ErrorCode::Num);
+                k = q / 4.0;
+            }
+            bool ok = false;
+            const double r = percentile_of(std::move(values), k, id == Fn::PercentileExc || id == Fn::QuartileExc, ok);
+            if (!ok) return err(ErrorCode::Num);
+            return CellValue::from_double(r);
+        }
+
+        // ---------------- Finance ----------------
+        case Fn::Pmt:
+        case Fn::Pv:
+        case Fn::Fv:
+        case Fn::Nper:
+        case Fn::Ipmt:
+        case Fn::Ppmt: {
+            const size_t extra = (id == Fn::Ipmt || id == Fn::Ppmt) ? 1 : 0;
+            std::vector<double> x(n);
+            for (size_t i = 0; i < n; ++i) {
+                auto v = to_num(a.v(i));
+                if (!v) return err(ErrorCode::ValueError);
+                x[i] = *v;
+            }
+            auto opt = [&](size_t i) { return i < n ? x[i] : 0.0; };
+            const double rate = x[0];
+            if (id == Fn::Pmt) {
+                if (x[1] == 0.0) return err(ErrorCode::Num);
+                return finite_or_num(pmt_of(rate, x[1], x[2], opt(3), opt(4) != 0.0 ? 1.0 : 0.0));
+            }
+            if (id == Fn::Fv) return finite_or_num(fv_of(rate, x[1], x[2], opt(3), opt(4) != 0.0 ? 1.0 : 0.0));
+            if (id == Fn::Pv) {
+                const double type = opt(4) != 0.0 ? 1.0 : 0.0;
+                if (rate == 0.0) return finite_or_num(-(opt(3) + x[2] * x[1]));
+                const double g = std::pow(1.0 + rate, x[1]);
+                return finite_or_num(-(opt(3) + x[2] * (1.0 + rate * type) * (g - 1.0) / rate) / g);
+            }
+            if (id == Fn::Nper) {
+                const double pmt = x[1], pv = x[2], fv = opt(3), type = opt(4) != 0.0 ? 1.0 : 0.0;
+                if (rate == 0.0) {
+                    if (pmt == 0.0) return err(ErrorCode::Num);
+                    return finite_or_num(-(pv + fv) / pmt);
+                }
+                const double num = pmt * (1.0 + rate * type) - fv * rate;
+                const double den = pmt * (1.0 + rate * type) + pv * rate;
+                if (den == 0.0 || num / den <= 0.0) return err(ErrorCode::Num);
+                return finite_or_num(std::log(num / den) / std::log(1.0 + rate));
+            }
+            // IPMT / PPMT(rate, per, nper, pv, [fv], [type])
+            const double per = x[1], nper = x[2], pv = x[3], fv = opt(3 + extra), type = opt(4 + extra) != 0.0 ? 1.0 : 0.0;
+            if (per < 1 || per > nper || nper <= 0) return err(ErrorCode::Num);
+            const double pmt = pmt_of(rate, nper, pv, fv, type);
+            // Interest of period `per`: the balance after per-1 payments times the rate
+            double ipmt = 0.0;
+            if (per == 1.0) ipmt = type == 1.0 ? 0.0 : -pv;
+            else ipmt = type == 1.0 ? fv_of(rate, per - 2.0, pmt, pv, 1.0) - pmt : fv_of(rate, per - 1.0, pmt, pv, 0.0);
+            ipmt *= rate;
+            return finite_or_num(id == Fn::Ipmt ? ipmt : pmt - ipmt);
+        }
+        case Fn::Rate: {
+            std::vector<double> x(n);
+            for (size_t i = 0; i < n; ++i) {
+                auto v = to_num(a.v(i));
+                if (!v) return err(ErrorCode::ValueError);
+                x[i] = *v;
+            }
+            const double nper = x[0], pmt = x[1], pv = x[2], fv = n > 3 ? x[3] : 0.0;
+            const double type = n > 4 && x[4] != 0.0 ? 1.0 : 0.0;
+            const double guess = n > 5 ? x[5] : 0.1;
+            if (nper <= 0) return err(ErrorCode::Num);
+            auto f = [&](double r) {
+                if (std::abs(r) < 1e-12) return pv + pmt * nper + fv;
+                const double g = std::pow(1.0 + r, nper);
+                return pv * g + pmt * (1.0 + r * type) * (g - 1.0) / r + fv;
+            };
+            auto r = solve_rate(f, guess);
+            if (!r) return err(ErrorCode::Num);
+            return finite_or_num(*r);
+        }
+        case Fn::Npv: {
+            auto rate = to_num(a.v(0));
+            if (!rate || *rate == -1.0) return err(ErrorCode::ValueError);
+            double total = 0.0;
+            double k = 1.0;
+            for (size_t i = 1; i < n; ++i) {
+                std::optional<CellValue> error;
+                for (double v : numbers_of(a, i, error)) {
+                    total += v / std::pow(1.0 + *rate, k);
+                    k += 1.0;
+                }
+                if (error) return *error;
+            }
+            return finite_or_num(total);
+        }
+        case Fn::Irr: {
+            std::optional<CellValue> error;
+            auto flows = numbers_of(a, 0, error);
+            if (error) return *error;
+            double guess = 0.1;
+            if (n >= 2) {
+                auto g = to_num(a.v(1));
+                if (!g) return err(ErrorCode::ValueError);
+                guess = *g;
+            }
+            const bool has_pos = std::any_of(flows.begin(), flows.end(), [](double v) { return v > 0; });
+            const bool has_neg = std::any_of(flows.begin(), flows.end(), [](double v) { return v < 0; });
+            if (!has_pos || !has_neg) return err(ErrorCode::Num);
+            auto f = [&](double r) {
+                double t = 0.0;
+                for (size_t i = 0; i < flows.size(); ++i) t += flows[i] / std::pow(1.0 + r, static_cast<double>(i));
+                return t;
+            };
+            auto r = solve_rate(f, guess);
+            if (!r) return err(ErrorCode::Num);
+            return finite_or_num(*r);
+        }
+        case Fn::Xnpv:
+        case Fn::Xirr: {
+            const size_t vi = id == Fn::Xnpv ? 1 : 0;
+            const size_t di = vi + 1;
+            const uint64_t count = a.rows(vi) * a.cols(vi);
+            if (count == 0 || count != a.rows(di) * a.cols(di) || count > 1'000'000) return err(ErrorCode::Num);
+            std::vector<double> flows, days;
+            for (uint64_t k = 0; k < count; ++k) {
+                const uint32_t vc = static_cast<uint32_t>(k % a.cols(vi)), dc = static_cast<uint32_t>(k % a.cols(di));
+                const CellValue v = a.cell(vi, k / a.cols(vi), vc);
+                const CellValue d = a.cell(di, k / a.cols(di), dc);
+                if (v.is_error()) return v;
+                if (d.is_error()) return d;
+                auto fv = to_num(v);
+                auto dd = to_date(d);
+                if (!fv || !dd || v.is_empty() || d.is_empty()) return err(ErrorCode::ValueError);
+                flows.push_back(*fv);
+                days.push_back(static_cast<double>(dd->to_days()));
+            }
+            for (double d : days)
+                if (d < days[0]) return err(ErrorCode::Num);
+            auto npv_at = [&](double r) {
+                double t = 0.0;
+                for (size_t k = 0; k < flows.size(); ++k) t += flows[k] / std::pow(1.0 + r, (days[k] - days[0]) / 365.0);
+                return t;
+            };
+            if (id == Fn::Xnpv) {
+                auto rate = to_num(a.v(0));
+                if (!rate || *rate <= -1.0) return err(ErrorCode::Num);
+                return finite_or_num(npv_at(*rate));
+            }
+            double guess = 0.1;
+            if (n >= 3 && !a.v(2).is_empty()) {
+                auto g = to_num(a.v(2));
+                if (!g) return err(ErrorCode::ValueError);
+                guess = *g;
+            }
+            const bool has_pos = std::any_of(flows.begin(), flows.end(), [](double v) { return v > 0; });
+            const bool has_neg = std::any_of(flows.begin(), flows.end(), [](double v) { return v < 0; });
+            if (!has_pos || !has_neg) return err(ErrorCode::Num);
+            auto r = solve_rate(npv_at, guess);
+            if (!r) return err(ErrorCode::Num);
+            return finite_or_num(*r);
+        }
         case Fn::Date: {
             int64_t y = 0, m = 0, d = 0;
             if (auto e = int_arg(a, 0, y); e.is_error()) return e;

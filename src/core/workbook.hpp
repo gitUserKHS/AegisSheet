@@ -183,6 +183,9 @@ struct Sheet {
     std::map<CellCoord, SpillInfo> spills;
     std::map<uint64_t, uint32_t> row_heights; // row -> height in px (absent = default 25 px)
     std::vector<DataValidation> validations;
+    // Rows and columns the user hid (separate from rows a filter hides)
+    std::set<uint64_t> hidden_rows;
+    std::set<uint32_t> hidden_cols;
 
     static constexpr uint32_t kDefaultRowHeight = 25;
     [[nodiscard]] uint32_t row_height(uint64_t row) const {
@@ -395,6 +398,11 @@ public:
 
     // ---- AutoFilter ----
     bool set_filter(const std::string& sheet_name, uint64_t header_row, uint32_t c0, uint32_t c1, std::string& out_error);
+    // Hide or show rows / columns (one undo step). SUBTOTAL 101-111 and AGGREGATE skip hidden rows.
+    bool set_rows_hidden(const std::string& sheet_name, const std::vector<uint64_t>& rows, bool hidden, std::string& out_error);
+    bool set_cols_hidden(const std::string& sheet_name, const std::vector<uint32_t>& cols, bool hidden, std::string& out_error);
+    // Recalculates SUBTOTAL / AGGREGATE formulas after a filter or hidden-row change
+    void recalc_visibility_dependents();
     bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error, std::optional<FilterClause> second = {}, std::optional<std::set<std::string>> values = {});
     bool clear_filter(const std::string& sheet_name, std::string& out_error);
     [[nodiscard]] bool row_hidden(const Sheet& sh, uint64_t row) const;
