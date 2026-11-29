@@ -6041,8 +6041,12 @@ private:
     }
 
     void refresh_kpi_cache(aegis::CellCoord s, aegis::CellCoord e) {
+        // One selected cell summarises its whole column, so moving within a column must not
+        // recompute the median and outliers: key the cache on the column in that case
+        const aegis::CellCoord key_s = s == e ? aegis::CellCoord{UINT64_MAX, s.col} : s;
+        const aegis::CellCoord key_e = s == e ? aegis::CellCoord{UINT64_MAX, s.col} : e;
         if (cached_kpi_rev_ == wb_.revision() && cached_kpi_sheet_ == active_sheet_ &&
-            cached_kpi_s_ == s && cached_kpi_e_ == e) {
+            cached_kpi_s_ == key_s && cached_kpi_e_ == key_e) {
             return;
         }
         const aegis::SheetProfile* prof_ptr = (cached_profile_rev_ == wb_.revision() && cached_profile_sheet_ == active_sheet_)
@@ -6050,8 +6054,8 @@ private:
         cached_kpi_ = aegis::ScientificProfiler::compute_kpi_summary(wb_, active_sheet_, s, e, prof_ptr);
         cached_kpi_rev_ = wb_.revision();
         cached_kpi_sheet_ = active_sheet_;
-        cached_kpi_s_ = s;
-        cached_kpi_e_ = e;
+        cached_kpi_s_ = key_s;
+        cached_kpi_e_ = key_e;
     }
 
     void optimize_workbook_dialog() {

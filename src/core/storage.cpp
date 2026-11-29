@@ -608,7 +608,7 @@ uint64_t Column::max_row_index() const noexcept {
         for (int w = static_cast<int>(bits.size()) - 1; w >= 0; --w) {
             if (bits[static_cast<size_t>(w)] != 0) {
                 unsigned high_bit = 63U - static_cast<unsigned>(std::countl_zero(bits[static_cast<size_t>(w)]));
-                mx = std::max(mx, base + static_cast<uint64_t>(w) * 64ULL + high_bit);
+                mx = std::max<uint64_t>(mx, base + static_cast<uint64_t>(w) * 64ULL + high_bit);
                 break;
             }
         }

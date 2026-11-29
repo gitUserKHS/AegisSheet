@@ -5,6 +5,8 @@
 
 namespace aegis::security {
 
+bool platform_crypto_available() noexcept { return false; }
+
 void secure_zero_memory(void* ptr, size_t len) noexcept {
     if (!ptr || len == 0) return;
     volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);

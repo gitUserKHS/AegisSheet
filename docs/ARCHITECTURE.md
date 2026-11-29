@@ -22,7 +22,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 규칙:
 
 - 외부 C/C++ 라이브러리를 추가하지 않습니다. C++20 표준(`CMAKE_CXX_EXTENSIONS OFF`)과 Windows SDK만 씁니다.
-- `/arch:AVX2`는 `simd_kernels.cpp` 한 파일에만 붙습니다. 실행 시 `__cpuid`와 `_xgetbv(0)`로 AVX2·OS 지원을 확인하고, 지원하지 않으면 스칼라 경로를 씁니다.
+- `/arch:AVX2`는 `simd_kernels.cpp` 한 파일에만 붙습니다. 실행 시 `__cpuid`와 `_xgetbv(0)`로 AVX2·OS 지원을 확인하고, 지원하지 않으면 스칼라 경로를 씁니다. x86/x64가 아닌 대상(ARM64)에서는 CMake가 플래그를 붙이지 않고, `avx2_*` 함수가 스칼라 함수로 바로 넘깁니다(`AEGIS_NO_X86_SIMD`로 x86에서도 강제할 수 있음).
 - 금액·정밀 수치는 Decimal128 경로를 유지합니다. `00123`, `1-2` 같은 입력은 문자열로 보존하고 숫자·날짜로 임의 변환하지 않습니다.
 
 ### 실행 파일
@@ -32,7 +32,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로 실행 |
 | `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV), `optimize` 시트 최적화(Dry-Run/적용), `import-jsonl` JSONL 스트리밍 가져오기·SQL 뷰 |
 | `aegis_mcp_server.exe` | `--stdio` 또는 실행 중인 GUI에 연결하는 `--connect-live <pid>` MCP 서버 |
-| `aegis_tests.exe` | 43개 C++ 테스트 묶음 |
+| `aegis_tests.exe` | 56개 C++ 테스트 묶음 (암호화 백엔드가 없는 플랫폼에서는 암호화가 필요한 15개를 건너뜀) |
 | `aegis_fuzz.exe` | 결정적 변이 퍼저(§4) |
 
 ## 2. 런타임 데이터 흐름
@@ -120,10 +120,10 @@ UTF-8 JSON 문서입니다. 현재 `version`은 2입니다(무손실 숫자 저�
 
 | 입력 | 위치 | 한도·방어 |
 |---|---|---|
-| ZIP 컨테이너 | `safe_io::validate_zip_archive_safe`, `xlsx` | 경로 이탈(`../`, 절대 경로) 거부, 항목 10,000개, 전체 해제 크기 예산(가져오기 기본 1 GiB), 압축률 250:1(검사기 기본 100:1), CRC 검사, DEFLATE 출력은 선언 크기로 제한 |
+| ZIP 컨테이너 | `safe_io::validate_zip_archive_safe`, `xlsx` | 중앙 디렉터리 기준 검사(각 로컬 헤더의 서명·이름·크기·범위 대조, 데이터 디스크립터 방식 허용, 겹치는 항목·ZIP64 거부), 경로 이탈(`../`, 절대 경로) 거부, 항목 10,000개, 전체 해제 크기 예산(가져오기 기본 1 GiB), 압축률 250:1(검사기 기본 100:1), CRC 검사, DEFLATE 출력은 선언 크기로 제한 |
 | XML 부분 | `safe_io::validate_xml_safe`, `xlsx` SAX 파서 | `<!DOCTYPE`·`<!ENTITY`·`SYSTEM`/`PUBLIC` 거부(XXE·Billion Laughs), 엄격한 UTF-8 검사, 숫자 문자 참조는 완전한 형식의 실제 문자만 해석(서러게이트·U+0000·U+10FFFF 초과 무시) |
 | JSON (MCP 요청, `.aegis`) | `mcp/json` | 엄격한 UTF-8, 중첩 64단계, 짝 없는 `\uD800`은 U+FFFD로 저장, MCP 요청 한 건 8 MiB |
-| CSV | `safe_io::import_csv_safe` | 파일 512 MiB, 필드 64 KiB, 열 1,024개, 수식 주입(CSV injection) 형태의 필드 무력화 |
+| CSV | `safe_io::import_csv_safe` | 파일 512 MiB, 필드 64 KiB, 열 1,024개, UTF-8 BOM 제거, UTF-8이 아니면 시스템 코드 페이지에서 엄격 변환(실패 시 거부). 수식처럼 보이는 필드는 수식으로 컴파일하지 않고 텍스트 그대로 저장해 개수만 세며, CSV 내보내기에서 `'`로 무력화 |
 | 수식 | `formula` | 괄호·함수 중첩 64단계, 연산자 연쇄 512개, 열은 XFD(16,384)까지 |
 | 정규식 (열 계약) | `regex_lite` | 역추적 없는 Thompson NFA/Pike VM(입력 길이에 선형), 패턴 2,000바이트, 중첩 64단계, `{n,m}` 1,000 이하, 상태 20,000개 |
 | 스키마 계약 파일 | `aegis_file::parse_schema_contract` | 4 MiB, 위 JSON 한도, 계약 정의 검증(정규식·경계값·형식) |
@@ -201,13 +201,25 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - `VersionControl`은 동일 통합 문서 안에서 경량 시나리오 브랜치(`main`, `scenario_optimistic` 등)의 생성(`create_scenario_branch`), 전환(`checkout_scenario_branch`), 삭제(`delete_scenario_branch`), 3-Way 비교(`diff_scenario_branches`) 및 병합(`merge_scenario_branch`)을 제공합니다.
 - 두/세 `.aegis` 파일 간 비교·병합도 동일한 구조적 엔진(`diff_workbooks_2way`, `diff_workbooks_3way`, `merge_workbooks_3way`)으로 값·수식·서식(`CellStyle`) 차이를 계산합니다. 서로 다른 셀 변경이나 한쪽은 값·다른 쪽은 서식만 바꾼 변경은 무충돌 자동 병합되며, 같은 셀을 다르게 수정한 충돌은 해결안(`Ours` / `Theirs` / `Manual`)이 주어지기 전까지 원본을 변경하지 않고(Fail-Closed) 충돌 목록을 반환합니다.
 - 암호화 열의 스냅샷은 평문 없이 AEAD 암호문 블롭만 보존하며, `Manual` 평문 덮어쓰기는 보안 정책으로 차단됩니다.
-- 브랜치 전환·병합은 셀 내용·수식·셀 서식·열 스키마만 바꾸고(`create_or_replace_sheet`), 병합 셀·조건부 서식·필터·차트·틀 고정·행 높이·유효성 검사는 시트에 그대로 둡니다.
+- 브랜치 전환·병합은 셀 내용·수식·셀 서식·열 스키마와 병합 셀 범위를 바꾸고(`create_or_replace_sheet`), 조건부 서식·필터·차트·틀 고정·행 높이·유효성 검사는 시트에 그대로 둡니다. 병합 셀 정보가 없는 이전 파일의 스냅샷은 시트의 병합 셀을 건드리지 않습니다.
 - 암호문은 쓰인 열에만 묶입니다(AAD v2 = `enc_uid` + `key_id`). 병합은 열의 암호화 여부·`key_id`·`enc_uid`가 양쪽에서 같을 때만 내용을 옮기고, 다르면 아무것도 쓰지 않고 실패합니다. 암호화 열에는 평문을, 평문 열에는 암호문을 넣지 않습니다.
 - `encrypt_existing_column`은 다른 브랜치 스냅샷(기준·최신)의 같은 열도 같은 키로 암호화합니다(`encrypt_scenario_column`). 그 브랜치로 돌아가도 값이 남고, 스냅샷과 `.aegis`에는 평문이 남지 않습니다. 수식 텍스트처럼 암호화할 수 없는 값은 버립니다. 시나리오 브랜치 상태는 `.aegis`에 영속화되며 CLI(`branch` / `diff` / `merge`)와 GUI 충돌 해결 다이얼로그에서 사용할 수 있습니다.
 
 ### 6.7 OS 종속 계층 추상화 & 헤드리스 빌드 (Phase 5.2)
 
 - `aegis_core`(`src/core/`)는 `<windows.h>` 의존성이 0건인 순수 C++20 계층입니다.
-- POSIX용 `crypto_posix.cpp`는 아직 AES-256-GCM·PBKDF2 백엔드가 없어 키 생성·암호화·복호화가 모두 실패합니다(fail-closed: 평문으로 대신 저장하지 않음). Named Pipe IPC(`ipc_posix.cpp`)도 비활성이며 `--stdio`만 지원합니다.
+- POSIX용 `crypto_posix.cpp`는 아직 AES-256-GCM·PBKDF2 백엔드가 없어 키 생성·암호화·복호화가 모두 실패합니다(fail-closed: 평문으로 대신 저장하지 않음). `platform_crypto_available()`이 `false`를 돌려주며, 테스트는 암호화가 필요한 묶음을 `[SKIP]`으로 보고하고 56번 묶음이 fail-closed 동작을 확인합니다. Named Pipe IPC(`ipc_posix.cpp`)도 비활성이며 `--stdio`만 지원합니다.
+- CI(`.github/workflows/ci.yml`)의 `linux-headless` 작업이 Ubuntu GCC로 `AEGIS_BUILD_GUI=OFF` 구성을 빌드하고 테스트·퍼징 코퍼스를 실행합니다.
 - 암호화(`platform_crypto.hpp` → `crypto_win32.cpp` / `crypto_posix.cpp`), UTF-8 경로·원자적 쓰기 잠금(`platform_io.hpp` → `platform_io_win32.cpp` / `platform_io_posix.cpp`), MCP 로컬 IPC(`mcp_server.hpp` → `ipc_win32.cpp` / `ipc_posix.cpp`)를 OS별 소스 파일로 분리해 `crypto.cpp`, `safe_io.cpp`, `jsonl.cpp`, `aegis_file.cpp`, `mcp_server.cpp`에서 플랫폼 헤더를 제거했습니다.
 - `CMakeLists.txt`의 `AEGIS_BUILD_GUI=OFF` 옵션으로 Direct2D/Win32 GUI 의존성 없이 헤드리스 바이너리(`aegis_cli`, `aegis_mcp_server`, `aegis_tests`, `aegis_fuzz`)만 독립 빌드할 수 있습니다.
+
+### 6.8 코드 리뷰 3차 반영 (성능·정확성)
+
+- **정확한 집계**: `aggregate_range`는 Decimal 열의 MIN/MAX를 Decimal로 돌려주고, 날짜·다른 단위가 섞이거나 열마다 단위·숫자 형식이 다르면 `needs_general`로 일반 함수 경로를 쓰게 합니다. 합계 오버플로는 `#NUM!`입니다. 수식 결과·스필 값은 범위가 짧으면 행 단위로 찾아보고, 길면 캐시를 그대로 훑습니다(매 호출 전체 복사 제거).
+- **여러 행 삭제**: `delete_rows`는 열마다 한 번(`Column::delete_rows`), 수식 재작성도 한 번(`formula_after_rows_delete`) 수행하고 서식·행 높이를 한 번에 옮깁니다. 결과는 한 행씩 지운 것과 같습니다(54번 묶음). 수식 조건부 서식의 첫 행이 지워지면 다음 남는 행 기준으로 조건식을 옮깁니다(`#REF!` 방지). 한도는 열당 2,000,000셀입니다.
+- **일괄 입력**: `set_cells_batch`는 각 셀의 재계산을 모아 마지막에 한 번 재계산합니다(`deferred_recalc_`).
+- **GUI 그리기**: 수식 조건부 서식은 (규칙, 오프셋)마다 한 번만 컴파일하고, 상태 표시줄 선택 합계(정수·Decimal은 정확한 합)는 리비전·선택·필터가 바뀔 때만, 감사 로그 체인 검증은 항목이 늘었을 때만 다시 계산합니다. 마우스 처리기는 대화상자·메뉴를 열기 전에 게이트키퍼 잠금을 풀어 그동안 MCP 요청이 멈추지 않습니다. 시트 최적화는 묻는 동안 잠금을 풀고, 그 사이 문서가 바뀌지 않았으면 검증된 사본을 다시 만들지 않습니다(`candidate_already_verified`).
+- **정렬**: Double 값으로 먼저 비교하고 같은 Double로 반올림되는 값끼리는 정확한 Decimal로 비교해 엄격한 약순서를 지킵니다. 행 높이도 행과 함께 옮깁니다.
+- **동적 배열**: 막힌 배열은 자기 자리를 막던 셀이 비면(다른 배열이 줄어든 경우 포함) 다시 계산됩니다.
+- **xlsx**: 열 이름 머리글 행은 숨은 정의 이름 `_AegisSchemaHeader`로 표시하고, 가져올 때 열 이름으로 돌린 뒤 행 삭제와 같은 방식으로 지웁니다(되돌리기 기록에는 남기지 않음). 시간이 있는 날짜는 일련번호(Double)와 표시 형식으로 가져옵니다(날짜 형식에는 시간 칸이 없음). 내장 시간 형식(18–21, 45–47)도 유지합니다.
+- **대소문자 무시 비교**: `lower32`는 라틴-1, 라틴 확장-A, 그리스, 키릴, 전각 라틴 문자를 1:1로 소문자화합니다(한글·한자는 대소문자 없음). 비교·XLOOKUP 해시 경로·와일드카드가 같은 규칙을 씁니다.

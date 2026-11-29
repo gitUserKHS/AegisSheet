@@ -109,6 +109,18 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 - `.aegis` 파일 형식 version 2 (숫자는 정확한 왕복 표현으로 저장). 새 버전으로 저장한 파일 중 암호화 열은 이전 버전에서 열 수 없습니다.
 - MCP Named Pipe: 원격(SMB) 클라이언트 거부, 파이프 인스턴스를 재사용해 이름 가로채기 방지, 요청 크기 제한. 범위가 제한된 AI 토큰은 범위 밖 시트의 diff를 볼 수 없습니다.
 
+### 코드 리뷰 3차 반영 (동작이 바뀐 부분)
+
+- **CSV 가져오기**: `=`, `+`, `-`, `@`로 시작하는 필드도 앞에 `'`를 붙이지 않고 입력 그대로 텍스트로 저장합니다(수식으로 실행되지는 않음). CSV로 **내보낼 때** 무력화합니다. UTF-8 BOM을 건너뛰고, UTF-8이 아닌 파일은 Windows 코드 페이지(CP949 등)로 읽어 변환합니다.
+- **한글 IME**: 셀에서 바로 한글을 입력할 때 조합 중인 글자가 셀에 보이고 첫 글자가 사라지지 않습니다.
+- **입력 보존**: 형식 검사에 실패한 입력은 지우지 않고 편집기에 그대로 남깁니다. 저장·닫기 전에 편집 중인 셀을 먼저 확정합니다.
+- **`.aegis` 파일**: 공백 없는 JSON으로 저장하고 2 GiB까지 열고 씁니다. 파일에 적힌 PBKDF2 반복 횟수는 50,000~10,000,000 범위만 받습니다. 검토 대기 중인 AI 제안도 파일에 저장됩니다.
+- **되돌리기**: 암호화된 셀의 되돌리기 기록에는 평문 없이 암호문만 남습니다. 서식 변경은 문서 전체 대신 바뀐 셀만 기록합니다.
+- **브랜치**: 병합 셀 범위도 브랜치마다 따로 저장됩니다.
+- **xlsx**: 열 이름 머리글 행이 있는 시트를 다시 불러오면 머리글이 데이터가 아니라 열 이름으로 돌아갑니다(숨은 이름 `_AegisSchemaHeader`). 시간이 있는 날짜(`2023-03-15 18:00`)는 정확한 일련번호와 표시 형식을 유지합니다. 스트리밍 방식 ZIP(데이터 디스크립터)도 열립니다. `=WASM.이름(...)` 수식은 값으로만 내보냅니다.
+- **수식**: XLOOKUP의 반환 범위가 여러 열이면 일치한 행 전체를 돌려줍니다. 대소문자 무시 비교가 A–Z뿐 아니라 라틴 확장·그리스·키릴·전각 문자에도 적용됩니다. `TEXT()`가 `h`, `mm`(분), `ss`, `AM/PM`을 지원합니다. 다른 배열이 줄어 자리가 비면 `#SPILL!`이 풀립니다.
+- **CLI**: 오류는 stderr로, 인자가 부족하면 종료 코드 1입니다. `aegis_mcp_server --max-cells`에 숫자가 아닌 값을 주거나 모르는 옵션을 주면 종료 코드 2입니다.
+
 ---
 
 ## 빌드 & 테스트
@@ -119,7 +131,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 
 Windows에서 전체 빌드가 성공하면 `C:\AegisSheet`를 만들고 GUI, CLI, MCP 서버, 실행용 배치 파일, README를 자동으로 복사합니다. 다음 빌드에서 같은 파일을 갱신합니다. Visual C++ 런타임은 MSVC 실행 파일에 포함됩니다. 사용 중인 실행 파일을 Windows가 잠근 경우 해당 앱이나 서버를 닫고 빌드를 다시 실행하세요. CMake의 `AEGIS_DEPLOY_DIR` 값으로 설치 경로를 바꿀 수 있습니다. `-DAEGIS_DEPLOY_DIR=`를 지정하면 자동 복사를 끕니다.
 
-Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테스트는 51개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 18개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 일반 빌드와 ASAN 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다.
+Visual Studio(2019 이상, 에디션 무관)의 MSVC와 CMake/Ninja를 사용합니다. `build.ps1`은 `vswhere`로 설치 위치를 찾고, 찾지 못하면 환경 변수 `AEGIS_VS_ROOT`에 Visual Studio 폴더를 지정합니다. 테스트는 56개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화, 코드 리뷰 3차 회귀 테스트 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 18개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 이 헤드리스 구성은 Linux(GCC)에서도 빌드됩니다. 다만 POSIX에는 아직 AES-256-GCM 백엔드가 없어 암호화 기능이 동작하지 않고(평문으로 대신 저장하지 않음), 암호화가 필요한 테스트 묶음은 건너뜁니다. x86/x64가 아닌 CPU(ARM64)에서는 AVX2 커널 대신 스칼라 경로로 빌드됩니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 Windows 일반·ASAN 빌드와 Ubuntu 헤드리스 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다. `python tests/ime_input.py`는 한글 IME로 셀에 바로 입력하는 경우를, `python tests/edit_recovery.py`는 잘못된 입력 보존과 저장 전 편집 확정을 검사합니다.
 
 ### 실행 파일 (`build\`)
 
@@ -141,6 +153,8 @@ Visual Studio 2026(18) Community의 MSVC와 CMake/Ninja를 사용합니다. 테�
 
 ## AI(MCP) 연결
 
+아래 `command`는 빌드가 실행 파일을 복사하는 설치 폴더(기본 `C:\AegisSheet`, `AEGIS_DEPLOY_DIR`로 변경)를 가리킵니다. 자동 복사를 끈 경우에는 빌드 폴더의 `build\aegis_mcp_server.exe`를 지정하세요.
+
 GUI의 **감사 로그** 탭 또는 **AI / MCP → MCP 설정 JSON 복사**로 현재 통합 문서를 가리키는 설정을 복사할 수 있습니다. 독립 서버에서 자동 적용하려면 아래 설정의 `args`에 `--auto-approve`를 추가하세요. 파일 연결 설정을 복사할 때 GUI의 체크 상태가 반영됩니다. 라이브 파이프를 켜고 설정을 복사하면 서버가 열린 창에 연결됩니다(`--connect-live`). 이 설정은 해당 창의 프로세스에 연결되므로 앱을 재시작하면 다시 복사합니다. 자동 적용 메뉴를 바꾸면 연결 중인 에이전트에도 즉시 적용됩니다. 독립 서버와 GUI의 라이브 파이프는 별도 세션입니다. 기존에 복사한 설정은 직접 수정하거나 다시 복사해야 합니다.
 
 `--file`에 지정한 `.aegis` 문서는 자동 적용할 때마다 저장됩니다. 라이브 파이프로 연결했다면 현재 창에서 `Ctrl+Z`로 한 묶음을 되돌리거나 `Ctrl+S`로 저장할 수 있습니다. 자동 적용 중에도 읽기 전용, 허용 시트, 셀 수와 암호화 열 검사는 적용됩니다. 이미 검토 대기 중인 제안은 검토 목록에 남습니다.
@@ -150,7 +164,7 @@ GUI의 **감사 로그** 탭 또는 **AI / MCP → MCP 설정 JSON 복사**로 �
 {
   "mcpServers": {
     "aegissheet": {
-      "command": "<설치 폴더>\\build\\aegis_mcp_server.exe",
+      "command": "C:\\AegisSheet\\aegis_mcp_server.exe",
       "args": ["--stdio", "--file", "C:\\path\\to\\your_data.aegis", "--max-cells", "50", "--allow-wasm"]
     }
   }

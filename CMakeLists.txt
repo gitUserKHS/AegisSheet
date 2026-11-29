@@ -57,12 +57,25 @@ add_library(aegis_core STATIC
     src/core/profiler.cpp
 )
 target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# The DAG recalculation uses a thread pool (std::thread needs -pthread on older glibc)
+find_package(Threads REQUIRED)
+target_link_libraries(aegis_core PUBLIC Threads::Threads)
 
-# Enable AVX2 ONLY for simd_kernels.cpp; runtime CPUID guards dispatch safely.
-if(MSVC)
-    set_source_files_properties(src/core/simd_kernels.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+# Enable AVX2 ONLY for simd_kernels.cpp; runtime CPUID guards dispatch safely. Other
+# architectures (ARM64) build the same file without the flag and use the scalar kernels.
+set(AEGIS_TARGET_ARCH "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+if(NOT AEGIS_TARGET_ARCH)
+    set(AEGIS_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+string(TOLOWER "${AEGIS_TARGET_ARCH}" AEGIS_TARGET_ARCH_LC)
+if(AEGIS_TARGET_ARCH_LC MATCHES "^(x64|x86|x86_64|amd64|i[3-6]86)$")
+    if(MSVC)
+        set_source_files_properties(src/core/simd_kernels.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/core/simd_kernels.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
 else()
-    set_source_files_properties(src/core/simd_kernels.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+    message(STATUS "AegisSheet: ${AEGIS_TARGET_ARCH} target, AVX2 kernels disabled (scalar fallback)")
 endif()
 
 # ---------------------------------------------------------------------------

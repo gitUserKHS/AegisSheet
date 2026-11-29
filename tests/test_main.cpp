@@ -4696,7 +4696,51 @@ bool test_review3_p2_xlsx_and_formulas() {
     }
     return true;
 }
+int g_skipped = 0;
+
+// Suites that create keys or encrypt cells. Without a platform AES-GCM backend (POSIX builds) the
+// product fails closed, so these are reported as skipped there; suite 56 checks the fail-closed side.
+bool needs_platform_crypto(std::string_view name) {
+    static const char* kCryptoSuites[] = {"09.", "12.", "14.", "16.", "17.", "18.", "24.", "38.", "39.",
+                                          "42.", "43.", "46.", "50.", "51.", "53."};
+    for (const char* p : kCryptoSuites)
+        if (name.starts_with(p)) return true;
+    return false;
+}
+
+// 56. Crypto backend: real AES-256-GCM where the platform provides it, fail-closed where it does not
+bool test_platform_crypto_fail_closed() {
+    using namespace aegis;
+    std::string err;
+    Workbook wb;
+    wb.create_sheet("S", {{"Pay", StrongType::Decimal128, {}, false, ""}});
+    wb.set_cell("S", {0, 0}, "100");
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+    if (security::platform_crypto_available()) {
+        EXPECT_TRUE(ks.encrypt_existing_column(wb, "S", 0, "k", "Backend#2026", err));
+        EXPECT_TRUE(wb.get_sheet("S")->columns[0].schema.encrypted);
+        EXPECT_EQ(wb.get_display_value("S", {0, 0}, false), std::string("100"));
+        ks.lock_all();
+        EXPECT_TRUE(wb.get_display_value("S", {0, 0}, false) != std::string("100"));
+    } else {
+        // No key can be made and no column is converted: nothing pretends to be encrypted
+        EXPECT_TRUE(!ks.create_key_with_passphrase("k", "pw", security::CryptoKeyStore::kMinKdfIterations));
+        EXPECT_TRUE(!ks.encrypt_existing_column(wb, "S", 0, "k", "Backend#2026", err));
+        EXPECT_TRUE(!wb.get_sheet("S")->columns[0].schema.encrypted);
+        EXPECT_EQ(wb.get_display_value("S", {0, 0}, false), std::string("100")); // data untouched
+        std::array<uint8_t, 32> key{};
+        const std::string msg = "secret";
+        EXPECT_TRUE(!security::aes256_gcm_encrypt(key, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size())));
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
+    if (!aegis::security::platform_crypto_available() && needs_platform_crypto(name)) {
+        std::cout << "[SKIP] " << name << " (no AES-256-GCM backend on this platform; encryption fails closed)\n";
+        ++g_skipped;
+        return;
+    }
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
         std::cout << "[PASS] " << name << "\n";
@@ -4766,6 +4810,8 @@ int main() {
     run_test("53. Review round 3 (P1): KDF limits, ciphertext undo, branch crypto/merges, PII, MCP, SQL views", test_review3_p1_security_and_mcp);
     run_test("54. Review round 3 (perf): batched row delete == row-by-row, format rules keep their anchor", test_review3_perf_equivalence);
     run_test("55. Review round 3 (P2): xlsx headers/times/streamed ZIP/WASM, sort, #SPILL! recovery, XLOOKUP", test_review3_p2_xlsx_and_formulas);
-    std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
+    run_test("56. Platform crypto: AES-256-GCM where available, fail-closed elsewhere", test_platform_crypto_fail_closed);
+    std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
+              << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;
 }

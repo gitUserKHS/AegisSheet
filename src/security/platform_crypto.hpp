@@ -18,6 +18,10 @@ namespace aegis::security {
 // and crypto_posix.cpp on POSIX targets.
 void secure_zero_memory(void* ptr, size_t len) noexcept;
 
+// False where no AES-256-GCM / PBKDF2 backend is built in (POSIX today): key creation and every
+// encrypt/decrypt call then fail closed instead of falling back to anything weaker.
+[[nodiscard]] bool platform_crypto_available() noexcept;
+
 [[nodiscard]] std::string sha256_hex(std::span<const uint8_t> data);
 [[nodiscard]] std::string sha256_hex(std::string_view text);
 bool random_bytes(std::span<uint8_t> out);

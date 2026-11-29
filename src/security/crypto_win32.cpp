@@ -37,6 +37,8 @@ struct KeyHandle {
 
 } // namespace
 
+bool platform_crypto_available() noexcept { return true; }
+
 void secure_zero_memory(void* ptr, size_t len) noexcept {
     if (ptr && len > 0) {
         SecureZeroMemory(ptr, len);

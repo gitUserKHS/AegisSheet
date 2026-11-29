@@ -3,18 +3,27 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <immintrin.h>
 #include <limits>
 
+// AVX2 kernels exist only on x86/x64. Elsewhere (ARM64 Windows, Apple silicon, Linux on ARM) every
+// avx2_* entry point forwards to its scalar twin and cpu_supports_avx2() reports false.
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && !defined(AEGIS_NO_X86_SIMD)
+#define AEGIS_SIMD_X86 1
+#include <immintrin.h>
 #ifdef _MSC_VER
 #include <intrin.h>
+#endif
+#else
+#define AEGIS_SIMD_X86 0
 #endif
 
 namespace aegis::simd {
 
 bool cpu_supports_avx2() noexcept {
     static const bool supported = []() noexcept -> bool {
-#ifdef _MSC_VER
+#if !AEGIS_SIMD_X86
+        return false;
+#elif defined(_MSC_VER)
         int cpu_info[4]{};
         __cpuid(cpu_info, 0);
         if (cpu_info[0] < 7) return false;
@@ -56,6 +65,7 @@ SimdAggResult scalar_agg_f64_dense(const double* data, size_t n) noexcept {
     return res;
 }
 
+#if AEGIS_SIMD_X86
 SimdAggResult avx2_agg_f64_dense(const double* data, size_t n) noexcept {
     if (!data || n == 0) return {};
     if (!cpu_supports_avx2() || n < 8) {
@@ -105,6 +115,11 @@ SimdAggResult avx2_agg_f64_dense(const double* data, size_t n) noexcept {
 
     return SimdAggResult{total, mn, mx, n};
 }
+#else
+SimdAggResult avx2_agg_f64_dense(const double* data, size_t n) noexcept {
+    return scalar_agg_f64_dense(data, n);
+}
+#endif
 
 int64_t scalar_sum_i64_dense(const int64_t* data, size_t n) noexcept {
     if (!data || n == 0) return 0;
@@ -115,6 +130,7 @@ int64_t scalar_sum_i64_dense(const int64_t* data, size_t n) noexcept {
     return static_cast<int64_t>(sum);
 }
 
+#if AEGIS_SIMD_X86
 int64_t avx2_sum_i64_dense(const int64_t* data, size_t n) noexcept {
     if (!data || n == 0) return 0;
     if (!cpu_supports_avx2() || n < 8) {
@@ -145,6 +161,11 @@ int64_t avx2_sum_i64_dense(const int64_t* data, size_t n) noexcept {
     }
     return static_cast<int64_t>(total);
 }
+#else
+int64_t avx2_sum_i64_dense(const int64_t* data, size_t n) noexcept {
+    return scalar_sum_i64_dense(data, n);
+}
+#endif
 
 SimdAggResult scalar_agg_i64_dense(const int64_t* data, size_t n) noexcept {
     SimdAggResult res{};
@@ -269,6 +290,7 @@ void scalar_moments_f64_pass2(const double* data, size_t n, double mean, double&
     out_m3 += m3;
 }
 
+#if AEGIS_SIMD_X86
 void avx2_moments_f64_pass2(const double* data, size_t n, double mean, double& out_m2, double& out_m3) noexcept {
     if (!data || n == 0) return;
     if (!cpu_supports_avx2() || n < 8) {
@@ -312,6 +334,11 @@ void avx2_moments_f64_pass2(const double* data, size_t n, double mean, double& o
     out_m2 += m2;
     out_m3 += m3;
 }
+#else
+void avx2_moments_f64_pass2(const double* data, size_t n, double mean, double& out_m2, double& out_m3) noexcept {
+    scalar_moments_f64_pass2(data, n, mean, out_m2, out_m3);
+}
+#endif
 
 SimdMomentResult scalar_moments_f64_dense(const double* data, size_t n) noexcept {
     SimdMomentResult res{};
@@ -370,6 +397,7 @@ void scalar_histogram_f64_dense(const double* data, size_t n, double min_val, do
     }
 }
 
+#if AEGIS_SIMD_X86
 void avx2_histogram_f64_dense(const double* data, size_t n, double min_val, double max_val, uint64_t bins[16]) noexcept {
     if (!data || n == 0 || !bins) return;
     const double span = max_val - min_val;
@@ -406,6 +434,11 @@ void avx2_histogram_f64_dense(const double* data, size_t n, double min_val, doub
         scalar_histogram_f64_dense(data + i, n - i, min_val, max_val, bins);
     }
 }
+#else
+void avx2_histogram_f64_dense(const double* data, size_t n, double min_val, double max_val, uint64_t bins[16]) noexcept {
+    scalar_histogram_f64_dense(data, n, min_val, max_val, bins);
+}
+#endif
 
 void scalar_dot_centered_f64(
     const double* x, const double* y, size_t n,
@@ -425,6 +458,7 @@ void scalar_dot_centered_f64(
     out_syy += syy;
 }
 
+#if AEGIS_SIMD_X86
 void avx2_dot_centered_f64(
     const double* x, const double* y, size_t n,
     double mx, double my,
@@ -466,5 +500,13 @@ void avx2_dot_centered_f64(
     out_sxx += sxx;
     out_syy += syy;
 }
+#else
+void avx2_dot_centered_f64(
+    const double* x, const double* y, size_t n,
+    double mx, double my,
+    double& out_sxy, double& out_sxx, double& out_syy) noexcept {
+    scalar_dot_centered_f64(x, y, n, mx, my, out_sxy, out_sxx, out_syy);
+}
+#endif
 
 } // namespace aegis::simd
