@@ -547,7 +547,7 @@ bool test_mcp_stdio_and_named_pipe() {
 bool test_aegis_file_roundtrip() {
     aegis::Workbook wb = aegis::create_demo_workbook();
     aegis::security::CryptoKeyStore ks;
-    EXPECT_TRUE(ks.create_key_with_passphrase("hr-key", "roundtrip-pass", 5000));
+    EXPECT_TRUE(ks.create_key_with_passphrase("hr-key", "roundtrip-pass", aegis::security::CryptoKeyStore::kMinKdfIterations));
     ks.attach_to_workbook(wb);
     EXPECT_TRUE(ks.encrypt_cell(wb, "Employees", 3, 0, "75000000"));
     wb.set_cell("Sales", {0, 2}, "250", "dayun", "human", "Roundtrip test edit");
@@ -784,7 +784,7 @@ bool test_encryption_survives_structural_edits() {
     aegis::Workbook legacy = aegis::create_blank_workbook();
     aegis::security::CryptoKeyStore lk;
     lk.attach_to_workbook(legacy);
-    EXPECT_TRUE(lk.create_key_with_passphrase("old", "pw", 1000));
+    EXPECT_TRUE(lk.create_key_with_passphrase("old", "pw", aegis::security::CryptoKeyStore::kMinKdfIterations));
     auto& col = legacy.get_sheet("Sheet1")->columns[0];
     col.schema.encrypted = true;
     col.schema.key_id = "old";
@@ -1054,7 +1054,7 @@ bool test_xlsx_roundtrip() {
     aegis::Workbook wb = aegis::create_demo_workbook();
     aegis::security::CryptoKeyStore ks;
     ks.attach_to_workbook(wb);
-    EXPECT_TRUE(ks.create_key_with_passphrase("hr-key", "pw", 1000));
+    EXPECT_TRUE(ks.create_key_with_passphrase("hr-key", "pw", aegis::security::CryptoKeyStore::kMinKdfIterations));
     EXPECT_TRUE(ks.encrypt_cell(wb, "Employees", 3, 0, "58000000"));
     wb.set_cell("Functions", {20, 0}, "<&\"special\">");
     wb.set_cell("Functions", {21, 0}, "00123");
@@ -2717,6 +2717,15 @@ bool test_pii_scanner_and_one_click_encrypt() {
     EXPECT_TRUE(!PiiScanner::has_api_key("normal-hyphenated-product-description"));
 
     // 2. Import sample CSV mixing 5 PII columns, 1 below-threshold column (10%), and 4 clean columns
+    // Pre-2020 style numbers with a valid check digit (YYMMDD-GSSSSSC)
+    auto rrn = [](int i) {
+        std::string d = "90011" + std::to_string(i % 9) + "1" + std::to_string(10000 + i * 137).substr(0, 5);
+        static constexpr int w[12] = {2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5};
+        int sum = 0;
+        for (int k = 0; k < 12; ++k) sum += (d[static_cast<size_t>(k)] - '0') * w[k];
+        d.push_back(static_cast<char>('0' + (11 - sum % 11) % 10));
+        return d.substr(0, 6) + "-" + d.substr(6);
+    };
     std::ostringstream csv;
     csv << "OrderCode,OrderDate,Amount,Notes,RRN,CardNo,Email,Phone,ApiKey,MostlyClean\n";
     for (int i = 1; i <= 10; ++i) {
@@ -2726,7 +2735,7 @@ bool test_pii_scanner_and_one_click_encrypt() {
             << "2026-01-" << (i < 10 ? "0" : "") << i << ","
             << (i * 15000) << ","
             << "Region-Seoul-" << i << ","
-            << "90011" << (i % 9) << "-" << (1000000 + i * 137) << ","
+            << rrn(i) << ","
             << (i % 2 == 0 ? "4532-0151-1283-0366" : "5425-2334-3010-9903") << ","
             << "user" << i << "@company.kr,"
             << "010-1234-56" << (10 + i) << ","
@@ -4284,6 +4293,157 @@ bool test_review3_p0_data_integrity() {
     return true;
 }
 
+// 53. Code review round 3 (P1): KDF cost limits, ciphertext-only undo, branch decryption and merges,
+//     PII rules, MCP schema/values/persisted drafts, SQL view refresh
+bool test_review3_p1_security_and_mcp() {
+    using namespace aegis;
+    std::string err;
+
+    // --- A .aegis file cannot choose a hostile PBKDF2 cost ---
+    {
+        Workbook wb = create_blank_workbook();
+        security::CryptoKeyStore ks;
+        EXPECT_TRUE(!ks.create_key_with_passphrase("k", "pw", 1000)); // below the floor
+        EXPECT_TRUE(ks.create_key_with_passphrase("k", "pw", security::CryptoKeyStore::kMinKdfIterations));
+        const auto path = std::filesystem::temp_directory_path() / "aegis_r3_kdf.aegis";
+        const std::string p8 = security::fs_path_to_utf8(path);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        std::string text;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            text.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+        const std::string good = "\"iterations\":" + std::to_string(security::CryptoKeyStore::kMinKdfIterations);
+        const size_t at = text.find(good);
+        EXPECT_TRUE(at != std::string::npos);
+        text.replace(at, good.size(), "\"iterations\":-1");
+        { std::ofstream ofs(path, std::ios::binary | std::ios::trunc); ofs << text; }
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(!mcp::load_aegis_file(back, ks2, p8, err));
+        EXPECT_TRUE(err.find("PBKDF2") != std::string::npos);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    // --- Undo of an encrypted cell restores ciphertext; no plaintext is needed or kept ---
+    {
+        Workbook wb;
+        wb.create_sheet("S", {{"Pay", StrongType::Decimal128, {}, false, ""}});
+        security::CryptoKeyStore ks;
+        ks.attach_to_workbook(wb);
+        wb.set_cell("S", {0, 0}, "100");
+        EXPECT_TRUE(ks.encrypt_existing_column(wb, "S", 0, "pay", "Pay#2026", err));
+        EXPECT_TRUE(wb.set_cell("S", {0, 0}, "250").ok);
+        ks.lock_all(); // undo must work without the key and without stored plaintext
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_TRUE(ks.unlock_with_passphrase_verified("pay", "Pay#2026"));
+        EXPECT_EQ(wb.get_display_value("S", {0, 0}, false), std::string("100"));
+        ks.lock_all();
+        EXPECT_TRUE(wb.redo("human"));
+        EXPECT_TRUE(ks.unlock_with_passphrase_verified("pay", "Pay#2026"));
+        EXPECT_EQ(wb.get_display_value("S", {0, 0}, false), std::string("250"));
+    }
+
+    // --- Decrypting a column decrypts it in the branches too; branch merges stay per branch ---
+    {
+        Workbook wb;
+        wb.create_sheet("S", {{"Name", StrongType::String, {}, false, ""}, {"Pay", StrongType::Decimal128, {}, false, ""}});
+        wb.set_cell("S", {0, 0}, "Kim");
+        wb.set_cell("S", {0, 1}, "100");
+        security::CryptoKeyStore ks;
+        ks.attach_to_workbook(wb);
+        EXPECT_TRUE(ks.encrypt_existing_column(wb, "S", 1, "pay", "Pay#2026", err));
+        EXPECT_TRUE(wb.versioning().create_scenario_branch(wb, "alt", "", err));
+        EXPECT_TRUE(ks.decrypt_column_to_plaintext(wb, "S", 1, err));
+        for (const auto& b : wb.versioning().list_scenario_branches()) {
+            const auto* ss = b.head_snapshot.find_sheet("S");
+            EXPECT_TRUE(ss && !ss->columns[1].encrypted);
+            EXPECT_EQ(b.head_snapshot.get_cell("S", {0, 1}).raw_input, std::string("100"));
+        }
+
+        Sheet* sh = wb.get_sheet("S");
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "alt", err));
+        sh = wb.get_sheet("S");
+        sh->merges.push_back(CellBlock{{3, 0}, {3, 1}}); // merged only in "alt"
+        wb.set_cell("S", {3, 1}, "x");
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
+        EXPECT_TRUE(wb.get_sheet("S")->merges.empty());
+        EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "alt", err));
+        EXPECT_EQ(wb.get_sheet("S")->merges.size(), size_t(1));
+    }
+
+    // --- PII: post-2020 RRNs, corporate numbers, barcodes, more phone forms, single high-risk hits ---
+    {
+        using security::PiiScanner;
+        EXPECT_TRUE(PiiScanner::has_korean_rrn("0012244123456"));       // no check digit since Oct 2020
+        EXPECT_TRUE(!PiiScanner::has_korean_rrn("8801234567893"));      // EAN-13 barcode (880 = Korea)
+        EXPECT_TRUE(PiiScanner::korean_corporate_checksum_valid("1101111234569"));
+        EXPECT_TRUE(!PiiScanner::has_korean_rrn("110111-1234569"));     // 법인등록번호
+        EXPECT_TRUE(PiiScanner::has_phone_number("0507-1234-5678"));
+        EXPECT_TRUE(PiiScanner::has_phone_number("0212345678"));
+        EXPECT_TRUE(PiiScanner::has_phone_number("07012345678"));
+        EXPECT_TRUE(PiiScanner::has_phone_number("연락처 01012345678 입니다"));
+
+        Workbook wb;
+        wb.create_sheet("N", {{"Memo", StrongType::String, {}, false, ""}});
+        for (uint64_t r = 0; r < 20; ++r) wb.set_cell("N", {r, 0}, "meeting note " + std::to_string(r));
+        wb.set_cell("N", {7, 0}, "token sk-proj-AbCdEf1234567890XyZwVu9876");
+        auto rep = PiiScanner::scan_sheet(wb, "N");
+        EXPECT_EQ(rep.findings.size(), size_t(1)); // 1 of 20 cells, but an API key
+        EXPECT_EQ(rep.findings[0].dominant_kind, security::PiiKind::ApiKey);
+    }
+
+    // --- MCP: array schemas carry items, numeric values are accepted, staged drafts are saved ---
+    {
+        Workbook wb;
+        wb.create_sheet("Plan", {{"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""}});
+        wb.set_cell("Plan", {0, 0}, "1");
+        security::CryptoKeyStore ks;
+        security::WasmSandbox wasm;
+        ks.attach_to_workbook(wb);
+        security::SecurityGatekeeper gk(wb, ks, wasm);
+        security::CapabilityToken tok;
+        mcp::McpServer srv(gk, tok);
+        const std::string tools = srv.process_json_message(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+        EXPECT_TRUE(tools.find("\"items\"") != std::string::npos);
+        const std::string resp = srv.process_json_message(
+            R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"propose_batch_patch","arguments":{"description":"bump","patches":[{"sheet":"Plan","cell":"B1","value":150},{"sheet":"Plan","cell":"B2","value":true}]}}})");
+        EXPECT_TRUE(resp.find("pending_human_approval") != std::string::npos);
+
+        const auto path = std::filesystem::temp_directory_path() / "aegis_r3_drafts.aegis";
+        const std::string p8 = security::fs_path_to_utf8(path);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p8, err));
+        const auto drafts = back.versioning().list_branches(true);
+        EXPECT_EQ(drafts.size(), size_t(1));
+        EXPECT_EQ(drafts[0].overlay.size(), size_t(2));
+        EXPECT_EQ(drafts[0].overlay.begin()->second.raw_input, std::string("150"));
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    // --- A refreshed SQL view recalculates the formulas that read it ---
+    {
+        Workbook wb;
+        wb.create_sheet("Orders", {{"Region", StrongType::String, {}, false, ""}, {"Amount", StrongType::Double, {}, false, ""}});
+        wb.set_cell("Orders", {0, 0}, "KR");
+        wb.set_cell("Orders", {0, 1}, "100");
+        auto r = SqlEngine::bind_query_sheet(wb, "View", "SELECT Region, SUM(Amount) AS Total FROM Orders GROUP BY Region");
+        EXPECT_TRUE(r.ok);
+        wb.create_sheet("Report", {{"X", StrongType::Any, {}, false, ""}});
+        wb.set_cell("Report", {0, 0}, "=View!B1*2");
+        EXPECT_EQ(wb.get_display_value("Report", {0, 0}), std::string("200"));
+        wb.set_cell("Orders", {1, 0}, "KR");
+        wb.set_cell("Orders", {1, 1}, "50");
+        EXPECT_TRUE(SqlEngine::refresh_bound_view(wb, "View").ok);
+        EXPECT_EQ(wb.get_display_value("Report", {0, 0}), std::string("300"));
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -4351,6 +4511,7 @@ int main() {
     run_test("50. Platform Abstraction (Crypto/IO) & Fail-Closed Encrypted Scenario Safety", test_platform_abstraction_and_encrypted_branch_safety);
     run_test("51. Review fixes: branch-safe column encryption, merge encryption guard (+ branch switch keeps sheet metadata)", test_phase5_review_fixes);
     run_test("52. Review round 3 (P0): CSV/JSONL encodings, compact .aegis, exact aggregates, units, overflow", test_review3_p0_data_integrity);
+    run_test("53. Review round 3 (P1): KDF limits, ciphertext undo, branch crypto/merges, PII, MCP, SQL views", test_review3_p1_security_and_mcp);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

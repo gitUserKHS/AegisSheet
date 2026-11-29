@@ -497,6 +497,11 @@ private:
     bool prepare_encrypted_columns(const std::string& sheet_name, std::string& out_error);
     void ensure_column_uid(Column& col) const;
     void restore_snapshot(WorkbookSnapshot&& snap);
+    // Undo/redo of an encrypted cell: put the stored ciphertext back (nullopt = empty cell)
+    bool restore_cell_blob(const std::string& sheet, CellCoord coord, const std::optional<EncryptedCellBlob>& blob);
+    // Undo record for an encrypted cell: redacted states plus the ciphertext before and after
+    [[nodiscard]] CellChange encrypted_undo_change(const Sheet& sh, CellCoord coord, RawCellState before, RawCellState after,
+                                                   std::optional<EncryptedCellBlob> before_blob) const;
     CellValue evaluate_node(const FullCellKey& node) const;
 
     uint64_t revision_ = 1;

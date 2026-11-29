@@ -132,6 +132,11 @@ JsonValue scenario_snapshot_to_json(const ScenarioSnapshot& snap) {
             cells.push_back(std::move(ce));
         }
         so["cells"] = std::move(cells);
+        if (ss.has_merges) {
+            JsonArray merges;
+            for (const auto& [a, b] : ss.merges) merges.emplace_back(JsonArray{coord_json(a), coord_json(b)});
+            so["merges"] = std::move(merges);
+        }
         sheets.push_back(std::move(so));
     }
     return JsonValue(std::move(sheets));
@@ -197,6 +202,15 @@ ScenarioSnapshot scenario_snapshot_from_json(const JsonValue* arr_v) {
                     }
                 }
                 if (!cd.is_empty_all()) ss.cells[coord] = std::move(cd);
+            }
+        }
+        if (const auto* mv = so.get("merges"); mv && mv->as_array()) {
+            ss.has_merges = true;
+            for (const auto& item : *mv->as_array()) {
+                const auto* pair = item.as_array();
+                if (!pair || pair->size() != 2) continue;
+                auto a = coord_from(&pair->front()), b = coord_from(&pair->back());
+                if (a && b && a->row <= b->row && a->col <= b->col && b->col < 1024) ss.merges.emplace_back(*a, *b);
             }
         }
         snap.sheets.push_back(std::move(ss));
@@ -505,6 +519,33 @@ bool save_aegis_file(
         if (!wudfs.empty()) root["wasm_udfs"] = std::move(wudfs);
     }
 
+    // 4b. Pending AI drafts (staging branches awaiting human review). Encrypted columns never
+    //     appear here: the gatekeeper refuses AI patches to them.
+    {
+        JsonArray drafts;
+        for (const auto& b : wb.versioning().list_branches(true)) {
+            JsonValue bo = JsonValue::object();
+            bo["name"] = b.name;
+            bo["base_commit_id"] = static_cast<int64_t>(b.base_commit_id);
+            bo["author"] = b.author;
+            bo["description"] = b.description;
+            if (!b.capability_token_id.empty()) bo["capability_token_id"] = b.capability_token_id;
+            if (!b.rationale.empty()) bo["rationale"] = b.rationale;
+            bo["created_ms"] = b.created_ms;
+            JsonArray cells;
+            for (const auto& [k, st] : b.overlay) {
+                JsonValue ce = JsonValue::object();
+                ce["sheet"] = k.sheet;
+                ce["cell"] = k.coord.to_a1();
+                ce["raw"] = st.exists ? st.raw_input : std::string();
+                cells.push_back(std::move(ce));
+            }
+            bo["cells"] = std::move(cells);
+            drafts.push_back(std::move(bo));
+        }
+        if (!drafts.empty()) root["staging_branches"] = std::move(drafts);
+    }
+
     // 5. Local scenario branches (Git-style lightweight branches for 3-way diff & merge)
     const auto scen_branches = wb.versioning().list_scenario_branches();
     if (!scen_branches.empty() || wb.versioning().active_scenario_branch() != "main") {
@@ -603,8 +644,17 @@ bool load_aegis_file(
             auto sbytes = security::from_hex(*salt_hex->as_string());
             if (!sbytes) continue;
             meta.salt = std::move(*sbytes);
-            meta.iterations = iter_v && iter_v->as_int()
-                ? static_cast<uint32_t>(*iter_v->as_int()) : 50'000U;
+            // A hostile file must not choose the KDF cost: -1 became ~4.3 billion rounds (unlocking
+            // hangs the GUI and MCP for an hour), 1 would make the passphrase cheap to brute-force.
+            // 50,000 is what the oldest files used; 600,000 is today's default.
+            const int64_t iterations = (iter_v && iter_v->as_int()) ? *iter_v->as_int() : 50'000;
+            if (iterations < security::CryptoKeyStore::kMinKdfIterations ||
+                iterations > security::CryptoKeyStore::kMaxKdfIterations) {
+                out_error = "Key '" + *kid->as_string() + "' has an invalid PBKDF2 iteration count (" +
+                            std::to_string(iterations) + "; allowed 50,000 - 10,000,000)";
+                return false;
+            }
+            meta.iterations = static_cast<uint32_t>(iterations);
 
             const auto* vn = ver->get("nonce");
             const auto* vc = ver->get("ct");
@@ -930,6 +980,38 @@ bool load_aegis_file(
             commits.push_back(std::move(c));
         }
         wb.versioning().restore_commits(std::move(commits));
+    }
+
+    // 3a. Pending AI drafts: each cell is validated again against the loaded workbook (a draft that
+    //     no longer fits, e.g. its column became encrypted, is dropped rather than trusted)
+    if (const auto* drafts = root.get("staging_branches"); drafts && drafts->as_array()) {
+        for (const auto& bo : *drafts->as_array()) {
+            const auto* bn = bo.get("name");
+            const auto* cells = bo.get("cells");
+            if (!bn || !bn->as_string() || bn->as_string()->empty() || !cells || !cells->as_array()) continue;
+            StagingBranch b;
+            b.name = *bn->as_string();
+            if (const auto* v = bo.get("base_commit_id"); v && v->as_int()) b.base_commit_id = static_cast<uint64_t>(std::max<int64_t>(0, *v->as_int()));
+            if (const auto* v = bo.get("author"); v && v->as_string()) b.author = *v->as_string();
+            if (const auto* v = bo.get("description"); v && v->as_string()) b.description = *v->as_string();
+            if (const auto* v = bo.get("capability_token_id"); v && v->as_string()) b.capability_token_id = *v->as_string();
+            if (const auto* v = bo.get("rationale"); v && v->as_string()) b.rationale = *v->as_string();
+            if (const auto* v = bo.get("created_ms"); v && v->as_int()) b.created_ms = *v->as_int();
+            bool all_ok = true;
+            for (const auto& ce : *cells->as_array()) {
+                const auto* sh = ce.get("sheet");
+                const auto* cell = ce.get("cell");
+                const auto* rawv = ce.get("raw");
+                if (!sh || !sh->as_string() || !cell || !cell->as_string() || !rawv || !rawv->as_string()) { all_ok = false; break; }
+                auto coord = CellCoord::from_a1(*cell->as_string());
+                if (!coord) { all_ok = false; break; }
+                RawCellState st;
+                if (!wb.validate_patch_for_staging(*sh->as_string(), *coord, *rawv->as_string(), st).first) { all_ok = false; break; }
+                const Sheet* target = wb.get_sheet(*sh->as_string());
+                b.overlay[FullCellKey{target ? target->name : *sh->as_string(), *coord}] = std::move(st);
+            }
+            if (all_ok && !b.overlay.empty()) wb.versioning().restore_staging_branch(std::move(b));
+        }
     }
 
     // 3b. Restore local scenario branches (before column redaction so encrypted columns are scrubbed too)

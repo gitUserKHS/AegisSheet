@@ -32,7 +32,7 @@ namespace {
 
 void print_table(const aegis::SqlResult& sr) {
     if (!sr.ok) {
-        std::cout << "  SQL Error: " << sr.error << "\n";
+        std::cerr << "  SQL Error: " << sr.error << "\n";
         return;
     }
     for (size_t c = 0; c < sr.columns.size(); ++c) {
@@ -172,8 +172,8 @@ bool ends_with_ci(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && aegis::ascii_lower(s.substr(s.size() - suffix.size())) == suffix;
 }
 
-void print_usage() {
-    std::cout << "AegisSheet CLI\n"
+void print_usage(std::ostream& out = std::cout) {
+    out << "AegisSheet CLI\n"
                  "  aegis_cli --bench                       2,000,000-row SIMD benchmark & showcase\n"
                  "  aegis_cli --xlsx-info <file.xlsx>       import an Excel file and print a summary\n"
                  "  aegis_cli --to-xlsx <in.aegis|--demo> <out.xlsx>   export to Excel\n"
@@ -204,7 +204,7 @@ std::filesystem::path cli_path(const std::string& s) {
 
 int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
     if (first + 1 >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string schema_path = args[first];
@@ -215,7 +215,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         else if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
         else if (args[i] == "--report" && i + 1 < args.size()) report_path = args[++i];
         else {
-            std::cout << "Unknown option: " << args[i] << "\n";
+            std::cerr << "Unknown option: " << args[i] << "\n";
             return 1;
         }
     }
@@ -223,7 +223,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
     std::string err;
     auto contract = aegis::mcp::load_schema_contract_file(schema_path, err);
     if (!contract) {
-        std::cout << "Schema error: " << err << "\n";
+        std::cerr << "Schema error: " << err << "\n";
         return 1;
     }
     if (!sheet_opt.empty()) contract->sheet = sheet_opt;
@@ -251,7 +251,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         }
         auto csv = aegis::security::import_csv_file_safe(wb, sheet, data_path, opts);
         if (!csv.ok) {
-            std::cout << "Import failed: " << csv.error << "\n";
+            std::cerr << "Import failed: " << csv.error << "\n";
             return 1;
         }
         rep.passed = csv.rows_loaded;
@@ -264,13 +264,13 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
     } else {
         if (ends_with_ci(data_path, ".aegis")) {
             if (!aegis::mcp::load_aegis_file(wb, ks, data_path, err)) {
-                std::cout << "Load failed: " << err << "\n";
+                std::cerr << "Load failed: " << err << "\n";
                 return 1;
             }
         } else {
             auto x = aegis::io::import_xlsx_file(wb, data_path);
             if (!x.ok) {
-                std::cout << "Import failed: " << x.error << "\n";
+                std::cerr << "Import failed: " << x.error << "\n";
                 return 1;
             }
             ks.attach_to_workbook(wb);
@@ -285,11 +285,11 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
             sheet = names.front();
         }
         if (!wb.get_sheet(sheet)) {
-            std::cout << "Sheet not found: " << sheet << "\n";
+            std::cerr << "Sheet not found: " << sheet << "\n";
             return 1;
         }
         if (!wb.enforce_contract(sheet, contract->header_rows, true, rep, err, &contract->columns)) {
-            std::cout << "Validation failed: " << err << "\n";
+            std::cerr << "Validation failed: " << err << "\n";
             return 1;
         }
     }
@@ -331,7 +331,7 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         std::ofstream out(cli_path(report_path), std::ios::binary);
         out << root.dump(2) << "\n";
         if (!out) {
-            std::cout << "Cannot write report: " << report_path << "\n";
+            std::cerr << "Cannot write report: " << report_path << "\n";
             return 1;
         }
     }
@@ -340,13 +340,13 @@ int cmd_validate_schema(const std::vector<std::string>& args, size_t first) {
         if (ends_with_ci(output, ".xlsx") || ends_with_ci(output, ".xlsm")) {
             auto x = aegis::io::export_xlsx_file(wb, output);
             if (!x.ok) {
-                std::cout << "Export failed: " << x.error << "\n";
+                std::cerr << "Export failed: " << x.error << "\n";
                 return 1;
             }
         } else {
             ks.attach_to_workbook(wb);
             if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
-                std::cout << "Save failed: " << err << "\n";
+                std::cerr << "Save failed: " << err << "\n";
                 return 1;
             }
         }
@@ -361,7 +361,7 @@ int cmd_xlsx_info(const std::string& path) {
     aegis::Workbook wb;
     auto rep = aegis::io::import_xlsx_file(wb, path);
     if (!rep.ok) {
-        std::cout << "Import failed: " << rep.error << "\n";
+        std::cerr << "Import failed: " << rep.error << "\n";
         return 1;
     }
     std::cout << "Imported " << rep.sheets.size() << " sheet(s), " << rep.cells << " cells, " << rep.formulas
@@ -392,13 +392,13 @@ int cmd_to_xlsx(const std::string& in, const std::string& out) {
     } else {
         std::string err;
         if (!aegis::mcp::load_aegis_file(wb, ks, in, err)) {
-            std::cout << "Load failed: " << err << "\n";
+            std::cerr << "Load failed: " << err << "\n";
             return 1;
         }
     }
     auto rep = aegis::io::export_xlsx_file(wb, out);
     if (!rep.ok) {
-        std::cout << "Export failed: " << rep.error << "\n";
+        std::cerr << "Export failed: " << rep.error << "\n";
         return 1;
     }
     std::cout << "Wrote " << out << " (" << rep.cells << " cells)\n";
@@ -410,14 +410,14 @@ int cmd_from_xlsx(const std::string& in, const std::string& out) {
     aegis::Workbook wb;
     auto rep = aegis::io::import_xlsx_file(wb, in);
     if (!rep.ok) {
-        std::cout << "Import failed: " << rep.error << "\n";
+        std::cerr << "Import failed: " << rep.error << "\n";
         return 1;
     }
     aegis::security::CryptoKeyStore ks;
     ks.attach_to_workbook(wb);
     std::string err;
     if (!aegis::mcp::save_aegis_file(wb, ks, out, err)) {
-        std::cout << "Save failed: " << err << "\n";
+        std::cerr << "Save failed: " << err << "\n";
         return 1;
     }
     std::cout << "Converted " << rep.cells << " cells into " << out << "\n";
@@ -426,7 +426,7 @@ int cmd_from_xlsx(const std::string& in, const std::string& out) {
 
 int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
     if (first >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string in_path = args[first];
@@ -439,11 +439,11 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
         else if (args[i] == "--actor" && i + 1 < args.size()) {
             actor_filter = aegis::parse_actor_kind(args[++i]);
             if (!actor_filter) {
-                std::cout << "Unknown actor filter (use User, AI, or System)\n";
+                std::cerr << "Unknown actor filter (use User, AI, or System)\n";
                 return 1;
             }
         } else {
-            std::cout << "Unknown option: " << args[i] << "\n";
+            std::cerr << "Unknown option: " << args[i] << "\n";
             return 1;
         }
     }
@@ -451,7 +451,7 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
         fmt = ends_with_ci(output, ".csv") ? "csv" : "json";
     }
     if (fmt != "json" && fmt != "csv") {
-        std::cout << "Unsupported audit format '" << fmt << "' (use json or csv)\n";
+        std::cerr << "Unsupported audit format '" << fmt << "' (use json or csv)\n";
         return 1;
     }
 
@@ -459,7 +459,7 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
     aegis::security::CryptoKeyStore ks;
     std::string err;
     if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err)) {
-        std::cout << "Load failed: " << err << "\n";
+        std::cerr << "Load failed: " << err << "\n";
         return 1;
     }
 
@@ -475,7 +475,7 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
     out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     if (payload.empty() || payload.back() != '\n') out.put('\n');
     if (!out) {
-        std::cout << "Cannot write audit output: " << output << "\n";
+        std::cerr << "Cannot write audit output: " << output << "\n";
         return 1;
     }
     std::cout << "Exported audit trail (" << fmt << ") to " << output << "\n";
@@ -484,7 +484,7 @@ int cmd_export_audit(const std::vector<std::string>& args, size_t first) {
 
 int cmd_optimize(const std::vector<std::string>& args, size_t first) {
     if (first >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string in_path = args[first];
@@ -494,7 +494,7 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
         if (args[i] == "--dry-run") dry_run = true;
         else if (args[i] == "--output" && i + 1 < args.size()) output = args[++i];
         else {
-            std::cout << "Unknown option: " << args[i] << "\n";
+            std::cerr << "Unknown option: " << args[i] << "\n";
             return 1;
         }
     }
@@ -506,13 +506,13 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
     std::string err;
     if (ends_with_ci(in_path, ".aegis")) {
         if (!aegis::mcp::load_aegis_file(wb, ks, in_path, err, &wasm)) {
-            std::cout << "Load failed: " << err << "\n";
+            std::cerr << "Load failed: " << err << "\n";
             return 1;
         }
     } else {
         auto x = aegis::io::import_xlsx_file(wb, in_path);
         if (!x.ok) {
-            std::cout << "Import failed: " << x.error << "\n";
+            std::cerr << "Import failed: " << x.error << "\n";
             return 1;
         }
         ks.attach_to_workbook(wb);
@@ -543,7 +543,7 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
               << " (" << rep.verified_cells << " verified, " << rep.mismatched_cells << " mismatched, "
               << rep.volatile_cells_skipped << " volatile skipped)\n";
     for (const auto& k : rep.mismatch_samples) std::cout << "  would change: " << k.label() << "\n";
-    if (!rep.ok) std::cout << "  " << rep.error << "\n";
+    if (!rep.ok) std::cerr << "  " << rep.error << "\n";
 
     for (const auto& b : rep.bottlenecks) {
         std::cout << "  [" << aegis::to_string(b.kind) << "] " << b.sheet << "!" << b.start.to_a1()
@@ -557,7 +557,7 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
     if (!rep.ok || !rep.all_values_match) return 2;
     if (!dry_run && !output.empty()) {
         if (!aegis::mcp::save_aegis_file(wb, ks, output, err, nullptr, &wasm)) {
-            std::cout << "Save failed: " << err << "\n";
+            std::cerr << "Save failed: " << err << "\n";
             return 1;
         }
         std::cout << "  wrote optimized workbook: " << output << "\n";
@@ -567,7 +567,7 @@ int cmd_optimize(const std::vector<std::string>& args, size_t first) {
 
 int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
     if (first >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string in_path = args[first];
@@ -584,7 +584,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
         else if (args[i] == "--sql" && i + 1 < args.size()) sql_query = args[++i];
         else if (args[i] == "--sql-sheet" && i + 1 < args.size()) sql_sheet = args[++i];
         else {
-            std::cout << "Unknown option: " << args[i] << "\n";
+            std::cerr << "Unknown option: " << args[i] << "\n";
             return 1;
         }
     }
@@ -598,7 +598,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
     aegis::security::CryptoKeyStore ks;
     auto rep = aegis::io::import_jsonl_file(wb, sheet_name, in_path, opts);
     if (!rep.ok) {
-        std::cout << "JSONL import failed: " << rep.error << "\n";
+        std::cerr << "JSONL import failed: " << rep.error << "\n";
         return 1;
     }
     std::cout << "Stream-imported JSONL '" << in_path << "' -> [" << rep.sheet << "]\n"
@@ -612,7 +612,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
     if (!sql_query.empty()) {
         auto sr = aegis::SqlEngine::bind_query_sheet(wb, sql_sheet, sql_query);
         if (!sr.ok) {
-            std::cout << "SQL error: " << sr.error << "\n";
+            std::cerr << "SQL error: " << sr.error << "\n";
             return 1;
         }
         std::cout << "\nSQL Bound View [" << sql_sheet << "] (" << sr.rows.size()
@@ -624,7 +624,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
         std::string err;
         ks.attach_to_workbook(wb);
         if (!aegis::mcp::save_aegis_file(wb, ks, output, err)) {
-            std::cout << "Save failed: " << err << "\n";
+            std::cerr << "Save failed: " << err << "\n";
             return 1;
         }
         std::cout << "Wrote " << output << "\n";
@@ -634,7 +634,7 @@ int cmd_import_jsonl(const std::vector<std::string>& args, size_t first) {
 
 int cmd_branch(const std::vector<std::string>& args, size_t first) {
     if (first >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string path = args[first];
@@ -645,7 +645,7 @@ int cmd_branch(const std::vector<std::string>& args, size_t first) {
     aegis::security::WasmSandbox wasm;
     std::string err;
     if (!aegis::mcp::load_aegis_file(wb, ks, path, err, &wasm)) {
-        std::cout << "Load failed: " << err << "\n";
+        std::cerr << "Load failed: " << err << "\n";
         return 1;
     }
 
@@ -667,33 +667,33 @@ int cmd_branch(const std::vector<std::string>& args, size_t first) {
     }
 
     if (first + 2 >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string bname = args[first + 2];
     if (sub == "create") {
         const std::string desc = (first + 3 < args.size()) ? args[first + 3] : "";
         if (!wb.versioning().create_scenario_branch(wb, bname, desc, err)) {
-            std::cout << "Branch create failed: " << err << "\n";
+            std::cerr << "Branch create failed: " << err << "\n";
             return 1;
         }
     } else if (sub == "checkout") {
         if (!wb.versioning().checkout_scenario_branch(wb, bname, err)) {
-            std::cout << "Branch checkout failed: " << err << "\n";
+            std::cerr << "Branch checkout failed: " << err << "\n";
             return 1;
         }
     } else if (sub == "delete") {
         if (!wb.versioning().delete_scenario_branch(bname, err)) {
-            std::cout << "Branch delete failed: " << err << "\n";
+            std::cerr << "Branch delete failed: " << err << "\n";
             return 1;
         }
     } else {
-        std::cout << "Unknown branch subcommand: " << sub << "\n";
+        std::cerr << "Unknown branch subcommand: " << sub << "\n";
         return 1;
     }
 
     if (!aegis::mcp::save_aegis_file(wb, ks, path, err, nullptr, &wasm)) {
-        std::cout << "Save failed: " << err << "\n";
+        std::cerr << "Save failed: " << err << "\n";
         return 1;
     }
     std::cout << "Updated scenario branches in " << path
@@ -706,11 +706,11 @@ int cmd_diff(const std::string& left_path, const std::string& right_path) {
     aegis::security::CryptoKeyStore ksl, ksr;
     std::string err;
     if (!aegis::mcp::load_aegis_file(wl, ksl, left_path, err)) {
-        std::cout << "Load failed (" << left_path << "): " << err << "\n";
+        std::cerr << "Load failed (" << left_path << "): " << err << "\n";
         return 1;
     }
     if (!aegis::mcp::load_aegis_file(wr, ksr, right_path, err)) {
-        std::cout << "Load failed (" << right_path << "): " << err << "\n";
+        std::cerr << "Load failed (" << right_path << "): " << err << "\n";
         return 1;
     }
     auto rep = aegis::VersionControl::diff_workbooks_2way(wl, wr, left_path, right_path);
@@ -730,7 +730,7 @@ int cmd_diff(const std::string& left_path, const std::string& right_path) {
 
 int cmd_merge(const std::vector<std::string>& args, size_t first) {
     if (first + 2 >= args.size()) {
-        print_usage();
+        print_usage(std::cerr);
         return 1;
     }
     const std::string base_path = args[first];
@@ -745,11 +745,11 @@ int cmd_merge(const std::vector<std::string>& args, size_t first) {
             if (s == "ours") strategy = aegis::MergeChoice::Ours;
             else if (s == "theirs") strategy = aegis::MergeChoice::Theirs;
             else {
-                std::cout << "Unknown merge strategy (use ours or theirs): " << s << "\n";
+                std::cerr << "Unknown merge strategy (use ours or theirs): " << s << "\n";
                 return 1;
             }
         } else {
-            std::cout << "Unknown option: " << args[i] << "\n";
+            std::cerr << "Unknown option: " << args[i] << "\n";
             return 1;
         }
     }
@@ -759,21 +759,21 @@ int cmd_merge(const std::vector<std::string>& args, size_t first) {
     aegis::security::WasmSandbox wasm_ours;
     std::string err;
     if (!aegis::mcp::load_aegis_file(wb_base, ksb, base_path, err)) {
-        std::cout << "Load failed (" << base_path << "): " << err << "\n";
+        std::cerr << "Load failed (" << base_path << "): " << err << "\n";
         return 1;
     }
     if (!aegis::mcp::load_aegis_file(wb_ours, kso, ours_path, err, &wasm_ours)) {
-        std::cout << "Load failed (" << ours_path << "): " << err << "\n";
+        std::cerr << "Load failed (" << ours_path << "): " << err << "\n";
         return 1;
     }
     if (!aegis::mcp::load_aegis_file(wb_theirs, kst, theirs_path, err)) {
-        std::cout << "Load failed (" << theirs_path << "): " << err << "\n";
+        std::cerr << "Load failed (" << theirs_path << "): " << err << "\n";
         return 1;
     }
 
     auto mres = aegis::VersionControl::merge_workbooks_3way(wb_base, wb_ours, wb_theirs, {}, "cli_merge", strategy);
     if (!mres.ok) {
-        std::cout << "Merge failed: " << mres.error << "\n";
+        std::cerr << "Merge failed: " << mres.error << "\n";
         for (const auto& c : mres.unresolved_conflicts) {
             std::cout << "  CONFLICT " << c.sheet << "!" << c.coord.to_a1()
                       << " | base=" << c.base.summary_text()
@@ -786,7 +786,7 @@ int cmd_merge(const std::vector<std::string>& args, size_t first) {
               << ", resolved-conflicts=" << mres.resolved_conflict_count << "\n";
     if (!output.empty()) {
         if (!aegis::mcp::save_aegis_file(wb_ours, kso, output, err, nullptr, &wasm_ours)) {
-            std::cout << "Save failed: " << err << "\n";
+            std::cerr << "Save failed: " << err << "\n";
             return 1;
         }
         std::cout << "Wrote merged workbook: " << output << "\n";
@@ -801,25 +801,34 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
 #endif
     const auto args = aegis::cli::utf8_args(argc, argv);
-    for (size_t i = 1; i < args.size(); ++i) {
-        const std::string& a = args[i];
-        if (a == "--bench" || a == "--demo") return run_benchmark_and_showcase();
-        if (a == "--xlsx-info" && i + 1 < args.size()) return cmd_xlsx_info(args[i + 1]);
-        if (a == "--to-xlsx" && i + 2 < args.size()) return cmd_to_xlsx(args[i + 1], args[i + 2]);
-        if (a == "--from-xlsx" && i + 2 < args.size()) return cmd_from_xlsx(args[i + 1], args[i + 2]);
-        if (a == "--validate-schema") return cmd_validate_schema(args, i + 1);
-        if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, i + 1);
-        if (a == "optimize" || a == "--optimize") return cmd_optimize(args, i + 1);
-        if (a == "import-jsonl" || a == "--from-jsonl") return cmd_import_jsonl(args, i + 1);
-        if (a == "branch") return cmd_branch(args, i + 1);
-        if (a == "diff" && i + 2 < args.size()) return cmd_diff(args[i + 1], args[i + 2]);
-        if (a == "merge") return cmd_merge(args, i + 1);
-        if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        if (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm")) return cmd_xlsx_info(a);
-    }
-    if (args.size() > 1) {
+    // The first argument is the command; everything after it belongs to that command. Scanning
+    // every argument let "--from-xlsx in.xlsx" (output missing) fall through to the positional
+    // .xlsx rule and print a summary with exit code 0.
+    if (args.size() < 2) {
         print_usage();
-        return 1;
+        return 0;
     }
-    return run_benchmark_and_showcase();
+    const std::string& a = args[1];
+    auto need = [&](size_t operands) {
+        if (args.size() >= 2 + operands) return true;
+        std::cerr << a << ": missing argument(s)\n";
+        print_usage(std::cerr);
+        return false;
+    };
+    if (a == "--help" || a == "-h") { print_usage(); return 0; }
+    if (a == "--bench" || a == "--demo") return run_benchmark_and_showcase();
+    if (a == "--xlsx-info") return need(1) ? cmd_xlsx_info(args[2]) : 1;
+    if (a == "--to-xlsx") return need(2) ? cmd_to_xlsx(args[2], args[3]) : 1;
+    if (a == "--from-xlsx") return need(2) ? cmd_from_xlsx(args[2], args[3]) : 1;
+    if (a == "--validate-schema") return cmd_validate_schema(args, 2);
+    if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, 2);
+    if (a == "optimize" || a == "--optimize") return cmd_optimize(args, 2);
+    if (a == "import-jsonl" || a == "--from-jsonl") return cmd_import_jsonl(args, 2);
+    if (a == "branch") return cmd_branch(args, 2);
+    if (a == "diff") return need(2) ? cmd_diff(args[2], args[3]) : 1;
+    if (a == "merge") return cmd_merge(args, 2);
+    if (args.size() == 2 && (ends_with_ci(a, ".xlsx") || ends_with_ci(a, ".xlsm"))) return cmd_xlsx_info(a);
+    std::cerr << "Unknown command: " << a << "\n";
+    print_usage(std::cerr);
+    return 1;
 }

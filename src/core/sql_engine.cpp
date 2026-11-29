@@ -1465,6 +1465,12 @@ SqlResult SqlEngine::materialize_query_sheet(
         res.error = "Failed to create materialized sheet";
         return res;
     }
+    // Row-shaped state of the previous result would now cover the wrong rows: a merge would hide
+    // new values, a filter would hide arbitrary rows. Formatting, rules and charts stay, like an
+    // Excel query refresh.
+    sh->merges.clear();
+    sh->filter = AutoFilter{};
+    sh->spills.clear();
 
     std::vector<CellChange> changes;
     for (uint64_t r = 0; r < res.rows.size(); ++r) {
@@ -1483,6 +1489,8 @@ SqlResult SqlEngine::materialize_query_sheet(
         "sql_materialize",
         "Materialized SQL query into sheet '" + target_sheet + "' (" + std::to_string(res.rows.size()) + " rows)",
         std::move(changes));
+    // Formulas elsewhere that read the view must see the new rows (this also bumps the revision)
+    wb.rebuild_dag_and_recalc_all();
     return res;
 }
 

@@ -58,6 +58,13 @@ int main(int argc, char** argv) {
             aegis::mcp::run_live_stdio(std::cin,std::cout,expected);
             return 0;
         }
+        if (arg == "--help" || arg == "-h") {
+            std::cout << "aegis_mcp_server [--stdio | --pipe <name>] [--file <path.aegis> | --demo | --empty | --csv <sheet>:<path>]\n"
+                         "                 [--auto-approve] [--read-only] [--max-cells N] [--allow-wasm]\n"
+                         "                 [--session <id>] [--sheets A,B]\n"
+                         "aegis_mcp_server --connect-live <gui-pid>   relay stdio to a running AegisSheet window\n";
+            return 0;
+        }
         if (arg == "--stdio") {
             use_stdio = true;
         } else if (arg == "--pipe" && i + 1 < args.size()) {
@@ -78,7 +85,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--read-only") {
             token.read_only = true;
         } else if (arg == "--max-cells" && i + 1 < args.size()) {
-            token.max_cells_per_tx = static_cast<uint32_t>(std::stoul(args[++i]));
+            const std::string& v = args[++i];
+            uint32_t n = 0;
+            auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (ec != std::errc{} || end != v.data() + v.size() || n == 0) {
+                std::cerr << "--max-cells needs a positive whole number, got '" << v << "'\n";
+                return 2;
+            }
+            token.max_cells_per_tx = n;
         } else if (arg == "--allow-wasm") {
             token.allow_wasm = true;
         } else if (arg == "--session" && i + 1 < args.size()) {
@@ -90,6 +104,9 @@ int main(int argc, char** argv) {
             while (std::getline(ss, item, ',')) {
                 if (!item.empty()) token.allowed_sheets.push_back(item);
             }
+        } else {
+            std::cerr << "Unknown or incomplete option: " << arg << " (see --help)\n";
+            return 2;
         }
     }
 
@@ -140,7 +157,7 @@ int main(int argc, char** argv) {
     aegis::mcp::McpServer server(gk, token);
 
     gk.set_auto_apply(auto_apply);
-    if (auto_apply && !aegis_file.empty())
+    if (!aegis_file.empty()) // applied changes and staged drafts are both written to the file
         server.set_persist_callback([&](std::string& error) {
             std::lock_guard<std::recursive_mutex> lock(gk.mutex());
             return aegis::mcp::save_aegis_file(wb, keystore, aegis_file, error, &file_version, &wasm);

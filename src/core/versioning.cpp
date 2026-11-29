@@ -289,6 +289,12 @@ bool VersionControl::verify_commit_chain() const {
     return true;
 }
 
+void VersionControl::restore_staging_branch(StagingBranch b) {
+    if (b.name.empty()) return;
+    std::string key = b.name;
+    branches_[std::move(key)] = std::move(b);
+}
+
 bool VersionControl::create_staging_branch(
     const std::string& name,
     const std::string& author,
@@ -835,6 +841,45 @@ void VersionControl::encrypt_scenario_column(
     }
 }
 
+void VersionControl::decrypt_scenario_column(
+    std::string_view sheet,
+    uint32_t col,
+    const ColumnSchema& encrypted_schema,
+    const std::function<std::optional<std::string>(uint64_t row, const EncryptedCellBlob& blob)>& decrypt) {
+    auto convert = [&](ScenarioSnapshot& snap) {
+        for (auto& ss : snap.sheets) {
+            if (!sheet_iequals(ss.name, sheet) || col >= ss.columns.size()) continue;
+            ColumnSchema& cs = ss.columns[col];
+            if (!cs.encrypted || cs.key_id != encrypted_schema.key_id || cs.enc_uid != encrypted_schema.enc_uid) continue;
+            // Decrypt every cell first; a single failure leaves this snapshot untouched
+            std::map<CellCoord, std::string> plain;
+            bool all_ok = true;
+            for (const auto& [coord, cd] : ss.cells) {
+                if (coord.col != col || !cd.encrypted_blob) continue;
+                auto text = decrypt(coord.row, *cd.encrypted_blob);
+                if (!text) { all_ok = false; break; }
+                plain[coord] = std::move(*text);
+            }
+            if (!all_ok) continue;
+            cs.encrypted = false;
+            cs.key_id.clear();
+            cs.enc_uid.clear();
+            for (auto& [coord, cd] : ss.cells) {
+                if (coord.col != col) continue;
+                cd.encrypted = false;
+                cd.encrypted_blob.reset();
+                auto it = plain.find(coord);
+                cd.exists = it != plain.end();
+                cd.raw_input = cd.exists ? it->second : std::string();
+            }
+        }
+    };
+    for (auto& [_, sb] : scenario_branches_) {
+        convert(sb.base_snapshot);
+        convert(sb.head_snapshot);
+    }
+}
+
 void VersionControl::rename_sheet_refs(std::string_view old_name, const std::string& new_name) {
     for (auto& c : commits_) {
         bool touched = false;
@@ -944,6 +989,8 @@ ScenarioSnapshot VersionControl::capture_scenario_snapshot(const Workbook& wb) {
                 ss.cells[coord].style = st;
             }
         }
+        ss.has_merges = true;
+        for (const auto& m : sh->merges) ss.merges.emplace_back(m.start, m.end);
         // Drop any completely empty entries
         for (auto it = ss.cells.begin(); it != ss.cells.end();) {
             if (it->second.is_empty_all()) it = ss.cells.erase(it);
@@ -978,6 +1025,10 @@ bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapsho
             return false;
         }
         sh->styles.clear();
+        if (ss.has_merges) {
+            sh->merges.clear();
+            for (const auto& [a, b] : ss.merges) sh->merges.push_back(CellBlock{a, b});
+        }
         for (size_t ci = 0; ci < sh->columns.size() && ci < saved_uids.size(); ++ci) {
             if (sh->columns[ci].schema.encrypted) sh->columns[ci].schema.enc_uid = saved_uids[ci];
         }

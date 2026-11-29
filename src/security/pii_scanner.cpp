@@ -223,6 +223,28 @@ bool PiiScanner::korean_rrn_checksum_valid(std::string_view d) noexcept {
     return check == (d[12] - '0');
 }
 
+bool PiiScanner::korean_corporate_checksum_valid(std::string_view d) noexcept {
+    if (d.size() != 13) return false;
+    int sum = 0;
+    for (size_t i = 0; i < 12; ++i) {
+        if (!is_digit_ch(d[i])) return false;
+        sum += (d[i] - '0') * ((i % 2 == 0) ? 1 : 2);
+    }
+    if (!is_digit_ch(d[12])) return false;
+    return (10 - (sum % 10)) % 10 == (d[12] - '0');
+}
+
+bool PiiScanner::ean13_valid(std::string_view d) noexcept {
+    if (d.size() != 13) return false;
+    int sum = 0;
+    for (size_t i = 0; i < 12; ++i) {
+        if (!is_digit_ch(d[i])) return false;
+        sum += (d[i] - '0') * ((i % 2 == 0) ? 1 : 3);
+    }
+    if (!is_digit_ch(d[12])) return false;
+    return (10 - (sum % 10)) % 10 == (d[12] - '0');
+}
+
 bool PiiScanner::has_korean_rrn(std::string_view text) noexcept {
     const size_t n = text.size();
     if (n < 13) return false;
@@ -249,6 +271,12 @@ bool PiiScanner::has_korean_rrn(std::string_view text) noexcept {
                     if (!is_digit_ch(text[i + k])) { tail_ok = false; break; }
                 }
                 if (tail_ok && is_word_boundary_right(text, i + 14)) {
+                    char d13[13];
+                    for (size_t k = 0; k < 6; ++k) d13[k] = text[i + k];
+                    for (size_t k = 0; k < 7; ++k) d13[6 + k] = text[i + 7 + k];
+                    const std::string_view digits(d13, 13);
+                    // 110111-1234567 style 법인등록번호: its own check digit holds and the RRN one does not
+                    if (!korean_rrn_checksum_valid(digits) && korean_corporate_checksum_valid(digits)) continue;
                     return true;
                 }
             }
@@ -262,9 +290,12 @@ bool PiiScanner::has_korean_rrn(std::string_view text) noexcept {
                 if (!is_digit_ch(text[i + k])) { tail_ok = false; break; }
             }
             if (tail_ok && is_word_boundary_right(text, i + 13)) {
-                if (korean_rrn_checksum_valid(text.substr(i, 13))) {
-                    return true;
-                }
+                const std::string_view digits = text.substr(i, 13);
+                if (korean_rrn_checksum_valid(digits)) return true;
+                // Since October 2020 the last 6 digits are random (no check digit), so a valid
+                // birth date and gender digit is enough, unless the number is a product barcode
+                // (EAN-13, Korean ones start with 880 and look like a date) or a corporate number
+                if (!ean13_valid(digits) && !korean_corporate_checksum_valid(digits)) return true;
             }
         }
     }
@@ -373,6 +404,22 @@ bool PiiScanner::has_phone_number(std::string_view text) noexcept {
     std::string_view trimmed = trim_sv(text);
     if (trimmed.size() < 9 || is_iso_date_literal(trimmed)) return false;
 
+    // 0. Standalone unhyphenated landline / internet / safe numbers: 02 + 7..8 digits,
+    //    0[3-6][1-5] + 7..8, 070 + 8, 050X + 8 (the whole cell must be the number)
+    {
+        bool all_d = true;
+        for (char c : trimmed) {
+            if (!is_digit_ch(c)) { all_d = false; break; }
+        }
+        const size_t n = trimmed.size();
+        if (all_d && trimmed[0] == '0') {
+            if (trimmed[1] == '2' && (n == 9 || n == 10)) return true;
+            if (n >= 10 && n <= 11 && trimmed[1] >= '3' && trimmed[1] <= '6' && trimmed[2] >= '1' && trimmed[2] <= '5') return true;
+            if (n == 11 && trimmed.substr(0, 3) == "070") return true;
+            if (n == 12 && trimmed.substr(0, 3) == "050" && trimmed[3] >= '2' && trimmed[3] <= '8') return true;
+        }
+    }
+
     // 1. Standalone unhyphenated Korean mobile number: 01[016789] + 7..8 digits (total 10..11 digits)
     if ((trimmed.size() == 10 || trimmed.size() == 11) && trimmed[0] == '0' && trimmed[1] == '1' &&
         (trimmed[2] == '0' || trimmed[2] == '1' || trimmed[2] == '6' || trimmed[2] == '7' ||
@@ -426,6 +473,26 @@ bool PiiScanner::has_phone_number(std::string_view text) noexcept {
             size_t last = read_digits(p, 4, 4);
             if (last == 4 && is_word_boundary_right(trimmed, p)) return true;
             continue;
+        }
+
+        // 3b. 050X-XXXX-XXXX safe numbers (4-digit prefix) and an unhyphenated mobile inside a sentence
+        if (is_digit_ch(trimmed[i]) && is_word_boundary_left(trimmed, i) && !(i > 0 && is_digit_ch(trimmed[i - 1]))) {
+            size_t p = i;
+            size_t run = read_digits(p, 1, 64);
+            if (run == 4 && trimmed.substr(i, 3) == "050" && trimmed[i + 3] >= '2' && trimmed[i + 3] <= '8' &&
+                p < n && (trimmed[p] == '-' || trimmed[p] == ' ')) {
+                const char sep = trimmed[p];
+                size_t q = p + 1;
+                if (read_digits(q, 4, 4) == 4 && q < n && trimmed[q] == sep) {
+                    ++q;
+                    if (read_digits(q, 4, 4) == 4 && is_word_boundary_right(trimmed, q)) return true;
+                }
+            }
+            if ((run == 10 || run == 11) && trimmed[i] == '0' && trimmed[i + 1] == '1' &&
+                (trimmed[i + 2] == '0' || trimmed[i + 2] == '1' || trimmed[i + 2] == '6' || trimmed[i + 2] == '7' ||
+                 trimmed[i + 2] == '8' || trimmed[i + 2] == '9') && is_word_boundary_right(trimmed, p)) {
+                return true;
+            }
         }
 
         // 4. Hyphenated/spaced Korean or NANP phone: XXX-XXXX-XXXX, 02-XXX-XXXX, 031-XXX-XXXX, 555-123-4567
@@ -537,6 +604,8 @@ PiiScanReport PiiScanner::scan_columns(
         }
 
         if (total_matched < opts.min_matches || total_non_empty == 0) continue;
+        const bool high_risk = opts.always_flag_high_risk &&
+            (counts.count(PiiKind::KoreanRrn) || counts.count(PiiKind::CreditCard) || counts.count(PiiKind::ApiKey));
 
         // If row 0 is a non-PII text header in a multi-row column, exclude it from the denominator
         uint64_t denom = total_non_empty;
@@ -544,7 +613,7 @@ PiiScanReport PiiScanner::scan_columns(
             denom = total_non_empty - 1;
         }
         const double ratio = static_cast<double>(total_matched) / static_cast<double>(denom);
-        if (ratio + 1e-12 < opts.match_threshold) continue;
+        if (ratio + 1e-12 < opts.match_threshold && !high_risk) continue;
 
         PiiKind dom = PiiKind::Email;
         uint64_t dom_cnt = 0;

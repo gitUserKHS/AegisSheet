@@ -736,6 +736,10 @@ EditResult Workbook::set_cell(
 
     RawCellState before = capture_raw_state(sh->name, coord);
     const std::string before_blob_hash = col().schema.encrypted ? hash_encrypted_blob(col().get_encrypted_blob(coord.row)) : std::string{};
+    std::optional<EncryptedCellBlob> before_blob;
+    if (col().schema.encrypted) {
+        if (const auto* b = col().get_encrypted_blob(coord.row)) before_blob = *b;
+    }
     std::string_view trimmed = trim_sv(raw_input);
     FullCellKey fkey{sh->name, coord};
 
@@ -835,7 +839,10 @@ EditResult Workbook::set_cell(
 
     if (record_commit) {
         RawCellState after = capture_raw_state(sh->name, coord);
-        undo_stack_.push_back(UndoEntry{{CellChange{sh->name, coord, before, after}}, nullptr, "Edit " + coord.to_a1()});
+        CellChange undo_change = col().schema.encrypted
+            ? encrypted_undo_change(*sh, coord, before, after, before_blob)
+            : CellChange{sh->name, coord, before, after};
+        undo_stack_.push_back(UndoEntry{{std::move(undo_change)}, nullptr, "Edit " + coord.to_a1()});
         redo_stack_.clear();
 
         // Never persist plaintext of encrypted columns inside Git commit history
@@ -1843,6 +1850,10 @@ EditResult Workbook::set_cells_batch(
         const std::string before_blob_hash = (coord.col < sh->columns.size() && sh->columns[coord.col].schema.encrypted)
             ? hash_encrypted_blob(sh->columns[coord.col].get_encrypted_blob(coord.row))
             : std::string{};
+        std::optional<EncryptedCellBlob> before_blob;
+        if (coord.col < sh->columns.size() && sh->columns[coord.col].schema.encrypted) {
+            if (const auto* b = sh->columns[coord.col].get_encrypted_blob(coord.row)) before_blob = *b;
+        }
         auto er = set_cell(sh->name, coord, raw, author, "human", "", false);
         if (!er.ok) {
             // Roll back what was applied so far: the batch is all-or-nothing
@@ -1853,7 +1864,11 @@ EditResult Workbook::set_cells_batch(
             return res;
         }
         RawCellState after = capture_raw_state(sh->name, coord);
-        undo_changes.push_back(CellChange{sh->name, coord, before, after});
+        if (sh->columns[coord.col].schema.encrypted) {
+            undo_changes.push_back(encrypted_undo_change(*sh, coord, before, after, before_blob));
+        } else {
+            undo_changes.push_back(CellChange{sh->name, coord, before, after});
+        }
 
         const Column& col = sh->columns[coord.col];
         CellChange ch{sh->name, coord, before, after};
@@ -1972,6 +1987,33 @@ void Workbook::push_cell_undo(std::vector<CellChange> changes, std::string label
     redo_stack_.clear();
 }
 
+CellChange Workbook::encrypted_undo_change(const Sheet& sh, CellCoord coord, RawCellState before, RawCellState after,
+                                           std::optional<EncryptedCellBlob> before_blob) const {
+    redact_state(before);
+    redact_state(after);
+    CellChange ch{sh.name, coord, std::move(before), std::move(after), true};
+    ch.blob_undo = true;
+    ch.before_blob = std::move(before_blob);
+    if (coord.col < sh.columns.size()) {
+        if (const auto* b = sh.columns[coord.col].get_encrypted_blob(coord.row)) ch.after_blob = *b;
+    }
+    return ch;
+}
+
+bool Workbook::restore_cell_blob(const std::string& sheet, CellCoord coord, const std::optional<EncryptedCellBlob>& blob) {
+    Sheet* sh = get_sheet(sheet);
+    if (!sh || coord.col >= sh->columns.size()) return false;
+    Column& col = sh->columns[coord.col];
+    if (!col.schema.encrypted) return false; // the column was decrypted since: the ciphertext no longer fits
+    col.clear_cell(coord.row);
+    if (blob) {
+        col.set_encrypted_blob(coord.row, *blob);
+        sh->max_row = std::max(sh->max_row, coord.row + 1);
+    }
+    recalc_with_spills({FullCellKey{sh->name, coord}});
+    return true;
+}
+
 bool Workbook::undo(const std::string& author) {
     if (undo_stack_.empty()) return false;
     UndoEntry tx = std::move(undo_stack_.back());
@@ -1990,6 +2032,14 @@ bool Workbook::undo(const std::string& author) {
 
     std::vector<CellChange> commit_changes;
     for (auto it = tx.changes.rbegin(); it != tx.changes.rend(); ++it) {
+        if (it->blob_undo) {
+            if (!restore_cell_blob(it->sheet, it->coord, it->before_blob)) {
+                undo_stack_.push_back(std::move(tx));
+                return false;
+            }
+            commit_changes.push_back(CellChange{it->sheet, it->coord, it->after, it->before, true});
+            continue;
+        }
         const std::string target_raw = it->before.exists ? it->before.raw_input : "";
         auto er = set_cell(it->sheet, it->coord, target_raw, author, "human_undo", "", false);
         if (!er.ok) {
@@ -2030,6 +2080,14 @@ bool Workbook::redo(const std::string& author) {
 
     std::vector<CellChange> commit_changes;
     for (const auto& ch : tx.changes) {
+        if (ch.blob_undo) {
+            if (!restore_cell_blob(ch.sheet, ch.coord, ch.after_blob)) {
+                redo_stack_.push_back(std::move(tx));
+                return false;
+            }
+            commit_changes.push_back(CellChange{ch.sheet, ch.coord, ch.before, ch.after, true});
+            continue;
+        }
         const std::string target_raw = ch.after.exists ? ch.after.raw_input : "";
         auto er = set_cell(ch.sheet, ch.coord, target_raw, author, "human_redo", "", false);
         if (!er.ok) {

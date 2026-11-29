@@ -19,6 +19,16 @@ namespace aegis::security {
 [[nodiscard]] std::string to_hex(std::span<const uint8_t> data);
 [[nodiscard]] std::optional<std::vector<uint8_t>> from_hex(std::string_view hex);
 
+// A copy of a column key that wipes itself when it goes out of scope. get_key() hands these out,
+// so no caller can forget to clear the 32 key bytes it borrowed.
+struct KeyCopy : std::array<uint8_t, 32> {
+    KeyCopy() = default;
+    explicit KeyCopy(const std::array<uint8_t, 32>& k) : std::array<uint8_t, 32>(k) {}
+    KeyCopy(const KeyCopy&) = default;
+    KeyCopy& operator=(const KeyCopy&) = default;
+    ~KeyCopy() { secure_zero_memory(data(), size()); }
+};
+
 // Metadata persisted in .aegis files so passphrases can be verified on unlock
 struct KeyMetadata {
     std::vector<uint8_t> salt;
@@ -45,6 +55,9 @@ public:
     // OWASP 2023 guidance for PBKDF2-HMAC-SHA256 is >= 600,000 iterations.
     // Existing files keep the iteration count stored in their key metadata.
     static constexpr uint32_t kDefaultKdfIterations = 600'000;
+    // Accepted PBKDF2 cost for keys stored in .aegis files (the oldest files used 50,000)
+    static constexpr uint32_t kMinKdfIterations = 50'000;
+    static constexpr uint32_t kMaxKdfIterations = 10'000'000;
 
     bool create_key_with_passphrase(
         const std::string& key_id,
@@ -62,7 +75,7 @@ public:
     void lock_all();
 
     [[nodiscard]] bool is_unlocked(std::string_view key_id) const noexcept;
-    [[nodiscard]] std::optional<std::array<uint8_t, 32>> get_key(std::string_view key_id) const;
+    [[nodiscard]] std::optional<KeyCopy> get_key(std::string_view key_id) const;
 
     // Binds encryption, decryption & lock status hooks into a Workbook
     void attach_to_workbook(Workbook& wb) const;

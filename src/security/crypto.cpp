@@ -77,10 +77,10 @@ bool CryptoKeyStore::is_unlocked(std::string_view key_id) const noexcept {
     return keys_.find(std::string(key_id)) != keys_.end();
 }
 
-std::optional<std::array<uint8_t, 32>> CryptoKeyStore::get_key(std::string_view key_id) const {
+std::optional<KeyCopy> CryptoKeyStore::get_key(std::string_view key_id) const {
     auto it = keys_.find(std::string(key_id));
     if (it == keys_.end()) return std::nullopt;
-    return it->second;
+    return KeyCopy(it->second);
 }
 
 std::string CryptoKeyStore::build_aad(std::string_view sheet_name, std::string_view col_name, uint64_t row) {
@@ -138,6 +138,7 @@ bool CryptoKeyStore::create_key_with_passphrase(
     std::string_view passphrase,
     uint32_t iterations) {
     if (key_id.empty() || passphrase.empty()) return false;
+    if (iterations < kMinKdfIterations || iterations > kMaxKdfIterations) return false; // same range the loader accepts
     KeyMetadata meta;
     meta.salt.resize(16);
     if (!random_bytes(meta.salt)) return false;
@@ -362,6 +363,22 @@ bool CryptoKeyStore::decrypt_column_to_plaintext(
         plain_cells.emplace_back(r, pr.ok ? pr.value : CellValue::from_string(s));
     }
 
+    // Scenario branches hold their own ciphertext of this column: decrypt it the same way so a
+    // later merge does not see an encrypted column on one side and a plaintext one on the other
+    const ColumnSchema encrypted_schema = col.schema;
+    wb.versioning().decrypt_scenario_column(
+        sh->name, col_idx, encrypted_schema,
+        [&](uint64_t row, const EncryptedCellBlob& blob) -> std::optional<std::string> {
+            const std::string aad = build_cell_aad(encrypted_schema, sh->name, row);
+            auto plain = aes256_gcm_decrypt(
+                std::span<const uint8_t, 32>(*key), blob,
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+            if (!plain) return std::nullopt;
+            std::string text(plain->begin(), plain->end());
+            secure_zero_memory(plain->data(), plain->size());
+            return text;
+        });
+
     for (uint64_t r : rows) {
         col.clear_cell(r);
     }
@@ -371,6 +388,7 @@ bool CryptoKeyStore::decrypt_column_to_plaintext(
     for (auto& [r, val] : plain_cells) {
         col.set_value(r, val);
     }
+    secure_zero_memory(key->data(), key->size());
     wb.clear_undo_history();
     wb.rebuild_dag_and_recalc_all();
     return true;

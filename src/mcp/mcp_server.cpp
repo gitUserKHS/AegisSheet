@@ -83,6 +83,33 @@ JsonValue schema_to_json(const security::SchemaResponse& sr) {
     return obj;
 }
 
+// Patch items accept a JSON string, number or boolean as the value ({"cell":"C1","value":150});
+// null clears the cell (subject to the token's allow_delete). Numbers keep their exact text.
+bool parse_patches(const JsonValue& arr, std::vector<security::CellPatch>& out, std::string& err) {
+    const auto* items = arr.as_array();
+    if (!items) { err = "Missing 'patches' array"; return false; }
+    for (const auto& pv : *items) {
+        const auto* sh = pv.get("sheet");
+        const auto* cell = pv.get("cell");
+        const auto* val = pv.get("value");
+        if (!sh || !sh->as_string() || !cell || !cell->as_string() || !val) {
+            err = "Each patch requires {sheet, cell, value}";
+            return false;
+        }
+        std::string text;
+        if (auto s = val->as_string()) text = *s;
+        else if (auto b = val->as_bool()) text = *b ? "TRUE" : "FALSE";
+        else if (auto i = val->as_int()) text = std::to_string(*i);
+        else if (auto d = val->as_double()) text = format_double_roundtrip(*d);
+        else if (val->is_null()) text.clear();
+        else { err = "Patch value must be a string, number, boolean or null"; return false; }
+        auto coord = CellCoord::from_a1(*cell->as_string());
+        if (!coord) { err = "Invalid cell coordinate: " + *cell->as_string(); return false; }
+        out.push_back(security::CellPatch{*sh->as_string(), *coord, std::move(text)});
+    }
+    return true;
+}
+
 JsonValue diff_to_json(const DiffReport& diff) {
     JsonValue obj = JsonValue::object();
     obj["ok"] = diff.ok;
@@ -132,6 +159,31 @@ JsonValue McpServer::build_tools_list() const {
         p["type"] = type;
         p["description"] = desc;
         return p;
+    };
+    // Strict JSON-Schema clients reject an "array" property without "items"
+    auto patch_array = [&](const std::string& desc) {
+        JsonValue item_props = JsonValue::object();
+        item_props["sheet"] = make_prop("string", "Sheet name");
+        item_props["cell"] = make_prop("string", "A1 address");
+        JsonValue value = JsonValue::object();
+        JsonArray kinds;
+        kinds.emplace_back(std::string("string"));
+        kinds.emplace_back(std::string("number"));
+        kinds.emplace_back(std::string("boolean"));
+        value["type"] = JsonValue(std::move(kinds));
+        value["description"] = "New cell input: text, a number, a boolean or a formula starting with =";
+        item_props["value"] = std::move(value);
+        JsonValue item = JsonValue::object();
+        item["type"] = "object";
+        item["properties"] = std::move(item_props);
+        JsonArray req;
+        req.emplace_back(std::string("sheet"));
+        req.emplace_back(std::string("cell"));
+        req.emplace_back(std::string("value"));
+        item["required"] = JsonValue(std::move(req));
+        JsonValue arr = make_prop("array", desc);
+        arr["items"] = std::move(item);
+        return arr;
     };
     auto make_tool = [](const std::string& name, const std::string& desc, JsonValue props, std::vector<std::string> req) {
         JsonValue t = JsonValue::object();
@@ -204,7 +256,7 @@ JsonValue McpServer::build_tools_list() const {
         JsonValue p = JsonValue::object();
         p["description"] = make_prop("string", "Optional label for the dry-run simulation");
         p["rationale"] = make_prop("string", "Optional rationale recorded in the audit log");
-        p["patches"] = make_prop("array", "Array of {sheet, cell, value} candidate patch items");
+        p["patches"] = patch_array("Array of {sheet, cell, value} candidate patch items");
         tools.push_back(make_tool("simulate_proposal",
             "Dry-run impact preview: simulates direct edits and all cascaded downstream formula recalculations (Before -> After + Delta) on an overlay without mutating the workbook or creating a staging branch.",
             std::move(p), {"patches"}));
@@ -214,7 +266,7 @@ JsonValue McpServer::build_tools_list() const {
         p["branch_name"] = make_prop("string", "Draft branch name (prefixed with draft/)");
         p["description"] = make_prop("string", "Human-readable explanation of proposed edits");
         p["rationale"] = make_prop("string", "Optional business/audit rationale recorded on commit");
-        p["patches"] = make_prop("array", "Array of {sheet, cell, value} atomic patch items");
+        p["patches"] = patch_array("Array of {sheet, cell, value} atomic patch items");
         tools.push_back(make_tool("propose_batch_patch",
             "Validates a batch of edits. The host approval setting determines whether it is staged for review or applied immediately.",
             std::move(p), {"description", "patches"}));
@@ -245,6 +297,9 @@ JsonValue McpServer::build_tools_list() const {
         p["module"] = make_prop("string", "Registered WASM module name");
         p["func"] = make_prop("string", "Exported function name");
         p["args"] = make_prop("array", "Numeric arguments");
+        JsonValue num_item = JsonValue::object();
+        num_item["type"] = "number";
+        p["args"]["items"] = std::move(num_item);
         tools.push_back(make_tool("run_wasm_udf",
             "Executes a sandboxed fuel-metered WebAssembly UDF if permitted by capability token.",
             std::move(p), {"module", "func"}));
@@ -478,20 +533,10 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             return make_tool_response(e, true);
         }
         std::vector<security::CellPatch> patches;
-        for (const auto& pv : *patches_v->as_array()) {
-            const auto* sh = pv.get("sheet");
-            const auto* cell = pv.get("cell");
-            const auto* val = pv.get("value");
-            if (!sh || !sh->as_string() || !cell || !cell->as_string() || !val || !val->as_string()) {
-                JsonValue e = JsonValue::object(); e["error"] = "Each patch requires {sheet, cell, value} strings";
-                return make_tool_response(e, true);
-            }
-            auto coord = CellCoord::from_a1(*cell->as_string());
-            if (!coord) {
-                JsonValue e = JsonValue::object(); e["error"] = "Invalid cell coordinate: " + *cell->as_string();
-                return make_tool_response(e, true);
-            }
-            patches.push_back(security::CellPatch{*sh->as_string(), *coord, *val->as_string()});
+        std::string perr;
+        if (!parse_patches(*patches_v, patches, perr)) {
+            JsonValue e = JsonValue::object(); e["error"] = perr;
+            return make_tool_response(e, true);
         }
         auto diff = gk_.simulate_proposal(token_, desc, patches, rationale);
         return make_tool_response(diff_to_json(diff), !diff.ok);
@@ -510,20 +555,10 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             return make_tool_response(e, true);
         }
         std::vector<security::CellPatch> patches;
-        for (const auto& pv : *patches_v->as_array()) {
-            const auto* sh = pv.get("sheet");
-            const auto* cell = pv.get("cell");
-            const auto* val = pv.get("value");
-            if (!sh || !sh->as_string() || !cell || !cell->as_string() || !val || !val->as_string()) {
-                JsonValue e = JsonValue::object(); e["error"] = "Each patch requires {sheet, cell, value} strings";
-                return make_tool_response(e, true);
-            }
-            auto coord = CellCoord::from_a1(*cell->as_string());
-            if (!coord) {
-                JsonValue e = JsonValue::object(); e["error"] = "Invalid cell coordinate: " + *cell->as_string();
-                return make_tool_response(e, true);
-            }
-            patches.push_back(security::CellPatch{*sh->as_string(), *coord, *val->as_string()});
+        std::string perr;
+        if (!parse_patches(*patches_v, patches, perr)) {
+            JsonValue e = JsonValue::object(); e["error"] = perr;
+            return make_tool_response(e, true);
         }
         auto resp = gk_.propose_batch_patch(token_, bname, desc, patches, rationale);
         JsonValue obj = JsonValue::object();
@@ -536,7 +571,9 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
         obj["status"] = resp.applied ? "applied" : "pending_human_approval";
         obj["diff"] = diff_to_json(resp.diff);
         if (on_change_cb_) on_change_cb_(resp.applied);
-        if (resp.applied && persist_) {
+        // A staged proposal is saved as well: with --file the drafts must survive this process
+        // so they can be reviewed later in the GUI
+        if (persist_) {
             std::string error;
             if (!persist_(error)) {
                 obj["status"] = "applied_in_memory_save_failed";
@@ -895,7 +932,9 @@ void run_live_stdio(std::istream& in, std::ostream& out, uint32_t expected_pid) 
         auto parsed = JsonValue::parse(request, error);
         // The live server has no notification handlers. Notifications have no reply.
         if (parsed && parsed->as_object() && !parsed->get("id")) return {};
-        if (named_pipe_roundtrip("AegisSheet_Live", request, response, error, expected_pid)) return response;
+        // Each GUI window serves its own pipe (AegisSheet_Live_<pid>); several windows can be live at once
+        const std::string pipe = expected_pid ? "AegisSheet_Live_" + std::to_string(expected_pid) : std::string("AegisSheet_Live");
+        if (named_pipe_roundtrip(pipe, request, response, error, expected_pid)) return response;
         JsonValue failure = JsonValue::object(), detail = JsonValue::object();
         failure["jsonrpc"] = "2.0";
         failure["id"] = parsed && parsed->get("id") ? *parsed->get("id") : JsonValue{};

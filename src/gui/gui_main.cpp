@@ -1003,7 +1003,9 @@ public:
         aegis::io::JsonlImportReport rep;
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            auto snap = wb_.capture_snapshot();
             rep = aegis::io::import_jsonl_file(wb_, sheet, path, opts);
+            if (rep.ok) wb_.push_structural_undo(std::move(snap), "JSONL 가져오기");
             if (!rep.ok) {
                 status_msg_ = "JSONL 가져오기 실패: " + rep.error;
                 if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"JSONL 가져오기 오류", MB_ICONERROR);
@@ -1953,7 +1955,7 @@ public:
         keystore_.lock_all();
         keystore_.clear_all_metadata();
         wb_ = aegis::create_demo_workbook();
-        keystore_.create_key_with_passphrase("hr-key", kDemoPass, 10000);
+        keystore_.create_key_with_passphrase("hr-key", kDemoPass, aegis::security::CryptoKeyStore::kMinKdfIterations);
         keystore_.attach_to_workbook(wb_);
         keystore_.encrypt_cell(wb_, "Employees", 3, 0, "58000000");
         keystore_.encrypt_cell(wb_, "Employees", 3, 1, "64000000");
@@ -2053,8 +2055,10 @@ public:
     void materialize_sql() {
         run_sql_query();
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto snap = wb_.capture_snapshot();
         sql_result_ = aegis::SqlEngine::bind_query_sheet(wb_, "SqlView", sql_query_);
         if (sql_result_.ok) {
+            wb_.push_structural_undo(std::move(snap), "SQL 결과 시트 만들기");
             active_sheet_ = "SqlView";
             anchor_ = active_ = {0, 0};
             scroll_row_ = 0;
@@ -2070,8 +2074,12 @@ public:
         aegis::SqlRefreshReport rep;
         {
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            auto snap = wb_.capture_snapshot();
             rep = aegis::SqlEngine::refresh_all_bound_views(wb_);
-            if (rep.refreshed_sheets > 0) dirty_ = true;
+            if (rep.refreshed_sheets > 0) {
+                wb_.push_structural_undo(std::move(snap), "SQL 뷰 새로 고침");
+                dirty_ = true;
+            }
         }
         sync_formula_bar();
         update_title();
@@ -2219,7 +2227,7 @@ public:
             status_msg_ = "MCP 파이프 서버를 중지했습니다";
         } else {
             std::string err;
-            if (pipe_server_.start("AegisSheet_Live", err)) {
+            if (pipe_server_.start("AegisSheet_Live_" + std::to_string(GetCurrentProcessId()), err)) {
                 status_msg_ = "MCP 파이프 실행 중: " + pipe_server_.full_pipe_path() + " (현재 사용자만 접근 가능)";
             } else {
                 status_msg_ = "파이프 오류: " + err;

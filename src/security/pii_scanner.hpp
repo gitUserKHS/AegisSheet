@@ -27,6 +27,9 @@ struct PiiScanOptions {
     uint64_t min_matches = 1;           // Minimum matching cells in a column
     uint64_t max_rows_to_scan = 50'000; // Upper bound on rows scanned per column
     bool skip_header_row = true;        // Exclude row 0 if it looks like a non-PII text header
+    // Resident registration numbers, card numbers and API keys are flagged as soon as one is found,
+    // whatever the ratio: a single secret in a notes column is already a leak
+    bool always_flag_high_risk = true;
 };
 
 struct ColumnPiiFinding {
@@ -51,6 +54,9 @@ class PiiScanner {
 public:
     [[nodiscard]] static bool luhn_valid(std::string_view digits) noexcept;
     [[nodiscard]] static bool korean_rrn_checksum_valid(std::string_view digits13) noexcept;
+    // 법인등록번호 check digit (weights 1,2,1,2,...): tells corporate numbers apart from RRNs
+    [[nodiscard]] static bool korean_corporate_checksum_valid(std::string_view digits13) noexcept;
+    [[nodiscard]] static bool ean13_valid(std::string_view digits13) noexcept;
 
     [[nodiscard]] static bool has_korean_rrn(std::string_view text) noexcept;
     [[nodiscard]] static bool has_credit_card(std::string_view text) noexcept;

@@ -56,6 +56,11 @@ struct CellChange {
     bool encrypted = false;
     std::string before_hash; // SHA-256 metadata for encrypted columns (never plaintext)
     std::string after_hash;
+    // Undo/redo of an encrypted cell restores ciphertext, so the in-memory undo stack never holds
+    // plaintext (it would outlive lock_all()). Not persisted.
+    bool blob_undo = false;
+    std::optional<EncryptedCellBlob> before_blob;
+    std::optional<EncryptedCellBlob> after_blob;
 };
 
 struct Commit {
@@ -160,6 +165,11 @@ struct ScenarioSheetSnapshot {
     std::string name;
     std::vector<ColumnSchema> columns;
     std::map<CellCoord, ScenarioCellData> cells;
+    // Merged ranges (start, end) belong to a branch too: a merge made in one branch must not hide
+    // another branch's values after a switch. has_merges is false for snapshots from older files,
+    // which then leave the sheet's merges as they are.
+    std::vector<std::pair<CellCoord, CellCoord>> merges;
+    bool has_merges = false;
 };
 
 struct ScenarioSnapshot {
@@ -268,6 +278,8 @@ public:
     [[nodiscard]] const StagingBranch* find_branch(const std::string& name) const noexcept;
     [[nodiscard]] StagingBranch* find_branch_mut(const std::string& name) noexcept;
     [[nodiscard]] std::vector<StagingBranch> list_branches(bool pending_only = false) const;
+    // Restores a pending AI draft read from a .aegis file (replaces one of the same name)
+    void restore_staging_branch(StagingBranch b);
 
     // Dry-run simulation of an overlay without mutating main (direct edits + cascaded formulas + deltas)
     [[nodiscard]] DiffReport simulate_proposal(
@@ -341,6 +353,16 @@ public:
         uint32_t col,
         const ColumnSchema& encrypted_schema,
         const std::function<std::optional<EncryptedCellBlob>(uint64_t row, std::string_view plaintext)>& encrypt);
+
+    // Called when a live column is decrypted back to plaintext: stored branch snapshots whose column
+    // has the same key identity (key_id + enc_uid) are decrypted too, so a later 3-way merge sees
+    // the same kind of column on both sides. `decrypt` returns nullopt for ciphertext it cannot
+    // open; such a snapshot keeps its ciphertext and stays encrypted (fail-closed).
+    void decrypt_scenario_column(
+        std::string_view sheet,
+        uint32_t col,
+        const ColumnSchema& encrypted_schema,
+        const std::function<std::optional<std::string>(uint64_t row, const EncryptedCellBlob& blob)>& decrypt);
 
     [[nodiscard]] static ScenarioSnapshot capture_scenario_snapshot(const Workbook& wb);
     static bool apply_scenario_snapshot(Workbook& wb, const ScenarioSnapshot& snap, std::string& out_error);
