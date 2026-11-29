@@ -21,7 +21,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 
 규칙:
 
-- 외부 C/C++ 라이브러리를 추가하지 않습니다. C++20 표준(`CMAKE_CXX_EXTENSIONS OFF`)과 Windows SDK만 씁니다.
+- 외부 C/C++ 라이브러리를 추가하지 않습니다. C++20 표준(`CMAKE_CXX_EXTENSIONS OFF`)과 Windows SDK만 씁니다. 예외: POSIX 빌드의 암호화는 운영체제의 OpenSSL libcrypto를 씁니다(Windows의 CNG에 해당, 선택 사항이며 없으면 fail-closed).
 - `/arch:AVX2`는 `simd_kernels.cpp` 한 파일에만 붙습니다. 실행 시 `__cpuid`와 `_xgetbv(0)`로 AVX2·OS 지원을 확인하고, 지원하지 않으면 스칼라 경로를 씁니다. x86/x64가 아닌 대상(ARM64)에서는 CMake가 플래그를 붙이지 않고, `avx2_*` 함수가 스칼라 함수로 바로 넘깁니다(`AEGIS_NO_X86_SIMD`로 x86에서도 강제할 수 있음).
 - 금액·정밀 수치는 Decimal128 경로를 유지합니다. `00123`, `1-2` 같은 입력은 문자열로 보존하고 숫자·날짜로 임의 변환하지 않습니다.
 
@@ -32,7 +32,7 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로 실행 |
 | `aegis_cli.exe` | 벤치마크, `--xlsx-info`, `--to-xlsx`, `--from-xlsx` 변환, `--validate-schema` 열 계약 검사, `export-audit` 감사 로그 내보내기(JSON/CSV), `optimize` 시트 최적화(Dry-Run/적용), `import-jsonl` JSONL 스트리밍 가져오기·SQL 뷰 |
 | `aegis_mcp_server.exe` | `--stdio` 또는 실행 중인 GUI에 연결하는 `--connect-live <pid>` MCP 서버 |
-| `aegis_tests.exe` | 56개 C++ 테스트 묶음 (암호화 백엔드가 없는 플랫폼에서는 암호화가 필요한 15개를 건너뜀) |
+| `aegis_tests.exe` | 61개 C++ 테스트 묶음 (암호화 백엔드가 없는 빌드에서는 암호화가 필요한 15개를 건너뜀) |
 | `aegis_fuzz.exe` | 결정적 변이 퍼저(§4) |
 
 ## 2. 런타임 데이터 흐름
@@ -45,7 +45,9 @@ aegis_core  ──►  aegis_security  ──►  aegis_mcp  ──►  실행 �
 
 ## 3. `.aegis` 파일 구조
 
-UTF-8 JSON 문서입니다. 현재 `version`은 2입니다(무손실 숫자 저장 + 열별 암호화 ID). 알 수 없는 키는 무시하고 없는 키는 기본값을 쓰므로, 키를 추가해도 이전 파일을 계속 읽을 수 있습니다.
+**v3 (기본 저장 형식)**: ZIP 컨테이너입니다. 항목은 `mimetype`(`application/vnd.aegissheet+zip`), `workbook.json`(아래 JSON에서 각 시트의 `columns`와 최상위 `commits`를 뺀 것, `version: 3`, 시트마다 `"columns_part": "sheets/<n>.json"`), `sheets/<n>.json`(그 시트의 `columns` 배열), `history.json`(`commits` 배열)입니다. 읽을 때는 xlsx와 같은 무신뢰 ZIP 검사(중앙 디렉터리 대조, 경로 이탈·겹침 거부, 압축률 2000:1, 압축 해제 총량 16 GiB)를 거친 뒤 각 부분을 아래 v2 구조로 합쳐 같은 검증 로더로 엽니다. 부분 하나는 최대 2 GiB, 파일은 4 GiB 미만(ZIP32)입니다. `read_aegis_json_text`는 합친 JSON을 돌려줍니다(도구·테스트용).
+
+**v2**: UTF-8 JSON 문서 하나입니다(`save_aegis_file(..., AegisFormat::V2)`로 계속 쓸 수 있음). 무손실 숫자 저장 + 열별 암호화 ID. 알 수 없는 키는 무시하고 없는 키는 기본값을 쓰므로, 키를 추가해도 이전 파일을 계속 읽을 수 있습니다. 로드맵에서 추가된 키: 최상위 `names`(`[{name, formula, comment}]`), 시트의 `hidden_rows`, `hidden_cols`, `notes`, `links`(`[["A1", "텍스트"]]`, 링크는 http/https/mailto만 읽음).
 
 ```jsonc
 {
@@ -208,7 +210,8 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 ### 6.7 OS 종속 계층 추상화 & 헤드리스 빌드 (Phase 5.2)
 
 - `aegis_core`(`src/core/`)는 `<windows.h>` 의존성이 0건인 순수 C++20 계층입니다.
-- POSIX용 `crypto_posix.cpp`는 아직 AES-256-GCM·PBKDF2 백엔드가 없어 키 생성·암호화·복호화가 모두 실패합니다(fail-closed: 평문으로 대신 저장하지 않음). `platform_crypto_available()`이 `false`를 돌려주며, 테스트는 암호화가 필요한 묶음을 `[SKIP]`으로 보고하고 56번 묶음이 fail-closed 동작을 확인합니다. Named Pipe IPC(`ipc_posix.cpp`)도 비활성이며 `--stdio`만 지원합니다.
+- POSIX용 `crypto_posix.cpp`는 CMake가 OpenSSL libcrypto를 찾으면(`AEGIS_USE_OPENSSL`, 기본 ON) EVP API로 Windows CNG와 같은 AES-256-GCM(12바이트 nonce, 16바이트 태그, AAD)과 PBKDF2-HMAC-SHA256을 씁니다. 56번 묶음이 RFC 7914·NIST GCM 기준값으로 두 백엔드를 같은 값에 대해 확인하므로 암호화된 파일이 플랫폼 사이를 오갑니다. libcrypto가 없으면 키 생성·암호화·복호화가 모두 실패하고(fail-closed), `platform_crypto_available()`이 `false`라 암호화 묶음은 `[SKIP]`입니다.
+- `ipc_posix.cpp`는 MCP 로컬 연결을 Unix 도메인 소켓으로 제공합니다. 소켓은 본인만 들어갈 수 있는 디렉터리(`$XDG_RUNTIME_DIR` 또는 0700으로 만들고 소유자·권한을 확인한 `/tmp/aegissheet-<uid>`)에 0600으로 만들고, 연결마다 상대의 uid를 확인합니다(`SO_PEERCRED`/`getpeereid`). 남아 있던 소켓 파일은 지우고, 살아 있는 이름은 두 번 쓸 수 없습니다. 61번 묶음이 Windows 파이프와 POSIX 소켓을 같은 시나리오로 확인합니다.
 - CI(`.github/workflows/ci.yml`)의 `linux-headless` 작업이 Ubuntu GCC로 `AEGIS_BUILD_GUI=OFF` 구성을 빌드하고 테스트·퍼징 코퍼스를 실행합니다.
 - 암호화(`platform_crypto.hpp` → `crypto_win32.cpp` / `crypto_posix.cpp`), UTF-8 경로·원자적 쓰기 잠금(`platform_io.hpp` → `platform_io_win32.cpp` / `platform_io_posix.cpp`), MCP 로컬 IPC(`mcp_server.hpp` → `ipc_win32.cpp` / `ipc_posix.cpp`)를 OS별 소스 파일로 분리해 `crypto.cpp`, `safe_io.cpp`, `jsonl.cpp`, `aegis_file.cpp`, `mcp_server.cpp`에서 플랫폼 헤더를 제거했습니다.
 - `CMakeLists.txt`의 `AEGIS_BUILD_GUI=OFF` 옵션으로 Direct2D/Win32 GUI 의존성 없이 헤드리스 바이너리(`aegis_cli`, `aegis_mcp_server`, `aegis_tests`, `aegis_fuzz`)만 독립 빌드할 수 있습니다.
@@ -223,3 +226,12 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - **동적 배열**: 막힌 배열은 자기 자리를 막던 셀이 비면(다른 배열이 줄어든 경우 포함) 다시 계산됩니다.
 - **xlsx**: 열 이름 머리글 행은 숨은 정의 이름 `_AegisSchemaHeader`로 표시하고, 가져올 때 열 이름으로 돌린 뒤 행 삭제와 같은 방식으로 지웁니다(되돌리기 기록에는 남기지 않음). 시간이 있는 날짜는 일련번호(Double)와 표시 형식으로 가져옵니다(날짜 형식에는 시간 칸이 없음). 내장 시간 형식(18–21, 45–47)도 유지합니다.
 - **대소문자 무시 비교**: `lower32`는 라틴-1, 라틴 확장-A, 그리스, 키릴, 전각 라틴 문자를 1:1로 소문자화합니다(한글·한자는 대소문자 없음). 비교·XLOOKUP 해시 경로·와일드카드가 같은 규칙을 씁니다.
+
+### 6.9 로드맵 반영 (수식 언어·GUI)
+
+- **날짜+시간**: `IsoDate`에 `secs`(하루 안의 초, 날짜만이면 −1)를 더했습니다. 셀 입력·`.aegis`는 `YYYY-MM-DD HH:MM[:SS]`, xlsx는 소수 일련번호입니다. 더하기·빼기는 초 단위로 계산하고, 정렬과 XLOOKUP 해시도 시간을 봅니다.
+- **SUBTOTAL/AGGREGATE**: `EvalContext::row_visibility`(0 표시, 1 필터, 2 직접 숨김)와 `is_subtotal_cell`로 행과 중첩 부분합을 거릅니다. 이 수식은 `uses_visibility`로 표시되어 필터나 숨긴 행이 바뀌면 다시 계산됩니다(`recalc_visibility_dependents`). 필터 열의 값만 바뀐 경우에는 Excel처럼 필터를 다시 적용할 때 갱신됩니다.
+- **LET/LAMBDA**: 컴파일 단계에서 처리합니다. 값은 VM의 지역 슬롯(`StoreLocal`/`LoadLocal`)에 담고, 참조와 LAMBDA는 별칭으로 묶어 쓰는 자리에서 그 정의 범위로 컴파일하므로 `SUM(r)`가 범위 의미를 유지하고 클로저가 바깥 LET 이름을 봅니다. LAMBDA 호출은 본문을 펼쳐 넣으며 깊이 32를 넘는 재귀는 오류입니다.
+- **정의된 이름·구조적 참조**: `Workbook::compile_formula`가 `NameScope`(이름 → 수식, 시트·열 이름 → 열 번호)를 넘겨 컴파일합니다. 이름은 그 수식의 AST를 끼워 넣어 컴파일되므로 의존성 그래프에 그대로 들어갑니다. `[@열]`은 그 열 전체에 의존하는 `LoadRangeAt`(같은 행)입니다. 이름이나 구조적 참조를 쓰는 수식(`uses_names`)은 재빌드할 때마다 다시 컴파일하고, 이름·열 이름이 바뀌면 다시 계산합니다. 이름의 참조도 행·열 편집을 따라갑니다.
+- **GUI 백그라운드 작업**: `run_busy`는 작업을 작업 스레드에서 돌리고 진행 창만 움직입니다. 호출한 UI 스레드가 게이트키퍼 잠금을 쥔 채 기다리므로(작업 스레드는 잠그지 않음) 잠금을 이미 쥔 호출자와 교착되지 않고, MCP 요청은 작업이 끝날 때까지 기다리며, 창은 비활성·다시 그리기 생략 상태라 통합 문서에 동시에 손대지 않습니다.
+- **설정·복구 파일**: `%LOCALAPPDATA%\AegisSheet`에 `settings.txt`(테마), `recent.txt`(최근 문서, 임시 폴더 경로 제외), `recovery\recovery-<pid>.aegis`(5분마다 자동 저장, 정상 저장·종료 시 삭제)를 둡니다. 복구 사본도 `.aegis` 저장이므로 암호화된 열은 암호문 그대로입니다.

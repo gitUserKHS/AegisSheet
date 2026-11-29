@@ -1,7 +1,7 @@
 # AegisSheet
 
 **AegisSheet**는 엑셀처럼 쓰면서도 엑셀이 못 하는 것(정확한 계산, 단위 검사, 열 단위 암호화, 변경 기록, AI 제안 검토)을 더한 Windows 데스크톱 스프레드시트입니다.
-C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 라이브러리가 필요 없습니다.
+C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 라이브러리가 필요 없습니다. Linux 등 POSIX에서는 GUI 없이 CLI·MCP 서버를 빌드할 수 있고, 암호화는 시스템의 OpenSSL libcrypto를 씁니다.
 
 ---
 
@@ -58,7 +58,7 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 | 시트 이동 | `Ctrl+PgDn` / `Ctrl+PgUp` |
 | 선택 영역 합계 | 범위를 드래그하면 하단 상태 표시줄에 개수/합계/평균 표시 |
 
-### 지원 함수 (약 100개)
+### 지원 함수 (약 140개)
 
 - **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
@@ -68,7 +68,11 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 - **논리/정보**: IF, IFS, IFERROR, IFNA, SWITCH, AND, OR, NOT, XOR, ISBLANK, ISNUMBER, ISTEXT, ISERROR, ISNA
 - **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
 - **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI
-- **날짜**: TODAY, DATE, YEAR, MONTH, DAY, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, 날짜 ± 숫자, 날짜 − 날짜
+- **날짜·시간**: TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS, WORKDAY. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다
+- **필터 연동 집계**: SUBTOTAL(1–11, 101–111), AGGREGATE(1–19, 옵션 0–7) — 필터로 숨긴 행, 직접 숨긴 행, 중첩 부분합, 오류 값을 골라서 제외. 그 밖에 MODE(.SNGL), PERCENTILE(.INC/.EXC), QUARTILE(.INC/.EXC)
+- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR (Excel과 같은 배정밀도)
+- **이름과 함수 만들기**: LET(이름, 값, …, 계산), LAMBDA(매개변수, …, 계산) — `=LAMBDA(x, x*2)(5)`, `=LET(f, LAMBDA(x, x+1), f(f(1)))`. **이름 관리자**(`Ctrl+F3`)로 범위·상수·수식에 이름을 붙이고(`=SUM(매출)*세율`), `=LAMBDA(…)`로 정의하면 함수처럼 부릅니다(`=부가세(100)`)
+- **구조적 열 참조**: `=SUM(Sales[Revenue])`, 같은 시트에서 `=[@수량]*[@단가]`. 열 이름으로 찾으므로 열을 끼워 넣어도 깨지지 않고, 열 이름을 바꾸면 수식도 함께 바뀝니다. Excel로 내보낼 때는 `Sales!$C:$C`와 같은 행의 셀 주소로 바뀝니다
 - **연산자/참조**: `+ - * / ^ & %`, 비교 연산, `A1`, `$A$1`, `A1:C10`, `A:A`(열 전체), `시트!A1`, `'시트 이름'!A1`, `#N/A` 같은 오류 값
 
 ### 엑셀보다 나은 점
@@ -109,6 +113,19 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 - `.aegis` 파일 형식 version 2 (숫자는 정확한 왕복 표현으로 저장). 새 버전으로 저장한 파일 중 암호화 열은 이전 버전에서 열 수 없습니다.
 - MCP Named Pipe: 원격(SMB) 클라이언트 거부, 파이프 인스턴스를 재사용해 이름 가로채기 방지, 요청 크기 제한. 범위가 제한된 AI 토큰은 범위 밖 시트의 diff를 볼 수 없습니다.
 
+### 로드맵 반영 (편의 기능·파일 형식·이식성)
+
+- **`.aegis` v3**: 새로 저장하는 파일은 ZIP 컨테이너입니다(`workbook.json` + 시트별 `sheets/<n>.json` + `history.json`, 압축). 같은 내용이 v2보다 훨씬 작고, 한 JSON 문자열에 문서 전체를 담지 않아 4 GiB 파일까지 다룹니다. v2 파일은 계속 열리며, 이전 버전 앱은 v3 파일을 열 수 없습니다.
+- **그리드**: `Ctrl+휠`로 50–200% 확대/축소, 왼쪽 위 모서리 클릭으로 전체 선택, 주소 칸 클릭(또는 `Ctrl+G`)으로 셀·범위·이름으로 이동, 행·열 숨기기/숨기기 취소, 첫 열 고정, 검사기 패널 위에서 휠 스크롤, 스크롤바 빈 곳 클릭은 한 화면씩 이동, 상태 표시줄(합계·평균·개수·최소·최대)을 클릭하면 복사합니다.
+- **시트 탭**: 더블클릭으로 이름 바꾸기, 끌어서 순서 바꾸기, 오른쪽 클릭으로 복제·이동, 탭이 많으면 ◀ ▶로 넘깁니다(암호화된 열이 있는 시트는 복제하지 않습니다).
+- **수식 입력**: 셀에서 수식을 입력하는 중 방향키로 참조를 고르고(Shift로 범위), 수식의 모든 참조가 색 테두리로 표시됩니다. 자동 완성에 LET·LAMBDA·정의된 이름·WASM 함수가 나옵니다.
+- **서식**: 서식 복사(서식 복사 단추 → 붙일 셀 선택, Esc 취소), 테두리 메뉴(모두·바깥쪽·위·아래·왼쪽·오른쪽·없음), 소수 자릿수 늘림/줄임, `Ctrl+클릭`으로 떨어진 범위를 함께 선택해 서식·지우기.
+- **메모와 링크**: 셀 오른쪽 클릭에서 메모(빨간 모서리, 선택하면 내용 표시)와 하이퍼링크(`http://`·`https://`·`mailto:`만, `Ctrl+클릭`하면 주소를 보여 주고 확인 후 엽니다).
+- **대화상자**: 피벗 테이블·데이터 유효성 검사는 드롭다운으로, 색조 조건부 서식은 한 창에서 색을 고르고, 시나리오 브랜치는 목록에서 고르거나 삭제합니다. 암호화된 열의 암호 변경(보안 메뉴)을 지원합니다.
+- **편의**: 밝은/어두운 테마(보기 메뉴), 파일 → 최근 문서, 5분마다 자동 저장 사본(비정상 종료 뒤 다음 실행에서 복구 제안), 창 폭이 좁을 때 도구 모음 `»` 메뉴, 단추에 마우스를 올리면 설명과 단축키. 큰 파일 열기·저장·Excel 가져오기/내보내기·암호 확인은 진행 창을 띄운 채 백그라운드에서 실행합니다.
+- **계산**: 소수 9자리에서 끝나지 않는 Decimal 나눗셈(`0.08/12`, `100/3`)은 9자리에서 잘리지 않고 배정밀도로 계산합니다. 알 수 없는 이름·함수는 `#NAME?`(Excel 표기)입니다.
+- **Linux**: OpenSSL libcrypto가 있으면 Windows와 같은 AES-256-GCM·PBKDF2로 암호화하고(파일 호환), MCP 로컬 연결은 Unix 소켓(본인 계정만 접근, 0600)을 씁니다.
+
 ### 코드 리뷰 3차 반영 (동작이 바뀐 부분)
 
 - **CSV 가져오기**: `=`, `+`, `-`, `@`로 시작하는 필드도 앞에 `'`를 붙이지 않고 입력 그대로 텍스트로 저장합니다(수식으로 실행되지는 않음). CSV로 **내보낼 때** 무력화합니다. UTF-8 BOM을 건너뛰고, UTF-8이 아닌 파일은 Windows 코드 페이지(CP949 등)로 읽어 변환합니다.
@@ -131,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 
 Windows에서 전체 빌드가 성공하면 `C:\AegisSheet`를 만들고 GUI, CLI, MCP 서버, 실행용 배치 파일, README를 자동으로 복사합니다. 다음 빌드에서 같은 파일을 갱신합니다. Visual C++ 런타임은 MSVC 실행 파일에 포함됩니다. 사용 중인 실행 파일을 Windows가 잠근 경우 해당 앱이나 서버를 닫고 빌드를 다시 실행하세요. CMake의 `AEGIS_DEPLOY_DIR` 값으로 설치 경로를 바꿀 수 있습니다. `-DAEGIS_DEPLOY_DIR=`를 지정하면 자동 복사를 끕니다.
 
-Visual Studio(2019 이상, 에디션 무관)의 MSVC와 CMake/Ninja를 사용합니다. `build.ps1`은 `vswhere`로 설치 위치를 찾고, 찾지 못하면 환경 변수 `AEGIS_VS_ROOT`에 Visual Studio 폴더를 지정합니다. 테스트는 56개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화, 코드 리뷰 3차 회귀 테스트 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 18개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 이 헤드리스 구성은 Linux(GCC)에서도 빌드됩니다. 다만 POSIX에는 아직 AES-256-GCM 백엔드가 없어 암호화 기능이 동작하지 않고(평문으로 대신 저장하지 않음), 암호화가 필요한 테스트 묶음은 건너뜁니다. x86/x64가 아닌 CPU(ARM64)에서는 AVX2 커널 대신 스칼라 경로로 빌드됩니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 Windows 일반·ASAN 빌드와 Ubuntu 헤드리스 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다. `python tests/ime_input.py`는 한글 IME로 셀에 바로 입력하는 경우를, `python tests/edit_recovery.py`는 잘못된 입력 보존과 저장 전 편집 확정을 검사합니다.
+Visual Studio(2019 이상, 에디션 무관)의 MSVC와 CMake/Ninja를 사용합니다. `build.ps1`은 `vswhere`로 설치 위치를 찾고, 찾지 못하면 환경 변수 `AEGIS_VS_ROOT`에 Visual Studio 폴더를 지정합니다. 테스트는 61개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화, 코드 리뷰 3차 회귀 테스트, 날짜·시간·SUBTOTAL·재무 함수(Excel 기준값), LET·LAMBDA·이름·구조적 참조, 시트 복제·숨기기·메모·링크, `.aegis` v3, 로컬 MCP 소켓 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 19개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 이 헤드리스 구성은 Linux(GCC)에서도 빌드됩니다. 암호화는 OpenSSL libcrypto(`libssl-dev`)를 찾으면 사용하고(`-DAEGIS_USE_OPENSSL=OFF`로 끔), 없으면 암호화 기능이 동작하지 않으며(평문으로 대신 저장하지 않음) 암호화가 필요한 테스트 묶음은 건너뜁니다. x86/x64가 아닌 CPU(ARM64)에서는 AVX2 커널 대신 스칼라 경로로 빌드됩니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 Windows 일반·ASAN 빌드와 Ubuntu 헤드리스 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다. `python tests/ime_input.py`는 한글 IME로 셀에 바로 입력하는 경우를, `python tests/edit_recovery.py`는 잘못된 입력 보존과 저장 전 편집 확정을, `python tests/roadmap_ui.py`는 서식 복사·테두리·소수 자릿수·Ctrl+클릭 지우기·방향키 참조·행 숨기기·시트 복제를 검사합니다.
 
 ### 실행 파일 (`build\`)
 

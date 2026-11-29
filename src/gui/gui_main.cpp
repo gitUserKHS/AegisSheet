@@ -420,7 +420,7 @@ public:
 
         // Create native Win32 dark-themed EDIT controls (gives native Korean IME + caret + copy/paste!)
         HINSTANCE hinst = GetModuleHandleW(nullptr);
-        edit_bg_brush_ = CreateSolidBrush(RGB(11, 18, 32));
+        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(11, 18, 32));
         recreate_edit_font();
 
         formula_edit_ = CreateWindowExW(
@@ -450,6 +450,7 @@ public:
         });
 
         load_settings(); // theme
+        refresh_edit_brush();
         if (!ensure_device_resources()) return false;
         layout_child_controls();
         sync_formula_bar();
@@ -4848,6 +4849,7 @@ public:
         light_theme_ = !light_theme_;
         save_settings();
         discard_device_resources(); // brushes are rebuilt with the new palette on the next paint
+        refresh_edit_brush();
         status_msg_ = light_theme_ ? "밝은 테마로 바꿨습니다" : "어두운 테마로 바꿨습니다";
     }
 
@@ -5562,6 +5564,14 @@ public:
     }
 
     HBRUSH edit_bg_brush() const noexcept { return edit_bg_brush_; }
+    [[nodiscard]] bool light_theme() const noexcept { return light_theme_; }
+    // The native edit boxes (formula bar, SQL) follow the theme
+    void refresh_edit_brush() {
+        if (edit_bg_brush_) DeleteObject(edit_bg_brush_);
+        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(11, 18, 32));
+        if (formula_edit_) InvalidateRect(formula_edit_, nullptr, TRUE);
+        if (sql_edit_) InvalidateRect(sql_edit_, nullptr, TRUE);
+    }
 
     // ------------------------------------------------------------------------
     // Formatting
@@ -8311,8 +8321,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CTLCOLOREDIT:
             if (app) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(hdc, RGB(241, 245, 249));
-                SetBkColor(hdc, RGB(11, 18, 32));
+                const bool light = app->light_theme();
+                SetTextColor(hdc, light ? RGB(15, 23, 42) : RGB(241, 245, 249));
+                SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(11, 18, 32));
                 return reinterpret_cast<LRESULT>(app->edit_bg_brush());
             }
             break;
