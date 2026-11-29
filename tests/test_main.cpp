@@ -42,6 +42,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace {
@@ -4700,7 +4702,7 @@ bool test_review3_p2_xlsx_and_formulas() {
 }
 int g_skipped = 0;
 
-// Suites that create keys or encrypt cells. Without a platform AES-GCM backend (POSIX builds) the
+// Suites that create keys or encrypt cells. Without a platform AES-GCM backend (a POSIX build without OpenSSL) the
 // product fails closed, so these are reported as skipped there; suite 56 checks the fail-closed side.
 bool needs_platform_crypto(std::string_view name) {
     static const char* kCryptoSuites[] = {"09.", "12.", "14.", "16.", "17.", "18.", "24.", "38.", "39.",
@@ -4720,6 +4722,36 @@ bool test_platform_crypto_fail_closed() {
     security::CryptoKeyStore ks;
     ks.attach_to_workbook(wb);
     if (security::platform_crypto_available()) {
+        // Known answers (RFC 7914 PBKDF2-HMAC-SHA256, NIST GCM test case 14): CNG and OpenSSL must agree
+        auto hex = [](const auto& bytes) {
+            std::string out;
+            char b[3];
+            for (uint8_t v : bytes) { std::snprintf(b, sizeof(b), "%02x", v); out += b; }
+            return out;
+        };
+        const std::string salt = "salt";
+        auto k1 = security::derive_key_pbkdf2("password", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(salt.data()), salt.size()), 1);
+        auto k2 = security::derive_key_pbkdf2("password", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(salt.data()), salt.size()), 4096);
+        EXPECT_TRUE(k1 && hex(*k1) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        EXPECT_TRUE(k2 && hex(*k2) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+        std::array<uint8_t, 32> zero_key{};
+        EncryptedCellBlob kat;
+        kat.nonce.assign(12, 0);
+        kat.ciphertext = {0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18};
+        kat.tag = {0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0, 0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19};
+        auto plain = security::aes256_gcm_decrypt(zero_key, kat);
+        EXPECT_TRUE(plain && plain->size() == 16 && std::all_of(plain->begin(), plain->end(), [](uint8_t v) { return v == 0; }));
+        kat.tag[0] ^= 1; // a wrong tag never yields plaintext
+        EXPECT_TRUE(!security::aes256_gcm_decrypt(zero_key, kat).has_value());
+        const std::string msg = "급여 7,200,000";
+        const std::string aad = "col-uid|key";
+        auto sealed = security::aes256_gcm_encrypt(zero_key, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()),
+                                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+        EXPECT_TRUE(sealed.has_value());
+        auto opened = security::aes256_gcm_decrypt(zero_key, *sealed, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(aad.data()), aad.size()));
+        EXPECT_TRUE(opened && std::string(opened->begin(), opened->end()) == msg);
+        EXPECT_TRUE(!security::aes256_gcm_decrypt(zero_key, *sealed).has_value()); // the AAD is bound
+
         EXPECT_TRUE(ks.encrypt_existing_column(wb, "S", 0, "k", "Backend#2026", err));
         EXPECT_TRUE(wb.get_sheet("S")->columns[0].schema.encrypted);
         EXPECT_EQ(wb.get_display_value("S", {0, 0}, false), std::string("100"));
@@ -5194,6 +5226,7 @@ bool test_aegis_v3_container() {
         const bool loaded = mcp::load_aegis_file(back, ks2, p8, err);
         if (loaded) std::cout << "  accepted: " << why << "\n";
         EXPECT_TRUE(!loaded);
+        return true; // EXPECT_TRUE returns false from this lambda on failure
     };
     {
         auto bad = v3;
@@ -5211,6 +5244,50 @@ bool test_aegis_v3_container() {
     }
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    return true;
+}
+// 61. Local MCP transport: Windows named pipe (current-user DACL) or POSIX Unix socket (0600,
+//     peer uid checked): a client gets answers, the name cannot be taken twice, stop removes it
+bool test_local_mcp_transport() {
+    using namespace aegis;
+    Workbook wb = create_blank_workbook();
+    wb.set_cell("Sheet1", {0, 0}, "42");
+    security::CryptoKeyStore ks;
+    security::WasmSandbox wasm;
+    ks.attach_to_workbook(wb);
+    security::SecurityGatekeeper gk(wb, ks, wasm);
+    security::CapabilityToken tok;
+#ifdef _WIN32
+    const std::string name = "AegisSheet_T61_" + std::to_string(GetCurrentProcessId());
+#else
+    const std::string name = "AegisSheet_T61_" + std::to_string(::getpid());
+#endif
+    mcp::McpServer srv(gk, tok);
+    mcp::NamedPipeMcpServer pipe(srv);
+    std::string err;
+    EXPECT_TRUE(pipe.start(name, err));
+    if (!err.empty()) std::cout << "  start: " << err << "\n";
+    std::string sddl, serr;
+    EXPECT_TRUE(mcp::inspect_pipe_sddl(name, sddl, serr));
+#ifdef _WIN32
+    EXPECT_TRUE(sddl.find("D:P(") != std::string::npos);
+#else
+    EXPECT_TRUE(sddl.find("mode=0600") != std::string::npos);
+#endif
+    mcp::NamedPipeMcpServer second(srv);
+    std::string err2;
+    EXPECT_TRUE(!second.start(name, err2)); // the name is taken while the first one serves
+    std::string resp, rerr;
+    EXPECT_TRUE(mcp::named_pipe_roundtrip(name, R"({"jsonrpc":"2.0","id":7,"method":"tools/list"})", resp, rerr));
+    EXPECT_TRUE(resp.find("\"id\":7") != std::string::npos && resp.find("read_range") != std::string::npos);
+    std::string resp2;
+    EXPECT_TRUE(mcp::named_pipe_roundtrip(
+        name, R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"read_range","arguments":{"sheet":"Sheet1","start_row":0,"start_col":0,"end_row":0,"end_col":0}}})",
+        resp2, rerr));
+    EXPECT_TRUE(resp2.find("42") != std::string::npos);
+    pipe.stop();
+    std::string after;
+    EXPECT_TRUE(!mcp::named_pipe_roundtrip(name, R"({"jsonrpc":"2.0","id":9,"method":"tools/list"})", after, rerr));
     return true;
 }
 void run_test(const char* name, bool (*fn)()) {
@@ -5293,6 +5370,7 @@ int main() {
     run_test("58. Roadmap: LET, LAMBDA, defined names, structured references (+ undo, .aegis, xlsx)", test_roadmap_names_and_lambda);
     run_test("59. Roadmap: sheet duplicate/move, hidden rows/columns, notes and hyperlinks", test_roadmap_sheets_notes_links);
     run_test("60. .aegis v3 ZIP container: parts, round trip, v2 compatibility, damaged files refused", test_aegis_v3_container);
+    run_test("61. Local MCP transport: named pipe / Unix socket, one owner per name, removed on stop", test_local_mcp_transport);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

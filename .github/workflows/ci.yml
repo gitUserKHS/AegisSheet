@@ -62,14 +62,17 @@ jobs:
         shell: pwsh
         run: ctest --test-dir build --output-on-failure --timeout 1200
 
-  # Headless build (core, security, MCP, CLI, tests) with GCC. POSIX has no AES-GCM backend yet,
-  # so encryption fails closed and the suites that need it report as skipped.
+  # Headless build (core, security, MCP, CLI, tests) with GCC; encryption through OpenSSL's
+  # libcrypto, local MCP over a Unix domain socket.
   linux-headless:
     name: Ubuntu headless (GCC)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install OpenSSL headers (system libcrypto for AES-256-GCM / PBKDF2)
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
 
       - name: Configure
         run: >

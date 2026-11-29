@@ -105,6 +105,20 @@ add_library(aegis_security STATIC
 target_link_libraries(aegis_security PUBLIC aegis_core)
 if(WIN32)
     target_link_libraries(aegis_security PUBLIC bcrypt advapi32)
+else()
+    # POSIX AES-256-GCM / PBKDF2 come from OpenSSL's libcrypto when it is installed (the system
+    # library, like CNG on Windows). Without it encryption fails closed.
+    option(AEGIS_USE_OPENSSL "Use OpenSSL libcrypto for encryption on POSIX when it is found" ON)
+    if(AEGIS_USE_OPENSSL)
+        find_package(OpenSSL COMPONENTS Crypto)
+    endif()
+    if(AEGIS_USE_OPENSSL AND OpenSSL_FOUND)
+        target_compile_definitions(aegis_security PRIVATE AEGIS_HAVE_OPENSSL)
+        target_link_libraries(aegis_security PUBLIC OpenSSL::Crypto)
+        message(STATUS "AegisSheet: encryption via OpenSSL ${OPENSSL_VERSION}")
+    else()
+        message(STATUS "AegisSheet: no OpenSSL libcrypto - encryption is disabled (fail-closed)")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
