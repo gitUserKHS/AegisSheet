@@ -457,7 +457,7 @@ std::string_view to_string(ErrorCode e) noexcept {
         case ErrorCode::Cycle: return "#CYCLE!";
         case ErrorCode::TypeError: return "#TYPE!";
         case ErrorCode::ValueError: return "#VALUE!";
-        case ErrorCode::NameError: return "#NAME!";
+        case ErrorCode::NameError: return "#NAME?"; // Excel spelling (#NAME! is still read)
         case ErrorCode::WasmTrap: return "#WASM!";
         case ErrorCode::WasmLimit: return "#WASM_LIMIT!";
         case ErrorCode::SecurityBlocked: return "#SEC!";

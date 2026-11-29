@@ -844,10 +844,10 @@ EditResult Workbook::set_cell(
             res.value = pr.value;
         }
     } else if (!trimmed.empty() && trimmed.front() == '=') {
-        auto compiled = FormulaCompiler::compile(trimmed);
+        auto compiled = compile_formula(trimmed, sh->name);
         if (!compiled->compile_ok) {
             res.ok = false;
-            res.value = CellValue::from_error(ErrorCode::ValueError);
+            res.value = CellValue::from_error(compiled->fail_code);
             res.error = "Formula compile error: " + compiled->error_msg;
             return res;
         }
@@ -954,7 +954,7 @@ std::pair<bool, std::string> Workbook::validate_patch_for_staging(
     }
 
     if (trimmed.front() == '=') {
-        auto compiled = FormulaCompiler::compile(trimmed);
+        auto compiled = compile_formula(trimmed, sh->name);
         if (!compiled->compile_ok) {
             return {false, "Formula compile error: " + compiled->error_msg};
         }
@@ -1228,7 +1228,7 @@ std::map<FullCellKey, CellValue> Workbook::simulate_overlay_recalc(
 
     for (const auto& [k, st] : overlay) {
         if (st.is_formula) {
-            auto cf = FormulaCompiler::compile(st.raw_input);
+            auto cf = compile_formula(st.raw_input, k.sheet);
             if (cf->compile_ok) {
                 std::vector<FullCellKey> pts;
                 std::vector<RangeSub> rngs;
@@ -1245,7 +1245,7 @@ std::map<FullCellKey, CellValue> Workbook::simulate_overlay_recalc(
         for (const auto& node : level) {
             std::shared_ptr<const CompiledFormula> cf;
             if (auto oit = overlay.find(node); oit != overlay.end() && oit->second.is_formula) {
-                cf = FormulaCompiler::compile(oit->second.raw_input);
+                cf = compile_formula(oit->second.raw_input, node.sheet);
             } else if (const Sheet* nsh = get_sheet(node.sheet); nsh && node.coord.col < nsh->columns.size()) {
                 cf = nsh->columns[node.coord.col].get_compiled_formula(node.coord.row);
             }
@@ -1265,6 +1265,15 @@ std::map<FullCellKey, CellValue> Workbook::simulate_overlay_recalc(
 // Structural edits (all undoable, all keep formulas and encrypted data intact)
 // ============================================================================
 void Workbook::rewrite_all_formulas(const std::function<std::string(std::string_view, const std::string&)>& fn) {
+    // Defined names first (their references are sheet-qualified; a name has no host sheet), so the
+    // cells compiled below see the new definitions
+    for (auto& [_, d] : names_) {
+        std::string nf = fn(d.formula, std::string());
+        if (nf != d.formula) {
+            d.formula = std::move(nf);
+            ++names_gen_;
+        }
+    }
     for (auto& sh : sheets_) {
         for (auto& rule : sh.cond_rules) if (rule.kind == CondKind::Formula) rule.criterion = fn(rule.criterion, sh.name);
         for (auto& col : sh.columns) {
@@ -1274,7 +1283,7 @@ void Workbook::rewrite_all_formulas(const std::function<std::string(std::string_
                 if (nf != f) changed.emplace_back(r, std::move(nf));
             }
             for (auto& [r, nf] : changed) {
-                auto cf = FormulaCompiler::compile(nf);
+                auto cf = compile_formula(nf, sh.name);
                 col.set_formula(r, std::move(nf), std::move(cf));
             }
         }
@@ -1363,6 +1372,7 @@ std::shared_ptr<WorkbookSnapshot> Workbook::capture_snapshot() const {
     snap->sheets.reserve(sheets_.size());
     for (const auto& s : sheets_) snap->sheets.push_back(s.clone());
     snap->fx = fx_;
+    snap->names = names_;
     return snap;
 }
 
@@ -1381,6 +1391,121 @@ void Workbook::push_structural_undo(std::shared_ptr<WorkbookSnapshot> before, st
 void Workbook::restore_snapshot(WorkbookSnapshot&& snap) {
     sheets_ = std::move(snap.sheets);
     if (snap.fx) fx_ = std::move(*snap.fx);
+    if (snap.names) {
+        const bool changed = *snap.names != names_;
+        names_ = std::move(*snap.names);
+        if (changed) {
+            recompile_named_formulas();
+            return;
+        }
+    }
+    rebuild_dag_and_recalc_all();
+}
+
+NameScope Workbook::name_scope(const std::string& host_sheet) const {
+    NameScope scope;
+    scope.host_sheet = host_sheet;
+    scope.name_formula = [this](std::string_view upper) -> std::optional<std::string> {
+        auto it = names_.find(std::string(upper));
+        if (it == names_.end()) return std::nullopt;
+        return it->second.formula;
+    };
+    scope.column_index = [this](std::string_view sheet, std::string_view column) -> std::optional<uint32_t> {
+        const Sheet* sh = get_sheet(sheet);
+        if (!sh) return std::nullopt;
+        const int idx = sh->find_column_index(column);
+        if (idx < 0) return std::nullopt;
+        return static_cast<uint32_t>(idx);
+    };
+    return scope;
+}
+
+std::shared_ptr<const CompiledFormula> Workbook::compile_formula(std::string_view formula, const std::string& host_sheet) const {
+    const NameScope scope = name_scope(host_sheet);
+    return FormulaCompiler::compile(formula, &scope);
+}
+
+const DefinedName* Workbook::find_name(std::string_view name) const {
+    auto it = names_.find(ascii_upper(name));
+    return it == names_.end() ? nullptr : &it->second;
+}
+
+std::vector<DefinedName> Workbook::defined_names() const {
+    std::vector<DefinedName> out;
+    out.reserve(names_.size());
+    for (const auto& [_, d] : names_) out.push_back(d);
+    return out;
+}
+
+void Workbook::load_defined_names(std::vector<DefinedName> names, bool replace) {
+    if (replace) names_.clear();
+    for (auto& d : names) {
+        if (!valid_defined_name(d.name)) continue;
+        const std::string key = ascii_upper(d.name);
+        if (!replace && names_.contains(key)) continue; // keep this workbook's own definition
+        names_[key] = std::move(d);
+    }
+    ++names_gen_;
+}
+
+bool Workbook::define_name(const std::string& name_in, const std::string& formula_in, std::string& out_error, const std::string& comment) {
+    const std::string name(trim_sv(name_in));
+    if (!valid_defined_name(name)) {
+        out_error = "'" + name + "' cannot be a name: start with a letter or _, no spaces, and not a cell address or function name";
+        return false;
+    }
+    std::string formula(trim_sv(formula_in));
+    if (formula.empty()) {
+        out_error = "The name needs a value or formula";
+        return false;
+    }
+    if (formula.front() != '=') formula = "=" + formula;
+    // The definition must parse; a name may still refer to names that are defined later
+    {
+        auto cf = compile_formula(formula, sheets_.empty() ? std::string() : sheets_.front().name);
+        if (!cf->compile_ok && cf->fail_code != ErrorCode::NameError &&
+            cf->error_msg.find("must be called") == std::string::npos) {
+            out_error = "Formula error: " + cf->error_msg;
+            return false;
+        }
+    }
+    DefinedName def{name, formula, comment};
+    const std::string key = ascii_upper(name);
+    if (auto it = names_.find(key); it != names_.end() && it->second == def) return true;
+    auto snap = capture_snapshot();
+    names_[key] = std::move(def);
+    push_structural_undo(std::move(snap), "이름 정의: " + name);
+    recompile_named_formulas();
+    return true;
+}
+
+bool Workbook::remove_name(const std::string& name, std::string& out_error) {
+    auto it = names_.find(ascii_upper(name));
+    if (it == names_.end()) {
+        out_error = "No such name: " + name;
+        return false;
+    }
+    auto snap = capture_snapshot();
+    names_.erase(it);
+    push_structural_undo(std::move(snap), "이름 삭제: " + name);
+    recompile_named_formulas();
+    return true;
+}
+
+void Workbook::recompile_named_formulas() {
+    ++names_gen_;
+    // Drop the compiled form of every formula that reads a name or a structured reference (and of
+    // formulas that failed on an unknown name); rebuild_dag_and_recalc_all compiles them again
+    for (auto& sh : sheets_) {
+        for (auto& col : sh.columns) {
+            std::vector<std::pair<uint64_t, std::string>> stale;
+            for (const auto& [r, f] : col.formulas_map()) {
+                auto cf = col.get_compiled_formula(r);
+                if (!cf || cf->uses_names) stale.emplace_back(r, f);
+            }
+            for (auto& [r, f] : stale) col.set_formula(r, std::move(f), nullptr);
+        }
+    }
     rebuild_dag_and_recalc_all();
 }
 
@@ -1537,7 +1662,19 @@ bool Workbook::update_column_schema(
         fresh.set_encrypted_blob(r, blob);
     }
 
+    const std::string old_name = sh->columns[col_idx].schema.name;
     sh->columns[col_idx] = std::move(fresh);
+    if (!iequals(old_name, new_schema.name)) {
+        // Structured references (Sheet[Old], [@Old]) follow the renamed column, in cells, format
+        // rules and defined names
+        const std::string target = sh->name;
+        auto rename = [&](std::string_view f, const std::string& host) {
+            return formula_after_column_rename(f, host, target, old_name, new_schema.name);
+        };
+        rewrite_all_formulas(rename);
+        for (auto& [_, d] : names_) d.formula = rename(d.formula, target);
+        ++names_gen_;
+    }
     push_structural_undo(std::move(snap), "Change column " + default_column_label(col_idx));
     rebuild_dag_and_recalc_all();
     return true;
@@ -1797,7 +1934,7 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
             if (st.is_formula) {
                 // Excel semantics: moved formulas behave as if copied (relative refs shift)
                 std::string nf = offset_formula(st.raw_input, delta, 0);
-                auto cf = FormulaCompiler::compile(nf);
+                auto cf = compile_formula(nf, sh->name);
                 col.set_formula(new_r, std::move(nf), std::move(cf));
             } else {
                 col.set_value(new_r, st.value);
@@ -1908,7 +2045,7 @@ EditResult Workbook::set_cells_batch(
             }
         }
         if (!trimmed.empty() && trimmed.front() == '=') {
-            auto cf = FormulaCompiler::compile(trimmed);
+            auto cf = compile_formula(trimmed, sh->name);
             if (!cf->compile_ok) {
                 res.ok = false;
                 res.value = CellValue::from_error(ErrorCode::ValueError);
@@ -2236,12 +2373,14 @@ void Workbook::rebuild_dag_and_recalc_all() {
             std::vector<std::pair<uint64_t, std::shared_ptr<const CompiledFormula>>> recompiled;
             for (const auto& [r, fstr] : col.formulas_map()) {
                 auto cf = col.get_compiled_formula(r);
-                if (!cf) {
-                    cf = FormulaCompiler::compile(fstr);
+                if (!cf || cf->uses_names) { // names and columns may have changed since it was compiled
+                    cf = compile_formula(fstr, sh.name);
                     recompiled.emplace_back(r, cf);
                 }
                 FullCellKey fkey{sh.name, CellCoord{r, c}};
                 if (!cf->compile_ok) {
+                    // Still a node, so it evaluates to its error (#NAME? after a name is deleted)
+                    dag_.set_formula_deps(fkey, {}, {});
                     all_formula_nodes.push_back(fkey);
                     continue;
                 }
@@ -2858,7 +2997,7 @@ bool Workbook::add_cond_rule(const std::string& sheet_name, CondRule rule, std::
         return false;
     }
     if (rule.kind == CondKind::Formula) {
-        auto cf = FormulaCompiler::compile(rule.criterion);
+        auto cf = compile_formula(rule.criterion, sh->name);
         if (!cf->compile_ok) {
             out_error = cf->error_msg;
             return false;
@@ -2993,10 +3132,14 @@ std::optional<CellStyle> Workbook::cond_style(std::string_view sheet_name, CellC
             key += std::to_string(dr);
             key += ',';
             key += std::to_string(dc);
+            key += '\x1f';
+            key += sh->name;
+            key += '\x1f';
+            key += std::to_string(names_gen_);
             auto hit = compiled_rules.find(key);
             if (hit == compiled_rules.end()) {
                 if (compiled_rules.size() > 20'000) compiled_rules.clear();
-                hit = compiled_rules.emplace(std::move(key), FormulaCompiler::compile(offset_formula(r.criterion, dr, dc))).first;
+                hit = compiled_rules.emplace(std::move(key), compile_formula(offset_formula(r.criterion, dr, dc), sh->name)).first;
             }
             const auto& cf = hit->second;
             auto ctx = make_eval_context(sh->name, nullptr, nullptr, coord);

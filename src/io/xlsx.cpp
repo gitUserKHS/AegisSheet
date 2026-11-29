@@ -803,7 +803,7 @@ std::string formula_from_ooxml(std::string_view f) {
         }
         if (c == '_' && i + 6 <= f.size()) {
             std::string pre = ascii_lower(f.substr(i, 6));
-            if (pre == "_xlfn." || pre == "_xlws.") {
+            if (pre == "_xlfn." || pre == "_xlws." || pre == "_xlpm.") { // _xlpm. = LET / LAMBDA parameter
                 i += 5;
                 continue;
             }
@@ -923,9 +923,24 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     std::string workbook_code_name;
     bool date1904 = false;
     std::set<size_t> schema_header_sheets; // sheets whose row 1 holds AegisSheet column names
+    std::vector<DefinedName> workbook_names;  // user names (workbook scope)
     {
         SaxHandler h;
-        h.on_start = [&](std::string_view name, const XmlAttrs& a, bool) {
+        bool in_name = false;
+        DefinedName cur_name;
+        h.on_text = [&](std::string_view text) {
+            if (in_name) cur_name.formula += xml_unescape(text);
+        };
+        h.on_end = [&](std::string_view name) {
+            if (name != "definedName" || !in_name) return;
+            in_name = false;
+            if (!cur_name.formula.empty() && cur_name.formula.size() < 64 * 1024) {
+                cur_name.formula = "=" + formula_from_ooxml(cur_name.formula);
+                workbook_names.push_back(std::move(cur_name));
+            }
+            cur_name = DefinedName{};
+        };
+        h.on_start = [&](std::string_view name, const XmlAttrs& a, bool self_closing) {
             if (name == "definedName") {
                 const auto* n = attr(a, "name");
                 const auto* local = attr(a, "localSheetId");
@@ -933,6 +948,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     size_t idx = 0;
                     auto [p, ec] = std::from_chars(local->data(), local->data() + local->size(), idx);
                     if (ec == std::errc{} && p == local->data() + local->size()) schema_header_sheets.insert(idx);
+                } else if (n && !local && !self_closing && n->rfind("_xlnm.", 0) != 0 && n->rfind("_Aegis", 0) != 0) {
+                    in_name = true;
+                    cur_name = DefinedName{*n, {}, {}};
+                    if (const auto* c = attr(a, "comment")) cur_name.comment = *c;
                 }
             } else if (name == "sheet") {
                 SheetRef s;
@@ -948,6 +967,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         if (!sax_parse(*wb_xml, h, err)) return fail("workbook.xml: " + err);
     }
     if (sheet_refs.empty()) return fail("Workbook contains no worksheets");
+    // Names first, so cell formulas that use them compile while the sheets are read
+    if (!workbook_names.empty()) wb.load_defined_names(std::move(workbook_names), import_workbook);
 
     std::map<std::string, std::string> rel_targets;
     std::map<std::string, std::string> rel_types;
@@ -1331,7 +1352,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             }
             if (!formula.empty()) {
                 std::string with_eq = "=" + formula_from_ooxml(formula);
-                auto cf = FormulaCompiler::compile(with_eq);
+                auto cf = wb.compile_formula(with_eq, sheet_name);
                 if (cf->compile_ok) {
                     if (f_kind == "array") if (auto blk = parse_range(f_ref)) array_blocks.push_back(*blk);
                     col.set_formula(cur.row, std::move(with_eq), std::move(cf));
@@ -1947,7 +1968,12 @@ std::string formula_to_ooxml(std::string_view f) {
         {"XOR", "_xlfn.XOR"}, {"DAYS", "_xlfn.DAYS"}, {"STDEV.S", "_xlfn.STDEV.S"}, {"STDEV.P", "_xlfn.STDEV.P"},
         {"VAR.S", "_xlfn.VAR.S"}, {"VAR.P", "_xlfn.VAR.P"}, {"CEILING.MATH", "_xlfn.CEILING.MATH"},
         {"FLOOR.MATH", "_xlfn.FLOOR.MATH"}, {"SORT", "_xlfn._xlws.SORT"}, {"FILTER", "_xlfn._xlws.FILTER"},
-        {"SORTBY", "_xlfn.SORTBY"}, {"UNIQUE", "_xlfn.UNIQUE"}, {"SEQUENCE", "_xlfn.SEQUENCE"}};
+        {"SORTBY", "_xlfn.SORTBY"}, {"UNIQUE", "_xlfn.UNIQUE"}, {"SEQUENCE", "_xlfn.SEQUENCE"},
+        {"LET", "_xlfn.LET"}, {"LAMBDA", "_xlfn.LAMBDA"}, {"AGGREGATE", "_xlfn.AGGREGATE"},
+        {"MODE.SNGL", "_xlfn.MODE.SNGL"}, {"PERCENTILE.INC", "_xlfn.PERCENTILE.INC"},
+        {"PERCENTILE.EXC", "_xlfn.PERCENTILE.EXC"}, {"QUARTILE.INC", "_xlfn.QUARTILE.INC"},
+        {"QUARTILE.EXC", "_xlfn.QUARTILE.EXC"}};
+    const std::set<std::string> params = lambda_parameter_names(f);
     std::string out;
     const auto expanded = rewrite_formula_refs(f, [](const ParsedRef& ref) { return ref; }, true);
     f = expanded;
@@ -1966,7 +1992,10 @@ std::string formula_to_ooxml(std::string_view f) {
             while (j < f.size() && (std::isalnum(static_cast<unsigned char>(f[j])) || f[j] == '_' || f[j] == '.')) ++j;
             std::string word(f.substr(i, j - i));
             std::string up = ascii_upper(word);
-            if (j < f.size() && f[j] == '(') {
+            const bool sheet_prefix = j < f.size() && (f[j] == '!' || f[j] == '[');
+            if (!sheet_prefix && params.contains(up)) {
+                word = "_xlpm." + word;
+            } else if (j < f.size() && f[j] == '(') {
                 if (up == "AVG") word = "AVERAGE";
                 else if (auto fit = kFuture.find(up); fit != kFuture.end()) word = fit->second;
             }
@@ -2503,7 +2532,10 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     auto has_header = [&](const std::string& n) {
         return std::find(header_sheets.begin(), header_sheets.end(), n) != header_sheets.end();
     };
-    auto export_formula = [&](const std::string& host, std::string text) {
+    auto export_formula = [&](const std::string& host, std::string text, std::optional<uint64_t> row = std::nullopt) {
+        // Excel has no tables for our columns: Sheet[Column] becomes a column reference and
+        // [@Column] the cell of the formula's own row
+        if (text.find('[') != std::string::npos) text = expand_structured_refs(text, wb.name_scope(host), row);
         for (const auto& hs : header_sheets) text = formula_after_row_insert(text, host, hs, 0, 1);
         std::string body = text.size() > 1 && text[0] == '=' ? text.substr(1) : text;
         return formula_to_ooxml(body);
@@ -2611,7 +2643,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                                 auto compiled = col.get_compiled_formula(r);
                                 if (compiled && compiled->may_spill) attrs = " t=\"array\" ref=\"" + CellCoord{r + shift, c}.to_a1() + "\"";
                             }
-                            f_xml = "<f" + attrs + ">" + xml_escape(export_formula(sh->name, *f)) + "</f>";
+                            f_xml = "<f" + attrs + ">" + xml_escape(export_formula(sh->name, *f, r)) + "</f>";
                         }
                     }
                 }
@@ -2916,6 +2948,12 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         if (names[i].size() > 31) rep.warnings.push_back("Sheet name '" + names[i] + "' truncated to 31 characters for Excel");
     }
     wbx += "</sheets>";
+    for (const auto& d : wb.defined_names()) {
+        const std::string body = export_formula(std::string(), d.formula);
+        defined_names.push_back("<definedName name=\"" + xml_escape(d.name, true) + "\"" +
+                                (d.comment.empty() ? std::string() : " comment=\"" + xml_escape(d.comment, true) + "\"") + ">" +
+                                xml_escape(body) + "</definedName>");
+    }
     if (!defined_names.empty()) {
         wbx += "<definedNames>";
         for (const auto& d : defined_names) wbx += d;

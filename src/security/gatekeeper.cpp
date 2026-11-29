@@ -431,7 +431,7 @@ DiffReport SecurityGatekeeper::simulate_proposal(
         }
         auto input = trim_sv(p.raw_input);
         if (input.starts_with("=")) {
-            auto formula = FormulaCompiler::compile(input);
+            auto formula = wb_.compile_formula(input, p.sheet);
             auto allowed = [&](const std::string& name, uint32_t first, uint32_t last) {
                 const auto& sheet = name.empty() ? p.sheet : name;
                 if (!is_sheet_allowed(tok, sheet)) return false;
@@ -548,7 +548,7 @@ BatchPatchResponse SecurityGatekeeper::propose_batch_patch(
         }
         auto input = trim_sv(p.raw_input);
         if (input.starts_with("=")) {
-            auto formula = FormulaCompiler::compile(input);
+            auto formula = wb_.compile_formula(input, p.sheet);
             auto allowed = [&](const std::string& name, uint32_t first, uint32_t last) {
                 const auto& sheet = name.empty() ? p.sheet : name;
                 if (!is_sheet_allowed(tok,sheet)) return false;

@@ -1045,7 +1045,7 @@ bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapsho
                 }
             } else if (cd.exists) {
                 if (cd.is_formula) {
-                    auto cf = FormulaCompiler::compile(cd.raw_input);
+                    auto cf = wb.compile_formula(cd.raw_input, sh->name);
                     col.set_formula(coord.row, cd.raw_input, std::move(cf));
                 } else if (cd.force_text && (col.schema.type == StrongType::Any || col.schema.type == StrongType::String)) {
                     col.set_value(coord.row, CellValue::from_string(cd.raw_input));

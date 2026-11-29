@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,7 +57,10 @@ enum class Opcode : uint8_t {
     Concat,     // Excel '&' text concatenation
     CallFuncEx, // Range-aware built-in function call (see CompiledFormula::call_sites)
     LoadSpill, FinishIf,
-    LoadRange   // Range used as a value -> dynamic array (A1:A5*2, =B2:C9)
+    LoadRange,  // Range used as a value -> dynamic array (A1:A5*2, =B2:C9)
+    StoreLocal, // LET / LAMBDA: pop into local slot arg0
+    LoadLocal,  // push local slot arg0
+    LoadRangeAt // [@Column]: the range's cell in the evaluated cell's row (implicit intersection)
 };
 
 [[nodiscard]] std::string_view to_string(Opcode op) noexcept;
@@ -101,6 +105,9 @@ struct CompiledFormula {
     bool may_spill = false; // result can resize even if the current evaluation is scalar or an error
     bool volatile_fn = false; // uses TODAY() etc.
     bool uses_visibility = false; // SUBTOTAL / AGGREGATE: depends on which rows are filtered or hidden
+    bool uses_names = false;      // reads defined names or structured column references (recompile when they change)
+    uint32_t local_count = 0;     // LET / LAMBDA value slots
+    ErrorCode fail_code = ErrorCode::ValueError; // what a formula that did not compile evaluates to
     std::string error_msg;
 };
 
@@ -139,10 +146,35 @@ struct DebugEvalResult {
     std::vector<TraceStep> trace;
 };
 
+// Workbook context a formula is compiled in: defined names (constants, ranges, formulas and
+// =LAMBDA(...) functions) and structured column references (Sheet[Column], [@Column]).
+struct NameScope {
+    // Formula text ("=Sheet1!$A$1:$A$9", "=LAMBDA(x, x*2)") of a defined name, by upper-case name
+    std::function<std::optional<std::string>(std::string_view upper_name)> name_formula;
+    // Column index of a column name (case-insensitive) in a sheet
+    std::function<std::optional<uint32_t>(std::string_view sheet, std::string_view column)> column_index;
+    std::string host_sheet; // [Column] without a sheet means this sheet
+};
+
 class FormulaCompiler {
 public:
-    [[nodiscard]] static std::shared_ptr<const CompiledFormula> compile(std::string_view raw_formula);
+    [[nodiscard]] static std::shared_ptr<const CompiledFormula> compile(std::string_view raw_formula,
+                                                                        const NameScope* scope = nullptr);
 };
+
+// Renames a column inside structured references (Sheet[Old], [@Old] on host sheet `sheet`)
+[[nodiscard]] std::string formula_after_column_rename(std::string_view formula, std::string_view host_sheet,
+                                                      std::string_view sheet, std::string_view old_name,
+                                                      std::string_view new_name);
+// Rewrites Sheet[Column] / [@Column] to A1 references for Excel files (no tables there). With the
+// formula's row, [@Column] becomes that row's cell (B5); without one, the whole column.
+[[nodiscard]] std::string expand_structured_refs(std::string_view formula, const NameScope& scope,
+                                                 std::optional<uint64_t> host_row = std::nullopt);
+// True when `name` can be a defined name: letters/_/\ first, no spaces, not a cell reference
+[[nodiscard]] bool valid_defined_name(std::string_view name);
+// Upper-case names of every LET variable and LAMBDA parameter in a formula (Excel files write
+// them as _xlpm.name)
+[[nodiscard]] std::set<std::string> lambda_parameter_names(std::string_view formula);
 
 class FormulaVM {
 public:

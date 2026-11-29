@@ -46,6 +46,9 @@ std::string_view to_string(Opcode op) noexcept {
         case Opcode::Concat: return "CONCAT";
         case Opcode::CallFuncEx: return "CALL_FN";
         case Opcode::LoadRange: return "LOAD_RANGE";
+        case Opcode::StoreLocal: return "STORE_LOCAL";
+        case Opcode::LoadLocal: return "LOAD_LOCAL";
+        case Opcode::LoadRangeAt: return "LOAD_RANGE_AT";
     }
     return "HALT";
 }
@@ -117,6 +120,7 @@ enum class TokKind {
     Number,
     String,
     Ident,
+    StructRef, // [Column], [@Column], [[#This Row],[Column]] (text inside the outer brackets)
     CellRef,
     ErrorLit, Spill,
     Plus,
@@ -291,6 +295,24 @@ std::vector<Token> tokenize(std::string_view src) {
         if (c == ',') { toks.push_back({TokKind::Comma, ","}); ++i; continue; }
         if (c == ':') { toks.push_back({TokKind::Colon, ":"}); ++i; continue; }
         if (c == '!') { toks.push_back({TokKind::Bang, "!"}); ++i; continue; }
+        if (c == '[') {
+            // Structured reference; ' escapes a bracket, # or ' inside a column name
+            size_t j = i + 1;
+            int depth = 1;
+            while (j < src.size() && depth > 0) {
+                if (src[j] == '\'' && j + 1 < src.size()) { j += 2; continue; }
+                if (src[j] == '[') ++depth;
+                else if (src[j] == ']') --depth;
+                ++j;
+            }
+            if (depth != 0) {
+                toks.push_back({TokKind::Invalid, "Unterminated [ in a structured reference"});
+                return toks;
+            }
+            toks.push_back({TokKind::StructRef, std::string(src.substr(i + 1, j - i - 2))});
+            i = j;
+            continue;
+        }
 
         toks.push_back({TokKind::Invalid, std::string("Unexpected character: ") + c});
         return toks;
@@ -300,8 +322,9 @@ std::vector<Token> tokenize(std::string_view src) {
 }
 
 struct AstNode {
-    enum class Kind { Literal, Cell, Range, Unary, Binary, Call };
+    enum class Kind { Literal, Cell, Range, Unary, Binary, Call, Name, StructRef };
     Kind kind = Kind::Literal;
+    bool at = false; // StructRef: [@Column] (this row only)
     CellValue lit{};
     CellRefSpec cell{};
     RangeRefSpec range{};
@@ -318,6 +341,7 @@ bool may_return_array(const AstNode& node) {
     using K = AstNode::Kind;
     if (node.kind == K::Cell) return node.op == "#";
     if (node.kind == K::Range) return true;
+    if (node.kind == K::StructRef) return !node.at;
     if (node.kind == K::Call) {
         if (node.op == "SEQUENCE" || node.op == "FILTER" || node.op == "UNIQUE" || node.op == "SORT" || node.op == "SORTBY" ||
             node.op == "TRANSPOSE" || node.op == "ANCHORARRAY")
@@ -478,6 +502,18 @@ private:
             advance();
             node->op = "#";
         }
+        while (peek().kind == TokKind::LParen &&
+               ((node->kind == AstNode::Kind::Call && (node->op == "LAMBDA" || node->op == "#INVOKE")) ||
+                node->kind == AstNode::Kind::Name)) {
+            advance(); // '('
+            auto call = std::make_unique<AstNode>();
+            call->kind = AstNode::Kind::Call;
+            call->op = "#INVOKE";
+            call->height = node->height + 1;
+            call->children.push_back(std::move(node));
+            if (!parse_arguments(*call)) return nullptr;
+            node = std::move(call);
+        }
         while (peek().kind == TokKind::Percent) {
             advance();
             auto hundred = std::make_unique<AstNode>();
@@ -555,6 +591,11 @@ private:
         if (t.kind == TokKind::CellRef) {
             return parse_cell_or_range("");
         }
+        if (t.kind == TokKind::StructRef) return make_struct_ref("", advance().text);
+        if (t.kind == TokKind::Ident && peek(1).kind == TokKind::StructRef) {
+            std::string table = advance().text;
+            return make_struct_ref(std::move(table), advance().text);
+        }
         if (t.kind == TokKind::Ident) {
             // Sheet!A1 or Sheet!A1:B2
             if (peek(1).kind == TokKind::Bang) {
@@ -570,39 +611,12 @@ private:
             if (peek(1).kind == TokKind::LParen) {
                 std::string fname = ascii_upper(advance().text);
                 if (fname.rfind("_XLFN.", 0) == 0) fname = fname.substr(6); // Excel future-function prefix
+                if (fname.rfind("_XLPM.", 0) == 0) fname = fname.substr(6); // LAMBDA parameter called as a function
                 advance(); // '('
                 auto n = std::make_unique<AstNode>();
                 n->kind = AstNode::Kind::Call;
                 n->op = std::move(fname);
-                if (peek().kind != TokKind::RParen) {
-                    while (true) {
-                        if (peek().kind == TokKind::Comma || peek().kind == TokKind::RParen) {
-                            // Omitted argument, e.g. VLOOKUP(x, A:B, 2, ) -> empty
-                            auto empty_arg = std::make_unique<AstNode>();
-                            empty_arg->kind = AstNode::Kind::Literal;
-                            n->children.push_back(std::move(empty_arg));
-                        } else {
-                            auto arg = parse_expr();
-                            if (!arg) return nullptr;
-                            n->height = std::max(n->height, arg->height + 1);
-                            if (n->height > kMaxAstHeight) {
-                                error = "Formula has too many chained operations (limit 512)";
-                                return nullptr;
-                            }
-                            n->children.push_back(std::move(arg));
-                        }
-                        if (peek().kind == TokKind::Comma) {
-                            advance();
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                if (peek().kind != TokKind::RParen) {
-                    error = "Expected ')' in function call";
-                    return nullptr;
-                }
-                advance();
+                if (!parse_arguments(*n)) return nullptr;
                 return n;
             }
             // Boolean literals
@@ -613,12 +627,92 @@ private:
                 n->lit = CellValue::from_bool(up == "TRUE");
                 return n;
             }
-            error = "Unknown identifier: " + up;
-            return nullptr;
+            // A defined name or a LET / LAMBDA parameter (Excel files prefix parameters with _xlpm.)
+            if (up.rfind("_XLPM.", 0) == 0) up = up.substr(6);
+            auto n = std::make_unique<AstNode>();
+            n->kind = AstNode::Kind::Name;
+            n->op = std::move(up);
+            return n;
         }
 
         error = "Unexpected token: '" + t.text + "'";
         return nullptr;
+    }
+
+    // Arguments after '(' up to and including ')'
+    bool parse_arguments(AstNode& n) {
+        if (peek().kind != TokKind::RParen) {
+            while (true) {
+                if (peek().kind == TokKind::Comma || peek().kind == TokKind::RParen) {
+                    // Omitted argument, e.g. VLOOKUP(x, A:B, 2, ) -> empty
+                    auto empty_arg = std::make_unique<AstNode>();
+                    empty_arg->kind = AstNode::Kind::Literal;
+                    n.children.push_back(std::move(empty_arg));
+                } else {
+                    auto arg = parse_expr();
+                    if (!arg) return false;
+                    n.height = std::max(n.height, arg->height + 1);
+                    if (n.height > kMaxAstHeight) {
+                        error = "Formula has too many chained operations (limit 512)";
+                        return false;
+                    }
+                    n.children.push_back(std::move(arg));
+                }
+                if (peek().kind == TokKind::Comma) {
+                    advance();
+                    continue;
+                }
+                break;
+            }
+        }
+        if (peek().kind != TokKind::RParen) {
+            error = "Expected ')' in function call";
+            return false;
+        }
+        advance();
+        return true;
+    }
+
+    // Sheet[Column], [Column], [@Column], Sheet[@[Column]], [[#This Row],[Column]]
+    std::unique_ptr<AstNode> make_struct_ref(std::string table, std::string inner) {
+        auto unescape = [](std::string_view s) {
+            std::string out;
+            for (size_t k = 0; k < s.size(); ++k) {
+                if (s[k] == '\'' && k + 1 < s.size()) { out.push_back(s[++k]); continue; }
+                out.push_back(s[k]);
+            }
+            return out;
+        };
+        auto strip_brackets = [](std::string_view s) {
+            s = trim_sv(s);
+            if (s.size() >= 2 && s.front() == '[' && s.back() == ']') s = s.substr(1, s.size() - 2);
+            return s;
+        };
+        auto n = std::make_unique<AstNode>();
+        n->kind = AstNode::Kind::StructRef;
+        n->range.sheet = std::move(table);
+        std::string_view body = trim_sv(inner);
+        const std::string upper = ascii_upper(body);
+        if (upper.rfind("[#THIS ROW]", 0) == 0) {
+            const size_t comma = body.find(',');
+            if (comma == std::string_view::npos) {
+                error = "Structured reference needs a column: [" + std::string(inner) + "]";
+                return nullptr;
+            }
+            n->at = true;
+            body = strip_brackets(body.substr(comma + 1));
+        } else if (!body.empty() && body.front() == '@') {
+            n->at = true;
+            body = strip_brackets(body.substr(1));
+        } else {
+            body = strip_brackets(body);
+        }
+        if (body.empty() || body.find('[') != std::string_view::npos || body.front() == '#') {
+            error = "Unsupported structured reference: [" + std::string(inner) + "]";
+            return nullptr;
+        }
+        n->op = unescape(body);
+        return n;
     }
 
     std::unique_ptr<AstNode> parse_cell_or_range(std::string sheet) {
@@ -910,12 +1004,223 @@ const FnSpec& spec_of(Fn id) {
 // ============================================================================
 // Bytecode Compiler Helper
 // ============================================================================
+std::unique_ptr<AstNode> parse_formula_ast(std::string_view text, std::string& error);
+
 class CompilerCtx {
 public:
     CompiledFormula out;
+    const NameScope* scope = nullptr;
+
+    // A name visible to the expression being compiled: a LET variable / LAMBDA parameter that
+    // holds a value (slot) or stands for an expression (alias: a reference or a LAMBDA, compiled
+    // where it is used, in the scope it was written in)
+    struct Binding {
+        std::string name;
+        bool alias = false;
+        uint32_t slot = 0;
+        const AstNode* node = nullptr;
+        int def_scope = -1; // scope the aliased expression sees
+        int parent = -1;    // the binding visible before this one
+    };
+    std::vector<Binding> binds;
+    int cur = -1;
+    std::vector<std::unique_ptr<AstNode>> owned; // parsed defined-name formulas
+    std::map<std::string, const AstNode*> name_cache;
+    int expand_depth = 0;
+
+    int find_binding(std::string_view name) const {
+        for (int i = cur; i >= 0; i = binds[static_cast<size_t>(i)].parent)
+            if (binds[static_cast<size_t>(i)].name == name) return i;
+        return -1;
+    }
+    int push_binding(Binding b) {
+        b.parent = cur;
+        binds.push_back(std::move(b));
+        cur = static_cast<int>(binds.size() - 1);
+        return cur;
+    }
+
+    const AstNode* defined_name(const std::string& upper) {
+        if (auto it = name_cache.find(upper); it != name_cache.end()) return it->second;
+        if (!scope || !scope->name_formula) return nullptr;
+        auto text = scope->name_formula(upper);
+        if (!text) return nullptr;
+        out.uses_names = true;
+        std::string perr;
+        auto ast = parse_formula_ast(*text, perr);
+        if (!ast) {
+            out.error_msg = "Defined name " + upper + " does not compile: " + perr;
+            name_cache[upper] = nullptr;
+            return nullptr;
+        }
+        const AstNode* p = ast.get();
+        owned.push_back(std::move(ast));
+        name_cache[upper] = p;
+        return p;
+    }
+
+    static bool is_lambda(const AstNode& n) { return n.kind == AstNode::Kind::Call && n.op == "LAMBDA"; }
+    // Bound by reference rather than evaluated: cell/range references keep range semantics in
+    // SUM(r) / INDEX(r, 2), and LAMBDA values are functions
+    static bool bind_as_alias(const AstNode& n) {
+        return n.kind == AstNode::Kind::Range || (n.kind == AstNode::Kind::Cell && n.op != "#") ||
+               n.kind == AstNode::Kind::StructRef || n.kind == AstNode::Kind::Name || is_lambda(n);
+    }
+
+    std::optional<RangeRefSpec> struct_range(const AstNode& n) {
+        out.uses_names = true;
+        if (!scope || !scope->column_index) {
+            out.error_msg = "Structured reference [" + n.op + "] needs a workbook";
+            return std::nullopt;
+        }
+        const std::string sheet = n.range.sheet.empty() ? scope->host_sheet : n.range.sheet;
+        auto col = scope->column_index(sheet, n.op);
+        if (!col) {
+            out.error_msg = "No column '" + n.op + "' in sheet '" + sheet + "'";
+            return std::nullopt;
+        }
+        return RangeRefSpec{n.range.sheet, CellCoord{0, *col}, CellCoord{kWholeColumnLastRow, *col}};
+    }
+
+    // Follows LET aliases and defined names down to the expression they stand for
+    const AstNode* resolve(const AstNode& n, int& scope_out) {
+        const AstNode* p = &n;
+        for (int guard = 0; guard < 64 && p->kind == AstNode::Kind::Name; ++guard) {
+            const int saved = cur;
+            cur = scope_out;
+            const int b = find_binding(p->op);
+            cur = saved;
+            if (b >= 0) {
+                if (!binds[static_cast<size_t>(b)].alias) return p; // a value slot
+                scope_out = binds[static_cast<size_t>(b)].def_scope;
+                p = binds[static_cast<size_t>(b)].node;
+                continue;
+            }
+            const AstNode* d = defined_name(p->op);
+            if (!d) return p;
+            scope_out = -1;
+            p = d;
+        }
+        return p;
+    }
+
+    // Range argument for a range-taking function parameter, when the argument is a reference
+    std::optional<RangeRefSpec> as_range_arg(const AstNode& ch) {
+        int sc = cur;
+        const AstNode* r = resolve(ch, sc);
+        if (r->kind == AstNode::Kind::Range) return r->range;
+        if (r->kind == AstNode::Kind::Cell && r->op != "#") return RangeRefSpec{r->cell.sheet, r->cell.coord, r->cell.coord};
+        if (r->kind == AstNode::Kind::StructRef && !r->at) return struct_range(*r);
+        return std::nullopt;
+    }
+
+    // Binds the arguments to the parameters of a LAMBDA and compiles its body inline
+    bool emit_invoke(const AstNode& callee, int callee_scope, const std::vector<const AstNode*>& args) {
+        int sc = callee_scope;
+        const AstNode* lam = resolve(callee, sc);
+        if (!lam || !is_lambda(*lam)) {
+            if (out.error_msg.empty())
+                out.error_msg = callee.kind == AstNode::Kind::Name ? "Unknown function: " + callee.op : "Only a LAMBDA can be called";
+            if (callee.kind == AstNode::Kind::Name) out.fail_code = ErrorCode::NameError;
+            return false;
+        }
+        if (lam->children.empty()) {
+            out.error_msg = "LAMBDA needs a calculation";
+            return false;
+        }
+        const size_t params = lam->children.size() - 1;
+        if (args.size() != params) {
+            out.error_msg = "LAMBDA expects " + std::to_string(params) + " argument(s), got " + std::to_string(args.size());
+            return false;
+        }
+        if (++expand_depth > 32) {
+            out.error_msg = "LAMBDA calls nest too deeply (recursive LAMBDA is not supported)";
+            return false;
+        }
+        // Arguments are evaluated (or aliased) in the caller's scope, before the body sees them
+        std::vector<Binding> bound;
+        for (size_t i = 0; i < params; ++i) {
+            const AstNode& p = *lam->children[i];
+            if (p.kind != AstNode::Kind::Name) {
+                out.error_msg = "LAMBDA parameters must be names";
+                return false;
+            }
+            Binding b;
+            b.name = p.op;
+            const AstNode& a = *args[i];
+            if (bind_as_alias(a)) {
+                b.alias = true;
+                b.node = &a;
+                b.def_scope = cur;
+            } else {
+                if (!emit_node(a)) return false;
+                b.slot = out.local_count++;
+                out.code.push_back({Opcode::StoreLocal, b.slot, 0});
+            }
+            bound.push_back(std::move(b));
+        }
+        const int saved = cur;
+        cur = sc;
+        for (auto& b : bound) push_binding(std::move(b));
+        const bool ok = emit_node(*lam->children.back());
+        cur = saved;
+        --expand_depth;
+        return ok;
+    }
 
     bool emit_node(const AstNode& node) {
         switch (node.kind) {
+            case AstNode::Kind::Name: {
+                const int b = find_binding(node.op);
+                if (b >= 0) {
+                    const Binding& bd = binds[static_cast<size_t>(b)];
+                    if (!bd.alias) {
+                        out.code.push_back({Opcode::LoadLocal, bd.slot, 0});
+                        return true;
+                    }
+                    if (is_lambda(*bd.node)) {
+                        out.error_msg = "LAMBDA " + node.op + " must be called with arguments";
+                        return false;
+                    }
+                    if (++expand_depth > 32) {
+                        out.error_msg = "Names refer to each other too deeply";
+                        return false;
+                    }
+                    const int saved = cur;
+                    cur = bd.def_scope;
+                    const bool ok = emit_node(*bd.node);
+                    cur = saved;
+                    --expand_depth;
+                    return ok;
+                }
+                const AstNode* d = defined_name(node.op);
+                if (!d) {
+                    if (out.error_msg.empty()) out.error_msg = "Unknown name: " + node.op;
+                    out.fail_code = ErrorCode::NameError;
+                    return false;
+                }
+                if (is_lambda(*d)) {
+                    out.error_msg = "LAMBDA " + node.op + " must be called with arguments";
+                    return false;
+                }
+                if (++expand_depth > 32) {
+                    out.error_msg = "Names refer to each other too deeply";
+                    return false;
+                }
+                const int saved = cur;
+                cur = -1; // a defined name does not see the LET variables around its use
+                const bool ok = emit_node(*d);
+                cur = saved;
+                --expand_depth;
+                return ok;
+            }
+            case AstNode::Kind::StructRef: {
+                auto rr = struct_range(node);
+                if (!rr) return false;
+                const uint32_t ridx = add_range_ref(*rr);
+                out.code.push_back({node.at ? Opcode::LoadRangeAt : Opcode::LoadRange, ridx, 0});
+                return true;
+            }
             case AstNode::Kind::Literal: {
                 uint32_t idx = add_const(node.lit);
                 out.code.push_back({Opcode::PushConst, idx, 0});
@@ -986,6 +1291,58 @@ public:
                     return true;
                 }
 
+                if (node.op == "LET") {
+                    const size_t n = node.children.size();
+                    if (n < 3 || n % 2 == 0) {
+                        out.error_msg = "LET expects name, value pairs and a calculation";
+                        return false;
+                    }
+                    const int saved = cur;
+                    for (size_t i = 0; i + 1 < n; i += 2) {
+                        const AstNode& nm = *node.children[i];
+                        if (nm.kind != AstNode::Kind::Name) {
+                            out.error_msg = "LET names must be plain names";
+                            cur = saved;
+                            return false;
+                        }
+                        const AstNode& val = *node.children[i + 1];
+                        Binding b;
+                        b.name = nm.op;
+                        if (bind_as_alias(val)) {
+                            b.alias = true;
+                            b.node = &val;
+                            b.def_scope = cur;
+                        } else {
+                            if (!emit_node(val)) { cur = saved; return false; }
+                            b.slot = out.local_count++;
+                            out.code.push_back({Opcode::StoreLocal, b.slot, 0});
+                        }
+                        push_binding(std::move(b));
+                    }
+                    const bool ok = emit_node(*node.children.back());
+                    cur = saved;
+                    return ok;
+                }
+                if (node.op == "LAMBDA") {
+                    out.error_msg = "A LAMBDA must be called: =LAMBDA(x, x*2)(5), or define it as a name";
+                    return false;
+                }
+                if (node.op == "#INVOKE") {
+                    std::vector<const AstNode*> args;
+                    for (size_t i = 1; i < node.children.size(); ++i) args.push_back(node.children[i].get());
+                    return emit_invoke(*node.children[0], cur, args);
+                }
+                if (!find_function(node.op) && node.op != "IF" && node.op != "WASM" && node.op.rfind("WASM.", 0) != 0 &&
+                    node.op != "ANCHORARRAY" && (find_binding(node.op) >= 0 || defined_name(node.op))) {
+                    // A LET variable or defined name holding a LAMBDA, called like a function
+                    AstNode callee;
+                    callee.kind = AstNode::Kind::Name;
+                    callee.op = node.op;
+                    std::vector<const AstNode*> args;
+                    for (const auto& ch : node.children) args.push_back(ch.get());
+                    return emit_invoke(callee, cur, args);
+                }
+
                 if (node.op == "WASM") {
                     if (node.children.size() < 2) {
                         out.error_msg = "WASM expects (module, func, args...)";
@@ -1035,8 +1392,17 @@ public:
                 // Layout: [LoadRangeAgg] [Jmp end] [general call] end. The VM skips the Jmp and runs
                 // the general call when the columnar summary cannot be exact for the range.
                 std::optional<size_t> fast_jmp;
-                if (agg_op.has_value() && node.children.size() == 1 && node.children[0]->kind == AstNode::Kind::Range) {
-                    uint32_t ridx = add_range_ref(node.children[0]->range);
+                std::optional<RangeRefSpec> agg_range;
+                if (agg_op.has_value() && node.children.size() == 1) {
+                    if (node.children[0]->kind == AstNode::Kind::Range) agg_range = node.children[0]->range;
+                    else if (node.children[0]->kind == AstNode::Kind::Name ||
+                             (node.children[0]->kind == AstNode::Kind::StructRef && !node.children[0]->at)) {
+                        agg_range = as_range_arg(*node.children[0]);
+                        if (!agg_range && !out.error_msg.empty()) return false;
+                    }
+                }
+                if (agg_range) {
+                    uint32_t ridx = add_range_ref(*agg_range);
                     out.code.push_back({Opcode::LoadRangeAgg, ridx, static_cast<uint32_t>(*agg_op)});
                     fast_jmp = out.code.size();
                     out.code.push_back({Opcode::Jmp, 0, 0});
@@ -1049,6 +1415,7 @@ public:
                 }
                 if (!spec) {
                     out.error_msg = "Unknown function: " + node.op;
+                    out.fail_code = ErrorCode::NameError; // may be a LAMBDA name defined later
                     return false;
                 }
                 const size_t argc = node.children.size();
@@ -1065,7 +1432,15 @@ public:
                 site.func_id = static_cast<uint32_t>(spec->id);
                 for (size_t i = 0; i < argc; ++i) {
                     const AstNode& ch = *node.children[i];
-                    if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Range) {
+                    std::optional<RangeRefSpec> named;
+                    if (accepts_range(spec->ranges, i) &&
+                        (ch.kind == AstNode::Kind::Name || (ch.kind == AstNode::Kind::StructRef && !ch.at))) {
+                        named = as_range_arg(ch);
+                        if (!named && !out.error_msg.empty()) return false;
+                    }
+                    if (named) {
+                        site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(*named)));
+                    } else if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Range) {
                         site.arg_sources.push_back(static_cast<int32_t>(add_range_ref(ch.range)));
                     } else if (accepts_range(spec->ranges, i) && ch.kind == AstNode::Kind::Cell && ch.op != "#") {
                         RangeRefSpec one{ch.cell.sheet, ch.cell.coord, ch.cell.coord};
@@ -3829,12 +4204,13 @@ CellValue coerce_numeric_text(CellValue v) {
 DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, bool record_trace) {
     DebugEvalResult res;
     if (!formula.compile_ok) {
-        res.value = CellValue::from_error(ErrorCode::ValueError);
+        res.value = CellValue::from_error(formula.fail_code);
         return res;
     }
 
     std::vector<CellValue> stack;
     stack.reserve(32);
+    std::vector<CellValue> locals(formula.local_count);
 
     std::vector<uint32_t> array_branches;
     size_t pc = 0;
@@ -3853,6 +4229,37 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
         std::string detail;
 
         switch (ins.op) {
+            case Opcode::StoreLocal: {
+                if (stack.empty() || ins.arg0 >= locals.size()) { stack.push_back(CellValue::from_error(ErrorCode::ValueError)); break; }
+                locals[ins.arg0] = std::move(stack.back());
+                stack.pop_back();
+                break;
+            }
+            case Opcode::LoadLocal: {
+                stack.push_back(ins.arg0 < locals.size() ? locals[ins.arg0] : CellValue::from_error(ErrorCode::ValueError));
+                if (record_trace) detail = stack.back().to_display_string(true);
+                break;
+            }
+            case Opcode::LoadRangeAt: {
+                // [@Column]: the cell of this row (implicit intersection)
+                const RangeRefSpec& rng = formula.range_refs[ins.arg0];
+                std::string_view sh = rng.sheet.empty() ? ctx.current_sheet : rng.sheet;
+                if (!ctx.current_cell || !ctx.resolve_cell || ctx.current_cell->row < rng.start.row || ctx.current_cell->row > rng.end.row) {
+                    stack.push_back(CellValue::from_error(ErrorCode::ValueError));
+                    break;
+                }
+                const uint64_t row = ctx.current_cell->row;
+                if (rng.start.col == rng.end.col) {
+                    stack.push_back(ctx.resolve_cell(sh, CellCoord{row, rng.start.col}));
+                } else {
+                    std::vector<CellValue> cells;
+                    for (uint32_t c = rng.start.col; c <= rng.end.col; ++c) cells.push_back(ctx.resolve_cell(sh, CellCoord{row, c}));
+                    const auto nc = static_cast<uint32_t>(cells.size());
+                    stack.push_back(CellValue::from_array(ArrayValue::make(1, nc, std::move(cells))));
+                }
+                if (record_trace) detail = "row " + std::to_string(row + 1) + " -> " + stack.back().to_display_string(true);
+                break;
+            }
             case Opcode::PushConst: {
                 const CellValue& c = formula.constants[ins.arg0];
                 stack.push_back(c);
@@ -4404,6 +4811,20 @@ std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn, bool
             i = j;
             continue;
         }
+        if (c == '[') {
+            // A structured reference names a column, never a cell: copy it unchanged
+            size_t j = i + 1;
+            int depth = 1;
+            while (j < n && depth > 0) {
+                if (f[j] == '\'' && j + 1 < n) { j += 2; continue; }
+                if (f[j] == '[') ++depth;
+                else if (f[j] == ']') --depth;
+                ++j;
+            }
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
         if (std::isdigit(c) || (c == '.' && i + 1 < n && std::isdigit(static_cast<unsigned char>(f[i + 1])))) {
             size_t j = scan_number(f, i);
             out.append(f.substr(i, j - i));
@@ -4413,6 +4834,11 @@ std::string rewrite_formula_refs(std::string_view f, const RefRewriter& fn, bool
         if (is_ident_start(c)) {
             size_t j = ident_word_end(f, i);
             std::string_view word = f.substr(i, j - i);
+            if (j < n && f[j] == '[') { // Table[Column]: the table is a sheet name, not a reference
+                out.append(word);
+                i = j;
+                continue;
+            }
             if (j < n && f[j] == '(') {
                 out.append(word);
                 i = j;
@@ -4479,6 +4905,179 @@ std::string formula_after_row_delete(
         o.b = hi;
         return o;
     });
+}
+
+namespace {
+// Splits the text inside a structured reference's brackets into a prefix ("@", "@[", "[#This Row],[")
+// the column name (unescaped) and a suffix ("]" ...), so the name can be replaced in place
+struct StructParts {
+    std::string prefix, column, suffix;
+    bool at = false;
+};
+std::optional<StructParts> split_struct(std::string_view inner) {
+    StructParts parts;
+    std::string_view body = inner;
+    const std::string upper = ascii_upper(body);
+    if (upper.rfind("[#THIS ROW],", 0) == 0) {
+        parts.at = true;
+        parts.prefix = std::string(body.substr(0, 12));
+        body = body.substr(12);
+    } else if (!body.empty() && body.front() == '@') {
+        parts.at = true;
+        parts.prefix = "@";
+        body = body.substr(1);
+    }
+    if (body.size() >= 2 && body.front() == '[' && body.back() == ']') {
+        parts.prefix += "[";
+        parts.suffix = "]";
+        body = body.substr(1, body.size() - 2);
+    }
+    if (body.empty() || body.front() == '#') return std::nullopt;
+    for (size_t k = 0; k < body.size(); ++k) {
+        if (body[k] == '\'' && k + 1 < body.size()) { parts.column.push_back(body[++k]); continue; }
+        if (body[k] == '[' || body[k] == ']') return std::nullopt;
+        parts.column.push_back(body[k]);
+    }
+    return parts;
+}
+std::string escape_struct_name(std::string_view name) {
+    std::string out;
+    for (char ch : name) {
+        if (ch == '[' || ch == ']' || ch == '#' || ch == '\'') out.push_back('\'');
+        out.push_back(ch);
+    }
+    return out;
+}
+// Visits Table[...] / [...] groups outside string literals. The callback gets the table (empty when
+// none) and the bracket contents and returns the replacement text for the whole group, or nullopt
+template <class F>
+std::string map_struct_refs(std::string_view f, F&& fn) {
+    std::string out;
+    size_t i = 0;
+    const size_t n = f.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(f[i]);
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (f[j] == '"' && j + 1 < n && f[j + 1] == '"') { j += 2; continue; }
+                if (f[j] == '"') { ++j; break; }
+                ++j;
+            }
+            out.append(f.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        std::string table;
+        size_t start = i;
+        size_t bracket = std::string_view::npos;
+        if (c == '\'') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (f[j] == '\'' && j + 1 < n && f[j + 1] == '\'') { table.push_back('\''); j += 2; continue; }
+                if (f[j] == '\'') { ++j; break; }
+                table.push_back(f[j++]);
+            }
+            if (j < n && f[j] == '[') bracket = j;
+            else { out.append(f.substr(i, j - i)); i = j; continue; }
+        } else if (is_ident_start(c)) {
+            size_t j = ident_word_end(f, i);
+            if (j < n && f[j] == '[') {
+                table = std::string(f.substr(i, j - i));
+                bracket = j;
+            } else {
+                out.append(f.substr(i, j - i));
+                i = j;
+                continue;
+            }
+        } else if (c == '[') {
+            bracket = i;
+        } else {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        size_t j = bracket + 1;
+        int depth = 1;
+        while (j < n && depth > 0) {
+            if (f[j] == '\'' && j + 1 < n) { j += 2; continue; }
+            if (f[j] == '[') ++depth;
+            else if (f[j] == ']') --depth;
+            ++j;
+        }
+        if (depth != 0) { out.append(f.substr(start)); break; }
+        const std::string_view inner = f.substr(bracket + 1, j - bracket - 2);
+        if (auto rep = fn(table, inner)) out += *rep;
+        else out.append(f.substr(start, j - start));
+        i = j;
+    }
+    return out;
+}
+} // namespace
+
+std::string formula_after_column_rename(std::string_view formula, std::string_view host_sheet, std::string_view sheet,
+                                        std::string_view old_name, std::string_view new_name) {
+    return map_struct_refs(formula, [&](const std::string& table, std::string_view inner) -> std::optional<std::string> {
+        const std::string_view target = table.empty() ? host_sheet : std::string_view(table);
+        if (!iequals(target, sheet)) return std::nullopt;
+        auto parts = split_struct(inner);
+        if (!parts || !iequals(parts->column, old_name)) return std::nullopt;
+        std::string lead;
+        if (!table.empty()) lead = quote_sheet_name_if_needed(table);
+        return lead + "[" + parts->prefix + escape_struct_name(new_name) + parts->suffix + "]";
+    });
+}
+
+std::string expand_structured_refs(std::string_view formula, const NameScope& scope, std::optional<uint64_t> host_row) {
+    return map_struct_refs(formula, [&](const std::string& table, std::string_view inner) -> std::optional<std::string> {
+        auto parts = split_struct(inner);
+        if (!parts || !scope.column_index) return std::nullopt;
+        const std::string sheet = table.empty() ? scope.host_sheet : table;
+        auto col = scope.column_index(sheet, parts->column);
+        if (!col) return std::nullopt;
+        std::string letters = CellCoord{0, *col}.to_a1();
+        letters.pop_back(); // drop the row number
+        std::string lead;
+        if (!table.empty()) lead = quote_sheet_name_if_needed(table) + "!";
+        if (parts->at && host_row) return lead + letters + std::to_string(*host_row + 1);
+        return lead + "$" + letters + ":$" + letters;
+    });
+}
+
+std::set<std::string> lambda_parameter_names(std::string_view formula) {
+    std::set<std::string> out;
+    std::string perr;
+    auto ast = parse_formula_ast(formula, perr);
+    if (!ast) return out;
+    std::vector<const AstNode*> todo{ast.get()};
+    while (!todo.empty()) {
+        const AstNode* n = todo.back();
+        todo.pop_back();
+        if (n->kind == AstNode::Kind::Call && !n->children.empty()) {
+            if (n->op == "LET") {
+                for (size_t i = 0; i + 1 < n->children.size(); i += 2)
+                    if (n->children[i]->kind == AstNode::Kind::Name) out.insert(n->children[i]->op);
+            } else if (n->op == "LAMBDA") {
+                for (size_t i = 0; i + 1 < n->children.size(); ++i)
+                    if (n->children[i]->kind == AstNode::Kind::Name) out.insert(n->children[i]->op);
+            }
+        }
+        for (const auto& ch : n->children) todo.push_back(ch.get());
+    }
+    return out;
+}
+
+bool valid_defined_name(std::string_view name) {
+    if (name.empty() || name.size() > 255) return false;
+    const auto first = static_cast<unsigned char>(name.front());
+    if (!(std::isalpha(first) || first == '_' || first == '\\' || first >= 0x80)) return false;
+    for (unsigned char ch : name)
+        if (!(std::isalnum(ch) || ch == '_' || ch == '.' || ch == '\\' || ch >= 0x80)) return false;
+    const std::string up = ascii_upper(name);
+    if (up == "R" || up == "C" || up == "TRUE" || up == "FALSE") return false;
+    if (parse_ref_part(name) || parse_col_letters(name)) return false; // A1, XFD, $B$2
+    if (find_function(up) || up == "LET" || up == "LAMBDA" || up == "IF" || up.rfind("WASM", 0) == 0) return false;
+    return true;
 }
 
 std::string formula_after_rows_delete(
@@ -4584,7 +5183,25 @@ std::vector<std::string> builtin_function_names() {
     return names;
 }
 
-std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view raw_formula) {
+namespace {
+std::unique_ptr<AstNode> parse_formula_ast(std::string_view text, std::string& error) {
+    std::string_view expr_sv = trim_sv(text);
+    if (!expr_sv.empty() && expr_sv.front() == '=') expr_sv.remove_prefix(1);
+    if (trim_sv(expr_sv).empty()) {
+        error = "Empty formula";
+        return nullptr;
+    }
+    Parser parser(tokenize(expr_sv));
+    auto ast = parser.parse_expr();
+    if (!ast || !parser.error.empty() || !parser.at_end()) {
+        error = parser.error.empty() ? "Unexpected trailing tokens in formula" : parser.error;
+        return nullptr;
+    }
+    return ast;
+}
+} // namespace
+
+std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view raw_formula, const NameScope* scope) {
     auto res = std::make_shared<CompiledFormula>();
     res->raw_formula = std::string(raw_formula);
 
@@ -4606,10 +5223,13 @@ std::shared_ptr<const CompiledFormula> FormulaCompiler::compile(std::string_view
     }
 
     CompilerCtx ctx;
+    ctx.scope = scope;
     ctx.out.raw_formula = res->raw_formula;
     ctx.out.may_spill = may_return_array(*ast);
     if (!ctx.emit_node(*ast)) {
         res->error_msg = ctx.out.error_msg;
+        res->fail_code = ctx.out.fail_code;
+        res->uses_names = ctx.out.uses_names || ctx.out.fail_code == ErrorCode::NameError;
         return res;
     }
     ctx.out.code.push_back({Opcode::Halt, 0, 0});

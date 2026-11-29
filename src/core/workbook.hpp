@@ -206,9 +206,18 @@ struct Sheet {
 };
 
 // Full copy of every sheet, captured before a structural edit so it can be undone
+// A workbook-level defined name: a constant, a reference, a formula or a =LAMBDA(...) function
+struct DefinedName {
+    std::string name;    // as the user wrote it (lookups ignore case)
+    std::string formula; // "=Sheet1!$A$2:$A$100", "=0.1", "=LAMBDA(x, y, x*y)"
+    std::string comment;
+    bool operator==(const DefinedName&) const = default;
+};
+
 struct WorkbookSnapshot {
     std::vector<Sheet> sheets;
     std::optional<ExchangeRateTable> fx; // workbook exchange rates at capture time
+    std::optional<std::map<std::string, DefinedName>> names;
 };
 
 // Outcome of checking a sheet (or an import) against its column contracts
@@ -342,6 +351,20 @@ public:
     bool undo(const std::string& author = "human");
     bool redo(const std::string& author = "human");
     void clear_undo_history();
+
+    // ---- Defined names (Name Manager) ----
+    // Creates or replaces a name. Every formula that uses it is compiled again; undoable.
+    bool define_name(const std::string& name, const std::string& formula, std::string& out_error, const std::string& comment = "");
+    bool remove_name(const std::string& name, std::string& out_error);
+    [[nodiscard]] std::vector<DefinedName> defined_names() const;
+    [[nodiscard]] const DefinedName* find_name(std::string_view name) const;
+    // Names and structured column references a formula in `host_sheet` is compiled against
+    [[nodiscard]] NameScope name_scope(const std::string& host_sheet) const;
+    [[nodiscard]] std::shared_ptr<const CompiledFormula> compile_formula(std::string_view formula, const std::string& host_sheet) const;
+    // Recompiles formulas that read names or structured references (after names or columns change)
+    void recompile_named_formulas();
+    // Loading: replaces the whole table without undo or recompilation
+    void load_defined_names(std::vector<DefinedName> names, bool replace = true);
     // Lets an importer drop the undo steps of its own internal edits (an import is one step)
     [[nodiscard]] size_t undo_depth() const noexcept { return undo_stack_.size(); }
     void truncate_undo(size_t depth) {
@@ -527,6 +550,8 @@ private:
     // While set_cells_batch runs, set_cell collects its recalculation roots here and the batch
     // recalculates once at the end (was: one full dependent recalculation per edited cell)
     std::vector<FullCellKey>* deferred_recalc_ = nullptr;
+    std::map<std::string, DefinedName> names_; // upper-case name -> definition
+    uint64_t names_gen_ = 0;                   // bumped when names change (format-rule cache key)
     // Anchors (spilled or #SPILL!-blocked) whose target block contains coord, excluding coord itself
     [[nodiscard]] std::vector<CellCoord> anchors_covering(const Sheet& sh, CellCoord coord) const;
     // Row/column structural shifts of styles, rules, filter, charts

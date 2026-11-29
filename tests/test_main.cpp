@@ -4878,6 +4878,153 @@ bool test_roadmap_functions() {
     }
     return true;
 }
+// 58. Roadmap: LET, LAMBDA, defined names (Name Manager) and structured column references, with
+//     undo, .aegis and xlsx round trips
+bool test_roadmap_names_and_lambda() {
+    using namespace aegis;
+    std::string err;
+    auto disp = [](Workbook& wb, const char* sheet, CellCoord at) { return wb.get_display_value(sheet, at); };
+
+    // --- LET and LAMBDA ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {0, 0}, "1");
+        wb.set_cell("Sheet1", {1, 0}, "2");
+        wb.set_cell("Sheet1", {2, 0}, "3");
+        const std::pair<const char*, const char*> cases[] = {
+            {"=LET(x, 2, y, x*3, x+y)", "8"},
+            {"=LET(r, A1:A3, SUM(r)+INDEX(r, 2))", "8"},
+            {"=LAMBDA(a, b, a*b)(3, 4)", "12"},
+            {"=LET(f, LAMBDA(x, x+1), f(f(1)))", "3"},
+            {"=LET(k, 10, f, LAMBDA(x, x+k), f(5))", "15"},
+            {"=LET(x, 5, LET(x, x*2, x)+x)", "15"},
+            {"=LET(total, SUM(A1:A3), IF(total>5, \"big\", \"small\"))", "big"},
+        };
+        uint64_t row = 0;
+        for (const auto& [f, want] : cases) {
+            auto r = wb.set_cell("Sheet1", {row, 2}, f);
+            EXPECT_TRUE(r.ok);
+            if (!r.ok) std::cout << "  " << f << ": " << r.error << "\n";
+            EXPECT_EQ(disp(wb, "Sheet1", {row, 2}), std::string(want));
+            ++row;
+        }
+        // Inputs update through LET bindings
+        wb.set_cell("Sheet1", {0, 0}, "10");
+        EXPECT_EQ(disp(wb, "Sheet1", {1, 2}), std::string("17"));
+        EXPECT_TRUE(!wb.set_cell("Sheet1", {9, 2}, "=LAMBDA(x, x)").ok);    // a LAMBDA must be called
+        EXPECT_TRUE(!wb.set_cell("Sheet1", {9, 2}, "=LET(x, 1)").ok);       // no calculation
+        EXPECT_TRUE(!wb.set_cell("Sheet1", {9, 2}, "=undefined_name+1").ok);
+    }
+
+    // --- Defined names: constants, ranges, formulas, LAMBDA functions; undo; row edits ---
+    {
+        Workbook wb = create_blank_workbook();
+        for (uint64_t r = 0; r < 3; ++r) wb.set_cell("Sheet1", {r, 0}, std::to_string((r + 1) * 100));
+        EXPECT_TRUE(wb.define_name("TaxRate", "0.1", err));
+        EXPECT_TRUE(wb.define_name("Sales", "=Sheet1!$A$1:$A$3", err));
+        EXPECT_TRUE(wb.define_name("WithTax", "=LAMBDA(x, x*(1+TaxRate))", err));
+        EXPECT_TRUE(!wb.define_name("A1", "=1", err));
+        EXPECT_TRUE(!wb.define_name("SUM", "=1", err));
+        EXPECT_TRUE(!wb.define_name("two words", "=1", err));
+        wb.set_cell("Sheet1", {0, 1}, "=SUM(Sales)*TaxRate");
+        wb.set_cell("Sheet1", {1, 1}, "=WithTax(200)");
+        wb.set_cell("Sheet1", {2, 1}, "=taxrate*10"); // names ignore case
+        EXPECT_EQ(disp(wb, "Sheet1", {0, 1}), std::string("60"));
+        EXPECT_EQ(disp(wb, "Sheet1", {1, 1}), std::string("220"));
+        EXPECT_EQ(disp(wb, "Sheet1", {2, 1}), std::string("1"));
+        EXPECT_TRUE(wb.define_name("TaxRate", "0.2", err)); // every user recalculates
+        EXPECT_EQ(disp(wb, "Sheet1", {0, 1}), std::string("120"));
+        EXPECT_EQ(disp(wb, "Sheet1", {1, 1}), std::string("240"));
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_EQ(disp(wb, "Sheet1", {0, 1}), std::string("60"));
+        EXPECT_TRUE(wb.remove_name("TaxRate", err));
+        EXPECT_EQ(disp(wb, "Sheet1", {0, 1}), std::string("#NAME?"));
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_EQ(disp(wb, "Sheet1", {0, 1}), std::string("60"));
+        // A name's reference follows row inserts like a cell formula does
+        EXPECT_TRUE(wb.insert_row("Sheet1", 0, err));
+        EXPECT_EQ(wb.find_name("sales")->formula, std::string("=Sheet1!$A$2:$A$4"));
+        EXPECT_EQ(disp(wb, "Sheet1", {1, 1}), std::string("60"));
+        // Recursion is refused, not an endless expansion
+        EXPECT_TRUE(wb.define_name("Fact", "=LAMBDA(n, IF(n<=1, 1, n*Fact(n-1)))", err));
+        EXPECT_TRUE(!wb.set_cell("Sheet1", {5, 1}, "=Fact(5)").ok);
+
+        // .aegis keeps names
+        security::CryptoKeyStore ks;
+        const auto path = std::filesystem::temp_directory_path() / "aegis_r4_names.aegis";
+        const std::string p8 = security::fs_path_to_utf8(path);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p8, err));
+        EXPECT_EQ(back.defined_names().size(), size_t(4));
+        EXPECT_EQ(disp(back, "Sheet1", {1, 1}), std::string("60"));
+        EXPECT_EQ(disp(back, "Sheet1", {2, 1}), std::string("220"));
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        // xlsx keeps names and LET / LAMBDA formulas (_xlfn. / _xlpm. prefixes)
+        wb.set_cell("Sheet1", {6, 1}, "=LET(x, 4, y, x*x, y+1)");
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+        Workbook xb;
+        auto im = io::import_xlsx(xb, bytes);
+        EXPECT_TRUE(im.ok);
+        EXPECT_TRUE(xb.find_name("WithTax") != nullptr);
+        EXPECT_EQ(disp(xb, "Sheet1", {2, 1}), std::string("220"));
+        EXPECT_EQ(disp(xb, "Sheet1", {6, 1}), std::string("17"));
+        {
+            const auto ftxt = xb.get_sheet("Sheet1")->columns[1].get_formula(6).value_or("");
+            if (ftxt != "=LET(x, 4, y, x*x, y+1)") std::cout << "  got: " << ftxt << "\n";
+            EXPECT_EQ(ftxt, std::string("=LET(x, 4, y, x*x, y+1)"));
+        }
+    }
+
+    // --- Structured references: Sheet[Column] and [@Column]; renames follow; xlsx gets A1 refs ---
+    {
+        Workbook wb;
+        wb.create_sheet("Sales", {{"Qty", StrongType::Any, {}, false, ""}, {"Price", StrongType::Any, {}, false, ""},
+                                  {"Total", StrongType::Any, {}, false, ""}});
+        const char* qty[] = {"2", "5", "1"};
+        const char* price[] = {"100", "20", "7"};
+        for (uint64_t r = 0; r < 3; ++r) {
+            wb.set_cell("Sales", {r, 0}, qty[r]);
+            wb.set_cell("Sales", {r, 1}, price[r]);
+            EXPECT_TRUE(wb.set_cell("Sales", {r, 2}, "=[@Qty]*[@Price]").ok);
+        }
+        EXPECT_EQ(disp(wb, "Sales", {0, 2}), std::string("200"));
+        EXPECT_EQ(disp(wb, "Sales", {2, 2}), std::string("7"));
+        wb.create_sheet("Report", {{"X", StrongType::Any, {}, false, ""}});
+        wb.set_cell("Report", {0, 0}, "=SUM(Sales[Total])");
+        wb.set_cell("Report", {1, 0}, "=COUNT(Sales[Qty])");
+        EXPECT_EQ(disp(wb, "Report", {0, 0}), std::string("307"));
+        EXPECT_EQ(disp(wb, "Report", {1, 0}), std::string("3"));
+        wb.set_cell("Sales", {1, 0}, "6"); // dependents follow
+        EXPECT_EQ(disp(wb, "Sales", {1, 2}), std::string("120"));
+        EXPECT_EQ(disp(wb, "Report", {0, 0}), std::string("327"));
+        EXPECT_TRUE(!wb.set_cell("Report", {2, 0}, "=SUM(Sales[Nope])").ok);
+
+        ColumnSchema renamed = wb.get_sheet("Sales")->columns[0].schema;
+        renamed.name = "Quantity";
+        EXPECT_TRUE(wb.update_column_schema("Sales", 0, renamed, err));
+        EXPECT_EQ(wb.get_sheet("Sales")->columns[2].get_formula(0).value_or(""), std::string("=[@Quantity]*[@Price]"));
+        EXPECT_EQ(wb.get_sheet("Report")->columns[0].get_formula(1).value_or(""), std::string("=COUNT(Sales[Quantity])"));
+        EXPECT_EQ(disp(wb, "Report", {0, 0}), std::string("327"));
+
+        // A column inserted before the referenced ones does not break them (resolved by name)
+        EXPECT_TRUE(wb.insert_column("Sales", 0, err));
+        EXPECT_EQ(disp(wb, "Sales", {0, 3}), std::string("200"));
+        EXPECT_EQ(disp(wb, "Report", {0, 0}), std::string("327"));
+
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+        Workbook xb;
+        EXPECT_TRUE(io::import_xlsx(xb, bytes).ok);
+        EXPECT_EQ(disp(xb, "Report", {0, 0}), std::string("327"));
+        EXPECT_EQ(disp(xb, "Sales", {1, 3}), std::string("120"));
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     if (!aegis::security::platform_crypto_available() && needs_platform_crypto(name)) {
         std::cout << "[SKIP] " << name << " (no AES-256-GCM backend on this platform; encryption fails closed)\n";
@@ -4955,6 +5102,7 @@ int main() {
     run_test("55. Review round 3 (P2): xlsx headers/times/streamed ZIP/WASM, sort, #SPILL! recovery, XLOOKUP", test_review3_p2_xlsx_and_formulas);
     run_test("56. Platform crypto: AES-256-GCM where available, fail-closed elsewhere", test_platform_crypto_fail_closed);
     run_test("57. Roadmap: date-time values, time/work-day functions, SUBTOTAL/AGGREGATE, statistics, finance", test_roadmap_functions);
+    run_test("58. Roadmap: LET, LAMBDA, defined names, structured references (+ undo, .aegis, xlsx)", test_roadmap_names_and_lambda);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

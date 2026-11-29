@@ -461,6 +461,17 @@ bool save_aegis_file(
         fx["rates"] = std::move(rates);
         root["fx"] = std::move(fx);
     }
+    if (const auto names = wb.defined_names(); !names.empty()) {
+        JsonArray arr;
+        for (const auto& d : names) {
+            JsonValue o = JsonValue::object();
+            o["name"] = d.name;
+            o["formula"] = d.formula;
+            if (!d.comment.empty()) o["comment"] = d.comment;
+            arr.push_back(std::move(o));
+        }
+        root["names"] = std::move(arr);
+    }
 
     // 3. Git commit history (with unified audit metadata)
     JsonArray commits_arr;
@@ -1071,6 +1082,18 @@ bool load_aegis_file(
         }
     }
 
+    if (const auto* nv = root.get("names"); nv && nv->as_array()) {
+        std::vector<DefinedName> names;
+        for (const auto& o : *nv->as_array()) {
+            const auto* n = o.get("name");
+            const auto* f = o.get("formula");
+            if (!n || !f || !n->as_string() || !f->as_string() || f->as_string()->size() > 64 * 1024) continue;
+            DefinedName d{*n->as_string(), *f->as_string(), {}};
+            if (const auto* c = o.get("comment"); c && c->as_string()) d.comment = *c->as_string();
+            names.push_back(std::move(d));
+        }
+        wb.load_defined_names(std::move(names));
+    }
     if (const auto* fx = root.get("fx"); fx && fx->is_object()) {
         ExchangeRateTable table;
         if (const auto* vd = fx->get("valuation_date"); vd && vd->as_string()) table.valuation_date = IsoDate::parse(*vd->as_string());
