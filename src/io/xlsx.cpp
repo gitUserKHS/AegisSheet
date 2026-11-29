@@ -20,6 +20,9 @@
 
 namespace aegis::io {
 
+// Hidden defined name marking row 1 of a sheet as AegisSheet's column-name header row
+inline constexpr const char* kSchemaHeaderName = "_AegisSchemaHeader";
+
 // ============================================================================
 // CRC-32 (IEEE 802.3, as used by ZIP)
 // ============================================================================
@@ -916,10 +919,19 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     const bool import_workbook = wb.sheet_names().empty();
     std::string workbook_code_name;
     bool date1904 = false;
+    std::set<size_t> schema_header_sheets; // sheets whose row 1 holds AegisSheet column names
     {
         SaxHandler h;
         h.on_start = [&](std::string_view name, const XmlAttrs& a, bool) {
-            if (name == "sheet") {
+            if (name == "definedName") {
+                const auto* n = attr(a, "name");
+                const auto* local = attr(a, "localSheetId");
+                if (n && local && *n == kSchemaHeaderName) {
+                    size_t idx = 0;
+                    auto [p, ec] = std::from_chars(local->data(), local->data() + local->size(), idx);
+                    if (ec == std::errc{} && p == local->data() + local->size()) schema_header_sheets.insert(idx);
+                }
+            } else if (name == "sheet") {
                 SheetRef s;
                 if (const auto* v = attr(a, "name")) s.name = *v;
                 if (const auto* v = attr(a, "id")) s.rid = *v;
@@ -1000,6 +1012,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
 
     // 3. Styles -> which cell formats are dates
     std::vector<bool> xf_is_date;
+    std::vector<std::string> xf_date_code;
     std::vector<std::optional<Unit>> xf_unit;
     std::vector<CellStyle> xf_style; // presentation part of each cellXfs entry
     std::vector<CellStyle> dxf_style; // differential formats used by conditional formatting
@@ -1024,7 +1037,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 return x;
             };
             static const std::map<int, std::string> kBuiltinNumFmt = {
-                {3, "#,##0"}, {4, "#,##0.00"}, {9, "0%"}, {10, "0.00%"}, {11, "0.00E+00"}};
+                {3, "#,##0"}, {4, "#,##0.00"}, {9, "0%"}, {10, "0.00%"}, {11, "0.00E+00"},
+                // built-in time formats: the value stays a number (a fraction of a day)
+                {18, "h:mm AM/PM"}, {19, "h:mm:ss AM/PM"}, {20, "h:mm"}, {21, "h:mm:ss"},
+                {45, "mm:ss"}, {46, "h:mm:ss"}, {47, "mm:ss"}};
             SaxHandler h;
             h.on_start = [&](std::string_view name, const XmlAttrs& a, bool self_closing) {
                 if (name == "borders")
@@ -1086,6 +1102,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     int id = 0;
                     if (const std::string* v = attr(a, "numFmtId")) id = std::atoi(v->c_str());
                     bool is_date = is_builtin_date_numfmt(id);
+                    // Format to show a date that carries a time of day (kept as its serial number)
+                    std::string date_code = id == 22 ? "yyyy-mm-dd h:mm" : "yyyy-mm-dd";
                     std::optional<Unit> unit;
                     CellStyle st;
                     if (const auto* border = attr(a, "borderId")) {
@@ -1094,6 +1112,15 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     }
                     if (auto it = custom.find(id); it != custom.end()) {
                         is_date = is_date_format_code(it->second);
+                        if (is_date) {
+                            date_code.clear();
+                            int depth = 0;
+                            for (char ch : it->second) { // [$-412] locale tags and [h] brackets
+                                if (ch == '[') ++depth;
+                                else if (ch == ']') { if (depth) --depth; }
+                                else if (!depth) date_code.push_back(ch);
+                            }
+                        }
                         if (!is_date) unit = unit_from_format_code(it->second);
                         if (!is_date && !unit) {
                             std::string code;
@@ -1126,6 +1153,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     }
                     if (fill_id >= 2 && static_cast<size_t>(fill_id) < fills.size()) st.fill_color = fills[static_cast<size_t>(fill_id)];
                     xf_is_date.push_back(is_date);
+                    xf_date_code.push_back(std::move(date_code));
                     xf_unit.push_back(std::move(unit));
                     xf_style.push_back(std::move(st));
                     in_xf = !self_closing;
@@ -1180,9 +1208,11 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     }
 
     std::map<std::string,std::string> imported_names;
+    std::vector<std::string> header_sheets_imported;
     // 4. Worksheets
     uint64_t total_cells = 0;
-    for (const auto& sref : sheet_refs) {
+    for (size_t sheet_index = 0; sheet_index < sheet_refs.size(); ++sheet_index) {
+        const auto& sref = sheet_refs[sheet_index];
         auto rt = rel_targets.find(sref.rid);
         if (rt == rel_targets.end()) {
             rep.warnings.push_back("Skipped sheet '" + sref.name + "' (missing relationship)");
@@ -1200,6 +1230,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         if (!wb.create_sheet(sheet_name, {})) return fail("Could not create sheet '" + sheet_name + "'");
         Sheet* sh = wb.get_sheet(sheet_name);
         rep.sheets.push_back(sheet_name);
+        if (schema_header_sheets.contains(sheet_index)) header_sheets_imported.push_back(sheet_name);
 
         auto ensure_cols = [&](uint32_t col) {
             while (sh->columns.size() <= col) {
@@ -1334,8 +1365,17 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 if (ec != std::errc{}) {
                     val = CellValue::from_string(v);
                 } else if (style >= 0 && static_cast<size_t>(style) < xf_is_date.size() && xf_is_date[static_cast<size_t>(style)]) {
-                    auto dt = IsoDate::from_excel_serial(date1904 ? d + 1462.0 : d);
-                    val = dt ? CellValue::from_date(*dt) : CellValue::from_double(d);
+                    const double serial = date1904 ? d + 1462.0 : d;
+                    if (serial != std::floor(serial)) {
+                        // A date with a time of day: dates have no time part here, so keep the exact
+                        // serial number and show it with its format (was: the time was dropped)
+                        val = CellValue::from_double(serial);
+                        const auto si = static_cast<size_t>(style);
+                        if (si < xf_date_code.size() && !xf_date_code[si].empty()) sh->styles[cur].num_format = xf_date_code[si];
+                    } else {
+                        auto dt = IsoDate::from_excel_serial(serial);
+                        val = dt ? CellValue::from_date(*dt) : CellValue::from_double(d);
+                    }
                 } else {
                     Unit u{};
                     if (style >= 0 && static_cast<size_t>(style) < xf_unit.size() && xf_unit[static_cast<size_t>(style)]) {
@@ -1838,6 +1878,28 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         wb.code_name = std::move(workbook_code_name);
     }
     wb.rebuild_dag_and_recalc_all();
+
+    // Row 1 of a sheet exported with named columns holds those names, not data: give them back
+    // to the schema and remove the row, shifting formulas, merges, rules, panes and charts the
+    // same way a row deletion does. Without this every round trip added a row of headers.
+    const size_t undo_before = wb.undo_depth();
+    for (const auto& name : header_sheets_imported) {
+        Sheet* sh = wb.get_sheet(name);
+        if (!sh) continue;
+        std::vector<std::string> headers;
+        for (auto& col : sh->columns) headers.push_back(col.get_value(0).to_display_string(false));
+        std::string derr;
+        if (!wb.delete_rows(name, {0}, derr)) {
+            rep.warnings.push_back("Sheet '" + name + "': the header row was kept as data (" + derr + ")");
+            continue;
+        }
+        sh = wb.get_sheet(name);
+        for (size_t c = 0; c < sh->columns.size() && c < headers.size(); ++c) {
+            const std::string h(trim_sv(headers[c]));
+            if (!h.empty()) sh->columns[c].schema.name = h;
+        }
+    }
+    wb.truncate_undo(undo_before);
     return rep;
 }
 
@@ -2517,7 +2579,12 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                 std::string f_xml;
                 if (!enc) {
                     if (auto f = col.get_formula(r)) {
-                        if (ascii_upper(*f).find("WASM(") == std::string::npos) {
+                        // WASM UDFs (=WASM(...) and the =WASM.NAME(...) shorthand) do not exist in Excel,
+                        // which recalculates on load: only their cached value is written
+                        auto compiled_f = col.get_compiled_formula(r);
+                        const bool calls_wasm = compiled_f && std::any_of(compiled_f->code.begin(), compiled_f->code.end(),
+                            [](const Instruction& in) { return in.op == Opcode::CallWasm; });
+                        if (!calls_wasm && ascii_upper(*f).find("WASM(") == std::string::npos) {
                             std::string attrs;
                             if (auto sp = sh->spills.find(CellCoord{r, c}); sp != sh->spills.end()) {
                                 // Cell metadata marks this array as resizable in Excel.
@@ -2675,6 +2742,12 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             defined_names.push_back("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"" + std::to_string(si) +
                                     "\" hidden=\"1\">" + xml_escape(sheet_ref(sh->name.substr(0, 31), {hr, sh->filter.c0}, {lr, sh->filter.c1})) +
                                     "</definedName>");
+        }
+        if (shift) {
+            const uint32_t last_col = sh->columns.empty() ? 0 : static_cast<uint32_t>(sh->columns.size() - 1);
+            defined_names.push_back(std::string("<definedName name=\"") + kSchemaHeaderName + "\" localSheetId=\"" +
+                                    std::to_string(si) + "\" hidden=\"1\">" +
+                                    xml_escape(sheet_ref(sh->name.substr(0, 31), {0, 0}, {0, last_col})) + "</definedName>");
         }
         if (!sh->merges.empty()) {
             x += "<mergeCells count=\"" + std::to_string(sh->merges.size()) + "\">";

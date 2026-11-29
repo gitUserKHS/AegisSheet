@@ -22,6 +22,7 @@ struct ZipEntry {
     Bytes data;
     bool deflate = false;
     uint32_t declared_size = 0; // 0 = real size; otherwise lie about the uncompressed size
+    bool streamed = false;      // general-purpose bit 3: zero sizes locally, data descriptor after the data
 };
 
 inline void put16(Bytes& o, uint32_t v) { o.push_back(uint8_t(v)); o.push_back(uint8_t(v >> 8)); }
@@ -34,12 +35,15 @@ inline Bytes make_zip(const std::vector<ZipEntry>& entries) {
         const Bytes payload = e.deflate ? aegis::io::deflate_raw(e.data) : e.data;
         const uint32_t usize = e.declared_size ? e.declared_size : static_cast<uint32_t>(e.data.size());
         const uint32_t offset = static_cast<uint32_t>(out.size());
-        put32(out, 0x04034b50); put16(out, 20); put16(out, 0); put16(out, e.deflate ? 8 : 0);
-        put16(out, 0); put16(out, 0x21); put32(out, crc); put32(out, uint32_t(payload.size())); put32(out, usize);
+        const uint32_t flags = e.streamed ? 0x0008 : 0;
+        put32(out, 0x04034b50); put16(out, 20); put16(out, flags); put16(out, e.deflate ? 8 : 0);
+        put16(out, 0); put16(out, 0x21);
+        put32(out, e.streamed ? 0 : crc); put32(out, e.streamed ? 0 : uint32_t(payload.size())); put32(out, e.streamed ? 0 : usize);
         put16(out, uint32_t(e.name.size())); put16(out, 0);
         out.insert(out.end(), e.name.begin(), e.name.end());
         out.insert(out.end(), payload.begin(), payload.end());
-        put32(central, 0x02014b50); put16(central, 20); put16(central, 20); put16(central, 0);
+        if (e.streamed) { put32(out, 0x08074b50); put32(out, crc); put32(out, uint32_t(payload.size())); put32(out, usize); }
+        put32(central, 0x02014b50); put16(central, 20); put16(central, 20); put16(central, flags);
         put16(central, e.deflate ? 8 : 0); put16(central, 0); put16(central, 0x21); put32(central, crc);
         put32(central, uint32_t(payload.size())); put32(central, usize); put16(central, uint32_t(e.name.size()));
         put16(central, 0); put16(central, 0); put16(central, 0); put16(central, 0); put32(central, 0); put32(central, offset);

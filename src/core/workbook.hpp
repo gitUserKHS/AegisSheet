@@ -339,6 +339,11 @@ public:
     bool undo(const std::string& author = "human");
     bool redo(const std::string& author = "human");
     void clear_undo_history();
+    // Lets an importer drop the undo steps of its own internal edits (an import is one step)
+    [[nodiscard]] size_t undo_depth() const noexcept { return undo_stack_.size(); }
+    void truncate_undo(size_t depth) {
+        if (undo_stack_.size() > depth) undo_stack_.resize(depth);
+    }
     void rebuild_dag_and_recalc_all();
 
     // Structural undo: capture before the edit, push after it succeeds.

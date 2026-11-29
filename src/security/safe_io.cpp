@@ -426,119 +426,89 @@ std::string export_csv_safe(
 ZipValidationResult validate_zip_archive_safe(
     std::span<const uint8_t> data,
     const ZipSecurityOptions& opts) {
+    // The central directory is the authority (as for every ZIP reader): each entry is checked
+    // there and against its local header. Walking local headers one after another, as before,
+    // rejected streamed archives (general-purpose bit 3), whose local headers carry zero sizes
+    // and are followed by a data descriptor.
     ZipValidationResult res;
-    if (data.size() < 22) {
+    auto fail = [&](std::string why) {
         res.safe = false;
-        res.reason = "Truncated or invalid ZIP archive";
+        res.reason = std::move(why);
         return res;
-    }
+    };
+    if (data.size() < 22) return fail("Truncated or invalid ZIP archive");
 
-    // Scan Local File Headers (PK\x03\x04) and Central Directory Headers (PK\x01\x02) safely via span
-    size_t pos = 0;
-    bool saw_local = false;
-    while (pos + 4 <= data.size()) {
-        uint32_t sig = read_le32(data, pos);
-        if (sig == 0x04034B50U) { // Local file header
-            saw_local = true;
-            if (pos + 30 > data.size()) {
-                res.safe = false;
-                res.reason = "Truncated ZIP local file header";
-                return res;
-            }
-            uint32_t comp_size = read_le32(data, pos + 18);
-            uint32_t uncomp_size = read_le32(data, pos + 22);
-            uint16_t name_len = read_le16(data, pos + 26);
-            uint16_t extra_len = read_le16(data, pos + 28);
-
-            size_t header_end = pos + 30;
-            if (header_end + name_len + extra_len > data.size()) {
-                res.safe = false;
-                res.reason = "ZIP header lengths exceed archive bounds";
-                return res;
-            }
-            std::string_view fname(reinterpret_cast<const char*>(data.data() + header_end), name_len);
-            if (is_unsafe_zip_path(fname)) {
-                res.safe = false;
-                res.reason = "Unsafe ZIP path traversal entry detected: " + std::string(fname);
-                return res;
-            }
-
-            ++res.entry_count;
-            if (res.entry_count > opts.max_entries) {
-                res.safe = false;
-                res.reason = "ZIP entry count exceeds security limit";
-                return res;
-            }
-
-            res.total_compressed += comp_size;
-            res.declared_uncompressed += uncomp_size;
-            if (res.declared_uncompressed > opts.max_uncompressed_bytes) {
-                res.safe = false;
-                res.reason = "ZIP bomb blocked: uncompressed size exceeds limit";
-                return res;
-            }
-            double ratio = static_cast<double>(uncomp_size) / static_cast<double>(std::max<uint32_t>(1, comp_size));
-            if (uncomp_size > 1024 && ratio > opts.max_compression_ratio) {
-                res.safe = false;
-                res.reason = "ZIP bomb blocked: suspicious compression ratio";
-                return res;
-            }
-
-            size_t data_off = header_end + name_len + extra_len;
-            if (comp_size > data.size() - data_off) {
-                // Allow central-directory-only synthetic inspection if sizes were declared larger than payload (also suspicious!)
-                res.safe = false;
-                res.reason = "ZIP entry payload truncated or oversized";
-                return res;
-            }
-            pos = data_off + comp_size;
-        } else if (sig == 0x02014B50U) { // Central directory header
-            if (pos + 46 > data.size()) {
-                res.safe = false;
-                res.reason = "Truncated ZIP central directory";
-                return res;
-            }
-            uint32_t comp_size = read_le32(data, pos + 20);
-            uint32_t uncomp_size = read_le32(data, pos + 24);
-            uint16_t name_len = read_le16(data, pos + 28);
-            uint16_t extra_len = read_le16(data, pos + 30);
-            uint16_t comment_len = read_le16(data, pos + 32);
-            if (pos + 46 + name_len + extra_len + comment_len > data.size()) {
-                res.safe = false;
-                res.reason = "ZIP central directory entry exceeds archive bounds";
-                return res;
-            }
-            std::string_view fname(reinterpret_cast<const char*>(data.data() + pos + 46), name_len);
-            if (is_unsafe_zip_path(fname)) {
-                res.safe = false;
-                res.reason = "Unsafe ZIP central directory path traversal: " + std::string(fname);
-                return res;
-            }
-            if (uncomp_size > opts.max_uncompressed_bytes) {
-                res.safe = false;
-                res.reason = "ZIP bomb blocked in central directory";
-                return res;
-            }
-            double ratio = static_cast<double>(uncomp_size) / static_cast<double>(std::max<uint32_t>(1, comp_size));
-            if (uncomp_size > 1024 && ratio > opts.max_compression_ratio) {
-                res.safe = false;
-                res.reason = "ZIP bomb ratio blocked in central directory";
-                return res;
-            }
-            pos += 46 + name_len + extra_len + comment_len;
-        } else if (sig == 0x06054B50U) { // End of central directory
+    size_t eocd = std::string::npos;
+    const size_t lowest = data.size() > 22 + 65535 ? data.size() - 22 - 65535 : 0;
+    for (size_t pos = data.size() - 22 + 1; pos-- > lowest;) {
+        if (read_le32(data, pos) == 0x06054B50U) {
+            eocd = pos;
             break;
-        } else {
-            res.safe = false;
-            res.reason = "Invalid ZIP signature";
-            return res;
         }
     }
+    if (eocd == std::string::npos) return fail("No valid ZIP entries found (missing end of central directory)");
+    const uint16_t total = read_le16(data, eocd + 10);
+    const uint32_t cd_size = read_le32(data, eocd + 12);
+    const uint32_t cd_offset = read_le32(data, eocd + 16);
+    if (total == 0xFFFF || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU)
+        return fail("ZIP64 archives are not supported");
+    if (static_cast<uint64_t>(cd_offset) + cd_size > eocd) return fail("ZIP central directory exceeds archive bounds");
+    if (total == 0) return fail("No valid ZIP entries found");
+    if (total > opts.max_entries) return fail("ZIP entry count exceeds security limit");
 
-    if (!saw_local && res.entry_count == 0) {
-        res.safe = false;
-        res.reason = "No valid ZIP entries found";
+    std::vector<std::pair<uint64_t, uint64_t>> spans; // [local header, end of data) per entry
+    spans.reserve(total);
+    size_t pos = cd_offset;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (pos + 46 > static_cast<size_t>(cd_offset) + cd_size || read_le32(data, pos) != 0x02014B50U)
+            return fail("Truncated ZIP central directory");
+        const uint16_t flags = read_le16(data, pos + 8);
+        const uint32_t comp_size = read_le32(data, pos + 20);
+        const uint32_t uncomp_size = read_le32(data, pos + 24);
+        const uint16_t name_len = read_le16(data, pos + 28);
+        const uint16_t extra_len = read_le16(data, pos + 30);
+        const uint16_t comment_len = read_le16(data, pos + 32);
+        const uint32_t local = read_le32(data, pos + 42);
+        if (pos + 46 + name_len + extra_len + comment_len > static_cast<size_t>(cd_offset) + cd_size)
+            return fail("ZIP central directory entry exceeds archive bounds");
+        const std::string_view fname(reinterpret_cast<const char*>(data.data() + pos + 46), name_len);
+        if (is_unsafe_zip_path(fname)) return fail("Unsafe ZIP central directory path traversal: " + std::string(fname));
+        if (comp_size == 0xFFFFFFFFU || uncomp_size == 0xFFFFFFFFU || local == 0xFFFFFFFFU)
+            return fail("ZIP64 archives are not supported");
+
+        ++res.entry_count;
+        res.total_compressed += comp_size;
+        res.declared_uncompressed += uncomp_size;
+        if (uncomp_size > opts.max_uncompressed_bytes || res.declared_uncompressed > opts.max_uncompressed_bytes)
+            return fail("ZIP bomb blocked: uncompressed size exceeds limit");
+        const double ratio = static_cast<double>(uncomp_size) / static_cast<double>(std::max<uint32_t>(1, comp_size));
+        if (uncomp_size > 1024 && ratio > opts.max_compression_ratio)
+            return fail("ZIP bomb blocked: suspicious compression ratio");
+
+        // The local header must exist, name the same file and leave room for the data
+        if (static_cast<uint64_t>(local) + 30 > cd_offset || read_le32(data, local) != 0x04034B50U)
+            return fail("ZIP local file header missing for " + std::string(fname));
+        const uint16_t lflags = read_le16(data, local + 6);
+        const uint32_t lcomp = read_le32(data, local + 18);
+        const uint32_t luncomp = read_le32(data, local + 22);
+        const uint16_t lname = read_le16(data, local + 26);
+        const uint16_t lextra = read_le16(data, local + 28);
+        const uint64_t data_off = static_cast<uint64_t>(local) + 30 + lname + lextra;
+        if (data_off + comp_size > cd_offset) return fail("ZIP entry payload truncated or oversized");
+        const std::string_view lfname(reinterpret_cast<const char*>(data.data() + local + 30), lname);
+        if (lfname != fname) return fail("ZIP local header names a different file than the central directory");
+        const bool streamed = (flags & 0x0008) || (lflags & 0x0008); // sizes follow in a data descriptor
+        if (!streamed && (lcomp != comp_size || luncomp != uncomp_size))
+            return fail("ZIP local header sizes disagree with the central directory");
+        if (streamed && ((lcomp != 0 && lcomp != comp_size) || (luncomp != 0 && luncomp != uncomp_size)))
+            return fail("ZIP local header sizes disagree with the central directory");
+        spans.emplace_back(local, data_off + comp_size);
+        pos += 46 + name_len + extra_len + comment_len;
     }
+    // Entries may not share bytes: overlapping entries are the classic quine/overlap ZIP bomb
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i)
+        if (spans[i].first < spans[i - 1].second) return fail("ZIP bomb blocked: overlapping entries");
     return res;
 }
 

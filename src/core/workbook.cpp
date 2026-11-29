@@ -65,8 +65,22 @@ bool sort_less(const CellValue& a, const CellValue& b) {
     if (ra != rb) return ra < rb;
     switch (ra) {
         case 0: {
-            if (a.is_decimal() && b.is_decimal()) return std::get<Decimal128>(a.data) < std::get<Decimal128>(b.data);
-            return sort_number(a) < sort_number(b);
+            // Order by the double value first, then exactly among values that round to the same
+            // double. Comparing two Decimals exactly but a Decimal and a Double approximately was
+            // not transitive (0.1 == 0.1000000000000000000001 as doubles, yet the Decimals
+            // differ), which std::stable_sort does not allow.
+            const double da = sort_number(a), db = sort_number(b);
+            if (da < db) return true;
+            if (db < da) return false;
+            auto exact = [](const CellValue& v) -> std::optional<Decimal128> {
+                if (v.is_decimal()) return std::get<Decimal128>(v.data);
+                if (v.is_int()) return Decimal128::from_int64(std::get<int64_t>(v.data));
+                if (v.is_double()) return Decimal128::from_double(std::get<double>(v.data));
+                return std::nullopt;
+            };
+            const auto ea = exact(a), eb = exact(b);
+            if (ea && eb) return *ea < *eb;
+            return !ea && eb.has_value();
         }
         case 1: return ascii_lower(std::get<std::string>(a.data)) < ascii_lower(std::get<std::string>(b.data));
         case 2: return !std::get<bool>(a.data) && std::get<bool>(b.data);
@@ -660,7 +674,19 @@ void Workbook::recalc_with_spills(std::vector<FullCellKey> changed) {
             [&](const FullCellKey& node) -> CellValue { return evaluate_node(node); },
             [&](const FullCellKey& node, const CellValue& val) { apply_formula_result(node, val, spill_changes); },
             pool());
+        // A blocked anchor does not read the cells that block it, so the graph never wakes it when
+        // they are freed (another array shrinking, for example) and it stayed #SPILL! for good.
+        // Re-evaluate blocked anchors whose target area changed.
+        std::vector<FullCellKey> wake;
+        for (const auto& k : spill_changes) {
+            const Sheet* sh = get_sheet(k.sheet);
+            if (!sh || std::none_of(sh->spills.begin(), sh->spills.end(), [](const auto& s) { return s.second.blocked; }))
+                continue;
+            for (const auto& a : anchors_covering(*sh, k.coord))
+                if (sh->spills.at(a).blocked) wake.push_back(FullCellKey{sh->name, a});
+        }
         changed = std::move(spill_changes);
+        changed.insert(changed.end(), wake.begin(), wake.end());
     }
     ++revision_;
 }
@@ -1563,8 +1589,8 @@ bool Workbook::delete_rows(const std::string& sheet_name, std::vector<uint64_t> 
         return false;
     }
     for (auto& col : sh->columns) {
-        if (col.cell_count() > 250'000) {
-            out_error = "Row deletion blocked on sheet with >250,000 occupied cells";
+        if (col.cell_count() > 2'000'000) {
+            out_error = "Row deletion blocked on sheet with >2,000,000 occupied cells in a column";
             return false;
         }
     }
@@ -1705,7 +1731,7 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
                 if (rp.raw_cells[c].exists) any_used = true;
             }
         }
-        if (any_used || row_styles.count(r)) {
+        if (any_used || row_styles.count(r) || sh->row_heights.count(r)) {
             rp.key_val = get_cell_value(sh->name, {r, col_idx}, false);
             rows.push_back(std::move(rp));
         }
@@ -1729,6 +1755,12 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
         if (it->first.row >= first_row && it->first.row < sh->max_row) it = sh->styles.erase(it);
         else ++it;
     }
+    // Row heights move with their rows too (they stayed at their old row numbers)
+    std::map<uint64_t, uint32_t> old_heights;
+    for (auto it = sh->row_heights.lower_bound(first_row); it != sh->row_heights.end() && it->first < sh->max_row;) {
+        old_heights.insert(*it);
+        it = sh->row_heights.erase(it);
+    }
 
     for (uint64_t idx = 0; idx < rows.size(); ++idx) {
         RowPack& rp = rows[static_cast<size_t>(idx)];
@@ -1736,6 +1768,7 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
         if (auto rs = row_styles.find(rp.orig_row); rs != row_styles.end()) {
             for (const auto& [c, st] : rs->second) sh->styles[CellCoord{new_r, c}] = st; // formatting moves with its row
         }
+        if (auto h = old_heights.find(rp.orig_row); h != old_heights.end()) sh->row_heights[new_r] = h->second;
         const int64_t delta = static_cast<int64_t>(new_r) - static_cast<int64_t>(rp.orig_row);
         for (uint32_t c = 0; c < ncols; ++c) {
             Column& col = sh->columns[c];

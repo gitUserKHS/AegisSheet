@@ -727,8 +727,8 @@ bool Column::delete_row(uint64_t at_row, std::string& out_error) {
 bool Column::delete_rows(const std::vector<uint64_t>& rows_asc, std::string& out_error) {
     if (rows_asc.empty()) return true;
     auto rows = occupied_rows();
-    if (rows.size() > 250'000) {
-        out_error = "Row deletion blocked on columns with >250,000 occupied rows";
+    if (rows.size() > 2'000'000) {
+        out_error = "Row deletion blocked on columns with >2,000,000 occupied rows";
         return false;
     }
     struct SavedEntry {

@@ -1071,18 +1071,22 @@ bool test_xlsx_roundtrip() {
     EXPECT_TRUE(im.ok);
     EXPECT_EQ(im.sheets.size(), size_t(5));
     EXPECT_EQ(im.formulas_as_values, uint64_t(0));
-    // Sales has named columns -> header row was added, data shifted by one, formulas adjusted
-    EXPECT_EQ(disp(back, "Sales", 0, 0), "OrderCode");
-    EXPECT_EQ(disp(back, "Sales", 1, 0), "00101");
-    EXPECT_EQ(disp(back, "Sales", 5, 0), "1-2");
-    EXPECT_EQ(*back.get_sheet("Sales")->columns[4].get_formula(1), "=C2*D2");
-    EXPECT_EQ(disp(back, "Sales", 1, 6), "2026-11-01");
+    // Sales has named columns -> the file has a header row (formulas shifted for Excel); on the way
+    // back in the names return to the schema and the data to its own rows
+    EXPECT_EQ(back.get_sheet("Sales")->columns[0].schema.name, std::string("OrderCode"));
+    EXPECT_EQ(disp(back, "Sales", 0, 0), "00101");
+    EXPECT_EQ(disp(back, "Sales", 4, 0), "1-2");
+    EXPECT_EQ(*back.get_sheet("Sales")->columns[4].get_formula(0), *wb.get_sheet("Sales")->columns[4].get_formula(0));
+    EXPECT_EQ(disp(back, "Sales", 0, 6), "2026-11-01");
+    EXPECT_EQ(back.get_sheet("Sales")->max_row, wb.get_sheet("Sales")->max_row);
+    EXPECT_EQ(back.get_sheet("Sales")->frozen_rows, wb.get_sheet("Sales")->frozen_rows);
+    EXPECT_EQ(back.undo_depth(), size_t(0)); // the header removal is part of the import
     EXPECT_EQ(disp(back, "Functions", 1, 5), "유제품");
     EXPECT_EQ(*back.get_sheet("Functions")->columns[5].get_formula(1), "=XLOOKUP(\"우유\",A2:A6,B2:B6,\"없음\")");
-    EXPECT_EQ(disp(back, "Sales", 1, 2), "120 kg"); // units survive via number formats
+    EXPECT_EQ(disp(back, "Sales", 0, 2), "120 kg"); // units survive via number formats
     EXPECT_EQ(disp(back, "Functions", 21, 0), "00123"); // default column names -> no header row
     EXPECT_EQ(disp(back, "Functions", 20, 0), "<&\"special\">");
-    EXPECT_EQ(disp(back, "Employees", 1, 3), "[ENCRYPTED]");
+    EXPECT_EQ(disp(back, "Employees", 0, 3), "[ENCRYPTED]");
 
     aegis::io::XlsxImportReport bad = aegis::io::import_xlsx(back, std::vector<uint8_t>{'P', 'K', 3, 4, 0, 0});
     EXPECT_TRUE(!bad.ok);
@@ -4555,6 +4559,143 @@ bool test_review3_perf_equivalence() {
     }
     return true;
 }
+// 55. Code review round 3 (P2): xlsx header rows / times / streamed ZIPs / WASM UDFs, sort order and
+//     row heights, #SPILL! recovery, XLOOKUP rows and Unicode case
+bool test_review3_p2_xlsx_and_formulas() {
+    using namespace aegis;
+    std::string err;
+    auto bytes_of = [](const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+
+    // --- A date with a time of day keeps its time (was: truncated to the day) ---
+    {
+        const std::string styles =
+            R"(<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">)"
+            R"(<numFmts count="1"><numFmt numFmtId="165" formatCode="yyyy\-mm\-dd\ hh:mm"/></numFmts>)"
+            R"(<fonts count="1"><font><sz val="11"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>)"
+            R"(<borders count="1"><border/></borders><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>)"
+            R"(<xf numFmtId="165" fontId="0" fillId="0" borderId="0"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>)";
+        const std::string sheet =
+            R"(<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>)"
+            R"(<row r="1"><c r="A1" s="1"><v>45000.75</v></c><c r="B1" s="2"><v>45000</v></c><c r="C1" s="2"><v>45000.5</v></c></row>)"
+            R"(</sheetData></worksheet>)";
+        auto parts = aegis_fuzz::xlsx_parts(sheet, aegis_fuzz::kShared, styles);
+        Workbook wb;
+        auto rep = io::import_xlsx(wb, aegis_fuzz::make_zip(parts));
+        EXPECT_TRUE(rep.ok);
+        EXPECT_EQ(wb.formatted_display("Fuzz", {0, 0}), std::string("2023-03-15 18:00"));
+        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 0}, false).as_double().value_or(0) == 45000.75);
+        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 1}, false).is_date()); // a whole day stays a date
+        EXPECT_TRUE(wb.get_cell_value("Fuzz", {0, 2}, false).as_double().value_or(0) == 45000.5);
+        // ...and survives a round trip
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(io::export_xlsx(wb, out).ok);
+        Workbook back;
+        EXPECT_TRUE(io::import_xlsx(back, out).ok);
+        EXPECT_TRUE(back.get_cell_value("Fuzz", {0, 0}, false).as_double().value_or(0) == 45000.75);
+        EXPECT_EQ(back.formatted_display("Fuzz", {0, 0}), std::string("2023-03-15 18:00"));
+
+        // TEXT() knows hours, minutes (m after h / before s), seconds and AM/PM
+        Workbook f = create_blank_workbook();
+        f.set_cell("Sheet1", {0, 0}, "=TEXT(45000.75,\"yyyy-mm-dd hh:mm\")");
+        f.set_cell("Sheet1", {1, 0}, "=TEXT(0.5,\"h:mm AM/PM\")");
+        f.set_cell("Sheet1", {2, 0}, "=TEXT(45000.75,\"mm/dd\")");
+        f.set_cell("Sheet1", {3, 0}, "=TEXT(0.000694444444444444,\"mm:ss\")");
+        EXPECT_EQ(f.get_display_value("Sheet1", {0, 0}), std::string("2023-03-15 18:00"));
+        EXPECT_EQ(f.get_display_value("Sheet1", {1, 0}), std::string("12:00 PM"));
+        EXPECT_EQ(f.get_display_value("Sheet1", {2, 0}), std::string("03/15"));
+        EXPECT_EQ(f.get_display_value("Sheet1", {3, 0}), std::string("01:00"));
+    }
+
+    // --- Streamed ZIP entries (data descriptors, general-purpose bit 3) are accepted ---
+    {
+        auto parts = aegis_fuzz::xlsx_parts(aegis_fuzz::kSheet, aegis_fuzz::kShared, aegis_fuzz::kStyles);
+        for (auto& p : parts) p.streamed = true;
+        const auto zip = aegis_fuzz::make_zip(parts);
+        EXPECT_TRUE(security::validate_zip_archive_safe(zip).safe);
+        Workbook wb;
+        auto rep = io::import_xlsx(wb, zip);
+        EXPECT_TRUE(rep.ok);
+        EXPECT_EQ(wb.get_display_value("Fuzz", {1, 1}), std::string("42"));
+        // Central-directory checks still apply: a local header naming another file is refused
+        auto bad = zip;
+        const std::string needle = "xl/workbook.xml<?xml"; // the local header name, followed by its data
+        auto it = std::search(bad.begin(), bad.end(), needle.begin(), needle.end());
+        EXPECT_TRUE(it != bad.end());
+        *(it + 3) = 'X';
+        EXPECT_TRUE(!security::validate_zip_archive_safe(bad).safe);
+    }
+
+    // --- WASM UDFs (=WASM.NAME shorthand too) are exported as values, never as formulas ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {0, 0}, "5");
+        wb.set_cell("Sheet1", {0, 1}, "=WASM.DOUBLE(A1)");
+        wb.set_cell("Sheet1", {0, 2}, "=A1*2");
+        std::vector<uint8_t> out;
+        EXPECT_TRUE(io::export_xlsx(wb, out).ok);
+        Workbook back;
+        EXPECT_TRUE(io::import_xlsx(back, out).ok);
+        EXPECT_TRUE(!back.get_sheet("Sheet1")->columns[1].get_formula(0).has_value());
+        EXPECT_TRUE(back.get_sheet("Sheet1")->columns[2].get_formula(0).has_value());
+    }
+
+    // --- Sort: one consistent order for Decimals and Doubles; row heights move with their rows ---
+    {
+        Workbook wb;
+        wb.create_sheet("S", {{"Key", StrongType::Decimal128, {}, false, ""}, {"Tag", StrongType::String, {}, false, ""}});
+        // These round to the same double, so only an exact tie-break orders them consistently
+        wb.set_cell("S", {0, 0}, "12345678902");
+        wb.set_cell("S", {0, 1}, "c");
+        wb.set_cell("S", {1, 0}, "=SQRT(4)*6172839450.5"); // a Double: 12345678901
+        wb.set_cell("S", {1, 1}, "b");
+        wb.set_cell("S", {2, 0}, "12345678901.000000002");
+        wb.set_cell("S", {2, 1}, "a2");
+        wb.set_cell("S", {3, 0}, "12345678901.000000001");
+        wb.set_cell("S", {3, 1}, "a1");
+        wb.get_sheet("S")->row_heights[0] = 50; // the "c" row
+        EXPECT_TRUE(wb.sort_sheet_by_column("S", 0, true, err));
+        EXPECT_EQ(wb.get_display_value("S", {0, 1}), std::string("b"));
+        EXPECT_EQ(wb.get_display_value("S", {1, 1}), std::string("a1"));
+        EXPECT_EQ(wb.get_display_value("S", {2, 1}), std::string("a2"));
+        EXPECT_EQ(wb.get_display_value("S", {3, 1}), std::string("c"));
+        EXPECT_TRUE(wb.get_sheet("S")->row_heights.size() == 1 && wb.get_sheet("S")->row_heights.at(3) == 50);
+    }
+
+    // --- A blocked array recovers when the array in its way shrinks (was: #SPILL! for good) ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {0, 3}, "1");
+        wb.set_cell("Sheet1", {0, 1}, "=SEQUENCE(IF(D1=1,3,1))"); // B1:B3
+        wb.set_cell("Sheet1", {1, 0}, "=SEQUENCE(1,3)");          // wants A2:C2, B2 is taken
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 0}), std::string("#SPILL!"));
+        wb.set_cell("Sheet1", {0, 3}, "2");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 0}), std::string("1"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 1}), std::string("2"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 2}), std::string("3"));
+    }
+
+    // --- XLOOKUP returns the whole matching row; text matching ignores case beyond A-Z ---
+    {
+        Workbook wb = create_blank_workbook();
+        const char* rows[][3] = {{"x", "1", "10"}, {"äpfel", "2", "20"}, {"Москва", "3", "30"}};
+        for (uint64_t r = 0; r < 3; ++r)
+            for (uint32_t c = 0; c < 3; ++c) wb.set_cell("Sheet1", {r, c}, rows[r][c]);
+        wb.set_cell("Sheet1", {0, 4}, "=XLOOKUP(\"ÄPFEL\",A1:A3,B1:C3)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {0, 4}), std::string("2"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {0, 5}), std::string("20"));
+        wb.set_cell("Sheet1", {1, 4}, "=XLOOKUP(\"МОСКВА\",A1:A3,C1:C3)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {1, 4}), std::string("30"));
+        // The hashed path for many lookup values folds case the same way
+        wb.set_cell("Sheet1", {0, 7}, "X");
+        wb.set_cell("Sheet1", {1, 7}, "ÄPFEL");
+        wb.set_cell("Sheet1", {2, 4}, "=XLOOKUP(UNIQUE(H1:H2),A1:A3,B1:B3)");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {2, 4}), std::string("1"));
+        EXPECT_EQ(wb.get_display_value("Sheet1", {3, 4}), std::string("2"));
+        wb.set_cell("Sheet1", {5, 4}, "=\"Ärger\"=\"ärger\"");
+        EXPECT_EQ(wb.get_display_value("Sheet1", {5, 4}), std::string("TRUE"));
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -4624,6 +4765,7 @@ int main() {
     run_test("52. Review round 3 (P0): CSV/JSONL encodings, compact .aegis, exact aggregates, units, overflow", test_review3_p0_data_integrity);
     run_test("53. Review round 3 (P1): KDF limits, ciphertext undo, branch crypto/merges, PII, MCP, SQL views", test_review3_p1_security_and_mcp);
     run_test("54. Review round 3 (perf): batched row delete == row-by-row, format rules keep their anchor", test_review3_perf_equivalence);
+    run_test("55. Review round 3 (P2): xlsx headers/times/streamed ZIP/WASM, sort, #SPILL! recovery, XLOOKUP", test_review3_p2_xlsx_and_formulas);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

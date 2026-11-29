@@ -1205,9 +1205,21 @@ CellValue eval_mul_div(const CellValue& a, const CellValue& b, bool is_div) {
     return CellValue::from_double(res, *res_unit);
 }
 
+std::u32string lower_u32(std::string_view s);
+
+// Case-insensitive like Excel: "Ä" = "ä" and "Д" = "д", not only A-Z
 int compare_strings_ci(const std::string& a, const std::string& b) {
-    std::string la = ascii_lower(a);
-    std::string lb = ascii_lower(b);
+    auto ascii = [](const std::string& s) {
+        return std::all_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+    };
+    if (ascii(a) && ascii(b)) {
+        std::string la = ascii_lower(a);
+        std::string lb = ascii_lower(b);
+        if (la < lb) return -1;
+        if (la > lb) return 1;
+        return 0;
+    }
+    const std::u32string la = lower_u32(a), lb = lower_u32(b);
     if (la < lb) return -1;
     if (la > lb) return 1;
     return 0;
@@ -1510,8 +1522,28 @@ CellValue rounded_like(const CellValue& src, double r) {
 }
 
 // ---- Wildcards & criteria -------------------------------------------------
+// Simple (one-to-one) lowercase mapping for the alphabets with case that appear in business
+// data: Latin-1, Latin Extended-A, Greek, Cyrillic and fullwidth Latin. Hangul and CJK have no case.
 char32_t lower32(char32_t c) {
-    return (c >= U'A' && c <= U'Z') ? c + 32 : c;
+    if (c < 0x80) return (c >= U'A' && c <= U'Z') ? c + 32 : c;
+    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;           // À..Þ (not ×)
+    if (c >= 0x100 && c <= 0x17F) {                                    // Latin Extended-A
+        if (c == 0x130) return U'i';                                   // İ
+        if (c == 0x178) return 0xFF;                                   // Ÿ
+        if (c == 0x138 || c == 0x149 || c == 0x17F) return c;          // ĸ, ŉ, ſ have no pair
+        const bool odd_upper = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E);
+        if (odd_upper) return (c & 1) ? c + 1 : c;
+        return (c & 1) ? c : c + 1;
+    }
+    if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;         // Α..Ϋ
+    if (c == 0x386) return 0x3AC;
+    if (c >= 0x388 && c <= 0x38A) return c + 37;
+    if (c == 0x38C) return 0x3CC;
+    if (c == 0x38E || c == 0x38F) return c + 63;
+    if (c >= 0x410 && c <= 0x42F) return c + 32;                       // А..Я
+    if (c >= 0x400 && c <= 0x40F) return c + 80;                       // Ѐ..Џ
+    if (c >= 0xFF21 && c <= 0xFF3A) return c + 32;                     // fullwidth Ａ..Ｚ
+    return c;
 }
 
 std::u32string lower_u32(std::string_view s) {
@@ -1696,12 +1728,12 @@ bool looks_like_date_format(std::string_view fmt) {
         if (in_quote) continue;
         if (c == '\\') { ++i; continue; }
         char l = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (l == 'y' || l == 'd' || l == 'a') return true;
+        if (l == 'y' || l == 'd' || l == 'a' || l == 'h' || l == 's') return true;
     }
     return false;
 }
 
-std::string format_date_pattern(const IsoDate& d, std::string_view fmt) {
+std::string format_date_pattern(const IsoDate& d, std::string_view fmt, int64_t secs_of_day = 0) {
     static const char* kDayShortEn[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char* kDayLongEn[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     static const char* kDayKo[] = {"일", "월", "화", "수", "목", "금", "토"};
@@ -1715,6 +1747,29 @@ std::string format_date_pattern(const IsoDate& d, std::string_view fmt) {
         while (i + n < fmt.size() && std::tolower(static_cast<unsigned char>(fmt[i + n])) == ch) ++n;
         return n;
     };
+    auto upper_at = [&](size_t at, std::string_view word) {
+        if (at + word.size() > fmt.size()) return false;
+        for (size_t k = 0; k < word.size(); ++k)
+            if (std::toupper(static_cast<unsigned char>(fmt[at + k])) != word[k]) return false;
+        return true;
+    };
+    const bool twelve_hour = [&] {
+        for (size_t k = 0; k < fmt.size(); ++k)
+            if (upper_at(k, "AM/PM") || upper_at(k, "A/P")) return true;
+        return false;
+    }();
+    const int64_t hour = secs_of_day / 3600, minute = secs_of_day / 60 % 60, second = secs_of_day % 60;
+    // "m" is minutes right after an hour token or right before a seconds token, months otherwise
+    auto minutes_here = [&](size_t at, size_t n, bool after_hour) {
+        if (after_hour) return true;
+        for (size_t k = at + n; k < fmt.size(); ++k) {
+            const char l = static_cast<char>(std::tolower(static_cast<unsigned char>(fmt[k])));
+            if (l == 's') return true;
+            if (std::isalpha(static_cast<unsigned char>(fmt[k]))) return false;
+        }
+        return false;
+    };
+    bool last_was_hour = false;
     while (i < fmt.size()) {
         char c = fmt[i];
         char l = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1731,6 +1786,43 @@ std::string format_date_pattern(const IsoDate& d, std::string_view fmt) {
             continue;
         }
         char buf[16]{};
+        if (upper_at(i, "AM/PM")) {
+            out += hour < 12 ? "AM" : "PM";
+            i += 5;
+            continue;
+        }
+        if (upper_at(i, "A/P")) {
+            out += hour < 12 ? "A" : "P";
+            i += 3;
+            continue;
+        }
+        if (l == 'h') {
+            size_t n = run('h');
+            int64_t hh = hour;
+            if (twelve_hour) hh = hh % 12 == 0 ? 12 : hh % 12;
+            std::snprintf(buf, sizeof(buf), n == 1 ? "%lld" : "%02lld", static_cast<long long>(hh));
+            out += buf;
+            i += n;
+            last_was_hour = true;
+            continue;
+        }
+        if (l == 's') {
+            size_t n = run('s');
+            std::snprintf(buf, sizeof(buf), n == 1 ? "%lld" : "%02lld", static_cast<long long>(second));
+            out += buf;
+            i += n;
+            last_was_hour = false;
+            continue;
+        }
+        if (l == 'm' && run('m') <= 2 && minutes_here(i, run('m'), last_was_hour)) {
+            size_t n = run('m');
+            std::snprintf(buf, sizeof(buf), n == 1 ? "%lld" : "%02lld", static_cast<long long>(minute));
+            out += buf;
+            i += n;
+            last_was_hour = false;
+            continue;
+        }
+        if (std::isalpha(static_cast<unsigned char>(c))) last_was_hour = false;
         if (l == 'y') {
             size_t n = run('y');
             if (n <= 2) std::snprintf(buf, sizeof(buf), "%02d", d.year % 100);
@@ -1874,9 +1966,24 @@ CellValue fn_text(const CellValue& val, const std::string& fmt) {
     std::string up = ascii_upper(fmt);
     if (up.empty() || up == "GENERAL" || up == "@") return CellValue::from_string(to_text(val));
     if (looks_like_date_format(fmt)) {
-        auto d = to_date(val);
+        // A number is a serial date: its fraction is the time of day (0.75 = 18:00)
+        std::optional<IsoDate> d;
+        int64_t secs = 0;
+        if (val.is_numeric()) {
+            const double s = *val.as_double();
+            if (std::isfinite(s) && s >= 0.0 && s < 2958466.0) {
+                double day = std::floor(s);
+                secs = std::llround((s - day) * 86400.0);
+                if (secs >= 86400) {
+                    secs -= 86400;
+                    day += 1.0;
+                }
+                d = day >= 1.0 ? IsoDate::from_excel_serial(day) : std::optional<IsoDate>(IsoDate{1899, 12, 31});
+            }
+        }
+        if (!d) d = to_date(val);
         if (!d) return val.is_string() ? CellValue::from_string(std::get<std::string>(val.data)) : err(ErrorCode::ValueError);
-        return CellValue::from_string(format_date_pattern(*d, fmt));
+        return CellValue::from_string(format_date_pattern(*d, fmt, secs));
     }
     if (val.is_string()) {
         auto n = parse_number_text(std::get<std::string>(val.data));
@@ -2867,6 +2974,19 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
             const uint64_t len = vertical ? a.rows(1) : a.cols(1);
             const uint64_t ret_len = vertical ? a.rows(2) : a.cols(2);
             if (ret_len != len) return err(ErrorCode::ValueError);
+            // A return array wider (vertical lookup) or taller (horizontal) than one line gives back
+            // the whole matching row or column, which then spills (was: only its first cell)
+            const uint64_t ret_width = vertical ? a.cols(2) : a.rows(2);
+            if (ret_width > 16'384) return err(ErrorCode::ValueError);
+            auto result_line = [&](uint64_t hit) -> CellValue {
+                if (ret_width <= 1) return vertical ? a.cell(2, hit, 0) : a.cell(2, 0, static_cast<uint32_t>(hit));
+                std::vector<CellValue> line;
+                line.reserve(static_cast<size_t>(ret_width));
+                for (uint64_t k = 0; k < ret_width; ++k)
+                    line.push_back(vertical ? a.cell(2, hit, static_cast<uint32_t>(k)) : a.cell(2, k, static_cast<uint32_t>(hit)));
+                return vertical ? CellValue::from_array(ArrayValue::make(1, static_cast<uint32_t>(ret_width), std::move(line)))
+                                : CellValue::from_array(ArrayValue::make(static_cast<uint32_t>(ret_width), 1, std::move(line)));
+            };
             int64_t match_mode = 0, search_mode = 1;
             if (n >= 5 && !a.v(4).is_empty()) {
                 if (auto e = int_arg(a, 4, match_mode); e.is_error()) return e;
@@ -2886,12 +3006,7 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
                     const uint64_t scan_len = vertical ? std::min(len, a.scan_rows(1)) : len;
                     auto make_key = [](const CellValue& v) -> std::optional<std::string> {
                         if (v.is_empty() || v.is_error() || v.is_array()) return std::nullopt;
-                        if (v.is_string()) {
-                            std::string low = ascii_lower(std::get<std::string>(v.data));
-                            // Fall back to linear if non-ASCII case folding needed
-                            for (unsigned char c : low) if (c >= 0x80) return "U:" + std::get<std::string>(v.data);
-                            return "S:" + low;
-                        }
+                        if (v.is_string()) return "S:" + u32_to_utf8(lower_u32(std::get<std::string>(v.data)));
                         if (v.is_bool()) return std::get<bool>(v.data) ? "B:1" : "B:0";
                         if (v.is_date()) return "D:" + std::to_string(std::get<IsoDate>(v.data).to_days());
                         if (v.is_decimal() || v.is_int()) {
@@ -2943,7 +3058,7 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
 
             auto hit = lookup_index(a, 1, target, static_cast<int>(match_mode), search_mode < 0, false);
             if (!hit) return not_found;
-            return vertical ? a.cell(2, *hit, 0) : a.cell(2, 0, static_cast<uint32_t>(*hit));
+            return result_line(*hit);
         }
         case Fn::Index: {
             int64_t r = 0, c = 0;
