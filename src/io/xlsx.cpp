@@ -1270,6 +1270,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         std::unordered_map<std::string, SharedFormula> shared;
         std::map<uint32_t, uint32_t> widths;
         std::set<uint64_t> hidden_rows_seen;
+        std::vector<std::pair<std::string, std::string>> hyperlink_refs; // (cell, relationship id)
 
         // Per-cell state
         CellCoord cur{};
@@ -1487,6 +1488,10 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                 in_is_t = !self_closing;
             } else if (name == "drawing") {
                 if (const auto* id = attr(a, "id")) drawing_rid = *id;
+            } else if (name == "hyperlink") {
+                const auto* ref = attr(a, "ref");
+                const auto* id = attr(a, "id");
+                if (ref && id) hyperlink_refs.emplace_back(*ref, *id);
             } else if (name == "mergeCell") {
                 if (const auto* ref = attr(a, "ref"))
                     if (auto m = parse_range(*ref); m && m->second.col < 1024 && m->second.row < 1048576 && m->first != m->second) {
@@ -1732,6 +1737,29 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             };
             std::vector<std::string> pivot_paths;
             auto srels = rels_of(sheet_dir,sheet_file,&pivot_paths);
+            if (!hyperlink_refs.empty()) {
+                // External hyperlink targets (only web and mail links are kept)
+                std::map<std::string, std::string> external;
+                const std::string rp = sheet_dir + "_rels/" + sheet_file + ".rels";
+                if (zip.has(rp))
+                    if (auto rx = read_part(rp)) {
+                        SaxHandler rh;
+                        rh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                            if (nm != "Relationship") return;
+                            const auto* id = attr(a, "Id");
+                            const auto* tg = attr(a, "Target");
+                            const auto* mode = attr(a, "TargetMode");
+                            if (id && tg && mode && *mode == "External") external[*id] = xml_unescape(*tg);
+                        };
+                        std::string e2;
+                        sax_parse(*rx, rh, e2);
+                    }
+                for (const auto& [ref, rid] : hyperlink_refs) {
+                    auto cc = CellCoord::from_a1(ref);
+                    auto it = external.find(rid);
+                    if (cc && it != external.end() && cc->col < 1024 && Workbook::link_allowed(it->second)) sh->links[*cc] = it->second;
+                }
+            }
             if (!pivot_paths.empty()) {
                 for (const auto& path : pivot_paths) {
                     PivotTable p;
@@ -2855,6 +2883,19 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             x += "</dataValidations>";
         }
         std::string sheet_rels;
+        if (!sh->links.empty()) {
+            x += "<hyperlinks>";
+            int k = 0;
+            for (const auto& [cc, url] : sh->links) {
+                if (cc.row + shift >= kExcelMaxRows) continue;
+                const std::string id = "rIdLink" + std::to_string(++k);
+                x += "<hyperlink ref=\"" + CellCoord{cc.row + shift, cc.col}.to_a1() + "\" r:id=\"" + id + "\"/>";
+                sheet_rels += "<Relationship Id=\"" + id +
+                              "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"" +
+                              xml_escape(url, true) + "\" TargetMode=\"External\"/>";
+            }
+            x += "</hyperlinks>";
+        }
         for (const auto& p : sh->pivots) {
             sheet_rels += pivot_package.add(zip, *wb.get_sheet(p.source_sheet), p, has_header(p.source_sheet), shift);
         }

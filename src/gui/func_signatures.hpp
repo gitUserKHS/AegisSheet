@@ -125,6 +125,8 @@ inline const std::unordered_map<std::string, std::wstring>& function_signatures(
         {"TRANSPOSE", L"배열"},
         {"CONVERT_FX", L"금액, 원래_통화, 바꿀_통화, [날짜]"},
         {"NOW", L""},
+        {"LET", L"이름1, 값1, [이름2, 값2, ...], 계산"},
+        {"LAMBDA", L"매개변수1, [매개변수2, ...], 계산"},
         {"TIME", L"시, 분, 초"},
         {"HOUR", L"시간"},
         {"MINUTE", L"시간"},

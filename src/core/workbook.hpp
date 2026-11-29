@@ -186,6 +186,9 @@ struct Sheet {
     // Rows and columns the user hid (separate from rows a filter hides)
     std::set<uint64_t> hidden_rows;
     std::set<uint32_t> hidden_cols;
+    // Cell notes (plain text) and hyperlinks (http, https or mailto)
+    std::map<CellCoord, std::string> notes;
+    std::map<CellCoord, std::string> links;
 
     static constexpr uint32_t kDefaultRowHeight = 25;
     [[nodiscard]] uint32_t row_height(uint64_t row) const {
@@ -429,6 +432,10 @@ public:
     // Hide or show rows / columns (one undo step). SUBTOTAL 101-111 and AGGREGATE skip hidden rows.
     bool set_rows_hidden(const std::string& sheet_name, const std::vector<uint64_t>& rows, bool hidden, std::string& out_error);
     bool set_cols_hidden(const std::string& sheet_name, const std::vector<uint32_t>& cols, bool hidden, std::string& out_error);
+    // Empty text removes the note / link. Undoable. Links must be http(s):// or mailto:.
+    bool set_note(const std::string& sheet_name, CellCoord coord, const std::string& text, std::string& out_error);
+    bool set_link(const std::string& sheet_name, CellCoord coord, const std::string& url, std::string& out_error);
+    [[nodiscard]] static bool link_allowed(std::string_view url);
     // Recalculates SUBTOTAL / AGGREGATE formulas after a filter or hidden-row change
     void recalc_visibility_dependents();
     bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error, std::optional<FilterClause> second = {}, std::optional<std::set<std::string>> values = {});

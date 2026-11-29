@@ -190,6 +190,8 @@ Sheet Sheet::clone() const {
     s.validations = validations;
     s.hidden_rows = hidden_rows;
     s.hidden_cols = hidden_cols;
+    s.notes = notes;
+    s.links = links;
     s.columns.reserve(columns.size());
     for (const auto& c : columns) s.columns.push_back(c.clone());
     return s;
@@ -2445,6 +2447,28 @@ bool Workbook::can_shift_pivots(const std::string& name, uint64_t at, bool row, 
 
 void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool move_cell_formats) {
     {
+        std::map<CellCoord, std::string> moved_map;
+        for (auto& [cc, v] : sh.notes) {
+            if (!insert && cc.row == at) continue;
+            CellCoord n = cc;
+            if (insert && cc.row >= at) ++n.row;
+            if (!insert && cc.row > at) --n.row;
+            moved_map[n] = std::move(v);
+        }
+        sh.notes = std::move(moved_map);
+    }
+    {
+        std::map<CellCoord, std::string> moved_map;
+        for (auto& [cc, v] : sh.links) {
+            if (!insert && cc.row == at) continue;
+            CellCoord n = cc;
+            if (insert && cc.row >= at) ++n.row;
+            if (!insert && cc.row > at) --n.row;
+            moved_map[n] = std::move(v);
+        }
+        sh.links = std::move(moved_map);
+    }
+    {
         std::set<uint64_t> moved_hidden;
         for (uint64_t h : sh.hidden_rows) {
             if (!insert && h == at) continue;
@@ -2541,6 +2565,28 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool 
 }
 
 void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
+    {
+        std::map<CellCoord, std::string> moved_map;
+        for (auto& [cc, v] : sh.notes) {
+            if (!insert && cc.col == at) continue;
+            CellCoord n = cc;
+            if (insert && cc.col >= at) ++n.col;
+            if (!insert && cc.col > at) --n.col;
+            moved_map[n] = std::move(v);
+        }
+        sh.notes = std::move(moved_map);
+    }
+    {
+        std::map<CellCoord, std::string> moved_map;
+        for (auto& [cc, v] : sh.links) {
+            if (!insert && cc.col == at) continue;
+            CellCoord n = cc;
+            if (insert && cc.col >= at) ++n.col;
+            if (!insert && cc.col > at) --n.col;
+            moved_map[n] = std::move(v);
+        }
+        sh.links = std::move(moved_map);
+    }
     {
         std::set<uint32_t> moved_hidden;
         for (uint32_t h : sh.hidden_cols) {
@@ -3323,6 +3369,54 @@ bool Workbook::set_cols_hidden(const std::string& sheet_name, const std::vector<
         else sh->hidden_cols.erase(c);
     }
     push_structural_undo(std::move(snap), hidden ? "열 숨기기" : "열 숨기기 취소");
+    return true;
+}
+
+bool Workbook::link_allowed(std::string_view url) {
+    const std::string low = ascii_lower(trim_sv(url));
+    if (low.size() > 2048) return false;
+    for (unsigned char ch : low)
+        if (ch < 0x20 || ch == 0x7F) return false; // no control characters or line breaks
+    return (low.rfind("https://", 0) == 0 && low.size() > 8) || (low.rfind("http://", 0) == 0 && low.size() > 7) ||
+           (low.rfind("mailto:", 0) == 0 && low.size() > 7);
+}
+
+bool Workbook::set_note(const std::string& sheet_name, CellCoord coord, const std::string& text, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    if (text.size() > 32 * 1024) {
+        out_error = "A note can hold at most 32 KB of text";
+        return false;
+    }
+    auto it = sh->notes.find(coord);
+    if ((it == sh->notes.end() && text.empty()) || (it != sh->notes.end() && it->second == text)) return true;
+    auto snap = capture_snapshot();
+    if (text.empty()) sh->notes.erase(coord);
+    else sh->notes[coord] = text;
+    push_structural_undo(std::move(snap), text.empty() ? "메모 삭제" : "메모 편집");
+    return true;
+}
+
+bool Workbook::set_link(const std::string& sheet_name, CellCoord coord, const std::string& url_in, std::string& out_error) {
+    Sheet* sh = get_sheet(sheet_name);
+    if (!sh) {
+        out_error = "Sheet not found: " + sheet_name;
+        return false;
+    }
+    const std::string url(trim_sv(url_in));
+    if (!url.empty() && !link_allowed(url)) {
+        out_error = "링크는 http://, https:// 또는 mailto: 로 시작해야 합니다";
+        return false;
+    }
+    auto it = sh->links.find(coord);
+    if ((it == sh->links.end() && url.empty()) || (it != sh->links.end() && it->second == url)) return true;
+    auto snap = capture_snapshot();
+    if (url.empty()) sh->links.erase(coord);
+    else sh->links[coord] = url;
+    push_structural_undo(std::move(snap), url.empty() ? "링크 제거" : "링크 편집");
     return true;
 }
 

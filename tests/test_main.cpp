@@ -5025,6 +5025,100 @@ bool test_roadmap_names_and_lambda() {
     }
     return true;
 }
+// 59. Roadmap: sheet duplicate/move, hidden rows/columns in the view, cell notes and hyperlinks
+//     (shift with row edits, undo, .aegis and xlsx)
+bool test_roadmap_sheets_notes_links() {
+    using namespace aegis;
+    std::string err;
+
+    // --- Duplicate and move sheets ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {0, 0}, "5");
+        wb.set_cell("Sheet1", {0, 1}, "=A1*2");
+        wb.get_sheet("Sheet1")->styles[{0, 0}].bold = true;
+        std::string made;
+        EXPECT_TRUE(wb.duplicate_sheet("Sheet1", err, &made));
+        EXPECT_EQ(made, std::string("Sheet1 (2)"));
+        EXPECT_EQ(wb.sheet_names()[1], made);
+        EXPECT_EQ(wb.get_display_value(made, {0, 1}), std::string("10"));
+        EXPECT_TRUE(wb.get_sheet(made)->styles.at({0, 0}).bold);
+        wb.set_cell(made, {0, 0}, "7"); // independent copy
+        EXPECT_EQ(wb.get_display_value("Sheet1", {0, 1}), std::string("10"));
+        EXPECT_TRUE(wb.move_sheet(made, 0, err));
+        EXPECT_EQ(wb.sheet_names()[0], made);
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_EQ(wb.sheet_names()[0], std::string("Sheet1"));
+
+        Workbook enc;
+        enc.create_sheet("HR", {{"Pay", StrongType::Decimal128, {}, false, ""}});
+        enc.set_cell("HR", {0, 0}, "100");
+        security::CryptoKeyStore ks;
+        ks.attach_to_workbook(enc);
+        if (security::platform_crypto_available()) {
+            EXPECT_TRUE(ks.encrypt_existing_column(enc, "HR", 0, "k", "Dup#2026", err));
+            EXPECT_TRUE(!enc.duplicate_sheet("HR", err)); // ciphertext belongs to one column
+        }
+    }
+
+    // --- Hidden rows leave the visible-row list; hidden rows/columns shift with edits ---
+    {
+        Workbook wb = create_blank_workbook();
+        for (uint64_t r = 0; r < 6; ++r) wb.set_cell("Sheet1", {r, 0}, std::to_string(r));
+        EXPECT_TRUE(wb.set_rows_hidden("Sheet1", {1, 3}, true, err));
+        EXPECT_TRUE(wb.set_cols_hidden("Sheet1", {2}, true, err));
+        const auto vis = wb.visible_rows("Sheet1");
+        EXPECT_TRUE(std::find(vis.begin(), vis.end(), 1) == vis.end() && std::find(vis.begin(), vis.end(), 3) == vis.end());
+        EXPECT_EQ(vis.size(), size_t(4));
+        EXPECT_TRUE(wb.delete_row("Sheet1", 0, err));
+        EXPECT_TRUE(wb.get_sheet("Sheet1")->hidden_rows.count(0) && wb.get_sheet("Sheet1")->hidden_rows.count(2));
+        EXPECT_TRUE(wb.insert_column("Sheet1", 0, err));
+        EXPECT_TRUE(wb.get_sheet("Sheet1")->hidden_cols.count(3) == 1);
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+        Workbook back;
+        EXPECT_TRUE(io::import_xlsx(back, bytes).ok);
+        EXPECT_TRUE(back.get_sheet("Sheet1")->hidden_rows.count(2) == 1);
+        EXPECT_TRUE(back.get_sheet("Sheet1")->hidden_cols.count(3) == 1);
+    }
+
+    // --- Notes and hyperlinks ---
+    {
+        Workbook wb = create_blank_workbook();
+        wb.set_cell("Sheet1", {2, 0}, "홈페이지");
+        EXPECT_TRUE(wb.set_note("Sheet1", {2, 0}, "검토 필요\n담당: 김", err));
+        EXPECT_TRUE(wb.set_link("Sheet1", {2, 0}, "https://example.com/report?id=1&x=2", err));
+        EXPECT_TRUE(!wb.set_link("Sheet1", {3, 0}, "file:///C:/Windows/system32/calc.exe", err));
+        EXPECT_TRUE(!wb.set_link("Sheet1", {3, 0}, "javascript:alert(1)", err));
+        EXPECT_TRUE(wb.set_link("Sheet1", {4, 0}, "mailto:team@example.com", err));
+        EXPECT_TRUE(wb.insert_row("Sheet1", 0, err)); // they move with their cells
+        const Sheet* sh = wb.get_sheet("Sheet1");
+        EXPECT_EQ(sh->notes.at({3, 0}), std::string("검토 필요\n담당: 김"));
+        EXPECT_EQ(sh->links.at({3, 0}), std::string("https://example.com/report?id=1&x=2"));
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_TRUE(wb.get_sheet("Sheet1")->notes.count({2, 0}) == 1);
+
+        security::CryptoKeyStore ks;
+        const auto path = std::filesystem::temp_directory_path() / "aegis_r4_notes.aegis";
+        const std::string p8 = security::fs_path_to_utf8(path);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p8, err));
+        EXPECT_EQ(back.get_sheet("Sheet1")->notes.at({2, 0}), std::string("검토 필요\n담당: 김"));
+        EXPECT_EQ(back.get_sheet("Sheet1")->links.size(), size_t(2));
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(io::export_xlsx(wb, bytes).ok);
+        Workbook xb;
+        EXPECT_TRUE(io::import_xlsx(xb, bytes).ok);
+        EXPECT_EQ(xb.get_sheet("Sheet1")->links.at({2, 0}), std::string("https://example.com/report?id=1&x=2"));
+        EXPECT_EQ(xb.get_sheet("Sheet1")->links.at({4, 0}), std::string("mailto:team@example.com"));
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     if (!aegis::security::platform_crypto_available() && needs_platform_crypto(name)) {
         std::cout << "[SKIP] " << name << " (no AES-256-GCM backend on this platform; encryption fails closed)\n";
@@ -5103,6 +5197,7 @@ int main() {
     run_test("56. Platform crypto: AES-256-GCM where available, fail-closed elsewhere", test_platform_crypto_fail_closed);
     run_test("57. Roadmap: date-time values, time/work-day functions, SUBTOTAL/AGGREGATE, statistics, finance", test_roadmap_functions);
     run_test("58. Roadmap: LET, LAMBDA, defined names, structured references (+ undo, .aegis, xlsx)", test_roadmap_names_and_lambda);
+    run_test("59. Roadmap: sheet duplicate/move, hidden rows/columns, notes and hyperlinks", test_roadmap_sheets_notes_links);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

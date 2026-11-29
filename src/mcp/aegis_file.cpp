@@ -395,6 +395,13 @@ bool save_aegis_file(
             for (uint32_t c : sh->hidden_cols) hc.emplace_back(static_cast<int64_t>(c));
             sh_obj["hidden_cols"] = std::move(hc);
         }
+        auto text_map = [&](const std::map<CellCoord, std::string>& m) {
+            JsonArray arr;
+            for (const auto& [cc, t] : m) arr.emplace_back(JsonArray{coord_json(cc), t});
+            return arr;
+        };
+        if (!sh->notes.empty()) sh_obj["notes"] = text_map(sh->notes);
+        if (!sh->links.empty()) sh_obj["links"] = text_map(sh->links);
         JsonArray validations_arr;
         for (const auto& v : sh->validations) {
             JsonValue o = JsonValue::object();
@@ -905,6 +912,21 @@ bool load_aegis_file(
                 if (auto r = e.as_int(); r && *r >= 0 && *r <= static_cast<int64_t>(kWholeColumnLastRow))
                     sh->hidden_rows.insert(static_cast<uint64_t>(*r));
         }
+        auto read_text_map = [&](const char* key, std::map<CellCoord, std::string>& out, bool links) {
+            const auto* v = sh_v.get(key);
+            if (!v || !v->as_array()) return;
+            for (const auto& e : *v->as_array()) {
+                const auto* pair = e.as_array();
+                if (!pair || pair->size() != 2 || !(*pair)[1].as_string()) continue;
+                auto cc = coord_from(&(*pair)[0]);
+                const std::string& t = *(*pair)[1].as_string();
+                if (!cc || cc->col >= 1024 || t.empty() || t.size() > 32 * 1024) continue;
+                if (links && !Workbook::link_allowed(t)) continue; // a file may not plant other link types
+                out[*cc] = t;
+            }
+        };
+        read_text_map("notes", sh->notes, false);
+        read_text_map("links", sh->links, true);
         if (const auto* hv = sh_v.get("hidden_cols"); hv && hv->as_array()) {
             for (const auto& e : *hv->as_array())
                 if (auto c = e.as_int(); c && *c >= 0 && *c < 1024) sh->hidden_cols.insert(static_cast<uint32_t>(*c));

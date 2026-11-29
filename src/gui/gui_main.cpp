@@ -210,7 +210,20 @@ enum MenuCmd {
     CMD_ROW_HIDE,
     CMD_ROW_UNHIDE,
     CMD_COL_HIDE,
-    CMD_COL_UNHIDE
+    CMD_COL_UNHIDE,
+    CMD_BORDER_ALL,
+    CMD_BORDER_OUTSIDE,
+    CMD_BORDER_TOP,
+    CMD_BORDER_BOTTOM,
+    CMD_BORDER_LEFT,
+    CMD_BORDER_RIGHT,
+    CMD_BORDER_NONE,
+    CMD_NOTE_EDIT,
+    CMD_NOTE_DELETE,
+    CMD_LINK_EDIT,
+    CMD_LINK_OPEN,
+    CMD_LINK_REMOVE,
+    CMD_FMT_PAINTER
 };
 
 enum HitId {
@@ -277,6 +290,10 @@ enum HitId {
     HIT_COL_DELETE,
     HIT_FMT_WRAP,
     HIT_VALIDATION_DROPDOWN,
+    HIT_FMT_PAINTER,
+    HIT_BORDERS,
+    HIT_DEC_INC,
+    HIT_DEC_DEC,
 
     HIT_SHEET_BASE = 200,
     HIT_FILTER_BASE = 5000, // + column index: AutoFilter dropdown buttons
@@ -1330,12 +1347,13 @@ public:
     void clear_selection() {
         std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
         refresh_filter_view();
-        auto [s, e] = selection_bounds();
-        if (!bounded(s, e)) return;
         Edits edits;
-        for (auto i = row_to_view(s.row); view_to_row(i) <= e.row; ++i)
-            for (auto c = s.col; c <= e.col; ++c)
-                edits.emplace_back(Coord{view_to_row(i), c}, "");
+        for (const auto& [s, e] : all_selections()) {
+            if (!bounded(s, e)) return;
+            for (auto i = row_to_view(s.row); view_to_row(i) <= e.row; ++i)
+                for (auto c = s.col; c <= e.col; ++c)
+                    edits.emplace_back(Coord{view_to_row(i), c}, "");
+        }
         apply_edits(edits, {}, "내용 지우기");
     }
     void cut_selection() {
@@ -2423,6 +2441,8 @@ public:
             rt_->FillRectangle(D2D1::RectF(fx - 50.0f, 66.0f, fx - 8.0f, 69.0f), dyn_brush(last_fill_color_));
         }
         add_fmt(HIT_FMT_CLEAR, 72, L"서식 지우기", false);
+        add_fmt(HIT_FMT_PAINTER, 62, L"서식 복사", painter_.has_value());
+        add_fmt(HIT_BORDERS, 58, L"테두리 ▾", false);
         sep();
         const std::string nf = act_style ? act_style->num_format : std::string();
         add_fmt(HIT_NF_GENERAL, 40, L"일반", nf.empty());
@@ -2431,6 +2451,8 @@ public:
         add_fmt(HIT_NF_PERCENT, 30, L"%", nf == "0.0%");
         add_fmt(HIT_NF_WON, 30, L"₩", nf == "₩#,##0");
         add_fmt(HIT_NF_DATE, 40, L"날짜", nf == "yyyy-mm-dd");
+        add_fmt(HIT_DEC_INC, 34, L".0+", false);
+        add_fmt(HIT_DEC_DEC, 34, L".0-", false);
         sep();
         const aegis::HAlign al = act_style ? act_style->align : aegis::HAlign::General;
         add_fmt(HIT_AL_LEFT, 40, L"왼쪽", al == aegis::HAlign::Left);
@@ -2694,6 +2716,30 @@ public:
                 draw_borders(st, {x0, y0, x1, y1});
                 if (r >= sel_s.row && r <= sel_e.row && c >= sel_s.col && c <= sel_e.col) {
                     rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
+                } else if (show_sel && !extra_sel_.empty()) {
+                    for (const auto& [ea, eb] : extra_sel_) {
+                        if (r >= std::min(ea.row, eb.row) && r <= std::max(ea.row, eb.row) && c >= std::min(ea.col, eb.col) &&
+                            c <= std::max(ea.col, eb.col)) {
+                            rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
+                            break;
+                        }
+                    }
+                }
+                if (in_sheet && !sh->notes.empty() && sh->notes.count({r, c})) { // note marker: red corner
+                    ID2D1PathGeometry* tri = nullptr;
+                    if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&tri)) && tri) {
+                        ID2D1GeometrySink* sink = nullptr;
+                        if (SUCCEEDED(tri->Open(&sink)) && sink) {
+                            sink->BeginFigure(D2D1::Point2F(x1 - 7.0f, y0 + 1.0f), D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine(D2D1::Point2F(x1 - 1.0f, y0 + 1.0f));
+                            sink->AddLine(D2D1::Point2F(x1 - 1.0f, y0 + 7.0f));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            sink->Release();
+                            rt_->FillGeometry(tri, br_red_);
+                        }
+                        tri->Release();
+                    }
                 }
                 if (show_sel && r == active_.row && c == active_.col) {
                     rt_->DrawRectangle(D2D1::RectF(x0 + 1, y0 + 1, x1 - 1, y1 - 1), br_sel_border_, 1.8f);
@@ -2717,6 +2763,8 @@ public:
                 if (st.font_color && !(luminance(*st.font_color) < 0.25f && !st.fill_color)) tbr = dyn_brush(*st.font_color);
                 else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.6f ? 0x111827 : 0xF8FAFC);
                 else if (cv.is_error()) tbr = br_red_;
+                const bool is_link = !sh->links.empty() && sh->links.count({r, c});
+                if (is_link && !st.font_color) tbr = dyn_brush(0x60A5FA);
                 int align = 0;
                 if (st.align == aegis::HAlign::Center) align = 1;
                 else if (st.align == aegis::HAlign::Right) align = 2;
@@ -2726,7 +2774,7 @@ public:
                 // Wrapped text starts at the top; a single line sits on the bottom of a tall row like Excel
                 const D2D1_RECT_F trc = st.wrap ? D2D1::RectF(x0 + 6, y0 + 3, std::max(x0 + 8.0f, text_right), y1 - 2)
                                                 : D2D1::RectF(x0 + 6, std::max(y0 + 4, y1 - 21), std::max(x0 + 8.0f, text_right), y1 - 2);
-                if (st.underline) {
+                if (st.underline || is_link) {
                     IDWriteTextLayout* layout = nullptr;
                     if (SUCCEEDED(dw_factory_->CreateTextLayout(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt,
                                                                  trc.right - trc.left, trc.bottom - trc.top, &layout)) && layout) {
@@ -2788,10 +2836,38 @@ public:
 
         if (xray_ && sh) draw_xray(grid_right, grid_bottom);
         if (show_sel) draw_fill();
+        if (GetFocus() == formula_edit_) { // coloured boxes for every reference in the formula
+            refresh_ref_boxes();
+            static const uint32_t kRefColors[] = {0x60A5FA, 0xF87171, 0x34D399, 0xC084FC, 0xFBBF24, 0x22D3EE};
+            size_t ci = 0;
+            for (const auto& b : ref_hl_boxes_) {
+                const uint32_t color = kRefColors[ci++ % 6];
+                if (aegis::ascii_lower(b.sheet) != aegis::ascii_lower(active_sheet_)) continue;
+                Coord e = b.e;
+                if (e.row > (sh ? wb_.view_row_bound(*sh) : 0) + 200) e.row = (sh ? wb_.view_row_bound(*sh) : 0) + 200;
+                for_each_pane(b.s, e, [&](D2D1_RECT_F rc, D2D1_RECT_F) { rt_->DrawRectangle(rc, dyn_brush(color), 1.6f); });
+            }
+        } else if (!ref_hl_text_.empty()) {
+            ref_hl_text_.clear();
+            ref_hl_boxes_.clear();
+        }
         if (ref_mark_ && GetFocus()==formula_edit_ && ref_sheet_ == active_sheet_) {
             Coord s{std::min(ref_start_.row,ref_end_.row),std::min(ref_start_.col,ref_end_.col)};
             Coord e{std::max(ref_start_.row,ref_end_.row),std::max(ref_start_.col,ref_end_.col)};
             for_each_pane(s, e, [&](D2D1_RECT_F rc, D2D1_RECT_F) { rt_->DrawRectangle(rc, dyn_brush(0xF59E0B), 2, dash_stroke_); });
+        }
+        // The active cell's note, in a card next to it
+        if (sh && show_sel && !inline_ && !sh->notes.empty()) {
+            if (auto nit = sh->notes.find(active_); nit != sh->notes.end()) {
+                const auto cell = range_rect(active_, active_);
+                const std::wstring note = utf8_to_wide(nit->second.size() > 600 ? nit->second.substr(0, 600) + "…" : nit->second);
+                const float nx = std::min(cell.right + 6.0f, grid_right - 230.0f);
+                const float ny = std::max(cell.top, body_top() + 2.0f);
+                const D2D1_RECT_F card = D2D1::RectF(nx, ny, nx + 224.0f, std::min(ny + 110.0f, grid_bottom - 2.0f));
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(card, 4, 4), dyn_brush(0x3A3320));
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(card, 4, 4), br_amber_, 1.0f);
+                draw_txt(note, D2D1::RectF(card.left + 8, card.top + 6, card.right - 6, card.bottom - 4), br_text_, txt_small_);
+            }
         }
         // Data-validation dropdown button next to the active cell
         validation_btn_ = {};
@@ -3539,14 +3615,31 @@ public:
         DWORD start = 0, end = 0;
         SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
         if (start != end || end > text.size()) return;
-        auto letter = [](wchar_t c) { return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L'.'; };
+        auto letter = [](wchar_t c) {
+            return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || c == L'.' || c == L'_' || (c >= L'0' && c <= L'9') || c >= 0xAC00;
+        };
         while (start && letter(text[start - 1]))
             --start;
         if (start == end || (end < text.size() && text[end] == L'(')) return;
+        while (start < end && text[start] >= L'0' && text[start] <= L'9') ++start; // a word starts with a letter
+        if (start == end) return;
         auto prefix = aegis::ascii_upper(wide_to_utf8(text.substr(start, end - start)));
         static const auto names = aegis::builtin_function_names();
+        match_is_call_.clear();
         for (const auto& name : names)
-            if (name.starts_with(prefix)) matches_.push_back(name);
+            if (name.starts_with(prefix)) { matches_.push_back(name); match_is_call_.push_back(true); }
+        for (const char* kw : {"LET", "LAMBDA"})
+            if (std::string_view(kw).starts_with(prefix)) { matches_.push_back(kw); match_is_call_.push_back(true); }
+        for (const auto& u : wasm_.list_udfs()) {
+            const std::string full = "WASM." + u.udf_name;
+            if (full.starts_with(prefix)) { matches_.push_back(full); match_is_call_.push_back(true); }
+        }
+        for (const auto& d : wb_.defined_names()) { // defined names; LAMBDA names are called like functions
+            if (!aegis::ascii_upper(d.name).starts_with(prefix)) continue;
+            matches_.push_back(d.name);
+            match_is_call_.push_back(aegis::ascii_upper(d.formula).find("=LAMBDA(") == 0);
+        }
+        if (matches_.size() > 200) { matches_.resize(200); match_is_call_.resize(200); }
         if (matches_.empty()) return;
         if (!suggestions_) {
             suggestions_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
@@ -3577,7 +3670,8 @@ public:
         if (matches_.empty()) return false;
         int i = int(SendMessageW(suggestions_, LB_GETCURSEL, 0, 0));
         if (i < 0 || size_t(i) >= matches_.size()) return false;
-        auto value = utf8_to_wide(matches_[i] + "(");
+        const bool call = size_t(i) >= match_is_call_.size() || match_is_call_[size_t(i)];
+        auto value = utf8_to_wide(matches_[i] + (call ? "(" : ""));
         hide_matches();
         SetFocus(formula_edit_);
         SendMessageW(formula_edit_, EM_SETSEL, prefix_start_, prefix_end_);
@@ -3894,6 +3988,18 @@ public:
         aegis::CellCoord hit{};
         if (hit_grid_cell(mx, my, hit)) {
             bool shift = (GetKeyState(VK_SHIFT) < 0);
+            const bool ctrl = (GetKeyState(VK_CONTROL) < 0);
+            if (ctrl && !shift) {
+                const aegis::Sheet* lsh = wb_.get_sheet(active_sheet_);
+                if (lsh && lsh->links.count(hit)) { // Ctrl+click follows a link
+                    lock.unlock();
+                    open_link(hit);
+                    return;
+                }
+                extra_sel_.push_back({anchor_, active_}); // Ctrl+click adds another range
+            } else if (!shift) {
+                extra_sel_.clear();
+            }
             active_ = hit;
             if (!shift) anchor_ = hit;
             dragging_sel_ = true;
@@ -4101,6 +4207,14 @@ public:
         Coord released{};
         auto x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
         auto y = std::clamp(my, body_top() + 0.1f, std::max(body_top() + 0.1f, grid_rect_.bottom - 1));
+        if (dragging_sel_ && painter_) { // format painter: the selection just made takes the copied style
+            const aegis::CellStyle st = *painter_;
+            painter_.reset();
+            dragging_sel_ = false;
+            ReleaseCapture();
+            format_selection([st](aegis::CellStyle& cell) { cell = st; }, "서식 붙여넣기");
+            return;
+        }
         if ((dragging_sel_ || ref_drag_ || filling_) && hit_grid_cell(x, y, released)) {
             if (dragging_sel_) {
                 active_ = released;
@@ -4310,6 +4424,12 @@ public:
             AppendMenuW(m, MF_STRING, CMD_CF_ADD, L"조건부 서식 - 셀 강조 규칙...");
             AppendMenuW(m, MF_STRING, CMD_VALIDATION, L"데이터 유효성 검사 (드롭다운 목록)...");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, CMD_NOTE_EDIT, L"메모 추가/편집...");
+            AppendMenuW(m, MF_STRING, CMD_NOTE_DELETE, L"메모 삭제");
+            AppendMenuW(m, MF_STRING, CMD_LINK_EDIT, L"하이퍼링크...");
+            AppendMenuW(m, MF_STRING, CMD_LINK_OPEN, L"링크 열기\tCtrl+클릭");
+            AppendMenuW(m, MF_STRING, CMD_LINK_REMOVE, L"링크 제거");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, CMD_COL_SCHEMA, L"열 설정 (이름·형식·단위·암호화)...");
             AppendMenuW(m, MF_STRING, CMD_VIEW_TAB_HISTORY, L"셀 변경 기록 보기");
             TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
@@ -4355,6 +4475,12 @@ public:
     void on_key_down(WPARAM vk) {
         bool ctrl = (GetKeyState(VK_CONTROL) < 0);
         bool shift = (GetKeyState(VK_SHIFT) < 0);
+        if (vk == VK_ESCAPE && painter_) {
+            painter_.reset();
+            status_msg_ = "서식 복사를 취소했습니다";
+            return;
+        }
+        if (!ctrl && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT)) extra_sel_.clear();
         // Keys that reach the grid while the editor mirrors an IME entry belong to that entry
         if (ime_mirror_ && formula_edit_) {
             const bool composing_key = (vk == VK_PROCESSKEY);
@@ -4624,6 +4750,35 @@ public:
             case CMD_FMT_FONT_COLOR: pick_color(true); break;
             case CMD_FMT_FILL: pick_color(false); break;
             case CMD_FMT_CLEAR: clear_formats(); break;
+            case CMD_FMT_PAINTER: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                if (painter_) {
+                    painter_.reset();
+                    status_msg_ = "서식 복사를 취소했습니다";
+                } else {
+                    const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, active_);
+                    painter_ = cur ? *cur : aegis::CellStyle{};
+                    status_msg_ = active_.to_a1() + "의 서식을 복사했습니다. 붙일 셀을 선택하세요 (Esc 취소)";
+                }
+                break;
+            }
+            case CMD_BORDER_ALL: case CMD_BORDER_OUTSIDE: case CMD_BORDER_TOP: case CMD_BORDER_BOTTOM:
+            case CMD_BORDER_LEFT: case CMD_BORDER_RIGHT: case CMD_BORDER_NONE: apply_borders(id); break;
+            case CMD_NOTE_EDIT: edit_note_dialog(); break;
+            case CMD_NOTE_DELETE: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                std::string err;
+                if (wb_.set_note(active_sheet_, active_, "", err)) { dirty_ = true; update_title(); status_msg_ = "메모를 삭제했습니다"; }
+                break;
+            }
+            case CMD_LINK_EDIT: edit_link_dialog(); break;
+            case CMD_LINK_OPEN: open_link(active_); break;
+            case CMD_LINK_REMOVE: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                std::string err;
+                if (wb_.set_link(active_sheet_, active_, "", err)) { dirty_ = true; update_title(); status_msg_ = "링크를 제거했습니다"; }
+                break;
+            }
             case CMD_NF_GENERAL: set_number_format(""); break;
             case CMD_NF_THOUSANDS: set_number_format("#,##0"); break;
             case CMD_NF_DEC2: set_number_format("#,##0.00"); break;
@@ -4883,17 +5038,195 @@ public:
     // ------------------------------------------------------------------------
     // Formatting
     // ------------------------------------------------------------------------
-    void format_selection(const std::function<void(aegis::CellStyle&)>& mutate, const std::string& label) {
+    // The selection plus the ranges added with Ctrl+click
+    std::vector<std::pair<Coord, Coord>> all_selections() {
         auto [s, e] = selection_bounds();
+        std::vector<std::pair<Coord, Coord>> out{{s, e}};
+        for (const auto& [a, b] : extra_sel_)
+            out.push_back({Coord{std::min(a.row, b.row), std::min(a.col, b.col)}, Coord{std::max(a.row, b.row), std::max(a.col, b.col)}});
+        return out;
+    }
+
+    void format_selection(const std::function<void(aegis::CellStyle&)>& mutate, const std::string& label) {
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
-        if (!wb_.apply_style(active_sheet_, s, e, mutate, label, err)) {
-            status_msg_ = "서식 적용 실패: " + err;
+        const auto ranges = all_selections();
+        for (const auto& [s, e] : ranges) {
+            if (!wb_.apply_style(active_sheet_, s, e, mutate, label, err)) {
+                status_msg_ = "서식 적용 실패: " + err;
+                return;
+            }
+        }
+        dirty_ = true;
+        update_title();
+        auto [s, e] = ranges.front();
+        status_msg_ = label + " (" + s.to_a1() + ":" + e.to_a1() + (ranges.size() > 1 ? " 외 " + std::to_string(ranges.size() - 1) + "개 영역" : "") + ")";
+    }
+
+    // Decimal places of the number format: +1 / -1 (keeps prefixes like ₩ and suffixes like %)
+    static std::string shift_decimals(const std::string& fmt, int delta) {
+        const std::string section = fmt.substr(0, fmt.find(';'));
+        for (char ch : section) {
+            const char l = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (l == 'y' || l == 'd' || l == 'h' || l == 's') return fmt; // a date / time format
+        }
+        size_t a = section.find_first_of("0#");
+        if (a == std::string::npos) return delta > 0 ? "0.0" : fmt; // General
+        size_t b = a;
+        while (b < section.size() && std::string_view("0#,.").find(section[b]) != std::string_view::npos) ++b;
+        const std::string number = section.substr(a, b - a);
+        const size_t dot = number.find('.');
+        const std::string int_part = number.substr(0, dot);
+        const int decimals = dot == std::string::npos ? 0 : static_cast<int>(number.size() - dot - 1);
+        const int next = std::clamp(decimals + delta, 0, 10);
+        return section.substr(0, a) + int_part + (next ? "." + std::string(static_cast<size_t>(next), '0') : "") + section.substr(b);
+    }
+    void adjust_decimals(int delta) {
+        format_selection([delta](aegis::CellStyle& st) { st.num_format = shift_decimals(st.num_format, delta); },
+                         delta > 0 ? "소수 자릿수 늘림" : "소수 자릿수 줄임");
+    }
+
+    void apply_borders(int cmd) {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        auto [s, e] = selection_bounds();
+        if (!bounded(s, e) || (e.row - s.row + 1) * uint64_t(e.col - s.col + 1) > 200'000) {
+            status_msg_ = "테두리는 200,000셀까지 한 번에 적용할 수 있습니다";
+            return;
+        }
+        constexpr uint8_t L = 1, R = 2, T = 4, B = 8; // bits: left, right, top, bottom
+        aegis::CellStyles styles;
+        for (uint64_t r = s.row; r <= e.row; ++r) {
+            for (uint32_t c = s.col; c <= e.col; ++c) {
+                const aegis::CellStyle* cur = wb_.cell_style(active_sheet_, {r, c});
+                aegis::CellStyle st = cur ? *cur : aegis::CellStyle{};
+                uint8_t edges = 0;
+                if (c == s.col) edges |= L;
+                if (c == e.col) edges |= R;
+                if (r == s.row) edges |= T;
+                if (r == e.row) edges |= B;
+                switch (cmd) {
+                    case CMD_BORDER_ALL: st.borders = L | R | T | B; break;
+                    case CMD_BORDER_OUTSIDE: st.borders |= edges; break;
+                    case CMD_BORDER_TOP: if (r == s.row) st.borders |= T; break;
+                    case CMD_BORDER_BOTTOM: if (r == e.row) st.borders |= B; break;
+                    case CMD_BORDER_LEFT: if (c == s.col) st.borders |= L; break;
+                    case CMD_BORDER_RIGHT: if (c == e.col) st.borders |= R; break;
+                    default: st.borders = 0; break;
+                }
+                for (auto& pen : st.pens) if (pen.pattern == 0) pen.pattern = 1;
+                styles[{r, c}] = st;
+            }
+        }
+        auto res = wb_.set_cells_batch(active_sheet_, {}, "human", "테두리", styles);
+        if (!res.ok) {
+            status_msg_ = "테두리를 적용하지 못했습니다: " + res.error;
             return;
         }
         dirty_ = true;
         update_title();
-        status_msg_ = label + " (" + s.to_a1() + ":" + e.to_a1() + ")";
+        status_msg_ = "테두리를 적용했습니다 (" + s.to_a1() + ":" + e.to_a1() + ")";
+    }
+
+    void edit_note_dialog() {
+        std::string current;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (const aegis::Sheet* sh = wb_.get_sheet(active_sheet_))
+                if (auto it = sh->notes.find(active_); it != sh->notes.end()) current = it->second;
+        }
+        auto text = aegis::gui::prompt_multiline_dialog(hwnd_, L"메모", (utf8_to_wide(active_.to_a1()) + L" 셀의 메모 (비우면 삭제):").c_str(), current);
+        if (!text) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::string err;
+        if (!wb_.set_note(active_sheet_, active_, *text, err)) {
+            status_msg_ = "메모를 저장하지 못했습니다: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = text->empty() ? "메모를 삭제했습니다" : "메모를 저장했습니다";
+    }
+
+    void edit_link_dialog() {
+        std::string current;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (const aegis::Sheet* sh = wb_.get_sheet(active_sheet_))
+                if (auto it = sh->links.find(active_); it != sh->links.end()) current = it->second;
+        }
+        auto url = aegis::gui::prompt_text_dialog(hwnd_, L"하이퍼링크", L"주소 (https://, http:// 또는 mailto:, 비우면 제거):",
+                                                  current.empty() ? std::string("https://") : current, false);
+        if (!url) return;
+        std::string u(aegis::trim_sv(*url));
+        if (u == "https://") u.clear();
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::string err;
+        if (!wb_.set_link(active_sheet_, active_, u, err)) {
+            status_msg_ = err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = u.empty() ? "링크를 제거했습니다" : "링크를 저장했습니다 (Ctrl+클릭으로 열기)";
+    }
+
+    // Opens a cell's link in the default browser / mail program after showing the full address
+    void open_link(Coord at) {
+        std::string url;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (const aegis::Sheet* sh = wb_.get_sheet(active_sheet_))
+                if (auto it = sh->links.find(at); it != sh->links.end()) url = it->second;
+        }
+        if (url.empty() || !aegis::Workbook::link_allowed(url)) {
+            status_msg_ = "이 셀에는 링크가 없습니다";
+            return;
+        }
+        const std::wstring w = utf8_to_wide(url);
+        const std::wstring msg = L"다음 주소를 엽니다:\n\n" + w + L"\n\n계속할까요?";
+        if (MessageBoxW(hwnd_, msg.c_str(), L"링크 열기", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        ShellExecuteW(hwnd_, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    // Arrow keys in an in-cell formula pick cell references, like Excel's point mode
+    bool point_with_arrow(WPARAM vk, bool shift) {
+        if (!inline_) return false;
+        const auto t = editor_text();
+        if (t.empty() || t[0] != L'=' || !ref_insert_point()) return false;
+        DWORD lo = 0, hi = 0;
+        SendMessageW(formula_edit_, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        const bool continuing = ref_mark_ && lo == ref_right_ && hi == ref_right_;
+        if (!continuing) {
+            ref_left_ = lo;
+            ref_right_ = hi;
+            ref_start_ = ref_end_ = active_;
+        }
+        Coord tip = continuing ? ref_end_ : active_;
+        const int dr = vk == VK_DOWN ? 1 : vk == VK_UP ? -1 : 0;
+        const int dc = vk == VK_RIGHT ? 1 : vk == VK_LEFT ? -1 : 0;
+        if (!continuing && !shift) tip = active_; // the first press starts next to the cell being edited
+        if (dr < 0 && tip.row == 0) return true;
+        if (dc < 0 && tip.col == 0) return true;
+        tip.row = static_cast<uint64_t>(static_cast<int64_t>(tip.row) + dr);
+        tip.col = static_cast<uint32_t>(static_cast<int64_t>(tip.col) + dc);
+        if (!shift) ref_start_ = tip;
+        update_reference(tip);
+        return true;
+    }
+
+    // Every reference of the formula being typed gets a coloured box on the grid
+    void refresh_ref_boxes() {
+        const auto text = editor_text();
+        if (text == ref_hl_text_) return;
+        ref_hl_text_ = text;
+        ref_hl_boxes_.clear();
+        if (text.empty() || text[0] != L'=') return;
+        const std::string host = edit_origin_ ? edit_origin_->sheet : active_sheet_;
+        auto cf = wb_.compile_formula(wide_to_utf8(text), host);
+        if (!cf->compile_ok) return;
+        for (const auto& c : cf->cell_refs) ref_hl_boxes_.push_back({c.sheet.empty() ? host : c.sheet, c.coord, c.coord});
+        for (const auto& r : cf->range_refs) ref_hl_boxes_.push_back({r.sheet.empty() ? host : r.sheet, r.start, r.end});
+        if (ref_hl_boxes_.size() > 64) ref_hl_boxes_.resize(64);
     }
 
     void toggle_font_flag(int which) {
@@ -5860,8 +6193,31 @@ public:
         if (!tip) return;
         const auto& sigs = aegis::gui::function_signatures();
         const auto it = sigs.find(tip->function);
-        if (it == sigs.end()) return;
-        const auto params = aegis::gui::split_signature(it->second);
+        std::wstring dyn_sig;
+        if (it == sigs.end()) {
+            if (const auto* d = wb_.find_name(tip->function); d && aegis::ascii_upper(d->formula).find("=LAMBDA(") == 0) {
+                // A LAMBDA name: its parameters, in order
+                const std::string body = d->formula.substr(8);
+                int depth = 0;
+                bool in_str = false;
+                std::vector<std::string> parts(1);
+                for (char ch : body) {
+                    if (ch == '"') in_str = !in_str;
+                    if (!in_str && ch == '(') ++depth;
+                    if (!in_str && ch == ')') { if (depth == 0) break; --depth; }
+                    if (!in_str && depth == 0 && ch == ',') { parts.emplace_back(); continue; }
+                    parts.back().push_back(ch);
+                }
+                if (parts.size() > 1) parts.pop_back(); // the last argument is the calculation
+                for (size_t k = 0; k < parts.size(); ++k)
+                    dyn_sig += (k ? L", " : L"") + utf8_to_wide(std::string(aegis::trim_sv(parts[k])));
+            } else if (tip->function.rfind("WASM.", 0) == 0) {
+                dyn_sig = L"인수1, ...";
+            } else {
+                return;
+            }
+        }
+        const auto params = aegis::gui::split_signature(it != sigs.end() ? it->second : dyn_sig);
         size_t target = tip->argument;
         if (!params.empty() && target >= params.size()) target = params.back() == L"..." ? params.size() - 1 : params.size();
         std::wstring line = utf8_to_wide(tip->function) + L"(";
@@ -6268,6 +6624,12 @@ private:
     float vdrag_off_ = 0.0f;     // where the scroll thumb was grabbed
     float hdrag_off_ = 0.0f;
     std::string sel_agg_copy_;   // tab-separated selection statistics (status bar click copies them)
+    std::optional<aegis::CellStyle> painter_;                 // format painter: the style to apply next
+    std::vector<std::pair<aegis::CellCoord, aegis::CellCoord>> extra_sel_; // Ctrl+click ranges
+    std::wstring ref_hl_text_;                                // formula whose references are highlighted
+    struct RefBox { std::string sheet; aegis::CellCoord s, e; };
+    std::vector<RefBox> ref_hl_boxes_;
+    std::vector<bool> match_is_call_;                         // autocomplete entry is a function
     aegis::SheetProfile cached_profile_;
     uint64_t cached_profile_rev_ = 0;
     std::string cached_profile_sheet_;
@@ -6611,6 +6973,11 @@ private:
                     return 0;
                 }
             }
+            if ((wParam == VK_UP || wParam == VK_DOWN || wParam == VK_LEFT || wParam == VK_RIGHT) &&
+                GetKeyState(VK_CONTROL) >= 0 && app->point_with_arrow(wParam, shift)) {
+                InvalidateRect(app->hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (wParam == VK_RETURN) {
                 app->finish_editor();
                 app->commit_formula_bar(shift ? -1 : 1, 0);
@@ -6717,6 +7084,26 @@ private:
             case HIT_FMT_FONT_COLOR: on_command(CMD_FMT_FONT_COLOR); break;
             case HIT_FMT_FILL: on_command(CMD_FMT_FILL); break;
             case HIT_FMT_CLEAR: on_command(CMD_FMT_CLEAR); break;
+            case HIT_FMT_PAINTER: on_command(CMD_FMT_PAINTER); break;
+            case HIT_DEC_INC: adjust_decimals(1); break;
+            case HIT_DEC_DEC: adjust_decimals(-1); break;
+            case HIT_BORDERS: {
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, CMD_BORDER_ALL, L"모든 테두리");
+                AppendMenuW(m, MF_STRING, CMD_BORDER_OUTSIDE, L"바깥쪽 테두리");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_BORDER_TOP, L"위쪽 테두리");
+                AppendMenuW(m, MF_STRING, CMD_BORDER_BOTTOM, L"아래쪽 테두리");
+                AppendMenuW(m, MF_STRING, CMD_BORDER_LEFT, L"왼쪽 테두리");
+                AppendMenuW(m, MF_STRING, CMD_BORDER_RIGHT, L"오른쪽 테두리");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, CMD_BORDER_NONE, L"테두리 없음");
+                POINT pt{};
+                GetCursorPos(&pt);
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+                DestroyMenu(m);
+                break;
+            }
             case HIT_NF_GENERAL: on_command(CMD_NF_GENERAL); break;
             case HIT_NF_THOUSANDS: on_command(CMD_NF_THOUSANDS); break;
             case HIT_NF_DEC2: on_command(CMD_NF_DEC2); break;
