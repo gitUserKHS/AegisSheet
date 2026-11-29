@@ -2642,8 +2642,9 @@ bool test_unified_audit_trail_and_export() {
     const std::string path_u8(u8.begin(), u8.end());
     EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
 
-    std::ifstream ifs(path, std::ios::binary);
-    std::string disk_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    // The whole document as JSON (a v3 file is compressed: the raw bytes would prove nothing)
+    std::string disk_bytes = mcp::read_aegis_json_text(path_u8, err).value_or("");
+    EXPECT_TRUE(!disk_bytes.empty());
     EXPECT_EQ(disk_bytes.find(secret_salary), std::string::npos);
     EXPECT_EQ(disk_bytes.find(secret_salary_after), std::string::npos);
 
@@ -3457,7 +3458,7 @@ bool test_wasm_udf_workflow_and_sha256() {
     EXPECT_TRUE(!blocked.ok);
 
     // 5. Persist .wasm modules + SHA-256 + UDF bindings in .aegis and reload cleanly
-    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, aegis_u8, err, nullptr, &wasm));
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, aegis_u8, err, nullptr, &wasm, aegis::mcp::AegisFormat::V2) /* tampered as text below */);
     aegis::Workbook reloaded_wb;
     aegis::security::CryptoKeyStore reloaded_ks;
     aegis::security::WasmSandbox reloaded_wasm;
@@ -3533,7 +3534,7 @@ bool test_phase2_review_fixes() {
     const auto path = std::filesystem::temp_directory_path() / "aegis_review_p2.aegis";
     const auto u8 = path.u8string();
     const std::string path_u8(u8.begin(), u8.end());
-    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err, nullptr, nullptr, mcp::AegisFormat::V2));
     {
         std::ifstream ifs(path, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -3769,7 +3770,7 @@ bool test_phase4_review_fixes() {
         Workbook wb;
         wb.create_sheet("S", {{"V", StrongType::Any, {}, false, ""}});
         security::CryptoKeyStore ks;
-        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err, nullptr, &src));
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err, nullptr, &src, mcp::AegisFormat::V2));
         std::string good;
         {
             std::ifstream ifs(path, std::ios::binary);
@@ -4113,8 +4114,8 @@ bool test_phase5_review_fixes() {
         const std::string path_u8 = security::fs_path_to_utf8(path);
         EXPECT_TRUE(mcp::save_aegis_file(wb, ks, path_u8, err));
         {
-            std::ifstream ifs(path, std::ios::binary);
-            const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const std::string text = mcp::read_aegis_json_text(path_u8, err).value_or("");
+            EXPECT_TRUE(text.find("\"sheets\"") != std::string::npos);
             EXPECT_TRUE(text.find("7770001") == std::string::npos);
             EXPECT_TRUE(text.find("5000000") == std::string::npos);
         }
@@ -4213,11 +4214,11 @@ bool test_review3_p0_data_integrity() {
         const std::string p8 = security::fs_path_to_utf8(path);
         security::CryptoKeyStore ks;
         std::string err;
-        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err, nullptr, nullptr, mcp::AegisFormat::V2));
         {
             std::ifstream ifs(path, std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            EXPECT_TRUE(text.find("\n  ") == std::string::npos); // compact JSON
+            EXPECT_TRUE(text.find("\n  ") == std::string::npos); // compact JSON (v2)
         }
         Workbook back;
         security::CryptoKeyStore ks2;
@@ -4313,7 +4314,7 @@ bool test_review3_p1_security_and_mcp() {
         EXPECT_TRUE(ks.create_key_with_passphrase("k", "pw", security::CryptoKeyStore::kMinKdfIterations));
         const auto path = std::filesystem::temp_directory_path() / "aegis_r3_kdf.aegis";
         const std::string p8 = security::fs_path_to_utf8(path);
-        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err, nullptr, nullptr, mcp::AegisFormat::V2));
         std::string text;
         {
             std::ifstream ifs(path, std::ios::binary);
@@ -5119,6 +5120,99 @@ bool test_roadmap_sheets_notes_links() {
     }
     return true;
 }
+// 60. .aegis v3: ZIP container with one part per sheet and for the history; round trip of every
+//     kind of content, v2 files still open, tampered or malformed containers are refused
+bool test_aegis_v3_container() {
+    using namespace aegis;
+    std::string err;
+    const auto path = std::filesystem::temp_directory_path() / "aegis_v3_test.aegis";
+    const std::string p8 = security::fs_path_to_utf8(path);
+    auto read_bytes = [&](const std::filesystem::path& f) {
+        std::ifstream ifs(f, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    Workbook wb = create_blank_workbook();
+    for (uint64_t r = 0; r < 20'000; ++r) {
+        wb.set_cell("Sheet1", {r, 0}, std::to_string(r % 97));
+        wb.set_cell("Sheet1", {r, 1}, "지점-" + std::to_string(r % 13));
+    }
+    wb.set_cell("Sheet1", {0, 2}, "=SUM(A:A)");
+    wb.create_sheet("Notes", {{"Memo", StrongType::String, {}, false, ""}});
+    wb.set_cell("Notes", {0, 0}, "hello");
+    EXPECT_TRUE(wb.define_name("Total", "=Sheet1!$C$1", err));
+    EXPECT_TRUE(wb.set_note("Notes", {0, 0}, "note", err));
+    wb.get_sheet("Sheet1")->styles[{0, 0}].bold = true;
+    security::CryptoKeyStore ks;
+    ks.attach_to_workbook(wb);
+
+    // --- Default save is the v3 container with the expected parts ---
+    EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+    auto v3 = read_bytes(path);
+    EXPECT_TRUE(v3.size() > 4 && v3[0] == 'P' && v3[1] == 'K');
+    auto parts = io::zip_unpack(v3, 1ULL << 32, err);
+    EXPECT_TRUE(parts.has_value());
+    std::set<std::string> names;
+    for (const auto& [n, _] : *parts) names.insert(n);
+    EXPECT_TRUE(names.count("mimetype") && names.count("workbook.json") && names.count("sheets/0.json") &&
+                names.count("sheets/1.json") && names.count("history.json"));
+
+    // --- Everything comes back ---
+    {
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p8, err));
+        EXPECT_EQ(back.get_display_value("Sheet1", {19'999, 1}), std::string("지점-" + std::to_string(19'999 % 13)));
+        EXPECT_EQ(back.get_display_value("Sheet1", {0, 2}), wb.get_display_value("Sheet1", {0, 2}));
+        EXPECT_TRUE(back.find_name("total") != nullptr);
+        EXPECT_EQ(back.get_sheet("Notes")->notes.at({0, 0}), std::string("note"));
+        EXPECT_TRUE(back.get_sheet("Sheet1")->styles.at({0, 0}).bold);
+        EXPECT_EQ(back.versioning().head_commit_id(), wb.versioning().head_commit_id());
+    }
+
+    // --- v2 still opens; v3 is much smaller on repetitive data ---
+    {
+        const auto p2 = std::filesystem::temp_directory_path() / "aegis_v2_test.aegis";
+        const std::string p2u = security::fs_path_to_utf8(p2);
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p2u, err, nullptr, nullptr, mcp::AegisFormat::V2));
+        const auto v2 = read_bytes(p2);
+        EXPECT_TRUE(!v2.empty() && v2[0] == '{');
+        EXPECT_TRUE(v3.size() * 3 < v2.size());
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p2u, err));
+        EXPECT_EQ(back.get_display_value("Sheet1", {19'999, 0}), std::string(std::to_string(19'999 % 97)));
+        std::error_code ec;
+        std::filesystem::remove(p2, ec);
+    }
+
+    // --- Damaged or foreign containers are refused ---
+    auto expect_refused = [&](std::vector<uint8_t> bytes, const char* why) {
+        { std::ofstream ofs(path, std::ios::binary | std::ios::trunc); ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        const bool loaded = mcp::load_aegis_file(back, ks2, p8, err);
+        if (loaded) std::cout << "  accepted: " << why << "\n";
+        EXPECT_TRUE(!loaded);
+    };
+    {
+        auto bad = v3;
+        bad[bad.size() / 2] ^= 0x5A; // inside a compressed part: CRC / inflate failure
+        expect_refused(bad, "flipped byte");
+    }
+    {
+        std::vector<std::pair<std::string, std::string>> foreign = {{"mimetype", "application/zip"}, {"workbook.json", "{}"}};
+        expect_refused(*io::zip_pack(foreign, err), "wrong mimetype");
+        std::vector<std::pair<std::string, std::string>> missing = {{"mimetype", "application/vnd.aegissheet+zip"},
+                                                                    {"workbook.json", R"({"format":"AegisSheet-v1","version":3,"sheets":[{"name":"S","columns_part":"sheets/9.json"}]})"}};
+        expect_refused(*io::zip_pack(missing, err), "missing sheet part");
+        std::vector<std::pair<std::string, std::string>> slip = {{"mimetype", "application/vnd.aegissheet+zip"}, {"../evil.json", "{}"}};
+        expect_refused(*io::zip_pack(slip, err), "path traversal");
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     if (!aegis::security::platform_crypto_available() && needs_platform_crypto(name)) {
         std::cout << "[SKIP] " << name << " (no AES-256-GCM backend on this platform; encryption fails closed)\n";
@@ -5198,6 +5292,7 @@ int main() {
     run_test("57. Roadmap: date-time values, time/work-day functions, SUBTOTAL/AGGREGATE, statistics, finance", test_roadmap_functions);
     run_test("58. Roadmap: LET, LAMBDA, defined names, structured references (+ undo, .aegis, xlsx)", test_roadmap_names_and_lambda);
     run_test("59. Roadmap: sheet duplicate/move, hidden rows/columns, notes and hyperlinks", test_roadmap_sheets_notes_links);
+    run_test("60. .aegis v3 ZIP container: parts, round trip, v2 compatibility, damaged files refused", test_aegis_v3_container);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

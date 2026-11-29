@@ -494,6 +494,25 @@ int main(int argc, char** argv) {
                        }
                        return true;
                    });
+        // v3 container: the ZIP reader, the part merge and then the same JSON loader
+        std::string zerr;
+        auto v3_seed = io::zip_pack({{"mimetype", "application/vnd.aegissheet+zip"},
+                                     {"workbook.json", R"({"format":"AegisSheet-v1","version":3,"key_metadata":[],"names":[{"name":"Rate","formula":"=0.1"}],"sheets":[{"name":"S","max_row":3,"columns_part":"sheets/0.json","notes":[["A1","n"]],"hidden_rows":[2]}]})"},
+                                     {"sheets/0.json", R"J([{"name":"A","type":"Any","unit":"","width_px":100,"values":[[0,"10"],[1,"2026-03-15 18:30"]],"formulas":[[2,"=LET(x,A1,x*Rate)"]]}])J"},
+                                     {"history.json", "[]"}},
+                                    zerr);
+        if (v3_seed) {
+            f.campaign("aegis-v3", {*v3_seed}, 1 << 18, [&](const Bytes& in) {
+                {
+                    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                    out.write(reinterpret_cast<const char*>(in.data()), static_cast<std::streamsize>(in.size()));
+                }
+                Workbook wb;
+                security::CryptoKeyStore ks;
+                std::string err;
+                return mcp::load_aegis_file(wb, ks, path_utf8, err);
+            });
+        }
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }

@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from chart_drag import GRID_DY, wait_for
+from aegis_file_util import load_aegis_json  # v3 files are ZIP containers
 
 user = ctypes.windll.user32
 imm = ctypes.windll.imm32
@@ -87,7 +88,7 @@ def test_ime_input():
             user.keybd_event(0x11, 0, 2, 0)
 
             def values():
-                cols = json.loads(path.read_text(encoding="utf-8"))["sheets"][0]["columns"]
+                cols = load_aegis_json(path)["sheets"][0]["columns"]
                 return {(r, ci): v for ci, c in enumerate(cols) for r, v, *_ in c.get("values", [])}
             def saved():
                 v = values()

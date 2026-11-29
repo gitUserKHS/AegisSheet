@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from chart_drag import GRID_DY, wait_for
+from aegis_file_util import load_aegis_json  # v3 files are ZIP containers
 
 
 def test_grid_interaction():
@@ -79,7 +80,7 @@ def test_grid_interaction():
                 time.sleep(.06)
 
             def read():
-                return json.loads(path.read_text(encoding="utf-8"))["sheets"][0]
+                return load_aegis_json(path)["sheets"][0]
 
             # Two seed rows. A4 is filtered out between A3 and A5.
             def pointer_drag(x, y, end_x, end_y):

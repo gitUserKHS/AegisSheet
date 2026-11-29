@@ -12,8 +12,14 @@
 
 namespace aegis::mcp {
 
-// Largest .aegis document save_aegis_file writes and load_aegis_file reads (compact JSON)
+// Largest .aegis v2 document (one compact JSON text) save_aegis_file writes and load_aegis_file reads
 inline constexpr uint64_t kMaxAegisFileBytes = 2ULL * 1024 * 1024 * 1024 - 1;
+// .aegis v3: a ZIP container (workbook.json + one part per sheet + history.json), each JSON part
+// at most kMaxAegisFileBytes, the archive under 4 GiB, all parts together at most 16 GiB unpacked
+inline constexpr uint64_t kMaxAegisV3FileBytes = 4ULL * 1024 * 1024 * 1024 - 1;
+inline constexpr uint64_t kMaxAegisV3Unpacked = 16ULL * 1024 * 1024 * 1024;
+
+enum class AegisFormat { V3, V2 };
 
 // Column-contract file used by `aegis_cli --validate-schema` and contract imports:
 // {
@@ -41,7 +47,12 @@ bool save_aegis_file(
     const std::string& utf8_path,
     std::string& out_error,
     std::filesystem::file_time_type* expected_version = nullptr,
-    const security::WasmSandbox* wasm = nullptr);
+    const security::WasmSandbox* wasm = nullptr,
+    AegisFormat format = AegisFormat::V3);
+
+// The whole document as one JSON text (v2 as stored; v3 with its parts merged back), for tools
+// and tests that inspect what a file contains
+[[nodiscard]] std::optional<std::string> read_aegis_json_text(const std::string& utf8_path, std::string& out_error);
 
 bool load_aegis_file(
     Workbook& out_wb,

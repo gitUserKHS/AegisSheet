@@ -313,6 +313,11 @@ public:
     }
 
     [[nodiscard]] bool has(const std::string& name) const { return entries_.count(ascii_lower(name)) > 0; }
+    [[nodiscard]] std::vector<std::string> names() const {
+        std::vector<std::string> out;
+        for (const auto& [_, e] : entries_) out.push_back(e.name);
+        return out;
+    }
 
     bool has_prefix(std::string_view prefix) const {
         auto it=entries_.lower_bound(std::string(prefix));
@@ -859,6 +864,60 @@ std::string default_label(uint32_t idx) {
 // ============================================================================
 // Import
 // ============================================================================
+std::optional<std::vector<uint8_t>> zip_pack(const std::vector<std::pair<std::string, std::string>>& entries, std::string& err) {
+    constexpr uint64_t kZip32 = 0xFFFFFFFFULL;
+    uint64_t total = 0;
+    for (const auto& [name, content] : entries) {
+        if (content.size() >= kZip32) {
+            err = "Part " + name + " is larger than 4 GiB";
+            return std::nullopt;
+        }
+        total += content.size() + name.size() + 64;
+    }
+    if (entries.size() > 60000) {
+        err = "Too many parts";
+        return std::nullopt;
+    }
+    ZipWriter zip;
+    for (const auto& [name, content] : entries) {
+        zip.add(name, content);
+        if (zip.size() >= kZip32) {
+            err = "The file would be larger than 4 GiB (ZIP32)";
+            return std::nullopt;
+        }
+    }
+    (void)total;
+    auto out = zip.finish();
+    if (out.size() >= kZip32) {
+        err = "The file would be larger than 4 GiB (ZIP32)";
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::optional<std::vector<std::pair<std::string, std::string>>> zip_unpack(std::span<const uint8_t> bytes, uint64_t max_total, std::string& err) {
+    security::ZipSecurityOptions zopts;
+    zopts.max_uncompressed_bytes = max_total;
+    zopts.max_compression_ratio = 2000.0; // JSON of repetitive data compresses far beyond Office files
+    zopts.max_entries = 60'000;
+    auto zv = security::validate_zip_archive_safe(bytes, zopts);
+    if (!zv.safe) {
+        err = "Rejected by zero-trust ZIP check: " + zv.reason;
+        return std::nullopt;
+    }
+    ZipReader zip;
+    if (!zip.open(bytes, err)) return std::nullopt;
+    std::vector<std::pair<std::string, std::string>> out;
+    uint64_t budget = max_total;
+    for (const auto& name : zip.names()) {
+        auto part = zip.read(name, budget, err);
+        if (!part) return std::nullopt;
+        budget -= std::min<uint64_t>(budget, part->size());
+        out.emplace_back(name, std::move(*part));
+    }
+    return out;
+}
+
 XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const XlsxImportOptions& opts) {
     XlsxImportReport rep;
     auto fail = [&](std::string e) {

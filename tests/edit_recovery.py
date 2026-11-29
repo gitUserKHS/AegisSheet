@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from chart_drag import GRID_DY, wait_for
+from aegis_file_util import load_aegis_json  # v3 files are ZIP containers
 
 user = ctypes.windll.user32
 imm = ctypes.windll.imm32
@@ -86,7 +87,7 @@ def test_edit_recovery():
             key(ord("S"), ctrl=True)  # Ctrl+S commits the entry and saves
 
             def cols():
-                return json.loads(path.read_text(encoding="utf-8"))["sheets"][0]["columns"]
+                return load_aegis_json(path)["sheets"][0]["columns"]
             def saved():
                 c = cols()
                 return c if dict(c[1].get("values", [])).get(1) == "123" else None

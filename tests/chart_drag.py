@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from aegis_file_util import load_aegis_json  # v3 files are ZIP containers
 
 
 # The live KPI bar (on by default) sits between the formula bar and the grid,
@@ -78,7 +79,7 @@ def test_chart_drag():
             user.keybd_event(0x11, 0, 2, 0)
 
             def saved_chart():
-                chart = json.loads(path.read_text(encoding="utf-8"))["sheets"][0]["charts"][0]
+                chart = load_aegis_json(path)["sheets"][0]["charts"][0]
                 return chart if chart["anchor"] == "B3" else None
 
             chart = wait_for(saved_chart)

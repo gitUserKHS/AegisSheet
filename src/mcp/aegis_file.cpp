@@ -1,4 +1,5 @@
 #include "mcp/aegis_file.hpp"
+#include "io/xlsx.hpp"
 #include "mcp/json.hpp"
 #include "security/platform_io.hpp"
 
@@ -221,13 +222,92 @@ ScenarioSnapshot scenario_snapshot_from_json(const JsonValue* arr_v) {
 
 } // namespace
 
+namespace {
+constexpr const char* kV3Mime = "application/vnd.aegissheet+zip";
+
+bool looks_like_zip(std::string_view raw) {
+    return raw.size() >= 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4;
+}
+
+// v3 container -> the v2 root object (sheets get their "columns" back, "commits" its history)
+std::optional<JsonValue> merge_v3_parts(std::string_view raw, std::string& out_error) {
+    std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    auto parts = io::zip_unpack(bytes, kMaxAegisV3Unpacked, out_error);
+    if (!parts) return std::nullopt;
+    std::map<std::string, std::string> by_name;
+    for (auto& [n, c] : *parts) by_name[n] = std::move(c);
+    auto mime = by_name.find("mimetype");
+    if (mime == by_name.end() || mime->second != kV3Mime) {
+        out_error = "Not an AegisSheet file (mimetype)";
+        return std::nullopt;
+    }
+    auto wbp = by_name.find("workbook.json");
+    if (wbp == by_name.end()) {
+        out_error = "workbook.json is missing";
+        return std::nullopt;
+    }
+    std::string perr;
+    auto root = JsonValue::parse(wbp->second, perr);
+    if (!root || !root->is_object()) {
+        out_error = "Malformed workbook.json: " + perr;
+        return std::nullopt;
+    }
+    if (auto* sheets = (*root)["sheets"].as_array_mut()) {
+        for (auto& sh : *sheets) {
+            auto* obj = sh.as_object_mut();
+            if (!obj) continue;
+            auto ref = obj->find("columns_part");
+            if (ref == obj->end() || !ref->second.as_string()) continue;
+            const std::string part_name = *ref->second.as_string();
+            auto it = by_name.find(part_name);
+            if (it == by_name.end()) {
+                out_error = "Sheet part missing: " + part_name;
+                return std::nullopt;
+            }
+            auto cols = JsonValue::parse(it->second, perr);
+            if (!cols || !cols->as_array()) {
+                out_error = "Malformed " + part_name + ": " + perr;
+                return std::nullopt;
+            }
+            obj->erase(ref);
+            (*obj)["columns"] = std::move(*cols);
+            it->second.clear();
+            it->second.shrink_to_fit();
+        }
+    }
+    if (auto hp = by_name.find("history.json"); hp != by_name.end()) {
+        auto commits = JsonValue::parse(hp->second, perr);
+        if (!commits || !commits->as_array()) {
+            out_error = "Malformed history.json: " + perr;
+            return std::nullopt;
+        }
+        (*root)["commits"] = std::move(*commits);
+    }
+    return root;
+}
+} // namespace
+
+std::optional<std::string> read_aegis_json_text(const std::string& utf8_path, std::string& out_error) {
+    std::ifstream ifs(security::utf8_to_fs_path(utf8_path), std::ios::binary);
+    if (!ifs) {
+        out_error = "Unable to open " + utf8_path;
+        return std::nullopt;
+    }
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (!looks_like_zip(raw)) return raw;
+    auto root = merge_v3_parts(raw, out_error);
+    if (!root) return std::nullopt;
+    return root->dump();
+}
+
 bool save_aegis_file(
     const Workbook& wb,
     const security::CryptoKeyStore& keystore,
     const std::string& utf8_path,
     std::string& out_error,
     std::filesystem::file_time_type* expected_version,
-    const security::WasmSandbox* wasm) {
+    const security::WasmSandbox* wasm,
+    AegisFormat format) {
     JsonValue root = JsonValue::object();
     root["format"] = "AegisSheet-v1";
     root["version"] = 2; // v2: lossless numbers + per-column encryption IDs (AAD v2)
@@ -599,8 +679,50 @@ bool save_aegis_file(
         root["scenario_branches"] = std::move(sbarr);
     }
 
-    // Compact JSON: indenting put every [row, value] pair on four lines and made a 2-million-row
-    // sheet larger than the reader accepts. A file the reader would refuse is never written.
+    if (format == AegisFormat::V3) {
+        // v3: a ZIP container. Each sheet's cells and the edit history are parts of their own, so no
+        // single JSON text has to hold the whole workbook, and the file is compressed.
+        root["version"] = 3;
+        std::vector<std::pair<std::string, std::string>> parts;
+        parts.emplace_back("mimetype", kV3Mime);
+        if (auto* sheets = root["sheets"].as_array_mut()) {
+            for (size_t i = 0; i < sheets->size(); ++i) {
+                auto* obj = (*sheets)[i].as_object_mut();
+                if (!obj) continue;
+                auto cols = obj->find("columns");
+                if (cols == obj->end()) continue;
+                const std::string part_name = "sheets/" + std::to_string(i) + ".json";
+                std::string body = cols->second.dump();
+                if (body.size() > kMaxAegisFileBytes) {
+                    out_error = "Sheet " + std::to_string(i + 1) + " is too large for one part (" + std::to_string(body.size() >> 20) + " MiB)";
+                    return false;
+                }
+                obj->erase(cols);
+                (*obj)["columns_part"] = part_name;
+                parts.emplace_back(part_name, std::move(body));
+            }
+        }
+        if (auto* top = root.as_object_mut()) {
+            if (auto hist = top->find("commits"); hist != top->end()) {
+                parts.emplace_back("history.json", hist->second.dump());
+                top->erase(hist);
+            }
+        }
+        std::string head = root.dump();
+        if (head.size() > kMaxAegisFileBytes || parts.back().second.size() > kMaxAegisFileBytes) {
+            out_error = "Workbook metadata or history too large for one part";
+            return false;
+        }
+        parts.insert(parts.begin() + 1, {"workbook.json", std::move(head)});
+        auto zip = io::zip_pack(parts, out_error);
+        if (!zip) return false;
+        const std::string_view payload(reinterpret_cast<const char*>(zip->data()), zip->size());
+        return security::atomic_write_file_utf8(utf8_path, payload, out_error, expected_version);
+    }
+
+    // v2 (older readers): one compact JSON text. Indenting put every [row, value] pair on four
+    // lines and made a 2-million-row sheet larger than the reader accepts. A file the reader would
+    // refuse is never written.
     const std::string payload = root.dump();
     if (payload.size() > kMaxAegisFileBytes) {
         out_error = "Workbook too large for one .aegis file (" + std::to_string(payload.size() >> 20) +
@@ -623,7 +745,7 @@ bool load_aegis_file(
         return false;
     }
     auto sz = ifs.tellg();
-    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxAegisFileBytes) {
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxAegisV3FileBytes) {
         out_error = "Invalid .aegis file size";
         return false;
     }
@@ -635,7 +757,19 @@ bool load_aegis_file(
     }
 
     std::string perr;
-    auto root_opt = JsonValue::parse(raw, perr);
+    std::optional<JsonValue> root_opt;
+    if (looks_like_zip(raw)) { // v3 container
+        root_opt = merge_v3_parts(raw, out_error);
+        if (!root_opt) return false;
+    } else {
+        if (static_cast<uint64_t>(sz) > kMaxAegisFileBytes) {
+            out_error = "Invalid .aegis file size";
+            return false;
+        }
+        root_opt = JsonValue::parse(raw, perr);
+    }
+    raw.clear();
+    raw.shrink_to_fit();
     if (!root_opt || !root_opt->is_object()) {
         out_error = "Malformed .aegis JSON: " + perr;
         return false;
