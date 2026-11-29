@@ -53,6 +53,10 @@ struct OptimizeOptions {
     bool vectorize_repeated_vlookup = true;
     uint64_t min_vlookup_cluster = 8;
     bool verify_values = true;
+    // Set when a dry run of the same workbook revision already optimized and verified a copy:
+    // the apply step then skips building and checking a second copy (the values of the real
+    // workbook are still verified after applying)
+    bool candidate_already_verified = false;
 };
 
 struct OptimizationReport {

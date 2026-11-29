@@ -2837,28 +2837,50 @@ public:
         std::string agg_hud;
         uint64_t sel_cells = (row_to_view(sel_e.row) - row_to_view(sel_s.row) + 1) * (sel_e.col - sel_s.col + 1);
         if (sel_cells > 1 && sel_cells <= 200'000 && sh) {
-            double sum = 0.0;
-            uint64_t ncount = 0;
-            for (auto i = row_to_view(sel_s.row); view_to_row(i) <= sel_e.row; ++i) {
-                auto r = view_to_row(i);
-                for (uint32_t c = sel_s.col; c <= sel_e.col; ++c) {
-                    if (c < sh->columns.size() && !sh->columns[c].schema.encrypted) {
-                        aegis::CellValue v = wb_.get_cell_value(active_sheet_, {r, c}, false);
-                        if (v.is_numeric()) {
+            // Up to 200,000 cells were re-read on every paint (mouse moves, caret blinks). The sum
+            // only changes with the workbook revision, the selection or the filter.
+            if (sel_agg_rev_ != wb_.revision() || sel_agg_sheet_ != active_sheet_ || sel_agg_s_ != sel_s ||
+                sel_agg_e_ != sel_e || sel_agg_filt_ != filt_on_) {
+                double sum = 0.0;
+                aegis::Decimal128 dsum{};
+                bool exact = true; // every number is a whole number or a Decimal: sum without rounding
+                uint64_t ncount = 0;
+                for (auto i = row_to_view(sel_s.row); view_to_row(i) <= sel_e.row; ++i) {
+                    auto r = view_to_row(i);
+                    for (uint32_t c = sel_s.col; c <= sel_e.col; ++c) {
+                        if (c < sh->columns.size() && !sh->columns[c].schema.encrypted) {
+                            aegis::CellValue v = wb_.get_cell_value(active_sheet_, {r, c}, false);
+                            if (!v.is_numeric()) continue;
                             sum += *v.as_double();
                             ++ncount;
+                            if (exact) {
+                                auto d = (v.is_decimal() || v.is_int()) ? v.as_decimal() : std::nullopt;
+                                auto next = d ? dsum.checked_add(*d) : std::nullopt;
+                                if (next) dsum = *next;
+                                else exact = false;
+                            }
                         }
                     }
                 }
+                char buf[160]{};
+                if (ncount > 0 && exact) {
+                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %s   평균: %.10g",
+                                  static_cast<unsigned long long>(ncount), dsum.to_string().c_str(),
+                                  sum / static_cast<double>(ncount));
+                } else if (ncount > 0) {
+                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g",
+                                  static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount));
+                } else {
+                    std::snprintf(buf, sizeof(buf), "   |   선택: %llu셀", static_cast<unsigned long long>(sel_cells));
+                }
+                sel_agg_text_ = buf;
+                sel_agg_rev_ = wb_.revision();
+                sel_agg_sheet_ = active_sheet_;
+                sel_agg_s_ = sel_s;
+                sel_agg_e_ = sel_e;
+                sel_agg_filt_ = filt_on_;
             }
-            char buf[128]{};
-            if (ncount > 0) {
-                std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g",
-                              static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount));
-            } else {
-                std::snprintf(buf, sizeof(buf), "   |   선택: %llu셀", static_cast<unsigned long long>(sel_cells));
-            }
-            agg_hud = buf;
+            agg_hud = sel_agg_text_;
         }
         if (filt_on_ && sh) {
             const uint64_t data_rows = sh->max_row > sh->filter.header_row + 1 ? sh->max_row - sh->filter.header_row - 1 : 0;
@@ -3138,6 +3160,7 @@ public:
         GetCursorPos(&p);
         auto choice = TrackPopupMenu(menu, TPM_RETURNCMD, p.x, p.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
+        std::lock_guard<std::recursive_mutex> lock(gk_.mutex()); // the menu itself ran unlocked
         if (!choice || tag_sheet_ != active_sheet_ || tag_revision_ != wb_.revision() ||
             wb_.undo_label() != "자동 채우기")
             return;
@@ -3579,7 +3602,10 @@ public:
     }
 
     void on_lbutton_down(float mx, float my) {
-        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        // The lock is released before anything that opens a dialog or menu: those run a nested
+        // message loop, and holding the gatekeeper lock there stalled every MCP request until the
+        // dialog closed. The menu path (on_command) already runs without it.
+        std::unique_lock<std::recursive_mutex> lock(gk_.mutex());
         pointer_x_ = mx;
         pointer_y_ = my;
         if (GetFocus() == formula_edit_) {
@@ -3668,7 +3694,9 @@ public:
         // 3. Check clickable buttons/tabs
         for (const auto& h : hits_) {
             if (mx >= h.rect.left && mx <= h.rect.right && my >= h.rect.top && my <= h.rect.bottom) {
-                dispatch_hit(h.id);
+                const int id = h.id; // hits_ may be rebuilt by a paint while a dialog is open
+                lock.unlock();
+                dispatch_hit(id);
                 return;
             }
         }
@@ -3693,10 +3721,12 @@ public:
         selected_chart_ = -1;
 
         if (inside(validation_btn_, mx, my)) {
+            lock.unlock();
             show_validation_list();
             return;
         }
         if (inside(tag_, mx, my)) {
+            lock.unlock();
             if (tag_kind_ == TagKind::Paste) paste_options();
             else fill_options();
             return;
@@ -3753,7 +3783,7 @@ public:
     }
 
     void on_lbutton_dblclk(float mx, float my) {
-        std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        std::unique_lock<std::recursive_mutex> lock(gk_.mutex()); // released before dialogs, see on_lbutton_down
         if (inside(handle_, mx, my)) {
             double_fill();
             return;
@@ -3780,13 +3810,16 @@ public:
                 }
         for (const auto& ch : col_headers_) {
             if (mx >= ch.second.left && mx <= ch.second.right && my >= ch.second.top && my <= ch.second.bottom) {
-                edit_column_schema_dialog(ch.first);
+                const uint32_t col = ch.first;
+                lock.unlock();
+                edit_column_schema_dialog(col);
                 return;
             }
         }
         for (const auto& [idx, rc] : chart_rects_) {
             if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
                 selected_chart_ = static_cast<int>(idx);
+                lock.unlock();
                 retitle_chart();
                 return;
             }
@@ -5981,6 +6014,14 @@ private:
     std::string cached_profile_sheet_;
 
     aegis::KpiSummary cached_kpi_;
+    std::string sel_agg_text_;
+    uint64_t sel_agg_rev_ = UINT64_MAX;
+    std::string sel_agg_sheet_;
+    aegis::CellCoord sel_agg_s_{UINT64_MAX, UINT32_MAX};
+    aegis::CellCoord sel_agg_e_{UINT64_MAX, UINT32_MAX};
+    bool sel_agg_filt_ = false;
+    size_t audit_ok_count_ = SIZE_MAX;
+    bool audit_ok_cached_ = false;
     uint64_t cached_kpi_rev_ = 0;
     std::string cached_kpi_sheet_;
     aegis::CellCoord cached_kpi_s_{UINT64_MAX, UINT32_MAX};
@@ -6014,10 +6055,16 @@ private:
     }
 
     void optimize_workbook_dialog() {
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        std::unique_lock<std::recursive_mutex> lk(gk_.mutex());
         aegis::OptimizeOptions dry_opts;
         dry_opts.dry_run = true;
         auto rep = aegis::SheetOptimizer::run(wb_, dry_opts);
+        const uint64_t dry_rev = wb_.revision();
+        const std::string dry_sheets = [&] {
+            std::string all;
+            for (const auto& n : wb_.sheet_names()) all += n + '\x1f';
+            return all;
+        }();
         const double before_kb = static_cast<double>(rep.memory_before_bytes) / 1024.0;
         const double after_kb = static_cast<double>(rep.memory_after_bytes) / 1024.0;
         const double saved_kb = std::max(0.0, before_kb - after_kb);
@@ -6034,15 +6081,21 @@ private:
             << " (" << rep.verified_cells << "셀)\n\n"
             << "이 최적화를 지금 적용할까요?";
         if (smoke_test_) return;
-        if (MessageBoxW(hwnd_, utf8_to_wide(oss.str()).c_str(), L"시트 최적화 (Dry-Run)", MB_YESNO | MB_ICONQUESTION) != IDYES) {
-            return;
-        }
+        lk.unlock(); // MCP requests keep being served while the question is open
+        const int answer = MessageBoxW(hwnd_, utf8_to_wide(oss.str()).c_str(), L"시트 최적화 (Dry-Run)", MB_YESNO | MB_ICONQUESTION);
+        lk.lock();
+        if (answer != IDYES) return;
         if (!rep.all_values_match) {
             status_msg_ = "최적화 중단: Dry-Run 결과 값 불일치가 감지되었습니다";
             return;
         }
         auto snap = wb_.capture_snapshot();
         dry_opts.dry_run = false;
+        // The dry run already optimized and verified a copy. Doing that again is only needed when
+        // the workbook changed while the question was open (an MCP approval, for example).
+        std::string sheets_now;
+        for (const auto& n : wb_.sheet_names()) sheets_now += n + '\x1f';
+        dry_opts.candidate_already_verified = wb_.revision() == dry_rev && sheets_now == dry_sheets;
         auto applied = aegis::SheetOptimizer::run(wb_, dry_opts);
         if (applied.error.rfind("Optimization not applied", 0) == 0) { // refused before touching the workbook
             status_msg_ = "최적화 중단: 결과 값 " + std::to_string(applied.mismatched_cells) + "개가 달라져 적용하지 않았습니다";
@@ -6756,8 +6809,14 @@ private:
             return;
         }
 
-        // Audit & MCP Tab
-        bool ok_chain = gk_.verify_audit_integrity();
+        // Audit & MCP Tab. Re-hashing the whole chain on every paint was the slowest part of
+        // this tab; it is checked again only when entries were added.
+        auto entries = gk_.audit_entries();
+        if (audit_ok_count_ != entries.size()) {
+            audit_ok_cached_ = gk_.verify_audit_integrity();
+            audit_ok_count_ = entries.size();
+        }
+        const bool ok_chain = audit_ok_cached_;
         draw_txt(ok_chain ? L"감사 로그 SHA-256 체인: 검증됨" : L"감사 로그: 변조 감지!",
                  D2D1::RectF(x0, y, x1, y + 20), ok_chain ? br_green_ : br_red_, txt_bold_);
         y += 24.0f;
@@ -6771,7 +6830,6 @@ private:
         draw_btn(HIT_EXPORT_AUDIT, x0 + 154, y, 160, 26, L"감사 로그 내보내기…", br_btn_);
         y += 34.0f;
 
-        auto entries = gk_.audit_entries();
         size_t start = entries.size() > 25 ? entries.size() - 25 : 0;
         for (size_t i = entries.size(); i > start; --i) {
             if (y + 18 > rc.bottom) break;

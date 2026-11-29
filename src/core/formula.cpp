@@ -3785,6 +3785,40 @@ std::string formula_after_row_delete(
     });
 }
 
+std::string formula_after_rows_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    const std::vector<uint64_t>& rows_asc) {
+    auto deleted = [&](uint64_t r) { return std::binary_search(rows_asc.begin(), rows_asc.end(), r); };
+    auto mapped = [&](uint64_t r) {
+        return r - static_cast<uint64_t>(std::lower_bound(rows_asc.begin(), rows_asc.end(), r) - rows_asc.begin());
+    };
+    return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
+        std::string_view eff = r.sheet ? std::string_view(*r.sheet) : host_sheet;
+        if (r.whole_column || !iequals(eff, target_sheet)) return r;
+        ParsedRef o = r;
+        if (!o.is_range) {
+            if (deleted(o.a.row)) return std::nullopt;
+            o.a.row = mapped(o.a.row);
+            return o;
+        }
+        RefPart lo = o.a, hi = o.b;
+        if (lo.row > hi.row) std::swap(lo.row, hi.row), std::swap(lo.row_abs, hi.row_abs);
+        // First and last surviving rows inside the range (each deleted row skipped is one step)
+        uint64_t first = lo.row, last = hi.row;
+        while (first <= last && deleted(first)) ++first;
+        while (last >= first && deleted(last)) {
+            if (last == 0) break;
+            --last;
+        }
+        if (first > last || deleted(first)) return std::nullopt; // every row of the range is gone
+        lo.row = mapped(first);
+        hi.row = mapped(last);
+        o.a = lo;
+        o.b = hi;
+        return o;
+    });
+}
+
 std::string formula_after_sheet_rename(std::string_view formula, std::string_view old_name, std::string_view new_name) {
     return rewrite_formula_refs(formula, [&](const ParsedRef& r) -> std::optional<ParsedRef> {
         if (!r.sheet || !iequals(*r.sheet, old_name)) return r;

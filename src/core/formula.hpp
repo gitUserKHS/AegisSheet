@@ -185,6 +185,11 @@ using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)
 [[nodiscard]] std::string formula_after_row_delete(
     std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
     uint64_t at_row, uint64_t count = 1);
+// Several rows deleted at once (sorted ascending, unique): same result as deleting them one by
+// one from the bottom, with one parse of the formula instead of one per row
+[[nodiscard]] std::string formula_after_rows_delete(
+    std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
+    const std::vector<uint64_t>& rows_asc);
 [[nodiscard]] std::string formula_after_col_insert(
     std::string_view formula, std::string_view host_sheet, std::string_view target_sheet,
     uint32_t at_col, uint32_t count = 1);

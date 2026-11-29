@@ -511,11 +511,14 @@ private:
     void clear_spill(Sheet& sh, CellCoord anchor, std::vector<FullCellKey>* changes);
     // Recalculates from `changed`, then keeps propagating spill-cell changes to their dependents
     void recalc_with_spills(std::vector<FullCellKey> changed);
+    // While set_cells_batch runs, set_cell collects its recalculation roots here and the batch
+    // recalculates once at the end (was: one full dependent recalculation per edited cell)
+    std::vector<FullCellKey>* deferred_recalc_ = nullptr;
     // Anchors (spilled or #SPILL!-blocked) whose target block contains coord, excluding coord itself
     [[nodiscard]] std::vector<CellCoord> anchors_covering(const Sheet& sh, CellCoord coord) const;
     // Row/column structural shifts of styles, rules, filter, charts
     bool can_shift_pivots(const std::string& sheet, uint64_t at, bool row, bool insert, std::string& error) const;
-    void shift_annotations_rows(Sheet& sh, uint64_t at, bool insert);
+    void shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool move_cell_formats = true);
     void shift_annotations_cols(Sheet& sh, uint32_t at, bool insert);
 };
 

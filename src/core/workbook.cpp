@@ -743,17 +743,26 @@ EditResult Workbook::set_cell(
     std::string_view trimmed = trim_sv(raw_input);
     FullCellKey fkey{sh->name, coord};
 
+    auto recalc_roots = [&](std::vector<FullCellKey> roots) {
+        if (roots.empty()) return;
+        if (deferred_recalc_) {
+            deferred_recalc_->insert(deferred_recalc_->end(), std::make_move_iterator(roots.begin()),
+                                     std::make_move_iterator(roots.end()));
+        } else {
+            recalc_with_spills(std::move(roots));
+        }
+    };
     auto recalc_from = [&](const FullCellKey& changed) {
         std::vector<FullCellKey> roots{changed};
         // Editing a cell inside a spill block (or clearing a blocker) re-evaluates the anchor
         for (const auto& a : anchors_covering(*sh, coord)) roots.push_back(FullCellKey{sh->name, a});
-        recalc_with_spills(std::move(roots));
+        recalc_roots(std::move(roots));
     };
     auto drop_own_spill = [&]() {
         if (sh->spills.count(coord)) {
             std::vector<FullCellKey> ch;
             clear_spill(*sh, coord, &ch);
-            if (!ch.empty()) recalc_with_spills(std::move(ch));
+            recalc_roots(std::move(ch));
         }
     };
 
@@ -1563,23 +1572,52 @@ bool Workbook::delete_rows(const std::string& sheet_name, std::vector<uint64_t> 
 
     auto snap = capture_snapshot();
     const std::string target = sh->name;
-    // Bottom-up, so the remaining row numbers stay valid; formulas see one row removed at a time
     for (uint64_t at_row : rows) {
-        if (!can_shift_pivots(sheet_name, at_row, true, false, out_error)) {
+        if (!can_shift_pivots(sheet_name, at_row, true, false, out_error)) return false; // nothing changed yet
+    }
+    const std::vector<uint64_t> asc(rows.rbegin(), rows.rend());
+    auto is_deleted = [&](uint64_t r) { return std::binary_search(asc.begin(), asc.end(), r); };
+    auto mapped = [&](uint64_t r) {
+        return r - static_cast<uint64_t>(std::lower_bound(asc.begin(), asc.end(), r) - asc.begin());
+    };
+
+    // A formula rule's criterion is written for the top-left cell of its range. When that row is
+    // deleted the rule now starts at the next surviving row, so re-anchor the criterion there
+    // first; otherwise "=B2>100" became "=#REF!>100" for the whole remaining range.
+    for (auto& rule : sh->cond_rules) {
+        if (rule.kind != CondKind::Formula || !is_deleted(rule.start.row)) continue;
+        uint64_t first = rule.start.row;
+        while (first <= rule.end.row && is_deleted(first)) ++first;
+        if (first > rule.end.row) continue; // the whole range goes away below
+        rule.criterion = offset_formula(rule.criterion, static_cast<int64_t>(first - rule.start.row), 0);
+    }
+
+    // One pass per column and one formula rewrite for all rows (was: every row reparsed every formula)
+    for (auto& col : sh->columns) {
+        if (!col.delete_rows(asc, out_error)) {
             if (snap) restore_snapshot(std::move(*snap));
             return false;
         }
-        sh = get_sheet(target);
-        for (auto& col : sh->columns) {
-            if (!col.delete_row(at_row, out_error)) {
-                if (snap) restore_snapshot(std::move(*snap));
-                return false;
-            }
+    }
+    rewrite_all_formulas([&](std::string_view f, const std::string& host) {
+        return formula_after_rows_delete(f, host, target, asc);
+    });
+    // Ranges (merges, rules, filter, panes, validations, charts, pivots) shift row by row from the
+    // bottom; cell styles and row heights are remapped once
+    for (uint64_t at_row : rows) shift_annotations_rows(*sh, at_row, false, false);
+    {
+        std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
+        moved.reserve(sh->styles.size());
+        for (auto& [cc, st] : sh->styles) {
+            if (is_deleted(cc.row)) continue;
+            moved[CellCoord{mapped(cc.row), cc.col}] = std::move(st);
         }
-        rewrite_all_formulas([&](std::string_view f, const std::string& host) {
-            return formula_after_row_delete(f, host, target, at_row, 1);
-        });
-        shift_annotations_rows(*sh, at_row, false);
+        sh->styles = std::move(moved);
+        std::map<uint64_t, uint32_t> heights;
+        for (auto [r, h] : sh->row_heights) {
+            if (!is_deleted(r)) heights[mapped(r)] = h;
+        }
+        sh->row_heights = std::move(heights);
     }
     sh->max_row = 0;
     for (const auto& col : sh->columns) {
@@ -1845,6 +1883,22 @@ EditResult Workbook::set_cells_batch(
     undo_changes.reserve(edits.size());
     commit_changes.reserve(edits.size());
 
+    // Apply every edit first and recalculate the union of their dependents once at the end
+    std::vector<FullCellKey> deferred;
+    struct DeferGuard {
+        Workbook& wb;
+        std::vector<FullCellKey>& roots;
+        ~DeferGuard() {
+            wb.deferred_recalc_ = nullptr;
+            if (!roots.empty()) wb.recalc_with_spills(std::move(roots));
+        }
+    };
+    std::optional<DeferGuard> defer;
+    if (!deferred_recalc_) {
+        deferred_recalc_ = &deferred;
+        defer.emplace(DeferGuard{*this, deferred});
+    }
+
     for (const auto& [coord, raw] : edits) {
         RawCellState before = capture_raw_state(sh->name, coord);
         const std::string before_blob_hash = (coord.col < sh->columns.size() && sh->columns[coord.col].schema.encrypted)
@@ -1861,7 +1915,7 @@ EditResult Workbook::set_cells_batch(
                 set_cell(it->sheet, it->coord, it->before.exists ? it->before.raw_input : "", author, "human_undo", "", false);
             }
             res = er;
-            return res;
+            return res; // the guard recalculates what the rollback touched
         }
         RawCellState after = capture_raw_state(sh->name, coord);
         if (sh->columns[coord.col].schema.encrypted) {
@@ -1881,6 +1935,12 @@ EditResult Workbook::set_cells_batch(
         }
         commit_changes.push_back(std::move(ch));
         res.value = er.value;
+    }
+    defer.reset(); // recalculate now, before reading the last formula's result
+    if (!edits.empty()) {
+        const auto& [last, last_raw] = edits.back();
+        const std::string_view t = trim_sv(last_raw);
+        if (!t.empty() && t.front() == '=') res.value = sh->columns[last.col].get_value(last.row);
     }
 
     UndoEntry transaction{std::move(undo_changes), nullptr, message};
@@ -2196,7 +2256,7 @@ bool Workbook::can_shift_pivots(const std::string& name, uint64_t at, bool row, 
     return true;
 }
 
-void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
+void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool move_cell_formats) {
     for (auto& owner : sheets_) {
         std::erase_if(owner.pivots, [&](PivotTable& p) {
             if (iequals(p.source_sheet, sh.name)) {
@@ -2217,15 +2277,17 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
             return false;
         });
     }
-    std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
-    for (auto& [cc, st] : sh.styles) {
-        if (!insert && cc.row == at) continue;
-        CellCoord n = cc;
-        if (insert && cc.row >= at) ++n.row;
-        if (!insert && cc.row > at) --n.row;
-        moved[n] = std::move(st);
+    if (move_cell_formats) {
+        std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
+        for (auto& [cc, st] : sh.styles) {
+            if (!insert && cc.row == at) continue;
+            CellCoord n = cc;
+            if (insert && cc.row >= at) ++n.row;
+            if (!insert && cc.row > at) --n.row;
+            moved[n] = std::move(st);
+        }
+        sh.styles = std::move(moved);
     }
-    sh.styles = std::move(moved);
 
     std::erase_if(sh.merges, [&](CellBlock& m) {
         auto span = shift_span(m.start.row, m.end.row, at, insert);
@@ -2254,12 +2316,14 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert) {
         if (insert) ++sh.frozen_rows;
         else --sh.frozen_rows;
     }
-    std::map<uint64_t, uint32_t> heights;
-    for (auto [r, h] : sh.row_heights) {
-        if (!insert && r == at) continue;
-        heights[insert && r >= at ? r + 1 : !insert && r > at ? r - 1 : r] = h;
+    if (move_cell_formats) {
+        std::map<uint64_t, uint32_t> heights;
+        for (auto [r, h] : sh.row_heights) {
+            if (!insert && r == at) continue;
+            heights[insert && r >= at ? r + 1 : !insert && r > at ? r - 1 : r] = h;
+        }
+        sh.row_heights = std::move(heights);
     }
-    sh.row_heights = std::move(heights);
     std::erase_if(sh.validations, [&](DataValidation& v) {
         auto span = shift_span(v.range.start.row, v.range.end.row, at, insert);
         if (!span) return true;
@@ -2483,18 +2547,28 @@ bool Workbook::apply_style(const std::string& sheet_name, CellCoord s, CellCoord
         out_error = "Formatting is limited to 2,000,000 cells at once";
         return false;
     }
-    auto snap = capture_snapshot();
+    // Undo keeps only the cells whose format changed (was: a copy of the whole workbook for
+    // every Bold click)
+    UndoEntry tx{{}, nullptr, label};
+    tx.sheet = sh->name;
     for (uint64_t r = s.row; r <= e.row; ++r) {
         for (uint32_t c = s.col; c <= e.col; ++c) {
             CellCoord cc{r, c};
-            CellStyle st;
-            if (auto it = sh->styles.find(cc); it != sh->styles.end()) st = it->second;
+            CellStyle before;
+            if (auto it = sh->styles.find(cc); it != sh->styles.end()) before = it->second;
+            CellStyle st = before;
             mutate(st);
+            if (st == before) continue;
             if (st.is_default()) sh->styles.erase(cc);
-            else sh->styles[cc] = std::move(st);
+            else sh->styles[cc] = st;
+            tx.styles.push_back({cc, std::move(before), std::move(st)});
         }
     }
-    push_structural_undo(std::move(snap), label);
+    if (tx.styles.empty()) return true;
+    undo_stack_.push_back(std::move(tx));
+    redo_stack_.clear();
+    if (undo_stack_.size() > 500) undo_stack_.erase(undo_stack_.begin());
+    ++revision_;
     return true;
 }
 
@@ -2845,8 +2919,22 @@ std::optional<CellStyle> Workbook::cond_style(std::string_view sheet_name, CellC
     for (const auto& r : sh->cond_rules) {
         if (coord.row < r.start.row || coord.row > r.end.row || coord.col < r.start.col || coord.col > r.end.col) continue;
         if (r.kind == CondKind::Formula) {
-            auto cf = FormulaCompiler::compile(
-                offset_formula(r.criterion, static_cast<int64_t>(coord.row - r.start.row), coord.col - r.start.col));
+            // Every painted cell used to re-parse, re-offset and re-compile the criterion. The
+            // compiled form depends only on the text and the offset, so keep it per thread.
+            thread_local std::unordered_map<std::string, std::shared_ptr<const CompiledFormula>> compiled_rules;
+            const int64_t dr = static_cast<int64_t>(coord.row - r.start.row);
+            const int64_t dc = static_cast<int64_t>(coord.col) - static_cast<int64_t>(r.start.col);
+            std::string key = r.criterion;
+            key += '\x1f';
+            key += std::to_string(dr);
+            key += ',';
+            key += std::to_string(dc);
+            auto hit = compiled_rules.find(key);
+            if (hit == compiled_rules.end()) {
+                if (compiled_rules.size() > 20'000) compiled_rules.clear();
+                hit = compiled_rules.emplace(std::move(key), FormulaCompiler::compile(offset_formula(r.criterion, dr, dc))).first;
+            }
+            const auto& cf = hit->second;
             auto ctx = make_eval_context(sh->name, nullptr, nullptr, coord);
             ctx.call_wasm = {};
             auto result = FormulaVM::evaluate(*cf, ctx);

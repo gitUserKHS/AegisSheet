@@ -501,28 +501,26 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
         }
     }
 
-    // Include formula results and dynamic-array spill values whose row lies inside [r0, r1]
-    std::vector<std::pair<uint64_t, const CellValue*>> extra;
-    for (const auto& [row, val] : computed_cache_) extra.emplace_back(row, &val);
-    for (const auto& [row, val] : spill_cache_) {
-        if (!has_real_cell(row)) extra.emplace_back(row, &val);
-    }
-    for (const auto& [row, valp] : extra) {
-        const CellValue& val = *valp;
-        if (row < r0 || row > r1) continue;
+    // Include formula results and dynamic-array spill values whose row lies inside [r0, r1].
+    // Every call used to collect pointers to all of them into a fresh vector; now a short range
+    // looks its rows up and a long one walks the caches in place.
+    bool stop = false;
+    auto add_extra = [&](const CellValue& val) {
         if (val.is_error()) {
             out.error = val.error();
-            return out;
+            stop = true;
+            return;
         }
         if (!exact_here(val)) {
             out.needs_general = true;
-            return out;
+            stop = true;
+            return;
         }
         if (schema.type == StrongType::Decimal128 && val.as_decimal().has_value()) {
             out.used_decimal = true;
             Decimal128 dv = *val.as_decimal();
             auto next = dec_sum.checked_add(dv);
-            if (!next) { out.error = ErrorCode::Num; return out; }
+            if (!next) { out.error = ErrorCode::Num; stop = true; return; }
             dec_sum = *next;
             if (!has_dec) {
                 dec_mn = dv;
@@ -539,7 +537,25 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
             mx = std::max(mx, *dv);
             ++count;
         }
+    };
+    const uint64_t span = r1 - r0 + 1;
+    if (span != 0 && span <= computed_cache_.size() + spill_cache_.size()) {
+        for (uint64_t row = r0; row <= r1 && !stop; ++row) {
+            if (auto c = computed_cache_.find(row); c != computed_cache_.end()) add_extra(c->second);
+            else if (auto sp = spill_cache_.find(row); sp != spill_cache_.end() && !has_real_cell(row)) add_extra(sp->second);
+            if (row == UINT64_MAX) break;
+        }
+    } else {
+        for (const auto& [row, val] : computed_cache_) {
+            if (stop) break;
+            if (row >= r0 && row <= r1) add_extra(val);
+        }
+        for (const auto& [row, val] : spill_cache_) {
+            if (stop) break;
+            if (row >= r0 && row <= r1 && !has_real_cell(row)) add_extra(val);
+        }
     }
+    if (stop) return out;
 
     if (out.used_decimal) {
         out.dec_sum = dec_sum;
@@ -699,6 +715,53 @@ bool Column::delete_row(uint64_t at_row, std::string& out_error) {
     }
     for (uint64_t r : rows) {
         if (r >= at_row) clear_cell(r);
+    }
+    for (auto& se : moved) {
+        if (se.is_formula) set_formula(se.new_row, std::move(se.formula), std::move(se.compiled));
+        else if (se.is_enc) set_encrypted_blob(se.new_row, std::move(se.blob));
+        else set_value(se.new_row, se.val);
+    }
+    return true;
+}
+
+bool Column::delete_rows(const std::vector<uint64_t>& rows_asc, std::string& out_error) {
+    if (rows_asc.empty()) return true;
+    auto rows = occupied_rows();
+    if (rows.size() > 250'000) {
+        out_error = "Row deletion blocked on columns with >250,000 occupied rows";
+        return false;
+    }
+    struct SavedEntry {
+        uint64_t new_row;
+        bool is_formula = false;
+        bool is_enc = false;
+        std::string formula;
+        std::shared_ptr<const CompiledFormula> compiled;
+        CellValue val;
+        EncryptedCellBlob blob;
+    };
+    const uint64_t first_deleted = rows_asc.front();
+    std::vector<SavedEntry> moved;
+    for (uint64_t r : rows) {
+        if (r <= first_deleted) continue;
+        const auto it = std::lower_bound(rows_asc.begin(), rows_asc.end(), r);
+        if (it != rows_asc.end() && *it == r) continue; // deleted
+        SavedEntry se;
+        se.new_row = r - static_cast<uint64_t>(it - rows_asc.begin());
+        if (auto f = get_formula(r)) {
+            se.is_formula = true;
+            se.formula = *f;
+            se.compiled = get_compiled_formula(r);
+        } else if (const auto* b = get_encrypted_blob(r)) {
+            se.is_enc = true;
+            se.blob = *b;
+        } else {
+            se.val = get_raw_non_formula_value(r);
+        }
+        moved.push_back(std::move(se));
+    }
+    for (uint64_t r : rows) {
+        if (r >= first_deleted) clear_cell(r);
     }
     for (auto& se : moved) {
         if (se.is_formula) set_formula(se.new_row, std::move(se.formula), std::move(se.compiled));

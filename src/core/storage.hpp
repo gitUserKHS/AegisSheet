@@ -184,6 +184,8 @@ public:
     // Interactive row insertion / deletion (guarded for >250k occupied cells)
     bool insert_row(uint64_t at_row, std::string& out_error);
     bool delete_row(uint64_t at_row, std::string& out_error);
+    // Removes several rows (sorted ascending, unique) in one pass over the occupied cells
+    bool delete_rows(const std::vector<uint64_t>& rows_asc, std::string& out_error);
 
     [[nodiscard]] const std::unordered_map<uint64_t, std::string>& formulas_map() const noexcept { return formulas_; }
     [[nodiscard]] const std::unordered_map<uint64_t, EncryptedCellBlob>& encrypted_blobs_map() const noexcept { return encrypted_blobs_; }

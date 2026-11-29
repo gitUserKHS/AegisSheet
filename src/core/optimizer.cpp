@@ -713,6 +713,10 @@ OptimizationReport SheetOptimizer::run(Workbook& wb, const OptimizeOptions& opts
         out.all_values_match = (out.mismatched_cells == 0);
     };
 
+    if (!opts.dry_run && opts.candidate_already_verified) {
+        rep.all_values_match = true;
+        rep.verified_cells = expected_outputs.size();
+    } else {
     // 1. Optimize a scratch copy. It shares the exchange rates and the crypto/WASM hooks, so
     //    formulas over encrypted columns or WASM UDFs evaluate exactly as in the original.
     Workbook candidate;
@@ -738,6 +742,7 @@ OptimizationReport SheetOptimizer::run(Workbook& wb, const OptimizeOptions& opts
     verify(candidate, rep);
 
     if (opts.dry_run) return rep;
+    }
 
     // 2. Apply to the real workbook only when the copy reproduced every value exactly
     if (!rep.all_values_match) {

@@ -2877,6 +2877,7 @@ bool test_bloat_and_formula_optimizer() {
     // 2. Apply in-place and verify memory drop + 100% exact Decimal128/String output parity
     OptimizeOptions apply_opts;
     apply_opts.dry_run = false;
+    apply_opts.candidate_already_verified = true; // as the GUI does after an unchanged dry run
     auto app_rep = SheetOptimizer::run(wb, apply_opts);
     EXPECT_TRUE(app_rep.ok && app_rep.all_values_match);
     EXPECT_EQ(app_rep.mismatched_cells, 0ULL);
@@ -4444,6 +4445,116 @@ bool test_review3_p1_security_and_mcp() {
     return true;
 }
 
+// 54. Code review round 3 (performance): batched multi-row delete gives the same sheet as deleting
+//     the rows one by one; formula format rules survive deletion of their first row; batch edits
+//     recalculate once
+bool test_review3_perf_equivalence() {
+    using namespace aegis;
+    std::string err;
+
+    auto build = [](Workbook& wb) {
+        std::string e;
+        wb.create_sheet("S", {{"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""},
+                              {"C", StrongType::Any, {}, false, ""}});
+        wb.create_sheet("T", {{"X", StrongType::Any, {}, false, ""}});
+        for (uint64_t r = 0; r < 14; ++r) {
+            wb.set_cell("S", {r, 0}, std::to_string((r + 1) * 10));
+            wb.set_cell("S", {r, 1}, std::to_string(r * 7 % 5));
+        }
+        wb.set_cell("S", {0, 2}, "=SUM(A1:A14)");
+        wb.set_cell("S", {1, 2}, "=A3+A6");              // A3 is deleted -> #REF!
+        wb.set_cell("S", {12, 2}, "=SUM(A3:A4)");        // whole range deleted -> #REF!
+        wb.set_cell("S", {13, 2}, "=AVERAGE($A$5:A10)"); // both ends shift, interior rows removed
+        wb.set_cell("T", {0, 0}, "=S!A14-S!A2");
+        wb.set_cell("T", {1, 0}, "=SUM(S!B6:B7)");
+        Sheet* sh = wb.get_sheet("S");
+        CellStyle bold;
+        bold.bold = true;
+        sh->styles[{4, 0}] = bold;  // deleted with its row
+        sh->styles[{8, 1}] = bold;  // moves up 3
+        sh->row_heights[2] = 40;    // deleted
+        sh->row_heights[11] = 55;   // moves up 4
+        CondRule rule{{2, 1}, {9, 1}, "=B3>2", {}};
+        rule.kind = CondKind::Formula;
+        wb.add_cond_rule("S", rule, e);
+    };
+    const std::vector<uint64_t> doomed = {2, 3, 4, 6}; // rows 3, 4, 5, 7
+
+    Workbook batch, single;
+    build(batch);
+    build(single);
+    EXPECT_TRUE(batch.delete_rows("S", doomed, err));
+    for (auto it = doomed.rbegin(); it != doomed.rend(); ++it) EXPECT_TRUE(single.delete_row("S", *it, err));
+
+    for (const char* name : {"S", "T"}) {
+        const Sheet* a = batch.get_sheet(name);
+        const Sheet* b = single.get_sheet(name);
+        for (size_t c = 0; c < a->columns.size(); ++c) {
+            for (uint64_t r = 0; r < 14; ++r) {
+                EXPECT_EQ(a->columns[c].get_formula(r).value_or(""), b->columns[c].get_formula(r).value_or(""));
+                EXPECT_EQ(batch.get_display_value(name, {r, static_cast<uint32_t>(c)}), single.get_display_value(name, {r, static_cast<uint32_t>(c)}));
+            }
+        }
+        EXPECT_TRUE(a->styles == b->styles);
+        EXPECT_TRUE(a->row_heights == b->row_heights);
+        EXPECT_TRUE(a->cond_rules == b->cond_rules);
+    }
+    const Sheet* s = batch.get_sheet("S");
+    EXPECT_EQ(s->columns[2].get_formula(0).value_or(""), std::string("=SUM(A1:A10)"));
+    EXPECT_EQ(s->columns[2].get_formula(1).value_or(""), std::string("=#REF!+A3"));
+    EXPECT_EQ(s->columns[2].get_formula(9).value_or(""), std::string("=AVERAGE($A$3:A6)"));
+    EXPECT_EQ(batch.get_sheet("T")->columns[0].get_formula(0).value_or(""), std::string("=S!A10-S!A2"));
+    EXPECT_EQ(batch.get_display_value("S", {0, 2}), std::string("860")); // 1050 minus rows 30, 40, 50, 70
+    EXPECT_TRUE(s->styles.count({4, 1}) == 1 && s->styles.size() == 1);
+    EXPECT_TRUE(s->row_heights.size() == 1 && s->row_heights.at(7) == 55);
+
+    // The formula rule started on deleted row 3: it now starts on the old row 6 (new row 3) and
+    // reads that row's B cell, instead of becoming "=#REF!>2"
+    EXPECT_EQ(s->cond_rules.size(), size_t(1));
+    EXPECT_EQ(s->cond_rules[0].start.row, uint64_t(2));
+    EXPECT_EQ(s->cond_rules[0].criterion, std::string("=B3>2"));
+    EXPECT_TRUE(s->cond_rules[0].criterion.find("#REF!") == std::string::npos);
+
+    // set_cells_batch recalculates once at the end; results match cell-by-cell entry, including
+    // formulas that read cells set later in the same batch, spills and the returned value
+    {
+        Workbook wb;
+        wb.create_sheet("B", {{"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""}});
+        wb.set_cell("B", {0, 1}, "=SUM(A1:A3)");
+        auto r = wb.set_cells_batch("B", {{{1, 0}, "=A1*2"}, {{0, 0}, "5"}, {{2, 0}, "=A2+A1"}}, "human", "batch");
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.value.to_display_string(), std::string("15"));
+        EXPECT_EQ(wb.get_display_value("B", {1, 0}), std::string("10"));
+        EXPECT_EQ(wb.get_display_value("B", {0, 1}), std::string("30"));
+        EXPECT_TRUE(wb.set_cells_batch("B", {{{4, 1}, "=SEQUENCE(3)"}, {{5, 1}, "x"}}, "human", "spill").ok);
+        EXPECT_EQ(wb.get_display_value("B", {4, 1}), std::string("#SPILL!"));
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_EQ(wb.get_display_value("B", {4, 1}), std::string(""));
+        // A failing edit rolls the batch back and the sheet is recalculated to the old state
+        EXPECT_TRUE(!wb.set_cells_batch("B", {{{0, 0}, "7"}, {{3, 0}, "=SUM("}}, "human", "bad").ok);
+        EXPECT_EQ(wb.get_display_value("B", {0, 1}), std::string("30"));
+    }
+
+    // Formatting undo stores only the changed cells, and undo/redo restore them exactly
+    {
+        Workbook wb;
+        wb.create_sheet("F", {{"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""}});
+        wb.get_sheet("F")->styles[{0, 0}].italic = true;
+        const auto before = wb.get_sheet("F")->styles;
+        EXPECT_TRUE(wb.apply_style("F", {0, 0}, {2, 1}, [](CellStyle& st) { st.bold = true; }, "Bold", err));
+        EXPECT_EQ(wb.get_sheet("F")->styles.size(), size_t(6));
+        EXPECT_TRUE(wb.get_sheet("F")->styles.at({0, 0}).italic);
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_TRUE(wb.get_sheet("F")->styles == before);
+        EXPECT_TRUE(wb.redo("human"));
+        EXPECT_TRUE(wb.get_sheet("F")->styles.at({2, 1}).bold);
+        // Re-applying the same format changes nothing and adds no undo step
+        EXPECT_TRUE(wb.apply_style("F", {0, 0}, {2, 1}, [](CellStyle& st) { st.bold = true; }, "Bold", err));
+        EXPECT_TRUE(wb.undo("human"));
+        EXPECT_TRUE(wb.get_sheet("F")->styles == before);
+    }
+    return true;
+}
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -4512,6 +4623,7 @@ int main() {
     run_test("51. Review fixes: branch-safe column encryption, merge encryption guard (+ branch switch keeps sheet metadata)", test_phase5_review_fixes);
     run_test("52. Review round 3 (P0): CSV/JSONL encodings, compact .aegis, exact aggregates, units, overflow", test_review3_p0_data_integrity);
     run_test("53. Review round 3 (P1): KDF limits, ciphertext undo, branch crypto/merges, PII, MCP, SQL views", test_review3_p1_security_and_mcp);
+    run_test("54. Review round 3 (perf): batched row delete == row-by-row, format rules keep their anchor", test_review3_perf_equivalence);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }
