@@ -50,7 +50,6 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_CXX_COMPILER=cl
-          -DAEGIS_DEPLOY_DIR=
           -DAEGIS_ENABLE_ASAN=${{ matrix.asan }}
           -DAEGIS_FUZZ_ITERATIONS=${{ matrix.fuzz_iterations }}
 

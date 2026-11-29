@@ -161,13 +161,13 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 |---|---|
 | 로컬 빌드(+테스트) | `powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -RunTests` |
 | 헤드리스 빌드(GUI 제외) | `cmake -S . -B build-headless -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_BUILD_GUI=OFF` → `cmake --build build-headless` → `ctest --test-dir build-headless` |
-| AddressSanitizer 빌드 | `cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_ENABLE_ASAN=ON -DAEGIS_DEPLOY_DIR=` → `cmake --build build-asan` → `ctest --test-dir build-asan` |
+| AddressSanitizer 빌드 | `cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DAEGIS_ENABLE_ASAN=ON` → `cmake --build build-asan` → `ctest --test-dir build-asan` |
 | 퍼징 | `aegis_fuzz.exe --iterations N --seed S [--target json\|jsonl\|inflate\|xlsx-zip\|xlsx-sheet\|xlsx-strings\|xlsx-styles\|csv\|sql\|formula\|cell-input\|regex\|fx-table\|schema\|pii\|tidy-recipe\|wasm\|aegis-file] [--max-ms M]` |
 
 - `aegis_fuzz`는 외부 엔진 없이 고정 시드 PRNG로 시드 코퍼스를 변이시킵니다. 같은 시드와 반복 횟수로 실패를 그대로 재현할 수 있고, 실패한 입력은 `fuzz-failure-<대상>-<번호>.bin`으로 저장됩니다. 입력 하나가 크래시, 새어 나온 C++ 예외, 제한 시간(기본 3초) 초과 중 하나라도 일으키면 실패입니다. ctest는 대상마다 `AEGIS_FUZZ_ITERATIONS`(기본 400)번 실행합니다.
 - 실행 파일은 `/STACK:8388608`(8 MiB)로 링크합니다. 재귀 파서의 깊이 한도는 1 MiB 작업 스레드 스택에서도 안전하도록 정했고, 8 MiB는 그 위의 여유분입니다.
 - **CI** (`.github/workflows/ci.yml`): 모든 push·PR에서 `windows-latest`로 정적(`/MT`) Release 빌드와 AddressSanitizer 빌드를 돌리고 ctest(단위 테스트 + 퍼징)를 실행합니다.
-- **Release** (`.github/workflows/release.yml`): `v*.*.*` 태그를 push하면 테스트를 통과한 빌드에서 `aegis_gui.exe`, `aegis_cli.exe`, `aegis_mcp_server.exe`, `AegisSheet.bat`, `README.md`, `LICENSE`를 ZIP으로 묶어 SHA-256과 함께 GitHub Release에 올립니다. 수동 실행(workflow_dispatch)은 아티팩트만 만듭니다.
+- **Release** (`.github/workflows/release.yml`): `v*.*.*` 태그를 push하면 테스트와 GUI 스모크 테스트를 통과한 빌드에서 Inno Setup 설치 프로그램(`Setup.exe`)과 포터블 ZIP, SHA-256 체크섬을 만들어 GitHub Release에 올립니다. 수동 실행(workflow_dispatch)은 아티팩트만 만듭니다.
 
 ## 6. 기능별 메모 (Phase 2–5)
 

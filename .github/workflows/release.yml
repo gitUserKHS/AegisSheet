@@ -34,7 +34,7 @@ jobs:
 
       - name: Configure (static /MT release)
         shell: pwsh
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DAEGIS_DEPLOY_DIR=
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl
 
       - name: Build
         shell: pwsh

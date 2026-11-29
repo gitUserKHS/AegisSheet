@@ -63,7 +63,7 @@ Write-Host "[AegisSheet] Building all targets..."
 $cmdBuild = "chcp 65001 >nul && call `"$vcvars`" >nul && `"$cmakeExe`" --build `"$buildDir`" --config $BuildType --parallel"
 cmd /c $cmdBuild
 if ($LASTEXITCODE -ne 0) {
-    throw "Build or deployment failed with code $LASTEXITCODE. See the output above."
+    throw "Build failed with code $LASTEXITCODE. See the output above."
 }
 
 if ($RunTests) {
