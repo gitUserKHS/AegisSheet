@@ -57,6 +57,22 @@ bool clipboard_set_text(HWND owner, std::string_view utf8);
     const std::wstring& label,
     const std::string& initial);
 
+// A small form: one row per field (text box, drop-down, check box, colour button, list or plain
+// text). Returns the index of the button pressed (buttons[0] is the default), or -1 when the form
+// was cancelled. Field values are updated in place only when a button was pressed.
+struct FormField {
+    enum class Kind { Text, Combo, Check, Color, List, Info } kind = Kind::Text;
+    std::wstring label;
+    std::string text;                  // Text
+    std::vector<std::wstring> options; // Combo / List
+    int selected = 0;                  // Combo / List
+    bool checked = false;              // Check
+    uint32_t color = 0;                // Color (0xRRGGBB)
+    bool password = false;             // Text
+};
+int form_dialog(HWND owner, const std::wstring& title, std::vector<FormField>& fields,
+                const std::vector<std::wstring>& buttons = {L"확인"});
+
 enum class FilterChoice { Cancel, Apply, Custom };
 FilterChoice filter_checklist(HWND owner, const std::wstring& title, std::map<std::string,bool>& values);
 

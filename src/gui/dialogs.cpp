@@ -1274,4 +1274,177 @@ std::optional<std::map<FullCellKey, MergeResolution>> merge_conflicts_dialog(
     return out;
 }
 
+namespace {
+struct FormState {
+    std::vector<FormField>* fields = nullptr;
+    std::vector<HWND> controls;
+    int pressed = -1;
+    bool done = false;
+    int button_count = 0;
+};
+std::string form_text_of(HWND h) {
+    const int len = GetWindowTextLengthW(h);
+    std::wstring w(static_cast<size_t>(len + 1), wchar_t{0});
+    GetWindowTextW(h, w.data(), len + 1);
+    w.resize(static_cast<size_t>(len));
+    return wide_to_utf8(w);
+}
+constexpr int kFormButtonBase = 4000;
+constexpr int kFormColorBase = 5000;
+
+std::wstring color_label(uint32_t rgb) {
+    wchar_t buf[32];
+    swprintf(buf, 32, L"■  #%02X%02X%02X  변경...", (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+    return buf;
+}
+
+LRESULT CALLBACK form_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<FormState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            const int id = LOWORD(wParam);
+            if (id >= kFormColorBase && id < kFormColorBase + 64) {
+                const size_t fi = static_cast<size_t>(id - kFormColorBase);
+                auto& f = (*st->fields)[fi];
+                static COLORREF custom[16]{};
+                CHOOSECOLORW cc{};
+                cc.lStructSize = sizeof(cc);
+                cc.hwndOwner = hwnd;
+                cc.lpCustColors = custom;
+                cc.rgbResult = RGB((f.color >> 16) & 0xFF, (f.color >> 8) & 0xFF, f.color & 0xFF);
+                cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+                if (ChooseColorW(&cc)) {
+                    f.color = (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 16) |
+                              (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 8) | GetBValue(cc.rgbResult);
+                    SetWindowTextW(st->controls[fi], color_label(f.color).c_str());
+                }
+                return 0;
+            }
+            const bool button = id >= kFormButtonBase && id < kFormButtonBase + st->button_count;
+            if (button || id == IDOK) {
+                for (size_t i = 0; i < st->fields->size(); ++i) {
+                    auto& f = (*st->fields)[i];
+                    HWND c = st->controls[i];
+                    switch (f.kind) {
+                        case FormField::Kind::Text: f.text = form_text_of(c); break;
+                        case FormField::Kind::Combo: f.selected = static_cast<int>(SendMessageW(c, CB_GETCURSEL, 0, 0)); break;
+                        case FormField::Kind::List: f.selected = static_cast<int>(SendMessageW(c, LB_GETCURSEL, 0, 0)); break;
+                        case FormField::Kind::Check: f.checked = SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+                        default: break;
+                    }
+                }
+                st->pressed = button ? id - kFormButtonBase : 0;
+                st->done = true;
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->pressed = -1;
+                st->done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->pressed = -1;
+                st->done = true;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+} // namespace
+
+int form_dialog(HWND owner, const std::wstring& title, std::vector<FormField>& fields, const std::vector<std::wstring>& buttons) {
+    static bool registered = false;
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = form_wnd_proc;
+        wc.hInstance = hinst;
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.lpszClassName = L"AegisFormModalClass";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    set_dialog_dpi(owner);
+    FormState st;
+    st.fields = &fields;
+    st.button_count = static_cast<int>(buttons.size());
+    const int DW = 600;
+    int height = 20;
+    for (const auto& f : fields) height += f.kind == FormField::Kind::List ? 176 : f.kind == FormField::Kind::Info ? 44 : 36;
+    const int DH = height + 70;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AegisFormModalClass", title.c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               0, 0, S(DW), S(DH), owner, nullptr, hinst, &st);
+    if (!dlg) return -1;
+    HFONT font = get_ui_font();
+    auto make = [&](const wchar_t* cls, const std::wstring& text, DWORD style, int x, int y, int w, int h, int id = 0, DWORD ex = 0) {
+        HWND c = CreateWindowExW(ex, cls, text.c_str(), WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), dlg,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return c;
+    };
+    int y = 16;
+    HWND first_input = nullptr;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        auto& f = fields[i];
+        HWND c = nullptr;
+        switch (f.kind) {
+            case FormField::Kind::Info:
+                c = make(L"STATIC", f.label, SS_NOPREFIX, 16, y, DW - 48, 40);
+                y += 44;
+                break;
+            case FormField::Kind::Check:
+                c = make(L"BUTTON", f.label, BS_AUTOCHECKBOX | WS_TABSTOP, 16, y, DW - 48, 26);
+                SendMessageW(c, BM_SETCHECK, f.checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                y += 36;
+                break;
+            default: {
+                make(L"STATIC", f.label, SS_NOPREFIX, 16, y + 4, 170, 24);
+                if (f.kind == FormField::Kind::Text) {
+                    c = make(L"EDIT", utf8_to_wide(f.text), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | (f.password ? ES_PASSWORD : 0),
+                             190, y, DW - 222, 26, 0, WS_EX_CLIENTEDGE);
+                    y += 36;
+                } else if (f.kind == FormField::Kind::Combo) {
+                    c = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 190, y, DW - 222, 240);
+                    for (const auto& o : f.options) SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(o.c_str()));
+                    SendMessageW(c, CB_SETCURSEL, static_cast<WPARAM>(std::max(0, f.selected)), 0);
+                    y += 36;
+                } else if (f.kind == FormField::Kind::Color) {
+                    c = make(L"BUTTON", color_label(f.color), WS_TABSTOP, 190, y, 200, 26, kFormColorBase + static_cast<int>(i));
+                    y += 36;
+                } else { // List
+                    c = make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY, 190, y, DW - 222, 166, 0, WS_EX_CLIENTEDGE);
+                    for (const auto& o : f.options) SendMessageW(c, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(o.c_str()));
+                    if (!f.options.empty()) SendMessageW(c, LB_SETCURSEL, static_cast<WPARAM>(std::clamp(f.selected, 0, static_cast<int>(f.options.size()) - 1)), 0);
+                    y += 176;
+                }
+                break;
+            }
+        }
+        if (!first_input && f.kind != FormField::Kind::Info) first_input = c;
+        st.controls.push_back(c);
+    }
+    // Buttons, right-aligned: the given ones, then Cancel
+    int bx = DW - 32 - 92;
+    make(L"BUTTON", L"취소", WS_TABSTOP, bx, y + 8, 92, 28, IDCANCEL);
+    for (int b = static_cast<int>(buttons.size()) - 1; b >= 0; --b) {
+        bx -= 98;
+        make(L"BUTTON", buttons[static_cast<size_t>(b)], WS_TABSTOP | (b == 0 ? BS_DEFPUSHBUTTON : 0), bx, y + 8, 92, 28, kFormButtonBase + b);
+    }
+    center_over_owner(dlg, owner, S(DW), S(DH));
+    if (first_input) SetFocus(first_input);
+    run_modal_loop(dlg, owner, st.done);
+    return st.pressed;
+}
+
 } // namespace aegis::gui
