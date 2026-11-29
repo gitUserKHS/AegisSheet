@@ -5,9 +5,21 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 
 ---
 
+## 다운로드 및 설치 (Windows)
+
+개발 도구 없이 바로 내려받아 쓸 수 있습니다. **[최신 릴리스 페이지(Releases)](https://github.com/gitUserKHS/AegisSheet/releases/latest)**에서 원하는 방식을 선택하세요.
+
+| 방식 | 파일 | 특징 |
+|---|---|---|
+| **설치 프로그램 (추천)** | `AegisSheet-vX.Y.Z-win-x64-setup.exe` | 다음 → 설치만으로 완료. 관리자 권한 없이도 설치 가능, 시작 메뉴·바탕화면 바로가기 생성, `.aegis` 파일 더블클릭 연결, Windows 설정에서 깔끔하게 제거 |
+| **무설치 포터블** | `AegisSheet-vX.Y.Z-win-x64-portable.zip` | 압축 해제 후 `aegis_gui.exe`(또는 `AegisSheet.bat`) 바로 실행. USB나 원하는 폴더에서 그대로 사용 |
+
+- **외부 런타임 불필요**: Visual C++ 런타임이 실행 파일에 정적 포함(`/MT`)되어 있어 Windows 10/11(64비트)에서 별도 설치 없이 바로 실행됩니다.
+- **Windows SmartScreen 안내**: 개인 오픈소스 배포판으로 유료 코드 서명이 되어 있지 않아 최초 실행 시 "Windows의 PC 보호" 화면이 나타날 수 있습니다. **추가 정보 → 실행**을 누르면 정상 실행되며, 배포 페이지의 `SHA256SUMS.txt`로 파일 무결성을 확인할 수 있습니다.
+
 ## 빠른 시작
 
-1. 빌드 후 `C:\AegisSheet\AegisSheet.bat`을 실행합니다. `C:\AegisSheet\aegis_gui.exe`에 `.aegis`, `.xlsx`, `.xlsm`, `.csv` 파일을 인자로 넘겨 바로 열 수도 있습니다.
+1. 설치 버전은 시작 메뉴의 **AegisSheet**를 실행하고, 포터블 버전은 압축을 푼 폴더에서 `aegis_gui.exe`를 실행합니다. `.aegis`, `.xlsx`, `.xlsm`, `.csv`, `.jsonl` 파일을 창으로 끌어다 놓거나 인자로 넘겨 바로 열 수도 있습니다.
 2. **예제(M) → 예제 통합 문서 불러오기**를 눌러 `Functions` 시트(VLOOKUP·SUMIFS·TEXT 등)와 `대시보드` 시트(서식·조건부 서식·필터·동적 배열·차트)를 확인하세요.
 3. **F1**로 단축키를, **도움말 → 함수 목록**으로 사용 가능한 함수 전체를 볼 수 있습니다.
 
@@ -148,7 +160,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RunTests
 
 Windows에서 전체 빌드가 성공하면 `C:\AegisSheet`를 만들고 GUI, CLI, MCP 서버, 실행용 배치 파일, README를 자동으로 복사합니다. 다음 빌드에서 같은 파일을 갱신합니다. Visual C++ 런타임은 MSVC 실행 파일에 포함됩니다. 사용 중인 실행 파일을 Windows가 잠근 경우 해당 앱이나 서버를 닫고 빌드를 다시 실행하세요. CMake의 `AEGIS_DEPLOY_DIR` 값으로 설치 경로를 바꿀 수 있습니다. `-DAEGIS_DEPLOY_DIR=`를 지정하면 자동 복사를 끕니다.
 
-Visual Studio(2019 이상, 에디션 무관)의 MSVC와 CMake/Ninja를 사용합니다. `build.ps1`은 `vswhere`로 설치 위치를 찾고, 찾지 못하면 환경 변수 `AEGIS_VS_ROOT`에 Visual Studio 폴더를 지정합니다. 테스트는 61개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화, 코드 리뷰 3차 회귀 테스트, 날짜·시간·SUBTOTAL·재무 함수(Excel 기준값), LET·LAMBDA·이름·구조적 참조, 시트 복제·숨기기·메모·링크, `.aegis` v3, 로컬 MCP 소켓 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 19개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 이 헤드리스 구성은 Linux(GCC)에서도 빌드됩니다. 암호화는 OpenSSL libcrypto(`libssl-dev`)를 찾으면 사용하고(`-DAEGIS_USE_OPENSSL=OFF`로 끔), 없으면 암호화 기능이 동작하지 않으며(평문으로 대신 저장하지 않음) 암호화가 필요한 테스트 묶음은 건너뜁니다. x86/x64가 아닌 CPU(ARM64)에서는 AVX2 커널 대신 스칼라 경로로 빌드됩니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 Windows 일반·ASAN 빌드와 Ubuntu 헤드리스 빌드를 검사하고, `v*.*.*` 태그를 올리면 실행 파일 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다. `python tests/ime_input.py`는 한글 IME로 셀에 바로 입력하는 경우를, `python tests/edit_recovery.py`는 잘못된 입력 보존과 저장 전 편집 확정을, `python tests/roadmap_ui.py`는 서식 복사·테두리·소수 자릿수·Ctrl+클릭 지우기·방향키 참조·행 숨기기·시트 복제를 검사합니다.
+Visual Studio(2019 이상, 에디션 무관)의 MSVC와 CMake/Ninja를 사용합니다. `build.ps1`은 `vswhere`로 설치 위치를 찾고, 찾지 못하면 환경 변수 `AEGIS_VS_ROOT`에 Visual Studio 폴더를 지정합니다. 테스트는 61개 묶음(암호화 보존, 수식 참조 조정, 구조 편집 되돌리기, 함수 호환성, 숫자 무손실, DEFLATE 압축/해제, xlsx 왕복, 서식·조건부 서식·필터·차트, 동적 배열·열 삽입/삭제, 피벗·병합·매크로 왕복, 여러 행·열 삽입/삭제·행 높이·줄 바꿈·유효성 검사·0 패딩 채우기, 악의적 입력(UTF-8·JSON 깊이·ZIP 폭탄·XXE·WASM 한도), ISO 4217 통화·환율·CONVERT_FX, 열 계약·정규식·10만 행 격리 가져오기, 수식 X-Ray(계보·순환·재계산 시간·MCP), AI 제안 Dry-Run·부분 승인, 감사 로그 내보내기, PII 탐지, 시트 최적화, Tidy Data, AVX2 프로파일러, 스마트 아웃라인·MCP 브리핑, 50만 줄 JSONL·SQL 집계, WASM UDF, 시나리오 브랜치·3-way 병합, 플랫폼 추상화, 코드 리뷰 3차 회귀 테스트, 날짜·시간·SUBTOTAL·재무 함수(Excel 기준값), LET·LAMBDA·이름·구조적 참조, 시트 복제·숨기기·메모·링크, `.aegis` v3, 로컬 MCP 소켓 포함)입니다. `ctest`는 여기에 결정적 퍼징 코퍼스(`aegis_fuzz`, 19개 대상)를 함께 실행합니다. 메모리 오류 검사는 `-DAEGIS_ENABLE_ASAN=ON`으로 AddressSanitizer 빌드를 만들어 같은 테스트를 돌립니다. GUI 없이 CLI·MCP 서버·테스트만 빌드하려면 CMake에 `-DAEGIS_BUILD_GUI=OFF`를 줍니다. 이 헤드리스 구성은 Linux(GCC)에서도 빌드됩니다. 암호화는 OpenSSL libcrypto(`libssl-dev`)를 찾으면 사용하고(`-DAEGIS_USE_OPENSSL=OFF`로 끔), 없으면 암호화 기능이 동작하지 않으며(평문으로 대신 저장하지 않음) 암호화가 필요한 테스트 묶음은 건너뜁니다. x86/x64가 아닌 CPU(ARM64)에서는 AVX2 커널 대신 스칼라 경로로 빌드됩니다. 자세한 명령과 신뢰 경계·한도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다. GitHub Actions가 push·PR마다 Windows 일반·ASAN 빌드와 Ubuntu 헤드리스 빌드를 검사하고, `v*.*.*` 태그를 올리면 Windows 설치 파일(`Setup.exe`)과 포터블 ZIP을 Releases에 게시합니다. 차트 마우스 테스트는 Windows 대화형 데스크톱에서 `python tests/chart_drag.py`로 실행합니다. 임시 문서를 열고 차트를 끈 뒤 `Ctrl+S` 저장 결과로 이동 위치와 크기를 검사합니다. `python tests/grid_interaction.py`는 임시 창에서 채우기·필터·수식 입력·AI 승인 모드를 검사합니다. `--pointer`를 붙이면 채우기 핸들을 실제 포인터로 조작합니다. `python tests/ime_input.py`는 한글 IME로 셀에 바로 입력하는 경우를, `python tests/edit_recovery.py`는 잘못된 입력 보존과 저장 전 편집 확정을, `python tests/roadmap_ui.py`는 서식 복사·테두리·소수 자릿수·Ctrl+클릭 지우기·방향키 참조·행 숨기기·시트 복제를 검사합니다.
 
 ### 실행 파일 (`build\`)
 
