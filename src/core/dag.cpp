@@ -1,5 +1,6 @@
 #include "core/dag.hpp"
 
+#include <cstddef>
 #include <algorithm>
 #include <chrono>
 #include <cmath>

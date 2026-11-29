@@ -1,5 +1,6 @@
 #include "core/tidy_engine.hpp"
 
+#include <cstdio>
 #include <algorithm>
 #include <cctype>
 #include <set>

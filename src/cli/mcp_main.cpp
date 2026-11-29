@@ -7,6 +7,7 @@
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
+#include <chrono>
 #include <atomic>
 #include <csignal>
 #include <charconv>

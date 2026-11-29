@@ -2,6 +2,7 @@
 #include "mcp/json.hpp"
 #include "security/platform_io.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>

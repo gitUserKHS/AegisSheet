@@ -31,6 +31,9 @@
 #include <windows.h>
 #endif
 
+#include <cstdlib>
+#include <sstream>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>

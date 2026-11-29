@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <stdexcept>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>

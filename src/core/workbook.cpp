@@ -1,5 +1,6 @@
 #include "core/workbook.hpp"
 
+#include <iterator>
 #include <algorithm>
 #include <charconv>
 #include <cmath>

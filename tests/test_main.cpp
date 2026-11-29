@@ -27,6 +27,7 @@
 #include "security/safe_io.hpp"
 #include "security/wasm_sandbox.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>

@@ -3,6 +3,9 @@
 #include "core/formula.hpp"
 #include "security/safe_io.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <tuple>
 #include <algorithm>
 #include <array>
 #include <cctype>

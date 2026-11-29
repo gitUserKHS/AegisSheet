@@ -2,6 +2,7 @@
 #include "core/simd_kernels.hpp"
 #include "core/tidy_engine.hpp"
 
+#include <bit>
 #include <algorithm>
 #include <chrono>
 #include <cmath>

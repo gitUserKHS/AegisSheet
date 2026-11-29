@@ -1,5 +1,7 @@
 #include "core/formula.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cctype>
 #include <charconv>
