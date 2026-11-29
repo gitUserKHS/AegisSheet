@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(AegisSheet VERSION 1.0.0 LANGUAGES CXX)
+project(AegisSheet VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,6 +57,7 @@ add_library(aegis_core STATIC
     src/core/profiler.cpp
 )
 target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(aegis_core PUBLIC AEGIS_VERSION_STRING="${PROJECT_VERSION}")
 # The DAG recalculation uses a thread pool (std::thread needs -pthread on older glibc)
 find_package(Threads REQUIRED)
 target_link_libraries(aegis_core PUBLIC Threads::Threads)
@@ -170,10 +171,11 @@ if(WIN32 AND AEGIS_BUILD_GUI)
     add_executable(aegis_gui WIN32
         src/gui/gui_main.cpp
         src/gui/dialogs.cpp
+        src/gui/updater.cpp
         src/gui/aegis_gui.rc
         src/gui/aegis_gui.manifest
     )
-    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32 imm32)
+    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32 imm32 winhttp)
 
     install(TARGETS aegis_gui aegis_cli aegis_mcp_server
         RUNTIME DESTINATION . COMPONENT AegisRuntime)

@@ -911,7 +911,7 @@ JsonValue McpServer::handle_request(const JsonValue& req) {
     if (method == "initialize") {
         JsonValue info = JsonValue::object();
         info["name"] = "AegisSheet";
-        info["version"] = "1.0.0";
+        info["version"] = AEGIS_VERSION_STRING;
 
         JsonValue caps = JsonValue::object();
         caps["tools"] = JsonValue::object();

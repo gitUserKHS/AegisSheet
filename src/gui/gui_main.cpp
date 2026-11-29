@@ -32,6 +32,7 @@
 #include "core/workbook.hpp"
 #include "gui/dialogs.hpp"
 #include "gui/func_signatures.hpp"
+#include "gui/updater.hpp"
 #include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
@@ -56,6 +57,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <fstream>
 #include <memory>
@@ -80,6 +82,7 @@ void safe_release(T*& p) {
 }
 
 constexpr UINT WM_APP_REFRESH = WM_APP + 42;
+constexpr UINT WM_APP_UPDATE_RESULT = WM_APP + 78;
 constexpr uint8_t kDemoSalt[] = {'A', 'e', 'g', 'i', 's', 'D', 'e', 'm', 'o'};
 constexpr const char* kDemoPass = "aegis-demo-secret";
 
@@ -233,6 +236,8 @@ enum MenuCmd {
     CMD_SCENARIO_DELETE,
     CMD_KEY_CHANGE,
     CMD_THEME_TOGGLE,
+    CMD_HELP_CHECK_UPDATE,
+    CMD_HELP_AUTO_UPDATE,
     CMD_RECENT_BASE = 3000, // + index into the recent-files list
     CMD_TB_BASE = 3100      // + hit id: toolbar buttons that did not fit (the » menu)
 };
@@ -271,6 +276,9 @@ enum HitId {
     HIT_EXPORT_AUDIT,
     HIT_PII_ENCRYPT_ALL,
     HIT_PII_DISMISS,
+    HIT_UPDATE_INSTALL,
+    HIT_UPDATE_NOTES,
+    HIT_UPDATE_DISMISS,
 
     HIT_SHEET_ADD = 50,
     HIT_SELECT_ALL,
@@ -347,6 +355,7 @@ public:
     }
 
     ~AegisApp() {
+        stop_background_tasks();
         pipe_server_.stop();
         if (formula_orig_proc_ && formula_edit_) {
             SetWindowLongPtrW(formula_edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(formula_orig_proc_));
@@ -462,7 +471,15 @@ public:
             if (hwnd_) PostMessageW(hwnd_, WM_APP_REFRESH, applied, 0);
         });
 
-        load_settings(); // theme
+        load_settings(); // theme & auto-update preference
+        if (HMENU m = GetMenu(hwnd_)) {
+            CheckMenuItem(m, CMD_HELP_AUTO_UPDATE, MF_BYCOMMAND | (auto_update_ ? MF_CHECKED : MF_UNCHECKED));
+        }
+        {
+            std::lock_guard<std::mutex> lk(update_state_->mu);
+            update_state_->hwnd = hwnd_;
+            update_state_->alive.store(true);
+        }
         apply_window_theme();
         refresh_edit_brush();
         if (!ensure_device_resources()) return false;
@@ -470,6 +487,9 @@ public:
         sync_formula_bar();
         update_title();
         scan_pii_for_sheet(active_sheet_);
+        if (!smoke_test_ && auto_update_ && GetEnvironmentVariableW(L"AEGIS_NO_AUTO_UPDATE", nullptr, 0) == 0) {
+            SetTimer(hwnd_, 75, 2500, nullptr); // background update check 2.5s after launch
+        }
         return true;
     }
 
@@ -2587,9 +2607,11 @@ public:
         const float split_x = split_x_for(W);
         split_x_ = split_x;
         const float KPI_BAR_H = kpi_bar_visible_ ? 26.0f : 0.0f;
+        const bool show_update_banner = update_banner_visible();
+        const float UPDATE_BANNER_H = show_update_banner ? 34.0f : 0.0f;
         const bool show_pii_banner = pii_banner_visible();
         const float PII_BANNER_H = show_pii_banner ? 34.0f : 0.0f;
-        const float grid_top = TOOLBAR_H + FORMULA_H + KPI_BAR_H + PII_BANNER_H;
+        const float grid_top = TOOLBAR_H + FORMULA_H + KPI_BAR_H + UPDATE_BANNER_H + PII_BANNER_H;
         const float grid_bottom = H - STATUS_H - SHEET_TAB_H - SB_SIZE;
         const float grid_right = split_x - SB_SIZE;
 
@@ -2760,9 +2782,48 @@ public:
             draw_txt(utf8_to_wide(kline), D2D1::RectF(10.0f, ky0 + 4.0f, split_x - 10.0f, ky1 - 2.0f), br_sel_border_, txt_small_);
         }
 
-        // 2b. Non-blocking PII detection notification banner (between KPI/Formula Bar and Grid)
+        // 2a-2. Non-blocking Auto-Update Ready banner (shown only when a newer GitHub Release is available)
+        if (show_update_banner && pending_update_) {
+            const float uy0 = TOOLBAR_H + FORMULA_H + KPI_BAR_H;
+            const float uy1 = uy0 + UPDATE_BANNER_H;
+            const bool ready = pending_update_->downloaded_verified;
+            rt_->FillRectangle(D2D1::RectF(0, uy0, split_x, uy1),
+                               dyn_brush(ready ? (light_theme_ ? 0xDCFCE7 : 0x0F2E22)
+                                               : (light_theme_ ? 0xDBEAFE : 0x172554)));
+            rt_->DrawLine(D2D1::Point2F(0, uy1 - 0.5f), D2D1::Point2F(split_x, uy1 - 0.5f),
+                          ready ? br_green_ : br_accent_, 1.2f);
+            std::string umsg;
+            if (ready && pending_update_->is_installer) {
+                umsg = "⬇ 새 버전 " + pending_update_->latest_version +
+                       " 자동 다운로드 완료 (SHA-256 검증됨) — 클릭하여 바로 설치하세요";
+            } else if (ready) {
+                umsg = "⬇ 새 버전 " + pending_update_->latest_version +
+                       " 포터블 ZIP 다운로드 완료 (SHA-256 검증됨)";
+            } else {
+                umsg = "⬇ 새 버전 " + pending_update_->latest_version +
+                       " 출시됨 — GitHub 릴리스에서 다운로드할 수 있습니다";
+            }
+            const float dismiss_w = 50.0f;
+            const float notes_w = 68.0f;
+            const float act_w = ready ? (pending_update_->is_installer ? 124.0f : 84.0f) : 88.0f;
+            const float right_pad = 10.0f;
+            const float dismiss_x = std::max(260.0f, split_x - right_pad - dismiss_w);
+            const float notes_x = std::max(180.0f, dismiss_x - 6.0f - notes_w);
+            const float act_x = std::max(80.0f, notes_x - 6.0f - act_w);
+            draw_txt(utf8_to_wide(umsg), D2D1::RectF(10.0f, uy0 + 7.0f, act_x - 8.0f, uy1 - 4.0f),
+                     dyn_brush(ready ? (light_theme_ ? 0x166534 : 0x6EE7B7)
+                                     : (light_theme_ ? 0x1E40AF : 0x93C5FD)),
+                     txt_small_);
+            const std::wstring act_lbl = ready ? (pending_update_->is_installer ? L"지금 설치 및 재시작" : L"폴더 열기")
+                                               : L"릴리스 열기";
+            draw_btn(HIT_UPDATE_INSTALL, act_x, uy0 + 4.0f, act_w, 26.0f, act_lbl, ready ? br_green_ : br_accent_);
+            draw_btn(HIT_UPDATE_NOTES, notes_x, uy0 + 4.0f, notes_w, 26.0f, L"변경사항", br_btn_);
+            draw_btn(HIT_UPDATE_DISMISS, dismiss_x, uy0 + 4.0f, dismiss_w, 26.0f, L"닫기", br_btn_);
+        }
+
+        // 2b. Non-blocking PII detection notification banner (between KPI/Update Banner and Grid)
         if (show_pii_banner) {
-            const float by0 = TOOLBAR_H + FORMULA_H + KPI_BAR_H;
+            const float by0 = TOOLBAR_H + FORMULA_H + KPI_BAR_H + UPDATE_BANNER_H;
             const float by1 = grid_top;
             rt_->FillRectangle(D2D1::RectF(0, by0, split_x, by1), dyn_brush(light_theme_ ? 0xFEF3C7 : 0x3B2A14));
             rt_->DrawLine(D2D1::Point2F(0, by1 - 0.5f), D2D1::Point2F(split_x, by1 - 0.5f), br_amber_, 1.2f);
@@ -4963,12 +5024,167 @@ public:
         open_any_path(list[index]);
     }
     void load_settings() {
-        for (const auto& l : read_lines(settings_dir() / L"settings.txt"))
+        for (const auto& l : read_lines(settings_dir() / L"settings.txt")) {
             if (l == "theme=light") light_theme_ = true;
+            else if (l == "theme=dark") light_theme_ = false;
+            else if (l == "auto_update=off") auto_update_ = false;
+            else if (l == "auto_update=on") auto_update_ = true;
+        }
     }
     void save_settings() {
         if (smoke_test_) return;
-        write_lines(settings_dir() / L"settings.txt", {light_theme_ ? "theme=light" : "theme=dark"});
+        write_lines(settings_dir() / L"settings.txt", {
+            light_theme_ ? "theme=light" : "theme=dark",
+            auto_update_ ? "auto_update=on" : "auto_update=off"
+        });
+    }
+    void stop_background_tasks() {
+        if (update_state_) {
+            std::lock_guard<std::mutex> lk(update_state_->mu);
+            update_state_->alive.store(false);
+            update_state_->hwnd = nullptr;
+        }
+        if (hwnd_) KillTimer(hwnd_, 75);
+    }
+    [[nodiscard]] bool update_banner_visible() const {
+        return !update_banner_dismissed_ && pending_update_.has_value() && pending_update_->update_available;
+    }
+    void toggle_auto_update() {
+        auto_update_ = !auto_update_;
+        save_settings();
+        if (HMENU m = GetMenu(hwnd_)) {
+            CheckMenuItem(m, CMD_HELP_AUTO_UPDATE, MF_BYCOMMAND | (auto_update_ ? MF_CHECKED : MF_UNCHECKED));
+        }
+        status_msg_ = auto_update_ ? "시작 시 자동 업데이트 다운로드가 켜졌습니다"
+                                   : "시작 시 자동 업데이트 다운로드가 꺼졌습니다";
+    }
+    void start_update_check(bool manual) {
+        if (smoke_test_) return;
+        if (update_checking_) {
+            if (manual) status_msg_ = "이미 최신 업데이트를 확인하고 있습니다...";
+            return;
+        }
+        update_checking_ = true;
+        if (manual) {
+            status_msg_ = "GitHub 릴리스에서 최신 업데이트를 확인하는 중...";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        auto state = update_state_;
+        const std::filesystem::path dl_dir = settings_dir() / L"updates";
+        const std::string cur_ver = AEGIS_VERSION_STRING;
+        std::thread([state, cur_ver, dl_dir, manual]() {
+            auto outcome = aegis::gui::check_and_download_update(cur_ver, dl_dir, true);
+            HWND target = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                if (!state->alive.load()) return;
+                state->outcome = std::move(outcome);
+                state->manual = manual;
+                state->has_result = true;
+                target = state->hwnd;
+            }
+            if (target) PostMessageW(target, WM_APP_UPDATE_RESULT, 0, 0);
+        }).detach();
+    }
+    void on_update_result() {
+        aegis::gui::UpdateCheckOutcome outcome;
+        bool manual = false;
+        {
+            std::lock_guard<std::mutex> lk(update_state_->mu);
+            if (!update_state_->has_result) return;
+            outcome = std::move(update_state_->outcome);
+            manual = update_state_->manual;
+            update_state_->has_result = false;
+        }
+        update_checking_ = false;
+
+        if (!outcome.ok) {
+            if (manual) {
+                status_msg_ = "업데이트 확인 실패: " + outcome.error;
+                MessageBoxW(hwnd_,
+                            utf8_to_wide("최신 업데이트를 확인하지 못했습니다.\n\n사유: " + outcome.error).c_str(),
+                            L"AegisSheet 업데이트", MB_ICONWARNING);
+            }
+            return;
+        }
+        if (!outcome.update_available) {
+            if (manual) {
+                status_msg_ = "현재 최신 버전(v" + outcome.current_version + ")을 사용 중입니다";
+                MessageBoxW(hwnd_,
+                            utf8_to_wide("현재 최신 버전(v" + outcome.current_version + ")을 사용 중입니다.").c_str(),
+                            L"AegisSheet 업데이트", MB_ICONINFORMATION);
+            }
+            return;
+        }
+
+        pending_update_ = outcome;
+        update_banner_dismissed_ = false;
+        if (outcome.downloaded_verified) {
+            status_msg_ = "새 버전 " + outcome.latest_version +
+                          " 자동 다운로드 및 SHA-256 검증 완료 — 상단 배너에서 바로 설치할 수 있습니다";
+            if (manual) {
+                std::string prompt = outcome.is_installer
+                    ? ("새 버전 " + outcome.latest_version +
+                       " 다운로드 및 SHA-256 무결성 검증이 완료되었습니다.\n\n"
+                       "지금 AegisSheet를 종료하고 자동으로 업데이트를 설치할까요?")
+                    : ("새 버전 " + outcome.latest_version +
+                       " (포터블 ZIP) 다운로드 및 SHA-256 무결성 검증이 완료되었습니다.\n\n"
+                       "저장 위치: " + wide_to_utf8(outcome.downloaded_path.wstring()) +
+                       "\n\n지금 다운로드 폴더를 열까요?");
+                if (MessageBoxW(hwnd_, utf8_to_wide(prompt).c_str(), L"AegisSheet 업데이트 준비 완료",
+                                MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                    install_pending_update();
+                }
+            }
+        } else {
+            status_msg_ = "새 버전 " + outcome.latest_version + " 출시됨 (자동 다운로드 실패: " + outcome.error + ")";
+            if (manual) {
+                std::string prompt = "새 버전 " + outcome.latest_version +
+                                     "이 출시되었지만 자동 다운로드에 실패했습니다.\n\n사유: " + outcome.error +
+                                     "\n\nGitHub 릴리스 페이지를 브라우저로 열까요?";
+                if (MessageBoxW(hwnd_, utf8_to_wide(prompt).c_str(), L"AegisSheet 업데이트",
+                                MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    open_pending_update_notes();
+                }
+            }
+        }
+    }
+    void open_pending_update_notes() {
+        if (!pending_update_) return;
+        if (!aegis::gui::is_trusted_release_url(pending_update_->html_url)) return;
+        ShellExecuteW(hwnd_, L"open", utf8_to_wide(pending_update_->html_url).c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    void install_pending_update() {
+        if (!pending_update_) return;
+        if (!pending_update_->downloaded_verified) {
+            open_pending_update_notes();
+            return;
+        }
+        if (pending_update_->is_installer) {
+            if (!maybe_prompt_save()) return;
+            std::string err;
+            if (!aegis::gui::launch_downloaded_update(*pending_update_, err)) {
+                status_msg_ = "업데이트 설치 실행 실패: " + err;
+                MessageBoxW(hwnd_,
+                            utf8_to_wide("업데이트 설치 프로그램을 실행하지 못했습니다:\n" + err).c_str(),
+                            L"AegisSheet 업데이트", MB_ICONERROR);
+                return;
+            }
+            dirty_ = false;
+            drop_recovery();
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        } else {
+            std::string err;
+            if (!aegis::gui::launch_downloaded_update(*pending_update_, err)) {
+                status_msg_ = "폴더 열기 실패: " + err;
+                MessageBoxW(hwnd_,
+                            utf8_to_wide("다운로드 폴더를 열지 못했습니다:\n" + err).c_str(),
+                            L"AegisSheet 업데이트", MB_ICONERROR);
+                return;
+            }
+            status_msg_ = "다운로드된 포터블 업데이트 폴더를 열었습니다";
+        }
     }
     void apply_window_theme() {
         if (!hwnd_) return;
@@ -5555,6 +5771,8 @@ public:
             case CMD_EDIT_SELECT_ALL: select_all(); break;
             case CMD_HELP_FUNCTIONS: show_function_list(); break;
             case CMD_HELP_SHORTCUTS: show_shortcuts(); break;
+            case CMD_HELP_CHECK_UPDATE: start_update_check(true); break;
+            case CMD_HELP_AUTO_UPDATE: toggle_auto_update(); break;
             case CMD_HELP_ABOUT: show_about(); break;
 
             case CMD_SHEET_ADD: add_sheet_dialog(); break;
@@ -7220,13 +7438,15 @@ public:
     }
 
     void show_about() {
-        MessageBoxW(hwnd_,
-            L"AegisSheet - 보안·AI 시대를 위한 스프레드시트\n\n"
-            L"• Excel(.xlsx) 열기/저장, CSV 가져오기/내보내기\n"
-            L"• 90여 개 Excel 호환 함수 (VLOOKUP, XLOOKUP, SUMIFS, TEXT, DATE ...)\n"
-            L"• 엄격한 형식·단위 계산, Decimal128 정확 계산, 200만 행 이상 처리\n"
-            L"• 열 단위 AES-256-GCM 암호화, 변경 기록, AI 제안 검토(사람 승인)",
-            L"AegisSheet 정보", MB_ICONINFORMATION);
+        const std::string ver = AEGIS_VERSION_STRING;
+        const std::wstring msg =
+            utf8_to_wide("AegisSheet v" + ver + " - 보안·AI 시대를 위한 스프레드시트\n\n"
+                         "• Excel(.xlsx) 열기/저장, CSV·JSONL 가져오기/내보내기\n"
+                         "• 140+ Excel 호환 함수 (VLOOKUP, XLOOKUP, SUMIFS, TEXT, DATE ...)\n"
+                         "• 엄격한 형식·단위 계산, Decimal128 정확 계산, 200만 행 이상 처리\n"
+                         "• 열 단위 AES-256-GCM 암호화, 변경 기록, AI 제안 검토(사람 승인)\n"
+                         "• GitHub Releases 자동 업데이트 확인·다운로드 (HTTPS + SHA-256 검증)");
+        MessageBoxW(hwnd_, msg.c_str(), L"AegisSheet 정보", MB_ICONINFORMATION);
     }
 
 private:
@@ -7354,6 +7574,20 @@ private:
 
     aegis::security::PiiScanReport pii_banner_;
     bool pii_banner_dismissed_ = false;
+
+    struct UpdateWorkerState {
+        std::mutex mu;
+        std::atomic<bool> alive{true};
+        HWND hwnd = nullptr;
+        bool manual = false;
+        bool has_result = false;
+        aegis::gui::UpdateCheckOutcome outcome;
+    };
+    std::shared_ptr<UpdateWorkerState> update_state_ = std::make_shared<UpdateWorkerState>();
+    bool auto_update_ = true;
+    bool update_checking_ = false;
+    bool update_banner_dismissed_ = false;
+    std::optional<aegis::gui::UpdateCheckOutcome> pending_update_;
 
     bool profile_mode_ = false;
     bool outlier_highlight_ = false;
@@ -7971,6 +8205,15 @@ private:
             case HIT_PII_DISMISS:
                 pii_banner_dismissed_ = true;
                 break;
+            case HIT_UPDATE_INSTALL:
+                install_pending_update();
+                break;
+            case HIT_UPDATE_NOTES:
+                open_pending_update_notes();
+                break;
+            case HIT_UPDATE_DISMISS:
+                update_banner_dismissed_ = true;
+                break;
             case HIT_RUN_SQL: run_sql_query(); break;
             case HIT_MAT_SQL: materialize_sql(); break;
             case HIT_HIST_PREV: ++hist_cursor_; break;
@@ -8480,6 +8723,9 @@ HMENU build_main_menu() {
     AppendMenuW(help_m, MF_STRING, CMD_HELP_FUNCTIONS, L"함수 목록(&F)");
     AppendMenuW(help_m, MF_STRING, CMD_HELP_SHORTCUTS, L"단축키(&K)\tF1");
     AppendMenuW(help_m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(help_m, MF_STRING, CMD_HELP_CHECK_UPDATE, L"업데이트 확인(&U)...");
+    AppendMenuW(help_m, MF_STRING | MF_CHECKED, CMD_HELP_AUTO_UPDATE, L"시작 시 자동 업데이트 다운로드");
+    AppendMenuW(help_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(help_m, MF_STRING, CMD_HELP_ABOUT, L"AegisSheet 정보(&A)");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(help_m), L"도움말(&H)");
 
@@ -8549,6 +8795,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app && wParam == 71) app->drag_tick();
             if (app && wParam == 73) app->autosave_tick();
             if (app && wParam == 74) app->tooltip_tick();
+            if (app && wParam == 75) {
+                KillTimer(hwnd, 75);
+                app->start_update_check(false);
+            }
             return 0;
         case WM_INITMENUPOPUP:
             if (app && reinterpret_cast<HMENU>(wParam) == g_recent_menu) app->fill_recent_menu(g_recent_menu);
@@ -8644,6 +8894,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app && wParam) app->agent_applied();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_APP_UPDATE_RESULT:
+            if (app) app->on_update_result();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_DPICHANGED:
             if (app) {
                 app->on_dpi_changed(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
@@ -8655,7 +8909,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            if (app) app->drop_recovery(); // closed normally: the autosave copy is not needed
+            if (app) {
+                app->stop_background_tasks();
+                app->drop_recovery(); // closed normally: the autosave copy is not needed
+            }
             PostQuitMessage(0);
             return 0;
     }

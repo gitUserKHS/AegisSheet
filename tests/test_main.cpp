@@ -15,6 +15,7 @@
 #include "core/workbook.hpp"
 #include "fuzz/fuzz_util.hpp"
 #include "gui/func_signatures.hpp"
+#include "gui/update_logic.hpp"
 #include "io/jsonl.hpp"
 #include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
@@ -5450,6 +5451,89 @@ bool test_sql_mixed_types_and_mcp_xlsx_tidy() {
     return true;
 }
 
+// 63. Auto-Updater SemVer, HTTPS URL Allowlist, GitHub Release Parsing & SHA-256 Manifest
+bool test_auto_update_parsing_and_verification() {
+    using namespace aegis::gui;
+
+    // 1. SemVer parsing & comparison
+    auto v100 = parse_semver("1.0.0");
+    auto v110 = parse_semver("v1.1.0");
+    auto v110_rc = parse_semver("V1.1.0-rc1");
+    EXPECT_TRUE(v100.has_value() && v110.has_value() && v110_rc.has_value());
+    EXPECT_EQ(v100->major, 1);
+    EXPECT_EQ(v100->minor, 0);
+    EXPECT_EQ(v100->patch, 0);
+    EXPECT_EQ(*v110, *v110_rc);
+    EXPECT_TRUE(is_newer_version("1.0.0", "v1.1.0"));
+    EXPECT_TRUE(is_newer_version("1.0.9", "1.1.0"));
+    EXPECT_TRUE(is_newer_version("1.1.0", "2.0.0"));
+    EXPECT_TRUE(!is_newer_version("1.1.0", "v1.1.0"));
+    EXPECT_TRUE(!is_newer_version("1.2.0", "v1.1.9"));
+    EXPECT_TRUE(!parse_semver("1.0").has_value());
+    EXPECT_TRUE(!parse_semver("not-a-ver").has_value());
+    EXPECT_TRUE(!is_newer_version("1.0.0", "invalid"));
+
+    // 2. Strict HTTPS-only GitHub allowlist
+    EXPECT_TRUE(is_trusted_release_url("https://github.com/gitUserKHS/AegisSheet/releases/download/v1.1.0/AegisSheet-v1.1.0-win-x64-setup.exe"));
+    EXPECT_TRUE(is_trusted_release_url("https://api.github.com/repos/gitUserKHS/AegisSheet/releases/latest"));
+    EXPECT_TRUE(is_trusted_release_url("https://release-assets.githubusercontent.com/github-production-release-asset/123"));
+    EXPECT_TRUE(is_trusted_release_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
+    EXPECT_TRUE(!is_trusted_release_url("http://github.com/gitUserKHS/AegisSheet/releases/latest"));
+    EXPECT_TRUE(!is_trusted_release_url("https://evil.example.com/gitUserKHS/AegisSheet/setup.exe"));
+    EXPECT_TRUE(!is_trusted_release_url("https://github.com/otheruser/AegisSheet/releases/latest"));
+
+    // 3. GitHub latest release JSON parsing (valid + untrusted asset stripped)
+    const std::string release_json = R"({
+        "tag_name": "v1.1.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/gitUserKHS/AegisSheet/releases/tag/v1.1.0",
+        "body": "Auto-updater and SQL improvements",
+        "assets": [
+            {
+                "name": "AegisSheet-v1.1.0-win-x64-setup.exe",
+                "browser_download_url": "https://github.com/gitUserKHS/AegisSheet/releases/download/v1.1.0/AegisSheet-v1.1.0-win-x64-setup.exe"
+            },
+            {
+                "name": "AegisSheet-v1.1.0-win-x64-portable.zip",
+                "browser_download_url": "https://github.com/gitUserKHS/AegisSheet/releases/download/v1.1.0/AegisSheet-v1.1.0-win-x64-portable.zip"
+            },
+            {
+                "name": "AegisSheet-v1.1.0-win-x64-SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/gitUserKHS/AegisSheet/releases/download/v1.1.0/AegisSheet-v1.1.0-win-x64-SHA256SUMS.txt"
+            },
+            {
+                "name": "AegisSheet-v1.1.0-win-x64-setup.exe",
+                "browser_download_url": "https://attacker.invalid/hijack-setup.exe"
+            }
+        ]
+    })";
+    std::string err;
+    auto parsed = parse_github_latest_release(release_json, err);
+    EXPECT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->tag, std::string("v1.1.0"));
+    EXPECT_EQ(parsed->setup_name, std::string("AegisSheet-v1.1.0-win-x64-setup.exe"));
+    EXPECT_TRUE(is_trusted_release_url(parsed->setup_url)); // attacker asset must NOT overwrite trusted asset
+    EXPECT_EQ(parsed->portable_name, std::string("AegisSheet-v1.1.0-win-x64-portable.zip"));
+    EXPECT_TRUE(is_trusted_release_url(parsed->sha256sums_url));
+
+    // Draft & prerelease are rejected
+    EXPECT_TRUE(!parse_github_latest_release(R"({"tag_name":"v1.2.0","draft":true,"prerelease":false})", err).has_value());
+    EXPECT_TRUE(!parse_github_latest_release(R"({"tag_name":"v1.2.0","draft":false,"prerelease":true})", err).has_value());
+
+    // 4. SHA256SUMS.txt parsing (standard + binary '*' prefix + uppercase normalization)
+    const std::string sums =
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  AegisSheet-v1.1.0-win-x64-setup.exe\r\n"
+        "10bea7e811cb0bcd4906fd8ca376fb9332b9bfc06b938b6c8ef1254ef176c5f4 *AegisSheet-v1.1.0-win-x64-portable.zip\n";
+    auto h1 = parse_sha256sum_for_file(sums, "AegisSheet-v1.1.0-win-x64-setup.exe");
+    auto h2 = parse_sha256sum_for_file(sums, "AegisSheet-v1.1.0-win-x64-portable.zip");
+    auto h3 = parse_sha256sum_for_file(sums, "missing.exe");
+    EXPECT_TRUE(h1.has_value() && h2.has_value() && !h3.has_value());
+    EXPECT_EQ(*h1, std::string("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
+    EXPECT_EQ(*h2, std::string("10bea7e811cb0bcd4906fd8ca376fb9332b9bfc06b938b6c8ef1254ef176c5f4"));
+    return true;
+}
+
 int main() {
     std::cout << "=== AegisSheet Comprehensive Test Suite (31 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
@@ -5515,6 +5599,7 @@ int main() {
     run_test("60. .aegis v3 ZIP container: parts, round trip, v2 compatibility, damaged files refused", test_aegis_v3_container);
     run_test("61. Local MCP transport: named pipe / Unix socket, one owner per name, removed on stop", test_local_mcp_transport);
     run_test("62. Mixed-type SQL (ISNUMERIC/TRY_CAST/ORDER BY) & MCP tidy_sheet/import_xlsx", test_sql_mixed_types_and_mcp_xlsx_tidy);
+    run_test("63. Auto-Updater SemVer, HTTPS Allowlist, Release JSON & SHA256SUMS", test_auto_update_parsing_and_verification);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;
