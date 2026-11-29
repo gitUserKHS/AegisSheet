@@ -383,33 +383,46 @@ std::optional<std::string> prompt_text_dialog(
 
     set_dialog_dpi(owner);
     PromptState st;
+    HFONT font = get_ui_font();
+    // The label may span several lines (branch lists, WASM export names): measure it instead of
+    // clipping everything after the first line
+    int label_h = 20;
+    if (HDC dc = GetDC(nullptr)) {
+        HGDIOBJ old = SelectObject(dc, font);
+        RECT rc{0, 0, S(416), 0};
+        DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        ReleaseDC(nullptr, dc);
+        label_h = std::clamp(MulDiv(rc.bottom, 96, g_dlg_dpi) + 4, 20, 240); // back to 96-DPI units
+    }
+    const int extra = label_h - 20;
+    const int dlg_h = 165 + extra;
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         L"AegisPromptModalClass",
         title.c_str(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, S(460), S(165),
+        0, 0, S(460), S(dlg_h),
         owner, nullptr, hinst, &st);
     if (!dlg) return std::nullopt;
 
-    HFONT font = get_ui_font();
-    HWND lbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE,
-                               S(16), S(14), S(416), S(20), dlg, nullptr, hinst, nullptr);
+    HWND lbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                               S(16), S(14), S(416), S(label_h), dlg, nullptr, hinst, nullptr);
     DWORD edit_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
     if (password_mode) edit_style |= ES_PASSWORD;
     st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(initial).c_str(),
-                              edit_style, S(16), S(40), S(416), S(26), dlg, nullptr, hinst, nullptr);
+                              edit_style, S(16), S(40 + extra), S(416), S(26), dlg, nullptr, hinst, nullptr);
     HWND ok_btn = CreateWindowExW(0, L"BUTTON", L"확인", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                  S(256), S(82), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
+                                  S(256), S(82 + extra), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hinst, nullptr);
     HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                      S(348), S(82), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
+                                      S(348), S(82 + extra), S(84), S(28), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hinst, nullptr);
 
     SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(st.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(ok_btn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     SendMessageW(cancel_btn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
-    center_over_owner(dlg, owner, S(460), S(165));
+    center_over_owner(dlg, owner, S(460), S(dlg_h));
     SetFocus(st.edit);
     SendMessageW(st.edit, EM_SETSEL, 0, -1);
 
@@ -1131,16 +1144,16 @@ LRESULT CALLBACK merge_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            // run_modal_loop destroys the dialog once the owner is enabled again; destroying it
+            // here too ran DestroyWindow twice and let another app take the foreground
             if (id == IDOK) {
                 st->accepted = true;
                 st->done = true;
-                DestroyWindow(hwnd);
                 return 0;
             }
             if (id == IDCANCEL) {
                 st->accepted = false;
                 st->done = true;
-                DestroyWindow(hwnd);
                 return 0;
             }
             break;
@@ -1150,7 +1163,6 @@ LRESULT CALLBACK merge_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->accepted = false;
                 st->done = true;
             }
-            DestroyWindow(hwnd);
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

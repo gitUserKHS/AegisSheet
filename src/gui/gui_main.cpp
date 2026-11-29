@@ -592,6 +592,7 @@ public:
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Malgun Gothic");
         if (formula_edit_) SendMessageW(formula_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
         if (sql_edit_) SendMessageW(sql_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+        if (suggestions_) SendMessageW(suggestions_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE); // the old font was deleted
     }
 
     void on_dpi_changed(UINT new_dpi, const RECT* suggested) {
@@ -647,6 +648,7 @@ public:
     }
 
     bool maybe_prompt_save() {
+        if (!commit_pending_edit()) return false; // fix the rejected entry first
         if (!dirty_ || smoke_test_) return true;
         int res = aegis::gui::confirm_yes_no_cancel(
             hwnd_, L"저장하지 않은 변경 사항", L"현재 통합 문서의 변경 내용을 저장할까요?");
@@ -900,7 +902,21 @@ public:
         scan_pii_for_sheet(active_sheet_);
     }
 
+    // An entry still being typed (in-cell or formula bar) belongs to the document: commit it before
+    // saving or closing. false when the entry was rejected and the editor reopened for a fix.
+    bool commit_pending_edit() {
+        if (!formula_edit_) return true;
+        const bool editing = inline_ || GetFocus() == formula_edit_;
+        if (!editing || !editing_changed_) return true;
+        finish_editor();
+        commit_formula_bar(0, 0);
+        if (editor_reopened_) return false;
+        SetFocus(hwnd_);
+        return true;
+    }
+
     bool save_current() {
+        if (!commit_pending_edit()) return false;
         if (current_file_path_.empty()) return save_as_interactive();
         return save_to_path(current_file_path_);
     }
@@ -1182,9 +1198,13 @@ public:
             }
             if (!er.ok) {
                 status_msg_ = "입력 거부" + (er.value.is_error() ? " (" + std::string(aegis::to_string(er.value.error())) + ")" : std::string()) +
-                              ": " + er.error;
+                              ": " + er.error + " — 입력한 내용을 고친 뒤 Enter, 취소하려면 Esc";
                 if (!smoke_test_) MessageBeep(MB_ICONWARNING);
-                sync_formula_bar();
+                // Keep what was typed: a missing ')' or a unit typo is fixed, not retyped
+                start_inline();
+                SetWindowTextW(formula_edit_, w.c_str());
+                SendMessageW(formula_edit_, EM_SETSEL, len, len);
+                editor_reopened_ = true;
                 return;
             }
             dirty_ = true;
@@ -1536,6 +1556,7 @@ public:
         std::string label = wb_.undo_label();
         if (wb_.undo("human")) {
             ensure_active_sheet_valid();
+            selected_chart_ = -1; // the chart it pointed at may be gone
             dirty_ = true;
             sync_formula_bar();
             update_title();
@@ -1550,6 +1571,7 @@ public:
         std::string label = wb_.redo_label();
         if (wb_.redo("human")) {
             ensure_active_sheet_valid();
+            selected_chart_ = -1;
             dirty_ = true;
             sync_formula_bar();
             update_title();
@@ -1846,7 +1868,12 @@ public:
         }
         // Older files used row-bound AAD: upgrade them now so edits can never orphan ciphertext
         std::string up_err;
+        const uint64_t rev_before = wb_.revision();
         wb_.upgrade_legacy_encryption(up_err);
+        if (wb_.revision() != rev_before) { // ciphertext was rewritten: the file must be saved again
+            dirty_ = true;
+            update_title();
+        }
         sync_formula_bar();
         status_msg_ = "'" + target_key + "' 키 잠금 해제 (사람 화면만 복호화, AI(MCP)에는 계속 가려짐)";
     }
@@ -3144,7 +3171,7 @@ public:
             if (rc.right >= clip.left && rc.right <= clip.right + 1 && rc.bottom >= clip.top && rc.bottom <= clip.bottom + 1)
                 corner = rc;
         });
-        rt_->PushAxisAlignedClip({64, grid_rect_.top + 32, grid_rect_.right, grid_rect_.bottom},
+        rt_->PushAxisAlignedClip({64, body_top(), grid_rect_.right, grid_rect_.bottom},
                                  D2D1_ANTIALIAS_MODE_ALIASED);
         const auto rc = corner;
         if (rc.right > rc.left && rc.bottom > rc.top) {
@@ -3169,14 +3196,14 @@ public:
                 f.end.col = f.tip.col;
             rt_->PopAxisAlignedClip();
             for_each_pane(f.start, f.end, [&](D2D1_RECT_F r, D2D1_RECT_F) { rt_->DrawRectangle(r, br_sel_border_, 2, dash_stroke_); });
-            rt_->PushAxisAlignedClip({64, grid_rect_.top + 32, grid_rect_.right, grid_rect_.bottom}, D2D1_ANTIALIAS_MODE_ALIASED);
+            rt_->PushAxisAlignedClip({64, body_top(), grid_rect_.right, grid_rect_.bottom}, D2D1_ANTIALIAS_MODE_ALIASED);
             std::string value;
             if (fill_range(fill_.start, fill_.end, fill_.tip, fill_.vertical,
                            GetKeyState(VK_CONTROL) < 0 ? aegis::FillMode::Alternate : aegis::FillMode::Automatic,
                            &value)) {
                 float x = std::clamp(pointer_x_ + 12, 64.f, std::max(64.f, grid_rect_.right - 145));
-                float y = std::clamp(pointer_y_ + 14, grid_rect_.top + 32,
-                                     std::max(grid_rect_.top + 32, grid_rect_.bottom - 24));
+                float y = std::clamp(pointer_y_ + 14, body_top(),
+                                     std::max(body_top(), grid_rect_.bottom - 24));
                 D2D1_RECT_F box{x, y, x + 145, y + 24};
                 rt_->FillRectangle(box, br_header_);
                 draw_text_c(utf8_to_wide(value), box, br_text_, txt_small_);
@@ -3601,7 +3628,7 @@ public:
             }
         }
         // 1. Check column border resize drag
-        if (my >= grid_rect_.top && my <= grid_rect_.top + 32.0f) {
+        if (my >= grid_rect_.top && my <= body_top()) {
             for (const auto& [col_idx, x_border] : col_borders_) {
                 if (std::abs(mx - x_border) <= 5.0f) {
                     resizing_col_ = static_cast<int>(col_idx);
@@ -3737,7 +3764,7 @@ public:
                     return;
                 }
         }
-        if (my >= grid_rect_.top && my <= grid_rect_.top + 32)
+        if (my >= grid_rect_.top && my <= body_top())
             for (auto [c, x] : col_borders_)
                 if (std::abs(mx - x) <= 5) {
                     autofit(c);
@@ -3773,7 +3800,7 @@ public:
         pointer_y_ = my;
         if (filling_ || dragging_sel_ || ref_drag_) {
             mx = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
-            my = std::clamp(my, grid_rect_.top + 32.1f, std::max(grid_rect_.top + 32.1f, grid_rect_.bottom - 1));
+            my = std::clamp(my, body_top() + 0.1f, std::max(body_top() + 0.1f, grid_rect_.bottom - 1));
             Coord hit{};
             if (hit_grid_cell(mx, my, hit)) {
                 if (filling_) update_fill(hit, mx, my);
@@ -3840,7 +3867,7 @@ public:
 
         // Update resize cursor when hovering over column divider
         bool on_border = false;
-        if (my >= grid_rect_.top && my <= grid_rect_.top + 32.0f) {
+        if (my >= grid_rect_.top && my <= body_top()) {
             for (const auto& [_, xb] : col_borders_) {
                 if (std::abs(mx - xb) <= 5.0f) {
                     on_border = true;
@@ -3887,7 +3914,7 @@ public:
         std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
         Coord released{};
         auto x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
-        auto y = std::clamp(my, grid_rect_.top + 32.1f, std::max(grid_rect_.top + 32.1f, grid_rect_.bottom - 1));
+        auto y = std::clamp(my, body_top() + 0.1f, std::max(body_top() + 0.1f, grid_rect_.bottom - 1));
         if ((dragging_sel_ || ref_drag_ || filling_) && hit_grid_cell(x, y, released)) {
             if (dragging_sel_) {
                 active_ = released;
@@ -4929,14 +4956,16 @@ public:
     }
 
     void clear_filter_criteria() {
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex()); // before touching the sheet
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         if (!sh || !sh->filter.active) return;
         std::string err;
-        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         const auto header = sh->filter.header_row;
         const auto c0 = sh->filter.c0, c1 = sh->filter.c1;
         wb_.set_filter(active_sheet_, header, c0, c1, err);
+        refresh_filter_view();
         dirty_ = true;
+        update_title();
         status_msg_ = "필터 조건을 모두 지웠습니다";
     }
 
@@ -4953,6 +4982,7 @@ public:
             ch.type = type;
             wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
             dirty_ = true;
+            update_title();
             status_msg_ = "차트 종류를 바꿨습니다";
             return;
         }
@@ -6244,6 +6274,11 @@ private:
         if (msg == WM_KEYDOWN && app) {
             bool shift = (GetKeyState(VK_SHIFT) < 0);
             if (wParam==VK_F4) { app->toggle_reference(); return 0; }
+            if (wParam == 'S' && GetKeyState(VK_CONTROL) < 0) { // Ctrl+S while typing: commit, then save
+                app->save_current();
+                InvalidateRect(app->hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (!app->matches_.empty()) {
                 if (wParam==VK_TAB && app->accept_match()) return 0;
                 if (wParam==VK_UP || wParam==VK_DOWN) {
@@ -7064,8 +7099,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::string u8 = wide_to_utf8(fpath);
                     if (ext == ".aegis" || ext == ".xlsx" || ext == ".xlsm") {
                         if (app->maybe_prompt_save()) app->open_any_path(u8);
-                    } else if (ext == ".csv") {
-                        app->import_csv_path(u8);
+                    } else if (ext == ".csv" || ext == ".jsonl" || ext == ".ndjson") {
+                        app->open_any_path(u8); // imports into the open workbook
                     }
                 }
                 DragFinish(hd);
@@ -7174,7 +7209,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         if (argc >= 2 && argv[1][0] != L'-') {
             std::filesystem::path fp(argv[1]);
             std::string ext = aegis::ascii_lower(wide_to_utf8(fp.extension().wstring()));
-            if (ext == ".aegis" || ext == ".xlsx" || ext == ".xlsm" || ext == ".csv") app.open_any_path(wide_to_utf8(argv[1]));
+            if (ext == ".aegis" || ext == ".xlsx" || ext == ".xlsm" || ext == ".csv" || ext == ".jsonl" || ext == ".ndjson") app.open_any_path(wide_to_utf8(argv[1]));
         }
         LocalFree(argv);
     }
