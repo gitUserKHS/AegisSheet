@@ -86,17 +86,33 @@ def test_edit_recovery():
             type_text("123")          # typed into B2, not committed yet
             key(ord("S"), ctrl=True)  # Ctrl+S commits the entry and saves
 
+            # Regression: typing a single digit and clicking away (or pressing Down arrow) must commit it!
+            pos_c1 = round(314 * scale) | (round((152 + GRID_DY) * scale) << 16)    # C1
+            pos_c2 = round(314 * scale) | (round((177 + GRID_DY) * scale) << 16)    # C2
+            user.SendMessageW(hwnd, 0x0201, 1, pos_c1)
+            user.SendMessageW(hwnd, 0x0202, 0, pos_c1)
+            time.sleep(0.15)
+            type_text("7")            # single digit in C1
+            user.SendMessageW(hwnd, 0x0201, 1, pos_c2)  # click away to C2 without Enter
+            user.SendMessageW(hwnd, 0x0202, 0, pos_c2)
+            time.sleep(0.15)
+            type_text("9")            # single digit in C2
+            key(0x28)                 # Down arrow commits C2 and moves to C3
+            key(ord("S"), ctrl=True)
+
             def cols():
                 return load_aegis_json(path)["sheets"][0]["columns"]
             def saved():
                 c = cols()
-                return c if dict(c[1].get("values", [])).get(1) == "123" else None
+                c2_vals = dict(c[2].get("values", []))
+                return c if (dict(c[1].get("values", [])).get(1) == "123" and
+                             c2_vals.get(0) == "7" and c2_vals.get(1) == "9") else None
             try:
                 c = wait_for(saved)
             except AssertionError as error:
                 raise AssertionError(cols()) from error
             assert str(dict(c[1].get("formulas", [])).get(0, "")).upper() == "=SUM(A1)", c[1]
-            print("Verified: a rejected formula stays in the editor; Ctrl+S saves an entry being typed")
+            print("Verified: rejected formula recovery, Ctrl+S pending commit, and single-digit click-away/arrow-key commit")
         finally:
             if ime_wnd and old_mode is not None:
                 user.SendMessageW(ime_wnd, WM_IME_CONTROL, IMC_SETCONVERSIONMODE, old_mode)

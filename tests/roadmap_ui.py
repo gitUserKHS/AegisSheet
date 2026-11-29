@@ -128,6 +128,14 @@ def test_roadmap_ui():
             time.sleep(.1)
             keys(0x28)
             keys(13)
+            # Single-digit click-away and arrow-key commit regression: D1='7' (click away), D2='9' (Down arrow)
+            click_cell(0, 3)
+            user.SendMessageW(hwnd, 0x0102, ord("7"), 0)
+            time.sleep(.06)
+            click_cell(1, 3)
+            user.SendMessageW(hwnd, 0x0102, ord("9"), 0)
+            time.sleep(.06)
+            keys(0x28)
             # Hide row 3, then duplicate the sheet (the copy becomes active)
             click_cell(2, 0)
             command("CMD_ROW_HIDE")
@@ -148,6 +156,9 @@ def test_roadmap_ui():
                 values = dict(grid["columns"][0].get("values", []))
                 assert 3 not in values, "Ctrl+click range was not cleared"
                 assert grid.get("hidden_rows") == [2], "row 3 not hidden"
+                d_vals = dict(grid["columns"][3].get("values", []))
+                assert d_vals.get(0) == "7", f"single-digit click-away lost on D1: {d_vals}"
+                assert d_vals.get(1) == "9", f"single-digit arrow-key commit lost on D2: {d_vals}"
                 assert doc["sheets"][1]["name"] == "Grid (2)", "sheet not duplicated"
             except AssertionError as error:
                 raise AssertionError(json.dumps(grid, ensure_ascii=False)[:2000]) from error

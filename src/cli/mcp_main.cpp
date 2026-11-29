@@ -1,5 +1,6 @@
 #include "cli/utf8_args.hpp"
 #include "core/workbook.hpp"
+#include "io/xlsx.hpp"
 #include "mcp/aegis_file.hpp"
 #include "mcp/mcp_server.hpp"
 #include "security/crypto.hpp"
@@ -60,7 +61,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            std::cout << "aegis_mcp_server [--stdio | --pipe <name>] [--file <path.aegis> | --demo | --empty | --csv <sheet>:<path>]\n"
+            std::cout << "aegis_mcp_server [--stdio | --pipe <name>] [--file <path.aegis|path.xlsx|path.xlsm> | --demo | --empty | --csv <sheet>:<path>]\n"
                          "                 [--auto-approve] [--read-only] [--max-cells N] [--allow-wasm]\n"
                          "                 [--session <id>] [--sheets A,B]\n"
                          "aegis_mcp_server --connect-live <gui-pid>   relay stdio to a running AegisSheet window\n";
@@ -111,7 +112,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    aegis::Workbook wb = load_demo ? aegis::create_demo_workbook() : aegis::create_blank_workbook();
+    const std::string lower_file = aegis::ascii_lower(aegis_file);
+    const bool file_is_xlsx = lower_file.ends_with(".xlsx") || lower_file.ends_with(".xlsm");
+    aegis::Workbook wb = load_demo ? aegis::create_demo_workbook()
+                                   : (file_is_xlsx ? aegis::Workbook{} : aegis::create_blank_workbook());
     aegis::security::CryptoKeyStore keystore;
     aegis::security::WasmSandbox wasm;
 
@@ -124,11 +128,21 @@ int main(int argc, char** argv) {
     if (!aegis_file.empty()) {
         std::error_code ec;
         file_version = std::filesystem::last_write_time(file_path,ec);
-        std::string ferr;
-        // Restores the workbook's own WASM UDF modules (SHA-256 verified) so =WASM.<NAME>(...) works
-        if (!aegis::mcp::load_aegis_file(wb, keystore, aegis_file, ferr, &wasm)) {
-            std::cerr << "[AegisMCP] Failed to load .aegis file: " << ferr << "\n";
-            return 1;
+        if (file_is_xlsx) {
+            auto rep = aegis::io::import_xlsx_file(wb, aegis_file);
+            if (!rep.ok) {
+                std::cerr << "[AegisMCP] Failed to load Excel file: " << rep.error << "\n";
+                return 1;
+            }
+            keystore.attach_to_workbook(wb);
+            wasm.attach_to_workbook(wb);
+        } else {
+            std::string ferr;
+            // Restores the workbook's own WASM UDF modules (SHA-256 verified) so =WASM.<NAME>(...) works
+            if (!aegis::mcp::load_aegis_file(wb, keystore, aegis_file, ferr, &wasm)) {
+                std::cerr << "[AegisMCP] Failed to load .aegis file: " << ferr << "\n";
+                return 1;
+            }
         }
     } else if (load_demo) {
         static constexpr uint8_t kSalt[] = {'A', 'e', 'g', 'i', 's', 'D', 'e', 'm', 'o'};
@@ -161,6 +175,14 @@ int main(int argc, char** argv) {
     if (!aegis_file.empty()) // applied changes and staged drafts are both written to the file
         server.set_persist_callback([&](std::string& error) {
             std::lock_guard<std::recursive_mutex> lock(gk.mutex());
+            if (file_is_xlsx) {
+                aegis::io::XlsxExportOptions opts;
+                opts.include_decrypted = false;
+                opts.macro_enabled = lower_file.ends_with(".xlsm");
+                auto rep = aegis::io::export_xlsx_file(wb, aegis_file, opts);
+                if (!rep.ok) { error = rep.error; return false; }
+                return true;
+            }
             return aegis::mcp::save_aegis_file(wb, keystore, aegis_file, error, &file_version, &wasm);
         });
     if (use_stdio) {

@@ -5307,6 +5307,149 @@ void run_test(const char* name, bool (*fn)()) {
 
 } // namespace
 
+bool test_sql_mixed_types_and_mcp_xlsx_tidy() {
+    using namespace aegis;
+    using namespace aegis::security;
+    using namespace aegis::mcp;
+
+    // 1. Mixed "Any" column SQL comparison & strict weak ordering (DART footnote regression)
+    Workbook wb;
+    wb.create_sheet("Mixed", {
+        ColumnSchema{"Label", StrongType::Any, Unit{}, false, ""},
+        ColumnSchema{"Amt", StrongType::Any, Unit{}, false, ""},
+    });
+    wb.set_cell("Mixed", {0, 0}, "헤더");
+    wb.set_cell("Mixed", {0, 1}, "채무 등은 리스부채가 포함된 금액입니다.");
+    wb.set_cell("Mixed", {1, 0}, "매출액");
+    wb.set_cell("Mixed", {1, 1}, "333605938000000");
+    wb.set_cell("Mixed", {2, 0}, "소액");
+    wb.set_cell("Mixed", {2, 1}, "2");
+    wb.set_cell("Mixed", {3, 0}, "중간");
+    wb.set_cell("Mixed", {3, 1}, "10");
+    wb.set_cell("Mixed", {4, 0}, "문자코드");
+    wb.set_cell("Mixed", {4, 1}, "'15"); // explicit string "15" (classic cycle test: 2 < 10 vs "15")
+    wb.set_cell("Mixed", {5, 0}, "영업이익");
+    wb.set_cell("Mixed", {5, 1}, "43601051000000");
+    wb.set_cell("Mixed", {6, 0}, "문자숫자");
+    wb.set_cell("Mixed", {6, 1}, "'1,250,000,000,000");
+
+    // Numeric predicate must NOT match Korean footnote text or explicit string codes
+    auto r1 = SqlEngine::execute(wb, "SELECT Label, Amt FROM Mixed WHERE Amt > 1000000000000 ORDER BY Amt DESC");
+    EXPECT_TRUE(r1.ok);
+    EXPECT_EQ(r1.rows.size(), 2u);
+    EXPECT_EQ(r1.rows[0][0].to_raw_string(), "매출액");
+    EXPECT_EQ(r1.rows[1][0].to_raw_string(), "영업이익");
+
+    // ORDER BY DESC across ALL mixed rows must place numbers first in true descending order (no UB cycle)
+    auto r2 = SqlEngine::execute(wb, "SELECT Label, Amt FROM Mixed ORDER BY Amt DESC");
+    EXPECT_TRUE(r2.ok);
+    EXPECT_EQ(r2.rows.size(), 7u);
+    EXPECT_EQ(r2.rows[0][0].to_raw_string(), "매출액");
+    EXPECT_EQ(r2.rows[1][0].to_raw_string(), "영업이익");
+    EXPECT_EQ(r2.rows[2][0].to_raw_string(), "중간"); // 10 before 2
+    EXPECT_EQ(r2.rows[3][0].to_raw_string(), "소액"); // 2 before strings
+
+    // ISNUMERIC / NOT ISNUMERIC predicates
+    auto r3 = SqlEngine::execute(wb, "SELECT Label FROM Mixed WHERE ISNUMERIC(Amt)");
+    EXPECT_TRUE(r3.ok);
+    EXPECT_EQ(r3.rows.size(), 4u);
+    auto r4 = SqlEngine::execute(wb, "SELECT Label FROM Mixed WHERE NOT ISNUMERIC(Amt)");
+    EXPECT_TRUE(r4.ok);
+    EXPECT_EQ(r4.rows.size(), 3u);
+
+    // TRY_CAST(col AS NUMBER) parses numeric strings with commas and skips non-numeric Korean footnotes
+    auto r5 = SqlEngine::execute(wb, "SELECT Label FROM Mixed WHERE TRY_CAST(Amt AS NUMBER) > 1000000000000");
+    EXPECT_TRUE(r5.ok);
+    EXPECT_EQ(r5.rows.size(), 3u); // 매출액, 영업이익, 문자숫자(1.25T)
+
+    // 2. MCP tidy_sheet (dry_run allowed in read-only; apply creates _Tidy_ & _Digest_)
+    Workbook twb;
+    twb.create_sheet("Report", {
+        ColumnSchema{"A", StrongType::Any, Unit{}, false, ""},
+        ColumnSchema{"B", StrongType::Any, Unit{}, false, ""},
+        ColumnSchema{"C", StrongType::Any, Unit{}, false, ""},
+    });
+    twb.set_cell("Report", {0, 0}, "분기 보고서");
+    twb.set_cell("Report", {1, 0}, "지역");
+    twb.set_cell("Report", {1, 1}, "1월");
+    twb.set_cell("Report", {1, 2}, "2월");
+    twb.set_cell("Report", {2, 0}, "서울");
+    twb.set_cell("Report", {2, 1}, "100");
+    twb.set_cell("Report", {2, 2}, "200");
+    twb.set_cell("Report", {3, 0}, "부산");
+    twb.set_cell("Report", {3, 1}, "150");
+    twb.set_cell("Report", {3, 2}, "250");
+    twb.set_cell("Report", {4, 0}, "합계");
+    twb.set_cell("Report", {4, 1}, "250");
+    twb.set_cell("Report", {4, 2}, "450");
+
+    CryptoKeyStore ks;
+    WasmSandbox wasm;
+    SecurityGatekeeper gk(twb, ks, wasm);
+    CapabilityToken ro_tok;
+    ro_tok.session_id = "ro-agent";
+    ro_tok.read_only = true;
+    McpServer ro_srv(gk, ro_tok);
+
+    auto call_mcp_json = [](McpServer& s, const std::string& tool, const std::string& args_json) -> std::optional<JsonValue> {
+        std::string req = R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":")" +
+                          tool + R"(","arguments":)" + args_json + "}}";
+        std::string resp = s.process_json_message(req);
+        std::string perr;
+        return JsonValue::parse(resp, perr);
+    };
+
+    // dry_run succeeds even in read-only mode
+    auto dry = call_mcp_json(ro_srv, "tidy_sheet", R"({"sheet":"Report","dry_run":true})");
+    EXPECT_TRUE(dry.has_value());
+    EXPECT_TRUE(dry->get("result") && !dry->get("result")->get("isError")->as_bool().value_or(true));
+    EXPECT_TRUE(twb.get_sheet("_Tidy_Report") == nullptr);
+
+    // mutating tidy_sheet is blocked in read-only mode
+    auto blocked = call_mcp_json(ro_srv, "tidy_sheet", R"({"sheet":"Report","dry_run":false})");
+    EXPECT_TRUE(blocked.has_value());
+    EXPECT_TRUE(blocked->get("result") && blocked->get("result")->get("isError")->as_bool().value_or(false));
+
+    // full tidy_sheet with write token succeeds and reconciles subtotals
+    CapabilityToken rw_tok;
+    rw_tok.session_id = "rw-agent";
+    McpServer rw_srv(gk, rw_tok);
+    auto tidy_ok = call_mcp_json(rw_srv, "tidy_sheet", R"({"sheet":"Report"})");
+    EXPECT_TRUE(tidy_ok.has_value());
+    EXPECT_TRUE(tidy_ok->get("result") && !tidy_ok->get("result")->get("isError")->as_bool().value_or(true));
+    EXPECT_TRUE(twb.get_sheet("_Tidy_Report") != nullptr);
+    EXPECT_TRUE(twb.get_sheet("_Digest_Report") != nullptr);
+
+    // 3. MCP import_xlsx (export temp xlsx -> import via MCP -> verify security guards)
+    const auto tmp_xlsx = std::filesystem::temp_directory_path() / "aegis_mcp_import_test.xlsx";
+    const std::string tmp_u8 = aegis::security::fs_path_to_utf8(tmp_xlsx);
+    auto exp = aegis::io::export_xlsx_file(wb, tmp_u8);
+    EXPECT_TRUE(exp.ok);
+
+    // Non-xlsx extension rejected
+    auto bad_ext = call_mcp_json(rw_srv, "import_xlsx", R"({"path":"secret.txt"})");
+    EXPECT_TRUE(bad_ext.has_value());
+    EXPECT_TRUE(bad_ext->get("result") && bad_ext->get("result")->get("isError")->as_bool().value_or(false));
+
+    // Read-only rejected
+    JsonValue ro_imp_args = JsonValue::object();
+    ro_imp_args["path"] = tmp_u8;
+    auto ro_imp = call_mcp_json(ro_srv, "import_xlsx", ro_imp_args.dump());
+    EXPECT_TRUE(ro_imp.has_value());
+    EXPECT_TRUE(ro_imp->get("result") && ro_imp->get("result")->get("isError")->as_bool().value_or(false));
+
+    // Valid import succeeds
+    auto imp_ok = call_mcp_json(rw_srv, "import_xlsx", ro_imp_args.dump());
+    EXPECT_TRUE(imp_ok.has_value());
+    EXPECT_TRUE(imp_ok->get("result") && !imp_ok->get("result")->get("isError")->as_bool().value_or(true));
+    EXPECT_TRUE(twb.get_sheet("Mixed") != nullptr);
+    EXPECT_TRUE(gk.verify_audit_integrity());
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_xlsx, ec);
+    return true;
+}
+
 int main() {
     std::cout << "=== AegisSheet Comprehensive Test Suite (31 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
@@ -5371,6 +5514,7 @@ int main() {
     run_test("59. Roadmap: sheet duplicate/move, hidden rows/columns, notes and hyperlinks", test_roadmap_sheets_notes_links);
     run_test("60. .aegis v3 ZIP container: parts, round trip, v2 compatibility, damaged files refused", test_aegis_v3_container);
     run_test("61. Local MCP transport: named pipe / Unix socket, one owner per name, removed on stop", test_local_mcp_transport);
+    run_test("62. Mixed-type SQL (ISNUMERIC/TRY_CAST/ORDER BY) & MCP tidy_sheet/import_xlsx", test_sql_mixed_types_and_mcp_xlsx_tidy);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

@@ -3,11 +3,13 @@
 #include "core/optimizer.hpp"
 #include "core/profiler.hpp"
 #include "core/sql_engine.hpp"
+#include "core/tidy_engine.hpp"
 #include "core/workbook.hpp"
 #include "security/crypto.hpp"
 #include "security/wasm_sandbox.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -200,6 +202,29 @@ public:
         std::vector<PromptInjectionWarning> injection_warnings;
     };
     [[nodiscard]] ScientificBriefing get_scientific_briefing(const CapabilityToken& tok, const std::string& sheet);
+
+    // 3-Layer Tidy Data analysis (dry_run=true, allowed in read-only mode) or non-destructive
+    // normalization (RawSnapshot + _Tidy_<Sheet> + _Digest_<Sheet> with Decimal128 reconciliation).
+    struct TidyToolResponse {
+        bool ok = true;
+        bool dry_run = false;
+        std::string error;
+        TidyAnalysis analysis;
+        TidyResult result;
+    };
+    [[nodiscard]] TidyToolResponse tidy_sheet(
+        const CapabilityToken& tok,
+        const std::string& sheet,
+        bool dry_run = false,
+        const std::string& recipe_json = "");
+
+    // Zero-trust guarded Excel (.xlsx/.xlsm) import callback executed under the gatekeeper lock
+    // and recorded in the immutable audit log.
+    bool authorize_and_import_xlsx(
+        const CapabilityToken& tok,
+        const std::string& path,
+        const std::function<bool(Workbook&, std::string& /*summary*/, std::string& /*err*/)>& loader,
+        std::string& out_error);
 
     // Dry-run impact simulation without mutating workbook or creating a staging branch
     [[nodiscard]] DiffReport simulate_proposal(

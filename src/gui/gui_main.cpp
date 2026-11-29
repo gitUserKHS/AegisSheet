@@ -362,6 +362,9 @@ public:
         safe_release(txt_mono_);
         safe_release(txt_bold_);
         safe_release(txt_small_right_);
+        safe_release(txt_btn_);
+        safe_release(txt_hdr_);
+        safe_release(txt_row_hdr_);
         for (auto& [_, f] : fmt_cache_) safe_release(f);
         safe_release(dash_stroke_);
         safe_release(dw_factory_);
@@ -400,14 +403,24 @@ public:
             return false;
         };
 
-        if (!mk_fmt(L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_ui_) ||
-            !mk_fmt(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_) ||
-            !mk_fmt(L"Consolas", 13.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_mono_) ||
-            !mk_fmt(L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_) ||
-            !mk_fmt(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_right_)) {
+        if (!mk_fmt(L"Malgun Gothic", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_ui_) ||
+            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_) ||
+            !mk_fmt(L"Consolas", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_mono_) ||
+            !mk_fmt(L"Malgun Gothic", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_) ||
+            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_right_) ||
+            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, &txt_btn_) ||
+            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_hdr_) ||
+            !mk_fmt(L"Malgun Gothic", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_row_hdr_)) {
             return false;
         }
         txt_small_right_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); // numbers align right like Excel
+        txt_small_right_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_btn_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_btn_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_hdr_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_hdr_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_row_hdr_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        txt_row_hdr_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         {
             float dashes[] = {3.0f, 2.0f};
             d2d_factory_->CreateStrokeStyle(
@@ -450,6 +463,7 @@ public:
         });
 
         load_settings(); // theme
+        apply_window_theme();
         refresh_edit_brush();
         if (!ensure_device_resources()) return false;
         layout_child_controls();
@@ -478,22 +492,24 @@ public:
             return b;
         };
         const bool L = light_theme_; // light theme for bright rooms and printouts; dark is the default
-        br_bg_ = mk(L ? 0xFFFFFF : 0x0F172A);
-        br_panel_ = mk(L ? 0xF1F5F9 : 0x1E293B);
-        br_header_ = mk(L ? 0xE2E8F0 : 0x273549);
-        br_grid_line_ = mk(L ? 0xCBD5E1 : 0x334155);
-        br_sel_ = mk(0x2563EB, L ? 0.16f : 0.24f);
+        br_bg_ = mk(L ? 0xFFFFFF : 0x0D1321);
+        br_panel_ = mk(L ? 0xF8FAFC : 0x141C2F);
+        br_header_ = mk(L ? 0xF1F5F9 : 0x1B263B);
+        br_grid_line_ = mk(L ? 0xE2E8F0 : 0x26344B);
+        br_sel_ = mk(L ? 0x2563EB : 0x3B82F6, L ? 0.13f : 0.22f);
         br_sel_border_ = mk(L ? 0x1D4ED8 : 0x38BDF8);
-        br_accent_ = mk(L ? 0x3B82F6 : 0x2563EB);
+        br_accent_ = mk(L ? 0x2563EB : 0x2563EB);
         br_green_ = mk(L ? 0x059669 : 0x10B981);
         br_red_ = mk(L ? 0xDC2626 : 0xEF4444);
         br_amber_ = mk(L ? 0xD97706 : 0xF59E0B);
         br_text_ = mk(L ? 0x0F172A : 0xF1F5F9);
         br_muted_ = mk(L ? 0x64748B : 0x94A3B8);
-        br_btn_ = mk(L ? 0xE2E8F0 : 0x334155);
-        br_input_ = mk(L ? 0xFFFFFF : 0x0B1220);
+        br_btn_ = mk(L ? 0xFFFFFF : 0x233147);
+        br_btn_hover_ = mk(L ? 0xE2E8F0 : 0x314461);
+        br_on_accent_ = mk(0xFFFFFF);
+        br_input_ = mk(L ? 0xFFFFFF : 0x0A0F1A);
         br_dyn_ = mk(0xFFFFFF);
-        return br_bg_ && br_text_ && br_accent_ && br_dyn_;
+        return br_bg_ && br_text_ && br_accent_ && br_dyn_ && br_btn_hover_ && br_on_accent_;
     }
 
     void discard_device_resources() {
@@ -510,6 +526,8 @@ public:
         safe_release(br_text_);
         safe_release(br_muted_);
         safe_release(br_btn_);
+        safe_release(br_btn_hover_);
+        safe_release(br_on_accent_);
         safe_release(br_input_);
         safe_release(br_dyn_);
         safe_release(rt_);
@@ -527,7 +545,7 @@ public:
         const int key = (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2) | (wrap ? 16 : 0);
         if (auto it = fmt_cache_.find(key); it != fmt_cache_.end()) return it->second;
         IDWriteTextFormat* f = nullptr;
-        if (FAILED(dw_factory_->CreateTextFormat(L"Segoe UI", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+        if (FAILED(dw_factory_->CreateTextFormat(L"Malgun Gothic", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
                                                  italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
                                                  DWRITE_FONT_STRETCH_NORMAL, 11.5f * zoom_, L"ko-kr", &f)) || !f) {
             return txt_small_;
@@ -727,7 +745,8 @@ public:
         }
         if (formula_edit_) {
             for (size_t p = text.find('\n'); p != std::string::npos; p = text.find('\n', p + 2)) text.insert(p, 1, '\r');
-            SetWindowTextW(formula_edit_, utf8_to_wide(text).c_str());
+            edit_initial_text_ = utf8_to_wide(text);
+            SetWindowTextW(formula_edit_, edit_initial_text_.c_str());
         }
     }
 
@@ -962,8 +981,13 @@ public:
     // saving or closing. false when the entry was rejected and the editor reopened for a fix.
     bool commit_pending_edit() {
         if (!formula_edit_) return true;
-        const bool editing = inline_ || GetFocus() == formula_edit_;
-        if (!editing || !editing_changed_) return true;
+        const bool had_ime = ime_mirror_ || ime_active_;
+        if (had_ime) finalize_ime_if_active();
+        const bool editing = had_ime || inline_ || GetFocus() == formula_edit_;
+        if (!editing || !editor_has_pending_changes()) {
+            if (inline_) finish_editor();
+            return true;
+        }
         finish_editor();
         commit_formula_bar(0, 0);
         if (editor_reopened_) return false;
@@ -1232,6 +1256,7 @@ public:
                     start_inline();
                     SetWindowTextW(formula_edit_, w.c_str());
                     SendMessageW(formula_edit_, EM_SETSEL, 0, -1);
+                    editing_changed_ = true;
                     editor_reopened_ = true;
                 } else {
                     sync_formula_bar();
@@ -1262,6 +1287,7 @@ public:
                 start_inline();
                 SetWindowTextW(formula_edit_, w.c_str());
                 SendMessageW(formula_edit_, EM_SETSEL, len, len);
+                editing_changed_ = true;
                 editor_reopened_ = true;
                 return;
             }
@@ -2506,8 +2532,9 @@ public:
         aegis::mcp::JsonValue entry = aegis::mcp::JsonValue::object();
         entry["command"] = srv;
         aegis::mcp::JsonArray args;
-        bool live = pipe_server_.is_running() || current_file_path_.empty() ||
-                    !aegis::ascii_lower(current_file_path_).ends_with(".aegis");
+        const std::string lower_cur = aegis::ascii_lower(current_file_path_);
+        const bool file_supported = lower_cur.ends_with(".aegis") || lower_cur.ends_with(".xlsx") || lower_cur.ends_with(".xlsm");
+        bool live = pipe_server_.is_running() || current_file_path_.empty() || !file_supported;
         if (live) {
             args.emplace_back("--connect-live");
             args.emplace_back(std::to_string(GetCurrentProcessId()));
@@ -2567,16 +2594,22 @@ public:
         const float grid_right = split_x - SB_SIZE;
 
         rt_->BeginDraw();
-        rt_->Clear(D2D1::ColorF(light_theme_ ? 0xFFFFFF : 0x0F172A));
+        rt_->Clear(D2D1::ColorF(light_theme_ ? 0xFFFFFF : 0x0D1321));
 
         auto draw_txt = [&](const std::wstring& w, D2D1_RECT_F rc, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt = nullptr) {
             rt_->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt ? fmt : txt_ui_, rc, br);
         };
         auto draw_btn = [&](int id, float x, float y, float bw, float bh, const std::wstring& label, ID2D1SolidColorBrush* fill) {
             D2D1_RECT_F rc = D2D1::RectF(x, y, x + bw, y + bh);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), fill);
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), br_grid_line_, 1.0f);
-            draw_txt(label, D2D1::RectF(x + 7.0f, y + 4.0f, x + bw - 5.0f, y + bh - 2.0f), br_text_, txt_small_);
+            const bool is_accent = (fill == br_accent_ || fill == br_green_ || fill == br_red_ || fill == br_amber_);
+            const bool is_disabled = (fill == br_input_);
+            const bool hovered = (id != 0 && id == hover_hit_ && !is_disabled);
+            ID2D1SolidColorBrush* eff_fill = (hovered && !is_accent) ? br_btn_hover_ : fill;
+            ID2D1SolidColorBrush* eff_border = hovered ? br_sel_border_ : (is_accent ? fill : br_grid_line_);
+            ID2D1SolidColorBrush* eff_txt = is_accent ? br_on_accent_ : (is_disabled ? br_muted_ : br_text_);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), eff_fill);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), eff_border, hovered ? 1.2f : 1.0f);
+            draw_txt(label, D2D1::RectF(x + 3.0f, y, x + bw - 3.0f, y + bh), eff_txt, txt_btn_);
             hits_.push_back({rc, id});
         };
 
@@ -2586,57 +2619,67 @@ public:
         tb_overflow_.clear();
         auto add_tb = [&](int id, float bw, const std::wstring& lbl, ID2D1SolidColorBrush* fill) {
             if (bx + bw < W - 40.0f) {
-                draw_btn(id, bx, 7.0f, bw, 27.0f, lbl, fill);
+                draw_btn(id, bx, 6.0f, bw, 28.0f, lbl, fill);
                 bx += bw + 6.0f;
             } else {
                 tb_overflow_.push_back({id, lbl}); // reachable from the » button
             }
         };
-        add_tb(HIT_BTN_NEW, 52, L"새 문서", br_btn_);
-        add_tb(HIT_BTN_OPEN, 44, L"열기", br_btn_);
-        add_tb(HIT_BTN_SAVE, 44, L"저장", dirty_ ? br_accent_ : br_btn_);
-        add_tb(HIT_BTN_XLSX, 92, L"Excel 내보내기", br_btn_);
-        add_tb(HIT_BTN_CSV, 88, L"CSV 가져오기", br_btn_);
+        add_tb(HIT_BTN_NEW, 54, L"새 문서", br_btn_);
+        add_tb(HIT_BTN_OPEN, 46, L"열기", br_btn_);
+        add_tb(HIT_BTN_SAVE, 46, L"저장", dirty_ ? br_accent_ : br_btn_);
+        add_tb(HIT_BTN_XLSX, 96, L"Excel 내보내기", br_btn_);
+        add_tb(HIT_BTN_CSV, 90, L"CSV 가져오기", br_btn_);
         add_tb(HIT_BTN_ADD_COL, 52, L"+ 열", br_btn_);
         add_tb(HIT_BTN_SCHEMA, 62, L"열 설정", br_btn_);
         bool any_unlocked = !keystore_.all_key_metadata().empty() &&
                             keystore_.is_unlocked(keystore_.all_key_metadata().begin()->first);
-        add_tb(HIT_BTN_LOCK_TOGGLE, 76, any_unlocked ? L"키 잠그기" : L"잠금 해제",
+        add_tb(HIT_BTN_LOCK_TOGGLE, 78, any_unlocked ? L"키 잠그기" : L"잠금 해제",
                any_unlocked ? br_amber_ : br_btn_);
-        add_tb(HIT_BTN_UNDO, 62, L"실행 취소", wb_.can_undo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_REDO, 62, L"다시 실행", wb_.can_redo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_FIND, 44, L"찾기", br_btn_);
-        add_tb(HIT_BTN_PIPE, 78, pipe_server_.is_running() ? L"MCP: 켜짐" : L"MCP 파이프",
+        add_tb(HIT_BTN_UNDO, 66, L"실행 취소", wb_.can_undo() ? br_btn_ : br_input_);
+        add_tb(HIT_BTN_REDO, 66, L"다시 실행", wb_.can_redo() ? br_btn_ : br_input_);
+        add_tb(HIT_BTN_FIND, 46, L"찾기", br_btn_);
+        add_tb(HIT_BTN_PIPE, 80, pipe_server_.is_running() ? L"MCP: 켜짐" : L"MCP 파이프",
                pipe_server_.is_running() ? br_green_ : br_btn_);
-        add_tb(HIT_BTN_INSP_TOGGLE, 84, inspector_open_ ? L"검사기 숨기기" : L"검사기", br_btn_);
+        add_tb(HIT_BTN_INSP_TOGGLE, 88, inspector_open_ ? L"검사기 숨기기" : L"검사기", br_btn_);
 
         // Formatting row
         rt_->DrawLine(D2D1::Point2F(0, 39.5f), D2D1::Point2F(W, 39.5f), br_grid_line_, 1.0f);
         const aegis::CellStyle* act_style = wb_.cell_style(active_sheet_, active_);
         const aegis::Sheet* act_sheet = wb_.get_sheet(active_sheet_);
         float fx = 8.0f;
-        auto add_fmt = [&](int id, float bw, const std::wstring& lbl, bool on, IDWriteTextFormat* tf = nullptr) {
+        auto add_fmt = [&](int id, float bw, const std::wstring& lbl, bool on, IDWriteTextFormat* tf = nullptr, float y_nudge = 0.0f) {
             if (fx + bw >= W - 40.0f) {
                 tb_overflow_.push_back({id, lbl});
                 return;
             }
+            const bool hovered = (id != 0 && id == hover_hit_);
             D2D1_RECT_F rc = D2D1::RectF(fx, 44.0f, fx + bw, 71.0f);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), on ? br_accent_ : br_btn_);
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), br_grid_line_, 1.0f);
-            rt_->DrawText(lbl.c_str(), static_cast<UINT32>(lbl.size()), tf ? tf : cell_format(false, false, 1),
-                          D2D1::RectF(fx + 2.0f, 49.0f, fx + bw - 2.0f, 70.0f), br_text_);
+            ID2D1SolidColorBrush* fill = on ? br_accent_ : (hovered ? br_btn_hover_ : br_btn_);
+            ID2D1SolidColorBrush* border = on ? br_accent_ : (hovered ? br_sel_border_ : br_grid_line_);
+            ID2D1SolidColorBrush* tbr = on ? br_on_accent_ : br_text_;
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), fill);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), border, hovered ? 1.2f : 1.0f);
+            D2D1_RECT_F trc = tf ? D2D1::RectF(fx + 2.0f, 49.0f + y_nudge, fx + bw - 2.0f, 70.0f)
+                                 : D2D1::RectF(fx + 2.0f, 44.0f + y_nudge, fx + bw - 2.0f, 71.0f + y_nudge);
+            rt_->DrawText(lbl.c_str(), static_cast<UINT32>(lbl.size()), tf ? tf : txt_btn_, trc, tbr);
             hits_.push_back({rc, id});
             fx += bw + 4.0f;
         };
-        auto sep = [&]() { fx += 8.0f; };
+        auto sep = [&]() {
+            if (fx + 4.0f < W - 40.0f) {
+                rt_->DrawLine(D2D1::Point2F(fx + 2.0f, 48.0f), D2D1::Point2F(fx + 2.0f, 67.0f), br_grid_line_, 1.0f);
+            }
+            fx += 8.0f;
+        };
         add_fmt(HIT_FMT_BOLD, 28, L"B", act_style && act_style->bold, cell_format(true, false, 1));
         add_fmt(HIT_FMT_ITALIC, 28, L"I", act_style && act_style->italic, cell_format(false, true, 1));
         add_fmt(HIT_FMT_UNDERLINE, 28, L"U", act_style && act_style->underline);
         {
-            add_fmt(HIT_FMT_FONT_COLOR, 54, L"글자색", false);
-            rt_->FillRectangle(D2D1::RectF(fx - 50.0f, 66.0f, fx - 8.0f, 69.0f), dyn_brush(last_font_color_));
-            add_fmt(HIT_FMT_FILL, 54, L"채우기", false);
-            rt_->FillRectangle(D2D1::RectF(fx - 50.0f, 66.0f, fx - 8.0f, 69.0f), dyn_brush(last_fill_color_));
+            add_fmt(HIT_FMT_FONT_COLOR, 54, L"글자색", false, nullptr, -2.0f);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(fx - 50.0f, 65.5f, fx - 8.0f, 68.5f), 1.5f, 1.5f), dyn_brush(last_font_color_));
+            add_fmt(HIT_FMT_FILL, 54, L"채우기", false, nullptr, -2.0f);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(fx - 50.0f, 65.5f, fx - 8.0f, 68.5f), 1.5f, 1.5f), dyn_brush(last_fill_color_));
         }
         add_fmt(HIT_FMT_CLEAR, 72, L"서식 지우기", false);
         add_fmt(HIT_FMT_PAINTER, 62, L"서식 복사", painter_.has_value());
@@ -2664,30 +2707,35 @@ public:
         sep();
         add_fmt(HIT_COL_INSERT, 62, L"열 삽입", false);
         add_fmt(HIT_COL_DELETE, 62, L"열 삭제", false);
-        if (!tb_overflow_.empty()) draw_btn(HIT_TB_MORE, W - 34.0f, 7.0f, 28.0f, 27.0f, L"»", br_btn_);
+        if (!tb_overflow_.empty()) draw_btn(HIT_TB_MORE, W - 34.0f, 6.0f, 28.0f, 28.0f, L"»", br_btn_);
+        rt_->DrawLine(D2D1::Point2F(0, TOOLBAR_H - 0.5f), D2D1::Point2F(W, TOOLBAR_H - 0.5f), br_grid_line_, 1.0f);
 
         // 2. Formula Bar Background (native EDIT sits at x=146..split_x-14)
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
+        rt_->DrawLine(D2D1::Point2F(0, TOOLBAR_H + FORMULA_H - 0.5f), D2D1::Point2F(split_x, TOOLBAR_H + FORMULA_H - 0.5f), br_grid_line_, 1.0f);
         std::string coord_lbl = edit_origin_ ? edit_origin_->sheet + "!" + edit_origin_->active.to_a1()
                                              : active_sheet_ + "!" + active_.to_a1();
         {
             // Name box: click to go to a cell, range or name (Ctrl+G)
-            const D2D1_RECT_F nb = D2D1::RectF(4, TOOLBAR_H + 3, 138, TOOLBAR_H + FORMULA_H - 3);
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(nb, 3, 3), br_grid_line_, 1.0f);
+            const D2D1_RECT_F nb = D2D1::RectF(6, TOOLBAR_H + 3, 136, TOOLBAR_H + FORMULA_H - 3);
+            const bool nb_hover = (hover_hit_ == HIT_NAME_BOX);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(nb, 4, 4), nb_hover ? br_btn_hover_ : br_input_);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(nb, 4, 4), nb_hover ? br_sel_border_ : br_grid_line_, 1.0f);
             hits_.push_back({nb, HIT_NAME_BOX});
         }
-        draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(10, TOOLBAR_H + 6, 136, TOOLBAR_H + 26), br_sel_border_, txt_bold_);
+        draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(12, TOOLBAR_H + 5, 132, TOOLBAR_H + 27), br_sel_border_, txt_bold_);
         D2D1_RECT_F fbox = D2D1::RectF(142, TOOLBAR_H + 3, split_x - 10, TOOLBAR_H + FORMULA_H - 3);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_input_);
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_grid_line_, 1.0f);
+        const bool fbox_focus = (GetFocus() == formula_edit_ || inline_);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(fbox, 4, 4), br_input_);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 4, 4), fbox_focus ? br_sel_border_ : br_grid_line_, fbox_focus ? 1.4f : 1.0f);
 
-        if (inline_) draw_txt(editor_text(),fbox,br_text_,txt_small_);
+        if (inline_) draw_txt(editor_text(), D2D1::RectF(fbox.left + 6.0f, fbox.top + 4.0f, fbox.right - 6.0f, fbox.bottom - 2.0f), br_text_, txt_small_);
 
         // 2a. Live Top KPI Bar (selection / active filtered column summary)
         if (kpi_bar_visible_) {
             const float ky0 = TOOLBAR_H + FORMULA_H;
             const float ky1 = ky0 + KPI_BAR_H;
-            rt_->FillRectangle(D2D1::RectF(0, ky0, split_x, ky1), dyn_brush(light_theme_ ? 0xE0E7FF : 0x132238));
+            rt_->FillRectangle(D2D1::RectF(0, ky0, split_x, ky1), dyn_brush(light_theme_ ? 0xEFF6FF : 0x111E33));
             rt_->DrawLine(D2D1::Point2F(0, ky1 - 0.5f), D2D1::Point2F(split_x, ky1 - 0.5f), br_grid_line_, 1.0f);
             auto [ks, ke] = selection_bounds();
             refresh_kpi_cache(ks, ke);
@@ -2716,7 +2764,7 @@ public:
         if (show_pii_banner) {
             const float by0 = TOOLBAR_H + FORMULA_H + KPI_BAR_H;
             const float by1 = grid_top;
-            rt_->FillRectangle(D2D1::RectF(0, by0, split_x, by1), dyn_brush(0x3B2A14));
+            rt_->FillRectangle(D2D1::RectF(0, by0, split_x, by1), dyn_brush(light_theme_ ? 0xFEF3C7 : 0x3B2A14));
             rt_->DrawLine(D2D1::Point2F(0, by1 - 0.5f), D2D1::Point2F(split_x, by1 - 0.5f), br_amber_, 1.2f);
             std::string summary = "⚠ 민감정보(PII) 감지: ";
             const size_t shown = std::min<size_t>(pii_banner_.findings.size(), 3);
@@ -2735,7 +2783,8 @@ public:
             const float right_pad = 10.0f;
             const float dismiss_x = std::max(220.0f, split_x - right_pad - dismiss_w);
             const float enc_x = std::max(80.0f, dismiss_x - 6.0f - enc_w);
-            draw_txt(utf8_to_wide(summary), D2D1::RectF(10.0f, by0 + 7.0f, enc_x - 8.0f, by1 - 4.0f), br_amber_, txt_small_);
+            draw_txt(utf8_to_wide(summary), D2D1::RectF(10.0f, by0 + 7.0f, enc_x - 8.0f, by1 - 4.0f),
+                     dyn_brush(light_theme_ ? 0x92400E : 0xFBBF24), txt_small_);
             draw_btn(HIT_PII_ENCRYPT_ALL, enc_x, by0 + 4.0f, enc_w, 26.0f, L"원클릭 열 암호화", br_amber_);
             draw_btn(HIT_PII_DISMISS, dismiss_x, by0 + 4.0f, dismiss_w, 26.0f, L"닫기", br_btn_);
         }
@@ -2791,8 +2840,16 @@ public:
                 if (!extra.empty()) hdr += " [" + extra + "]";
             }
             bool col_sel = (c >= sel_s.col && c <= sel_e.col);
-            if (col_sel) rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_sel_);
-            draw_txt(utf8_to_wide(hdr), D2D1::RectF(cx + 6, grid_top + 5, x1 - 6, grid_top + 24), br_text_, txt_small_);
+            if (col_sel) {
+                rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_sel_);
+                rt_->FillRectangle(D2D1::RectF(cx, grid_top + COL_HDR_H - 2.0f, x1, grid_top + COL_HDR_H), br_sel_border_);
+            }
+            const bool plain_hdr = (hdr == letter);
+            draw_txt(utf8_to_wide(hdr),
+                     plain_hdr ? D2D1::RectF(cx + 2, grid_top + 1, x1 - 2, grid_top + 30)
+                               : D2D1::RectF(cx + 6, grid_top + 5, x1 - 6, grid_top + 26),
+                     col_sel ? br_sel_border_ : br_text_,
+                     plain_hdr ? txt_hdr_ : txt_small_);
             if (profile_mode_ && sh && c < sh->columns.size()) {
                 refresh_profile_cache();
                 if (c < cached_profile_.columns.size()) {
@@ -2802,9 +2859,10 @@ public:
                     const float inner_w = std::max(8.0f, inner_r - inner_l);
                     if (cp.encrypted) {
                         D2D1_RECT_F badge = D2D1::RectF(inner_l, grid_top + 30.0f, inner_r, grid_top + 52.0f);
-                        rt_->FillRoundedRectangle(D2D1::RoundedRect(badge, 3, 3), dyn_brush(0x3B2A14));
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(badge, 3, 3), dyn_brush(light_theme_ ? 0xFEF3C7 : 0x3B2A14));
                         rt_->DrawRoundedRectangle(D2D1::RoundedRect(badge, 3, 3), br_amber_, 1.0f);
-                        draw_txt(L"Encrypted (****)", D2D1::RectF(badge.left + 4, badge.top + 3, badge.right - 2, badge.bottom), br_amber_, txt_small_);
+                        draw_txt(L"Encrypted (****)", D2D1::RectF(badge.left + 4, badge.top + 3, badge.right - 2, badge.bottom),
+                                 dyn_brush(light_theme_ ? 0x92400E : 0xFBBF24), txt_small_);
                     } else {
                         // Missing-rate bar (green present vs red missing)
                         const float fill_frac = std::clamp(1.0f - static_cast<float>(cp.missing_pct / 100.0), 0.0f, 1.0f);
@@ -2863,18 +2921,22 @@ public:
 
             bool row_sel = (r >= sel_s.row && r <= sel_e.row);
             rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
+            if (row_sel) {
+                rt_->FillRectangle(D2D1::RectF(ROW_HDR_W - 2.0f, y0, ROW_HDR_W, y1), br_sel_border_);
+            }
             const bool filtered_row = filt_on_ && sh && sh->filter.active && r > sh->filter.header_row && r < sh->max_row;
             if (is_ol && ol_map.is_group_header && ol_map.group_idx >= 0 &&
                 static_cast<size_t>(ol_map.group_idx) < smart_outline_.groups.size()) {
                 const auto& grp = smart_outline_.groups[static_cast<size_t>(ol_map.group_idx)];
                 D2D1_RECT_F ob = D2D1::RectF(3.0f, y0 + 3.0f, 21.0f, y1 - 3.0f);
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(ob, 2, 2), grp.collapsed ? br_accent_ : br_btn_);
-                draw_txt(grp.collapsed ? L"▶" : L"▼", D2D1::RectF(ob.left + 3, ob.top + 1, ob.right, ob.bottom), br_text_, txt_small_);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(ob, 3, 3), grp.collapsed ? br_accent_ : br_btn_);
+                draw_txt(grp.collapsed ? L"▶" : L"▼", D2D1::RectF(ob.left + 2, ob.top, ob.right - 1, ob.bottom),
+                         grp.collapsed ? br_on_accent_ : br_text_, txt_btn_);
                 hits_.push_back({ob, HIT_OUTLINE_BASE + ol_map.group_idx});
-                draw_txt(std::to_wstring(r + 1), D2D1::RectF(24, y0 + 5, ROW_HDR_W - 2, y1 - 2), br_sel_border_, txt_small_);
+                draw_txt(std::to_wstring(r + 1), D2D1::RectF(23, y0, ROW_HDR_W - 6, y1), br_sel_border_, txt_row_hdr_);
                 rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
                 if (grp.collapsed) {
-                    rt_->FillRectangle(D2D1::RectF(ROW_HDR_W, y0, grid_right, y1), dyn_brush(0x182A44));
+                    rt_->FillRectangle(D2D1::RectF(ROW_HDR_W, y0, grid_right, y1), dyn_brush(light_theme_ ? 0xEFF6FF : 0x182A44));
                     std::string sum_s = "▶ [" + grp.label + "]   (" + std::to_string(grp.count) + "건";
                     if (grp.has_numeric_agg) {
                         sum_s += " · 합계: " + grp.sum.to_string() + " · 평균: " + aegis::format_double_roundtrip(std::round(grp.avg * 100.0) / 100.0);
@@ -2884,7 +2946,8 @@ public:
                     continue;
                 }
             } else {
-                draw_txt(std::to_wstring(r + 1), D2D1::RectF(6, y0 + 5, ROW_HDR_W - 4, y1 - 2), filtered_row ? br_sel_border_ : br_muted_, txt_small_);
+                draw_txt(std::to_wstring(r + 1), D2D1::RectF(4, y0, ROW_HDR_W - 8, y1),
+                         (row_sel || filtered_row) ? br_sel_border_ : br_muted_, txt_row_hdr_);
                 rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
             }
 
@@ -2904,7 +2967,7 @@ public:
                 if (outlier_highlight_ && in_sheet && cv.is_numeric() && !sh->columns[c].schema.encrypted) {
                     refresh_profile_cache();
                     if (c < cached_profile_.columns.size() && cached_profile_.columns[c].is_numeric_outlier(cv.as_double().value_or(0.0))) {
-                        rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(0x4A1D24));
+                        rt_->FillRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), dyn_brush(light_theme_ ? 0xFEE2E2 : 0x4A1D24));
                         rt_->DrawRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f), br_amber_, 1.2f);
                     }
                 }
@@ -2951,19 +3014,22 @@ public:
                     // AutoFilter dropdown button (highlighted when the column has a criterion)
                     const bool on = sh->filter.criteria.count(c) > 0;
                     D2D1_RECT_F b = D2D1::RectF(x1 - 18.0f, y0 + 4.0f, x1 - 3.0f, y1 - 4.0f);
-                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b, 2, 2), on ? br_accent_ : br_btn_);
-                    draw_txt(L"▾", D2D1::RectF(b.left + 2, b.top - 1, b.right, b.bottom), br_text_, txt_small_);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b, 3, 3), on ? br_accent_ : br_btn_);
+                    draw_txt(L"▾", D2D1::RectF(b.left, b.top - 1, b.right, b.bottom), on ? br_on_accent_ : br_text_, txt_btn_);
                     hits_.push_back({b, HIT_FILTER_BASE + static_cast<int>(c)});
                     text_right = std::min(text_right, x1 - 22.0f);
                 }
                 if (disp.empty()) continue;
-                // Text colour: explicit colour > contrast against fill > errors red > theme default
+                // Text colour: explicit colour (with dark-on-dark / white-on-white safety) > contrast against fill > errors red > theme default
                 ID2D1SolidColorBrush* tbr = br_text_;
-                if (st.font_color && !(luminance(*st.font_color) < 0.25f && !st.fill_color)) tbr = dyn_brush(*st.font_color);
-                else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.6f ? 0x111827 : 0xF8FAFC);
+                const bool invisible_on_canvas = st.font_color && !st.fill_color &&
+                    ((!light_theme_ && luminance(*st.font_color) < 0.25f) ||
+                     (light_theme_ && luminance(*st.font_color) > 0.90f));
+                if (st.font_color && !invisible_on_canvas) tbr = dyn_brush(*st.font_color);
+                else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.55f ? 0x0F172A : 0xF8FAFC);
                 else if (cv.is_error()) tbr = br_red_;
                 const bool is_link = !sh->links.empty() && sh->links.count({r, c});
-                if (is_link && !st.font_color) tbr = dyn_brush(0x60A5FA);
+                if (is_link && !st.font_color) tbr = dyn_brush(light_theme_ ? 0x2563EB : 0x60A5FA);
                 int align = 0;
                 if (st.align == aegis::HAlign::Center) align = 1;
                 else if (st.align == aegis::HAlign::Right) align = 2;
@@ -3001,7 +3067,13 @@ public:
                     rect.top += 4;
                     rect.right -= 6;
                     auto text = style.num_format.empty() ? value.to_display_string(true) : aegis::format_with_pattern(value, style.num_format);
-                    draw_txt(utf8_to_wide(text), rect, style.font_color ? dyn_brush(*style.font_color) : br_text_,
+                    ID2D1SolidColorBrush* mtbr = br_text_;
+                    const bool m_invisible = style.font_color && !style.fill_color &&
+                        ((!light_theme_ && luminance(*style.font_color) < 0.25f) ||
+                         (light_theme_ && luminance(*style.font_color) > 0.90f));
+                    if (style.font_color && !m_invisible) mtbr = dyn_brush(*style.font_color);
+                    else if (style.fill_color) mtbr = dyn_brush(luminance(*style.fill_color) > 0.55f ? 0x0F172A : 0xF8FAFC);
+                    draw_txt(utf8_to_wide(text), rect, mtbr,
                              cell_format(style.bold, style.italic,
                                          style.align == aegis::HAlign::Center  ? 1
                                          : style.align == aegis::HAlign::Right ? 2
@@ -3192,6 +3264,7 @@ public:
 
         // 7. Bottom Status Bar + Live Selection Stats
         rt_->FillRectangle(D2D1::RectF(0, H - STATUS_H, W, H), br_header_);
+        rt_->DrawLine(D2D1::Point2F(0, H - STATUS_H + 0.5f), D2D1::Point2F(W, H - STATUS_H + 0.5f), br_grid_line_, 1.0f);
         std::string agg_hud;
         uint64_t sel_cells = (row_to_view(sel_e.row) - row_to_view(sel_s.row) + 1) * (sel_e.col - sel_s.col + 1);
         if (sel_cells > 1 && sel_cells <= 200'000 && sh) {
@@ -3258,11 +3331,11 @@ public:
             agg_hud += "   |   필터: " + std::to_string(data_rows) + "행 중 " + std::to_string(shown) + "행 표시";
         }
         std::string status_line = localize_status(status_msg_) + agg_hud;
-        draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 5, W - 200, H - 2), br_text_, txt_small_);
-        if (!agg_hud.empty() && !sel_agg_copy_.empty()) hits_.push_back({D2D1::RectF(0, H - STATUS_H, W - 200, H), HIT_STATUS_AGG});
+        draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 4, W - 266, H - 2), br_text_, txt_small_);
+        if (!agg_hud.empty() && !sel_agg_copy_.empty()) hits_.push_back({D2D1::RectF(0, H - STATUS_H, W - 266, H), HIT_STATUS_AGG});
         if (zoom_ != 1.0f) {
             const std::wstring zl = std::to_wstring(static_cast<int>(std::lround(zoom_ * 100))) + L"%";
-            draw_txt(zl, D2D1::RectF(W - 196, H - STATUS_H + 5, W - 150, H - 2), br_muted_, txt_small_);
+            draw_txt(zl, D2D1::RectF(W - 262, H - STATUS_H + 2, W - 210, H - 2), br_sel_border_, txt_small_right_);
         }
 
         char right_hud[96]{};
@@ -3270,7 +3343,7 @@ public:
                       static_cast<unsigned long long>(sh ? sh->max_row : 0),
                       last_frame_ms_,
                       aegis::simd::cpu_supports_avx2() ? "AVX2" : "Scalar");
-        draw_txt(utf8_to_wide(right_hud), D2D1::RectF(W - 195, H - STATUS_H + 5, W - 8, H - 2), br_muted_, txt_small_);
+        draw_txt(utf8_to_wide(right_hud), D2D1::RectF(W - 204, H - STATUS_H + 2, W - 10, H - 2), br_muted_, txt_small_right_);
 
         HRESULT end_hr = rt_->EndDraw();
         if (end_hr == D2DERR_RECREATE_TARGET) discard_device_resources();
@@ -3663,6 +3736,8 @@ public:
     }
 
     bool inline_ = false, ref_drag_ = false, ref_mark_ = false, editing_changed_ = false;
+    bool direct_type_edit_ = false; // true when inline edit started by typing onto a cell (Excel Enter mode)
+    std::wstring edit_initial_text_; // text loaded into formula_edit_ by sync_formula_bar()
     Coord ref_start_{}, ref_end_{};
     DWORD ref_left_ = 0, ref_right_ = 0;
     std::string ref_sheet_; // sheet the marked reference points into
@@ -3730,8 +3805,33 @@ public:
     }
     void start_inline() {
         inline_ = true;
+        direct_type_edit_ = false;
         inline_layout();
         SetFocus(formula_edit_);
+    }
+    [[nodiscard]] bool editor_has_pending_changes() const {
+        if (!formula_edit_) return false;
+        return editing_changed_ || edit_origin_.has_value() || (editor_text() != edit_initial_text_);
+    }
+    void finalize_ime_if_active() {
+        if (!ime_mirror_ && !ime_active_) return;
+        if (ime_active_) {
+            if (HIMC imc = ImmGetContext(hwnd_)) {
+                ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+                ImmReleaseContext(hwnd_, imc);
+            }
+            if (ime_active_) {
+                ime_active_ = false;
+                const std::wstring text = ime_base_ + ime_committed_;
+                if (formula_edit_ && !text.empty()) {
+                    SetWindowTextW(formula_edit_, text.c_str());
+                    const int end = static_cast<int>(text.size());
+                    SendMessageW(formula_edit_, EM_SETSEL, end, end);
+                    editing_changed_ = true;
+                }
+            }
+        }
+        ime_mirror_ = false;
     }
     void hide_matches() {
         if (suggestions_) ShowWindow(suggestions_, SW_HIDE);
@@ -3742,6 +3842,9 @@ public:
         ref_mark_ = false;
         inline_ = false;
         editing_changed_ = false;
+        direct_type_edit_ = false;
+        ime_active_ = false;
+        ime_mirror_ = false;
         restore_edit_origin();
         layout_child_controls();
     }
@@ -3886,6 +3989,7 @@ public:
         SetFocus(formula_edit_);
         SendMessageW(formula_edit_, EM_SETSEL, prefix_start_, prefix_end_);
         SendMessageW(formula_edit_, EM_REPLACESEL, TRUE, (LPARAM)value.c_str());
+        editing_changed_ = true;
         return true;
     }
     bool editor_command(HWND control, unsigned code) {
@@ -3967,6 +4071,7 @@ public:
         }
         SendMessageW(formula_edit_, EM_SETSEL, lo, hi);
         SendMessageW(formula_edit_, EM_REPLACESEL, TRUE, (LPARAM)out.c_str());
+        editing_changed_ = true;
         hide_matches();
         if (marked) ref_right_ = lo + static_cast<DWORD>(out.size()); // the next click still replaces it
         else ref_mark_ = false;
@@ -4003,7 +4108,8 @@ public:
         std::unique_lock<std::recursive_mutex> lock(gk_.mutex());
         pointer_x_ = mx;
         pointer_y_ = my;
-        if (GetFocus() == formula_edit_) {
+        if (GetFocus() == formula_edit_ || inline_ || ime_mirror_ || ime_active_) {
+            if (ime_mirror_ || ime_active_) finalize_ime_if_active();
             const bool formula = editor_text().starts_with(L"=");
             const bool browsing = edit_origin_ && edit_origin_->sheet != active_sheet_;
             if (formula && (browsing || ref_insert_point())) {
@@ -4028,7 +4134,7 @@ public:
                 }
             }
             // A finished formula (or plain value): the click commits it and then acts normally
-            bool changed = editing_changed_ || edit_origin_.has_value();
+            bool changed = editor_has_pending_changes();
             finish_editor();
             if (changed) {
                 commit_formula_bar();
@@ -4334,19 +4440,37 @@ public:
     void update_hover(float mx, float my) {
         int over = 0;
         D2D1_RECT_F rc{};
-        if (my < kToolbarH + 32.0f)
-            for (const auto& h : hits_)
-                if (inside(h.rect, mx, my) && tooltip_text(h.id)) { over = h.id; rc = h.rect; break; }
+        for (const auto& h : hits_) {
+            if (inside(h.rect, mx, my)) {
+                over = h.id;
+                rc = h.rect;
+                break;
+            }
+        }
         if (over == hover_hit_) return;
         hover_hit_ = over;
         hover_rect_ = rc;
-        if (tooltip_on_) InvalidateRect(hwnd_, nullptr, FALSE);
         tooltip_on_ = false;
-        if (over) SetTimer(hwnd_, 74, 450, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (over && tooltip_text(over)) SetTimer(hwnd_, 74, 450, nullptr);
         else KillTimer(hwnd_, 74);
     }
 
+    void on_mouse_leave() {
+        mouse_tracked_ = false;
+        if (hover_hit_ != 0 || tooltip_on_) {
+            hover_hit_ = 0;
+            tooltip_on_ = false;
+            KillTimer(hwnd_, 74);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
     void on_mouse_move(float mx, float my) {
+        if (!mouse_tracked_ && hwnd_) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
+            if (TrackMouseEvent(&tme)) mouse_tracked_ = true;
+        }
         update_hover(mx, my);
         std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
         pointer_x_ = mx;
@@ -4573,6 +4697,7 @@ public:
     }
 
     void on_rbutton_down(float mx, float my, int screen_x, int screen_y) {
+        if (!commit_pending_edit()) return;
         // Right-click on a chart?
         for (auto it = chart_rects_.rbegin(); it != chart_rects_.rend(); ++it) {
             const D2D1_RECT_F& rc = it->second;
@@ -4845,9 +4970,25 @@ public:
         if (smoke_test_) return;
         write_lines(settings_dir() / L"settings.txt", {light_theme_ ? "theme=light" : "theme=dark"});
     }
+    void apply_window_theme() {
+        if (!hwnd_) return;
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (!dwm) return;
+        using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        if (fn) {
+            const BOOL dark = light_theme_ ? FALSE : TRUE;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19 (Win10 1903-1909)
+            if (FAILED(fn(hwnd_, 20, &dark, sizeof(dark)))) {
+                fn(hwnd_, 19, &dark, sizeof(dark));
+            }
+        }
+        FreeLibrary(dwm);
+    }
     void toggle_theme() {
         light_theme_ = !light_theme_;
         save_settings();
+        apply_window_theme();
         discard_device_resources(); // brushes are rebuilt with the new palette on the next paint
         refresh_edit_brush();
         status_msg_ = light_theme_ ? "밝은 테마로 바꿨습니다" : "어두운 테마로 바꿨습니다";
@@ -5129,6 +5270,7 @@ public:
             } else {
                 ime_base_.clear(); // typing over a cell replaces its content, like Excel
                 inline_ = true;
+                direct_type_edit_ = true;
                 inline_layout();
             }
         }
@@ -5144,8 +5286,10 @@ public:
         ImmReleaseContext(hwnd, imc);
         const std::wstring text = ime_base_ + ime_committed_ + comp;
         SetWindowTextW(formula_edit_, text.c_str());
+        editing_changed_ = true;
         const int end = static_cast<int>(text.size());
         SendMessageW(formula_edit_, EM_SETSEL, end - static_cast<int>(comp.size()), end); // composing syllable
+        if (inline_) inline_layout();
     }
     void ime_end() {
         if (!ime_active_ || !formula_edit_) return;
@@ -5160,6 +5304,8 @@ public:
             sync_formula_bar();
             return;
         }
+        editing_changed_ = true;
+        if (inline_) inline_layout();
         PostMessageW(hwnd_, kImeHandoffMsg, 0, 0);
     }
     // Gives the keyboard to the editor once no composition is running on the grid window
@@ -5177,18 +5323,29 @@ public:
             ime_active_ = false;
             ime_handoff();
             SetFocus(formula_edit_);
+            editing_changed_ = true;
             SendMessageW(formula_edit_, WM_CHAR, ch, 0);
+            inline_layout();
             return;
         }
         if (formula_edit_) {
             std::wstring s(1, ch);
             start_inline();
+            direct_type_edit_ = true;
+            // Win32 ES_MULTILINE suppresses EN_CHANGE on SetWindowTextW, so mark dirty explicitly!
             SetWindowTextW(formula_edit_, s.c_str());
             SendMessageW(formula_edit_, EM_SETSEL, 1, 1);
+            editing_changed_ = true;
+            inline_layout();
+            update_matches();
         }
     }
 
     void on_command(int id) {
+        if (id != CMD_FILE_EXIT && id != CMD_THEME_TOGGLE && id != CMD_FILE_SAVE && id != CMD_FILE_NEW &&
+            id != CMD_FILE_OPEN) {
+            if (!commit_pending_edit()) return;
+        }
         if (id >= CMD_RECENT_BASE && id < CMD_RECENT_BASE + 10) {
             open_recent(static_cast<size_t>(id - CMD_RECENT_BASE));
             return;
@@ -5565,12 +5722,13 @@ public:
 
     HBRUSH edit_bg_brush() const noexcept { return edit_bg_brush_; }
     [[nodiscard]] bool light_theme() const noexcept { return light_theme_; }
-    // The native edit boxes (formula bar, SQL) follow the theme
+    // The native edit boxes (formula bar, SQL, autocomplete) follow the theme
     void refresh_edit_brush() {
         if (edit_bg_brush_) DeleteObject(edit_bg_brush_);
-        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(11, 18, 32));
+        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(10, 15, 26));
         if (formula_edit_) InvalidateRect(formula_edit_, nullptr, TRUE);
         if (sql_edit_) InvalidateRect(sql_edit_, nullptr, TRUE);
+        if (suggestions_) InvalidateRect(suggestions_, nullptr, TRUE);
     }
 
     // ------------------------------------------------------------------------
@@ -6260,7 +6418,8 @@ public:
 
     void draw_chart(const aegis::ChartSpec& ch, const aegis::ChartData& cd, D2D1_RECT_F rc, bool selected) {
         static const uint32_t kPalette[] = {0x4E79A7, 0xF28E2B, 0xE15759, 0x76B7B2, 0x59A14F, 0xEDC948, 0xB07AA1, 0xFF9DA7};
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), dyn_brush(0x1B2537));
+        const uint32_t card_rgb = light_theme_ ? 0xF8FAFC : 0x162033;
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), dyn_brush(card_rgb));
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), selected ? br_sel_border_ : br_grid_line_, selected ? 2.0f : 1.0f);
         float top = rc.top + 8.0f;
         if (!ch.title.empty()) {
@@ -6321,7 +6480,7 @@ public:
                         sink->Release();
                     }
                     rt_->FillGeometry(geo, dyn_brush(kPalette[i % 8]));
-                    rt_->DrawGeometry(geo, dyn_brush(0x1B2537), 1.5f);
+                    rt_->DrawGeometry(geo, dyn_brush(card_rgb), 1.5f);
                     geo->Release();
                 }
                 if (sweep > 18.0) {
@@ -7097,6 +7256,9 @@ private:
     IDWriteTextFormat* txt_mono_ = nullptr;
     IDWriteTextFormat* txt_bold_ = nullptr;
     IDWriteTextFormat* txt_small_right_ = nullptr;
+    IDWriteTextFormat* txt_btn_ = nullptr;
+    IDWriteTextFormat* txt_hdr_ = nullptr;
+    IDWriteTextFormat* txt_row_hdr_ = nullptr;
     std::map<int, IDWriteTextFormat*> fmt_cache_;
     ID2D1SolidColorBrush* br_dyn_ = nullptr;
     ID2D1StrokeStyle* dash_stroke_ = nullptr;
@@ -7134,7 +7296,10 @@ private:
     ID2D1SolidColorBrush* br_text_ = nullptr;
     ID2D1SolidColorBrush* br_muted_ = nullptr;
     ID2D1SolidColorBrush* br_btn_ = nullptr;
+    ID2D1SolidColorBrush* br_btn_hover_ = nullptr;
+    ID2D1SolidColorBrush* br_on_accent_ = nullptr;
     ID2D1SolidColorBrush* br_input_ = nullptr;
+    bool mouse_tracked_ = false;
 
     aegis::Workbook wb_;
     aegis::security::CryptoKeyStore keystore_;
@@ -7541,6 +7706,9 @@ private:
 
     static LRESULT CALLBACK formula_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* app = reinterpret_cast<AegisApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_LBUTTONDOWN && app) {
+            app->direct_type_edit_ = false; // clicking inside the editor switches to caret-edit mode
+        }
         if (msg == WM_KEYDOWN && app) {
             bool shift = (GetKeyState(VK_SHIFT) < 0);
             if (wParam==VK_F4) { app->toggle_reference(); return 0; }
@@ -7558,9 +7726,21 @@ private:
                 }
             }
             if ((wParam == VK_UP || wParam == VK_DOWN || wParam == VK_LEFT || wParam == VK_RIGHT) &&
-                GetKeyState(VK_CONTROL) >= 0 && app->point_with_arrow(wParam, shift)) {
-                InvalidateRect(app->hwnd_, nullptr, FALSE);
-                return 0;
+                GetKeyState(VK_CONTROL) >= 0) {
+                if (app->point_with_arrow(wParam, shift)) {
+                    InvalidateRect(app->hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                // Excel Enter mode: when typing directly onto a cell, arrow keys commit and move
+                if (!shift && app->direct_type_edit_ && app->inline_) {
+                    const int dr = (wParam == VK_DOWN ? 1 : (wParam == VK_UP ? -1 : 0));
+                    const int dc = (wParam == VK_RIGHT ? 1 : (wParam == VK_LEFT ? -1 : 0));
+                    app->finish_editor();
+                    app->commit_formula_bar(dr, dc);
+                    if (!app->editor_reopened_) SetFocus(app->hwnd_);
+                    InvalidateRect(app->hwnd_, nullptr, FALSE);
+                    return 0;
+                }
             }
             if (wParam == VK_RETURN) {
                 app->finish_editor();
@@ -7586,6 +7766,7 @@ private:
         }
         if (msg == WM_SYSKEYDOWN && app && wParam == VK_RETURN) { // Alt+Enter: line break inside the cell
             SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
+            app->editing_changed_ = true;
             app->hide_matches();
             return 0;
         }
@@ -8319,11 +8500,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app) app->resize(LOWORD(lParam), HIWORD(lParam));
             return 0;
         case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
             if (app) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 const bool light = app->light_theme();
                 SetTextColor(hdc, light ? RGB(15, 23, 42) : RGB(241, 245, 249));
-                SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(11, 18, 32));
+                SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(10, 15, 26));
                 return reinterpret_cast<LRESULT>(app->edit_bg_brush());
             }
             break;
@@ -8359,6 +8541,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->on_mouse_move(app->to_dip(GET_X_LPARAM(lParam)), app->to_dip(GET_Y_LPARAM(lParam)));
                 if (wParam & MK_LBUTTON) InvalidateRect(hwnd, nullptr, FALSE);
             }
+            return 0;
+        case WM_MOUSELEAVE:
+            if (app) app->on_mouse_leave();
             return 0;
         case WM_TIMER:
             if (app && wParam == 71) app->drag_tick();
@@ -8481,6 +8666,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     bool smoke_test = (lpCmdLine && std::wcsstr(lpCmdLine, L"--smoke-test") != nullptr);
+    // Activate ComCtl32 v6 Visual Styles declared in aegis_gui.manifest for all Win32 controls/dialogs
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
+    InitCommonControlsEx(&icc);
     // Per-monitor DPI awareness: Direct2D renders in DIPs, so text stays sharp at 125-200% scaling
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 

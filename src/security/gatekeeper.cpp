@@ -374,6 +374,121 @@ SecurityGatekeeper::ScientificBriefing SecurityGatekeeper::get_scientific_briefi
     return out;
 }
 
+SecurityGatekeeper::TidyToolResponse SecurityGatekeeper::tidy_sheet(
+    const CapabilityToken& tok,
+    const std::string& sheet,
+    bool dry_run,
+    const std::string& recipe_json) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    TidyToolResponse out;
+    out.dry_run = dry_run;
+    const std::string tid = tok.effective_token_id();
+
+    if (!is_sheet_allowed(tok, sheet)) {
+        out.ok = false;
+        out.error = "Access denied to sheet: " + sheet;
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    if (!wb_.get_sheet(sheet)) {
+        out.ok = false;
+        out.error = "Sheet not found: " + sheet;
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    if (!dry_run && tok.read_only) {
+        out.ok = false;
+        out.error = "Capability token is read-only (pass dry_run=true to analyze without mutating)";
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    if (!dry_run && !tok.allowed_sheets.empty()) {
+        const std::string tname = tidy_sheet_name(sheet);
+        const std::string dname = digest_sheet_name(sheet);
+        if (!is_sheet_allowed(tok, tname) || !is_sheet_allowed(tok, dname)) {
+            out.ok = false;
+            out.error = "Sheet-scoped token does not permit creating " + tname + " / " + dname;
+            audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+            return out;
+        }
+    }
+
+    out.analysis = TidyEngine::analyze(wb_, sheet);
+    if (!out.analysis.ok) {
+        out.ok = false;
+        out.error = out.analysis.error;
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    if (dry_run) {
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "dry-run",
+                      "Analyzed '" + sheet + "' (estimated " + std::to_string(out.analysis.estimated_tidy_rows) + " tidy rows)",
+                      true, ActorKind::AI, tid);
+        return out;
+    }
+
+    TidyRecipe recipe = out.analysis.suggested_recipe;
+    if (!recipe_json.empty()) {
+        std::string rerr;
+        auto parsed = TidyRecipe::from_json(recipe_json, rerr);
+        if (!parsed) {
+            out.ok = false;
+            out.error = "Invalid recipe_json: " + rerr;
+            audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+            return out;
+        }
+        recipe = std::move(*parsed);
+    }
+
+    out.result = TidyEngine::apply(wb_, sheet, recipe);
+    if (!out.result.ok) {
+        out.ok = false;
+        out.error = out.result.error;
+        audit_.append("agent:" + tok.session_id, "tidy_sheet", "main", out.error, false, ActorKind::AI, tid);
+        return out;
+    }
+    audit_.append("agent:" + tok.session_id, "tidy_sheet", "main",
+                  "Normalized '" + sheet + "' -> " + out.result.tidy_sheet + " (" +
+                  std::to_string(out.result.tidy_rows_written) + " rows, totals_match=" +
+                  (out.result.totals_match_exact ? "true" : "false") + ")",
+                  true, ActorKind::AI, tid);
+    return out;
+}
+
+bool SecurityGatekeeper::authorize_and_import_xlsx(
+    const CapabilityToken& tok,
+    const std::string& path,
+    const std::function<bool(Workbook&, std::string&, std::string&)>& loader,
+    std::string& out_error) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    const std::string tid = tok.effective_token_id();
+    if (tok.read_only) {
+        out_error = "Capability token is read-only";
+        audit_.append("agent:" + tok.session_id, "import_xlsx", "main", out_error, false, ActorKind::AI, tid);
+        return false;
+    }
+    if (!tok.allowed_sheets.empty()) {
+        out_error = "Sheet-scoped capability tokens cannot import external workbooks";
+        audit_.append("agent:" + tok.session_id, "import_xlsx", "main", out_error, false, ActorKind::AI, tid);
+        return false;
+    }
+    const std::string lower = ascii_lower(path);
+    if (!(lower.ends_with(".xlsx") || lower.ends_with(".xlsm"))) {
+        out_error = "Only .xlsx and .xlsm files are permitted by import_xlsx";
+        audit_.append("agent:" + tok.session_id, "import_xlsx", "main", out_error, false, ActorKind::AI, tid);
+        return false;
+    }
+    std::string summary;
+    if (!loader(wb_, summary, out_error)) {
+        audit_.append("agent:" + tok.session_id, "import_xlsx", "main", "Import failed: " + out_error, false, ActorKind::AI, tid);
+        return false;
+    }
+    keystore_.attach_to_workbook(wb_);
+    wasm_.attach_to_workbook(wb_);
+    audit_.append("agent:" + tok.session_id, "import_xlsx", "main", summary.empty() ? ("Imported " + path) : summary, true, ActorKind::AI, tid);
+    return true;
+}
+
 DebugEvalResult SecurityGatekeeper::debug_formula(const CapabilityToken& tok, const std::string& sheet, CellCoord coord) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!is_sheet_allowed(tok, sheet)) {

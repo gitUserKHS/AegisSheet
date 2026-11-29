@@ -158,9 +158,10 @@ struct JoinClause {
 };
 
 struct WhereExpr {
-    enum class Kind { And, Or, Not, Cmp, Like, IsNull };
+    enum class Kind { And, Or, Not, Cmp, Like, IsNull, IsNumeric };
     Kind kind = Kind::Cmp;
     bool is_not_null = false;
+    bool lhs_try_num = false;
     std::string op; // =, !=, <, <=, >, >=
     ColRef lhs;
     bool rhs_is_col = false;
@@ -511,8 +512,60 @@ private:
             return e;
         }
 
-        auto col = parse_col_ref();
-        if (!col) return nullptr;
+        if (peek().kind == SqlTokKind::Ident &&
+            (peek().upper == "ISNUMERIC" || peek().upper == "IS_NUMERIC") &&
+            peek(1).kind == SqlTokKind::LParen) {
+            advance(); // ISNUMERIC
+            advance(); // '('
+            auto c = parse_col_ref();
+            if (!c) return nullptr;
+            if (peek().kind != SqlTokKind::RParen) {
+                error = "Expected ')' after ISNUMERIC column";
+                return nullptr;
+            }
+            advance();
+            auto n = std::make_unique<WhereExpr>();
+            n->kind = WhereExpr::Kind::IsNumeric;
+            n->lhs = *c;
+            return n;
+        }
+
+        bool lhs_try_num = false;
+        std::optional<ColRef> col;
+        if (peek().kind == SqlTokKind::Ident &&
+            (peek().upper == "TRY_CAST" || peek().upper == "TO_NUMBER") &&
+            peek(1).kind == SqlTokKind::LParen) {
+            const std::string fn = advance().upper;
+            advance(); // '('
+            col = parse_col_ref();
+            if (!col) return nullptr;
+            if (fn == "TRY_CAST") {
+                if (!match_kw("AS")) {
+                    error = "Expected AS inside TRY_CAST(col AS NUMBER)";
+                    return nullptr;
+                }
+                if (peek().kind != SqlTokKind::Ident) {
+                    error = "Expected target type after AS in TRY_CAST";
+                    return nullptr;
+                }
+                const std::string ty = advance().upper;
+                if (ty != "NUMBER" && ty != "NUMERIC" && ty != "DECIMAL" &&
+                    ty != "DOUBLE" && ty != "FLOAT" && ty != "REAL" &&
+                    ty != "INT" && ty != "INTEGER") {
+                    error = "Unsupported TRY_CAST target type (use NUMBER/DECIMAL/DOUBLE/INT): " + ty;
+                    return nullptr;
+                }
+            }
+            if (peek().kind != SqlTokKind::RParen) {
+                error = "Expected ')' after " + fn;
+                return nullptr;
+            }
+            advance();
+            lhs_try_num = true;
+        } else {
+            col = parse_col_ref();
+            if (!col) return nullptr;
+        }
 
         if (match_kw("IS")) {
             bool is_not = match_kw("NOT");
@@ -523,6 +576,7 @@ private:
             auto n = std::make_unique<WhereExpr>();
             n->kind = WhereExpr::Kind::IsNull;
             n->is_not_null = is_not;
+            n->lhs_try_num = lhs_try_num;
             n->lhs = *col;
             return n;
         }
@@ -555,6 +609,7 @@ private:
 
         auto n = std::make_unique<WhereExpr>();
         n->kind = WhereExpr::Kind::Cmp;
+        n->lhs_try_num = lhs_try_num;
         n->op = op;
         n->lhs = *col;
 
@@ -661,21 +716,78 @@ bool match_like(std::string_view text, std::string_view pat) {
     return pi == pat.size();
 }
 
+// Total type rank for strict weak ordering in ORDER BY across mixed "Any" columns.
+// Placing Numeric highest ensures ORDER BY col DESC surfaces numeric values before
+// text footnotes/headers and empty cells, while preserving transitivity (no UB in std::sort).
+int value_sort_rank(const CellValue& v) noexcept {
+    if (v.is_empty()) return 0;
+    if (v.is_error()) return 1;
+    if (v.is_bool()) return 2;
+    if (v.is_string()) return 3;
+    if (v.is_date()) return 4;
+    if (v.is_numeric()) return 5;
+    return 3;
+}
+
+CellValue try_cast_to_number(const CellValue& v) {
+    if (v.is_numeric()) return v;
+    if (!v.is_string()) return CellValue::empty();
+    std::string_view sv = trim_sv(std::get<std::string>(v.data));
+    if (sv.empty()) return CellValue::empty();
+    // Strip optional thousands commas only when the remaining text is strictly numeric
+    std::string cleaned;
+    cleaned.reserve(sv.size());
+    for (char ch : sv) {
+        if (ch != ',') cleaned.push_back(ch);
+    }
+    if (cleaned.empty()) return CellValue::empty();
+    const char* first = cleaned.data();
+    const char* last = cleaned.data() + cleaned.size();
+    int64_t iv = 0;
+    if (cleaned.find('.') == std::string::npos && cleaned.find('e') == std::string::npos &&
+        cleaned.find('E') == std::string::npos) {
+        if (auto [p, ec] = std::from_chars(first, last, iv); ec == std::errc{} && p == last) {
+            return CellValue::from_int(iv);
+        }
+    }
+    if (auto dec = Decimal128::parse(cleaned)) {
+        return CellValue::from_decimal(*dec);
+    }
+    double dv = 0.0;
+    if (auto [p, ec] = std::from_chars(first, last, dv); ec == std::errc{} && p == last && std::isfinite(dv)) {
+        return CellValue::from_double(dv);
+    }
+    return CellValue::empty();
+}
+
 int compare_cell_values(const CellValue& a, const CellValue& b) {
-    if (a.is_empty() && b.is_empty()) return 0;
-    if (a.is_empty()) return -1;
-    if (b.is_empty()) return 1;
-    if (a.is_numeric() && b.is_numeric()) {
+    const int ra = value_sort_rank(a);
+    const int rb = value_sort_rank(b);
+    if (ra != rb) return ra < rb ? -1 : 1;
+    if (ra == 0) return 0; // both empty
+    if (ra == 5) { // both numeric
+        if ((a.is_int() || a.is_decimal()) && (b.is_int() || b.is_decimal())) {
+            const Decimal128 da = *a.as_decimal();
+            const Decimal128 db = *b.as_decimal();
+            if (da == db) return 0;
+            return da < db ? -1 : 1;
+        }
         double da = *a.as_double();
         double db = *b.as_double();
         if (std::abs(da - db) < 1e-12) return 0;
         return da < db ? -1 : 1;
     }
-    if (a.is_date() && b.is_date()) {
+    if (ra == 4) { // both date
         const auto& da = std::get<IsoDate>(a.data);
         const auto& db = std::get<IsoDate>(b.data);
         if (da == db) return 0;
         return da < db ? -1 : 1;
+    }
+    if (ra == 2) { // both bool
+        const bool ba = std::get<bool>(a.data);
+        const bool bb = std::get<bool>(b.data);
+        if (ba == bb) return 0;
+        return ba < bb ? -1 : 1;
     }
     std::string sa = a.to_raw_string();
     std::string sb = b.to_raw_string();
@@ -762,8 +874,18 @@ bool eval_where(
                 err = "Security policy forbids predicates on encrypted column: " + schema[static_cast<size_t>(idx)].meta.name;
                 return false;
             }
-            bool empty = row[static_cast<size_t>(idx)].is_empty();
+            const CellValue& raw = row[static_cast<size_t>(idx)];
+            const bool empty = expr.lhs_try_num ? try_cast_to_number(raw).is_empty() : raw.is_empty();
             return expr.is_not_null ? !empty : empty;
+        }
+        case WhereExpr::Kind::IsNumeric: {
+            int idx = resolve_col_index(schema, expr.lhs, err);
+            if (idx < 0) return false;
+            if (opts.forbid_encrypted_predicates && schema[static_cast<size_t>(idx)].meta.encrypted) {
+                err = "Security policy forbids predicates on encrypted column: " + schema[static_cast<size_t>(idx)].meta.name;
+                return false;
+            }
+            return row[static_cast<size_t>(idx)].is_numeric();
         }
         case WhereExpr::Kind::Like: {
             int idx = resolve_col_index(schema, expr.lhs, err);
@@ -783,7 +905,9 @@ bool eval_where(
                 err = "Security policy forbids predicates on encrypted column: " + schema[static_cast<size_t>(lidx)].meta.name;
                 return false;
             }
-            const CellValue& lv = row[static_cast<size_t>(lidx)];
+            CellValue lv = expr.lhs_try_num
+                ? try_cast_to_number(row[static_cast<size_t>(lidx)])
+                : row[static_cast<size_t>(lidx)];
             CellValue rv = expr.rhs_lit;
             if (expr.rhs_is_col) {
                 int ridx = resolve_col_index(schema, expr.rhs_col, err);
@@ -794,7 +918,11 @@ bool eval_where(
                 }
                 rv = row[static_cast<size_t>(ridx)];
             }
-            if (lv.is_empty() || rv.is_empty()) return false;
+            if (lv.is_empty() || rv.is_empty() || lv.is_error() || rv.is_error()) return false;
+            // Type-safe comparison on mixed "Any" columns: never compare non-numeric text/footnotes
+            // lexicographically against numeric literals (e.g. Korean strings > 1000000000000).
+            if (lv.is_numeric() != rv.is_numeric()) return false;
+            if (lv.is_date() != rv.is_date()) return false;
             int c = compare_cell_values(lv, rv);
             if (expr.op == "=") return c == 0;
             if (expr.op == "!=") return c != 0;

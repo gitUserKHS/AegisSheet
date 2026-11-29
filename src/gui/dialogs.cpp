@@ -374,7 +374,7 @@ std::optional<std::string> prompt_text_dialog(
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = prompt_wnd_proc;
         wc.hInstance = hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"AegisPromptModalClass";
         RegisterClassExW(&wc);
@@ -443,7 +443,7 @@ std::optional<std::string> prompt_multiline_dialog(
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = prompt_wnd_proc;
         wc.hInstance = hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"AegisMultiPromptModalClass";
         RegisterClassExW(&wc);
@@ -629,7 +629,7 @@ ColumnDialogResult column_schema_dialog(
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = col_dlg_proc;
         wc.hInstance = hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"AegisColSchemaModalClass";
         RegisterClassExW(&wc);
@@ -937,7 +937,7 @@ ProposalReviewResult proposal_review_dialog(
         wc.lpfnWndProc = proc;
         wc.hInstance = hinst;
         wc.lpszClassName = L"AegisProposalReviewDlg";
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
         registered = true;
@@ -1180,7 +1180,7 @@ std::optional<std::map<FullCellKey, MergeResolution>> merge_conflicts_dialog(
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = merge_dlg_proc;
         wc.hInstance = hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"AegisMergeConflictDlgClass";
         RegisterClassExW(&wc);
@@ -1369,7 +1369,7 @@ int form_dialog(HWND owner, const std::wstring& title, std::vector<FormField>& f
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = form_wnd_proc;
         wc.hInstance = hinst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"AegisFormModalClass";
         RegisterClassExW(&wc);

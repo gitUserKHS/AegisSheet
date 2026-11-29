@@ -1,4 +1,5 @@
 #include "mcp/mcp_server.hpp"
+#include "io/xlsx.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -220,9 +221,9 @@ JsonValue McpServer::build_tools_list() const {
     }
     {
         JsonValue p = JsonValue::object();
-        p["sql"] = make_prop("string", "SQL SELECT/JOIN/WHERE/GROUP BY/ORDER BY/LIMIT query over sheets");
+        p["sql"] = make_prop("string", "SQL SELECT/JOIN/WHERE/GROUP BY/ORDER BY/LIMIT query over sheets (supports ISNUMERIC(col), TRY_CAST(col AS NUMBER), and type-safe mixed-column comparisons)");
         tools.push_back(make_tool("query_sql",
-            "Executes a read-only SQL query over sheets with encrypted column side-channel protection.",
+            "Executes a read-only SQL query over sheets with encrypted column side-channel protection and type-safe mixed-column comparison/sorting.",
             std::move(p), {"sql"}));
     }
     {
@@ -291,6 +292,23 @@ JsonValue McpServer::build_tools_list() const {
         tools.push_back(make_tool("get_scientific_briefing",
             "Token-efficient scientific data briefing: 3-Layer schema provenance, AVX2 ColumnProfile (missing %, distinct, 5-number summary, IQR/MAD outliers, top-5), duplicate clusters, Pearson correlations, and bloat summary. Encrypted columns are always masked as ****.",
             std::move(p), {"sheet"}));
+    }
+    {
+        JsonValue p = JsonValue::object();
+        p["sheet"] = make_prop("string", "Source sheet name to analyze or normalize");
+        p["dry_run"] = make_prop("boolean", "If true, only analyze layout and return suggested TidyRecipe without modifying the workbook (works in read-only mode)");
+        p["recipe_json"] = make_prop("string", "Optional TidyRecipe JSON from a prior dry_run or template; omitted = auto-detect");
+        tools.push_back(make_tool("tidy_sheet",
+            "Non-destructive 3-Layer Tidy Data normalization: skips title rows, flattens merged/multi-row headers, separates subtotals, unpivots wide period columns, marks source as read-only RawSnapshot, and builds _Tidy_<Sheet> + _Digest_<Sheet> with Decimal128 subtotal reconciliation.",
+            std::move(p), {"sheet"}));
+    }
+    {
+        JsonValue p = JsonValue::object();
+        p["path"] = make_prop("string", "Absolute or relative path to a local .xlsx or .xlsm Excel workbook");
+        p["replace_workbook"] = make_prop("boolean", "If true, replaces existing sheets instead of appending (default false)");
+        tools.push_back(make_tool("import_xlsx",
+            "Imports sheets from an Excel (.xlsx/.xlsm) file directly into the session with zero-trust ZIP bomb, zip-slip, and XXE guards.",
+            std::move(p), {"path"}));
     }
     {
         JsonValue p = JsonValue::object();
@@ -737,6 +755,115 @@ JsonValue McpServer::call_tool(const std::string& name, const JsonValue& args) {
             warns.push_back(std::move(wo));
         }
         obj["prompt_injection_warnings"] = std::move(warns);
+        return make_tool_response(obj, false);
+    }
+
+    if (name == "tidy_sheet") {
+        const auto* sh_v = args.get("sheet");
+        if (!sh_v || !sh_v->as_string()) {
+            JsonValue e = JsonValue::object(); e["error"] = "Missing required 'sheet' string";
+            return make_tool_response(e, true);
+        }
+        bool dry_run = false;
+        if (const auto* dr = args.get("dry_run"); dr && dr->as_bool()) dry_run = *dr->as_bool();
+        std::string recipe_json;
+        if (const auto* rj = args.get("recipe_json"); rj && rj->as_string()) recipe_json = *rj->as_string();
+
+        auto tr = gk_.tidy_sheet(token_, *sh_v->as_string(), dry_run, recipe_json);
+        JsonValue obj = JsonValue::object();
+        obj["ok"] = tr.ok;
+        obj["dry_run"] = tr.dry_run;
+        if (!tr.ok) {
+            obj["error"] = tr.error;
+            return make_tool_response(obj, true);
+        }
+        obj["raw_sheet"] = tr.analysis.source_sheet;
+        obj["detected_wide_periods"] = tr.analysis.detected_wide_periods;
+        obj["estimated_tidy_rows"] = static_cast<int64_t>(tr.analysis.estimated_tidy_rows);
+        obj["subtotal_rows_detected"] = static_cast<int64_t>(tr.analysis.subtotal_rows.size());
+        JsonArray skipped;
+        for (uint64_t r : tr.analysis.skipped_title_rows) skipped.emplace_back(static_cast<int64_t>(r));
+        obj["skipped_title_rows"] = std::move(skipped);
+        if (dry_run) {
+            obj["recipe_json"] = tr.analysis.suggested_recipe.to_json();
+            return make_tool_response(obj, false);
+        }
+        obj["tidy_sheet"] = tr.result.tidy_sheet;
+        obj["digest_sheet"] = tr.result.digest_sheet;
+        obj["source_data_rows"] = static_cast<int64_t>(tr.result.source_data_rows);
+        obj["subtotal_rows_excluded"] = static_cast<int64_t>(tr.result.subtotal_rows_excluded);
+        obj["tidy_rows_written"] = static_cast<int64_t>(tr.result.tidy_rows_written);
+        obj["tidy_grand_total"] = tr.result.tidy_grand_total.to_string();
+        if (tr.result.raw_subtotal_grand_total.has_value()) {
+            obj["raw_subtotal_grand_total"] = tr.result.raw_subtotal_grand_total->to_string();
+        }
+        obj["totals_match_exact"] = tr.result.totals_match_exact;
+        JsonArray mismatched;
+        for (uint32_t c : tr.result.mismatched_columns) mismatched.emplace_back(static_cast<int64_t>(c));
+        obj["mismatched_columns"] = std::move(mismatched);
+        obj["recipe_json"] = tr.result.applied_recipe.to_json();
+        if (on_change_cb_) on_change_cb_(true);
+        if (persist_) {
+            std::string error;
+            if (!persist_(error)) {
+                obj["warning"] = "Applied in memory, save failed: " + error;
+            }
+        }
+        return make_tool_response(obj, false);
+    }
+
+    if (name == "import_xlsx") {
+        const auto* path_v = args.get("path");
+        if (!path_v || !path_v->as_string() || path_v->as_string()->empty()) {
+            JsonValue e = JsonValue::object(); e["error"] = "Missing required 'path' string";
+            return make_tool_response(e, true);
+        }
+        bool replace_wb = false;
+        if (const auto* rv = args.get("replace_workbook"); rv && rv->as_bool()) replace_wb = *rv->as_bool();
+
+        io::XlsxImportReport rep;
+        std::string gerr;
+        bool ok = gk_.authorize_and_import_xlsx(
+            token_,
+            *path_v->as_string(),
+            [&](Workbook& wb, std::string& summary, std::string& err) -> bool {
+                if (replace_wb) {
+                    Workbook fresh;
+                    rep = io::import_xlsx_file(fresh, *path_v->as_string());
+                    if (!rep.ok) { err = rep.error; return false; }
+                    wb = std::move(fresh);
+                } else {
+                    rep = io::import_xlsx_file(wb, *path_v->as_string());
+                    if (!rep.ok) { err = rep.error; return false; }
+                }
+                summary = "Imported " + std::to_string(rep.sheets.size()) + " sheet(s), " +
+                          std::to_string(rep.cells) + " cells from " + *path_v->as_string();
+                return true;
+            },
+            gerr);
+
+        JsonValue obj = JsonValue::object();
+        obj["ok"] = ok;
+        if (!ok) {
+            obj["error"] = gerr;
+            return make_tool_response(obj, true);
+        }
+        JsonArray sheets;
+        for (const auto& s : rep.sheets) sheets.emplace_back(s);
+        obj["sheets"] = std::move(sheets);
+        obj["cells"] = static_cast<int64_t>(rep.cells);
+        obj["formulas"] = static_cast<int64_t>(rep.formulas);
+        obj["formulas_as_values"] = static_cast<int64_t>(rep.formulas_as_values);
+        JsonArray warns;
+        for (const auto& w : rep.warnings) warns.emplace_back(w);
+        obj["warnings"] = std::move(warns);
+        if (on_change_cb_) on_change_cb_(true);
+        if (persist_) {
+            std::string error;
+            if (!persist_(error)) {
+                obj["warning"] = "Imported in memory, save failed: " + error;
+            }
+        }
         return make_tool_response(obj, false);
     }
 
