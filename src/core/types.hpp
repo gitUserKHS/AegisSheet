@@ -58,6 +58,9 @@ struct Decimal128 {
     [[nodiscard]] Decimal128 operator-(const Decimal128& rhs) const;
     [[nodiscard]] Decimal128 operator*(const Decimal128& rhs) const;
     [[nodiscard]] std::optional<Decimal128> checked_div(const Decimal128& rhs) const;
+    // operator+ throws std::overflow_error past the 128-bit range; aggregations running on
+    // recalculation worker threads use this instead and report the overflow as a value
+    [[nodiscard]] std::optional<Decimal128> checked_add(const Decimal128& rhs) const noexcept;
     [[nodiscard]] Decimal128 operator/(const Decimal128& rhs) const;
 };
 
@@ -358,6 +361,10 @@ struct ParseResult {
 [[nodiscard]] std::u32string utf8_to_u32(std::string_view s);
 [[nodiscard]] std::string u32_to_utf8(std::u32string_view s);
 [[nodiscard]] size_t utf8_length(std::string_view s) noexcept;
+// A unit conversion factor as an exact Decimal128, or nullopt when 9 fraction digits cannot hold
+// it (mm^4 -> m^4 is 1e-12, which would round to 0); callers then use double arithmetic or refuse.
+[[nodiscard]] std::optional<Decimal128> exact_decimal_factor(double factor) noexcept;
+
 // Strict RFC 3629 check: rejects truncated sequences, overlong forms, surrogates and code points > U+10FFFF
 [[nodiscard]] bool is_valid_utf8(std::string_view s) noexcept;
 

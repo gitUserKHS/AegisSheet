@@ -713,7 +713,10 @@ struct NumericAgg {
             if (*dv < mn) { mn = *dv; min_cv = cv; }
             if (*dv > mx) { mx = *dv; max_cv = cv; }
         }
-        if (exact_val) dec_sum = dec_sum + *cv.as_decimal();
+        if (exact_val) {
+            if (auto next = dec_sum.checked_add(*cv.as_decimal())) dec_sum = *next;
+            else exact = false; // beyond Decimal128: the double sum is the best available
+        }
         ++count;
     }
 

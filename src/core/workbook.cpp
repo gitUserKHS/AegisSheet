@@ -441,6 +441,12 @@ EvalContext Workbook::make_eval_context(
         if (effective.empty()) {
             return res;
         }
+        // Extremes over proposed values: the general function reads every cell through the
+        // overlay and keeps Decimal128 exact (dec_min/dec_max here describe the stored cells)
+        if (op == AggOp::Min || op == AggOp::Max) {
+            res.needs_general = true;
+            return res;
+        }
 
         // Apply staging + cascaded overlay delta on top of AVX2 column aggregate
         for (const auto& [row, new_val] : effective) {
@@ -457,7 +463,11 @@ EvalContext Workbook::make_eval_context(
                 if (res.count > 0) --res.count;
             }
             if (!new_val.is_empty() && new_val.is_numeric()) {
-                if (res.used_decimal && new_val.as_decimal()) res.dec_sum = res.dec_sum + *new_val.as_decimal();
+                if (res.used_decimal && new_val.as_decimal()) {
+                    auto next = res.dec_sum.checked_add(*new_val.as_decimal());
+                    if (!next) { res.error = ErrorCode::Num; return res; }
+                    res.dec_sum = *next;
+                }
                 else if (res.used_decimal) res.used_decimal = false;
                 res.sum += new_val.as_double().value_or(0.0);
                 ++res.count;

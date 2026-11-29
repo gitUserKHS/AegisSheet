@@ -82,6 +82,26 @@ CsvImportReport import_csv_safe(
         rep.error = "CSV exceeds maximum file size limit";
         return rep;
     }
+    // Excel's "CSV UTF-8" starts with a BOM; it is not part of the first header name
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+        static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+        bytes = bytes.subspan(3);
+    }
+    // Plain "CSV" from a Korean Excel is CP949 (the system ANSI code page). Stored as is, those
+    // bytes would make the saved .aegis invalid UTF-8 and impossible to reopen.
+    std::string converted;
+    if (!is_valid_utf8(std::string_view(bytes.data(), bytes.size()))) {
+        auto utf8 = ansi_to_utf8(std::string_view(bytes.data(), bytes.size()));
+        if (!utf8 || !is_valid_utf8(*utf8)) {
+            rep.ok = false;
+            rep.error = "CSV is neither UTF-8 nor text in the system code page";
+            return rep;
+        }
+        converted = std::move(*utf8);
+        bytes = std::span<const char>(converted.data(), converted.size());
+        rep.converted_from_ansi = true;
+        rep.warnings.push_back("Converted from the system code page (e.g. CP949) to UTF-8");
+    }
 
     // Parse RFC-4180 CSV with strict bounds via std::span<const char>
     std::vector<std::vector<std::string>> rows;
@@ -168,20 +188,20 @@ CsvImportReport import_csv_safe(
         }
     }
 
-    // Neutralize formula injections before schema inference or storage!
-    for (size_t r = start_row; r < rows.size(); ++r) {
-        for (size_t c = 0; c < rows[r].size(); ++c) {
-            if (opts.neutralize_formula_injection && is_formula_injection_payload(rows[r][c])) {
-                rows[r][c] = neutralize_csv_field(rows[r][c]);
-                ++rep.neutralized_injections;
+    // Fields are stored as values and never compiled into formulas, so formula-like text is kept
+    // exactly as written (prefixing "'" here corrupted "+82-10-...", "-50 kg" and "@user").
+    // export_csv_safe() neutralises such fields when the data goes back out to a CSV file.
+    if (opts.neutralize_formula_injection) {
+        for (size_t r = start_row; r < rows.size(); ++r) {
+            for (const auto& f : rows[r]) {
+                if (is_formula_injection_payload(f)) ++rep.neutralized_injections;
             }
         }
-    }
-
-    if (rep.neutralized_injections > 0) {
-        rep.warnings.push_back(
-            "Neutralized " + std::to_string(rep.neutralized_injections) +
-            " potential CSV formula injection payload(s).");
+        if (rep.neutralized_injections > 0) {
+            rep.warnings.push_back(
+                std::to_string(rep.neutralized_injections) +
+                " formula-like field(s) kept as plain text (never evaluated)");
+        }
     }
 
     // ---- Schema contract: split rows into loaded and quarantined ----
@@ -262,6 +282,7 @@ CsvImportReport import_csv_safe(
             bool all_double = true;
             bool all_date = true;
             bool any_leading_zero_code = false;
+            bool any_unit = false; // "-50 kg": an Int64/Double column would keep -50 and drop the unit
 
             for (size_t r = start_row; r < rows.size(); ++r) {
                 if (!keep[r] || c >= rows[r].size()) continue;
@@ -275,12 +296,14 @@ CsvImportReport import_csv_safe(
                 if (!IsoDate::parse(v).has_value()) all_date = false;
                 auto pr_int = parse_strict_value(v, StrongType::Int64);
                 if (!pr_int.ok) all_int = false;
+                if (pr_int.ok && !pr_int.value.unit.is_empty()) any_unit = true;
                 auto pr_dbl = parse_strict_value(v, StrongType::Double);
                 if (!pr_dbl.ok) all_double = false;
             }
 
             if (!all_empty) {
                 if (any_leading_zero_code) cs.type = StrongType::String;
+                else if (any_unit) cs.type = StrongType::Any; // keeps each value with its own unit
                 else if (all_date) cs.type = StrongType::IsoDate;
                 else if (all_int) cs.type = StrongType::Int64;
                 else if (all_double) cs.type = StrongType::Double;

@@ -141,7 +141,7 @@ endif()
 
 if(WIN32 AND AEGIS_BUILD_GUI)
     add_executable(aegis_gui WIN32 src/gui/gui_main.cpp src/gui/dialogs.cpp)
-    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32)
+    target_link_libraries(aegis_gui PRIVATE aegis_mcp d2d1 dwrite bcrypt advapi32 user32 gdi32 shell32 comdlg32 comctl32 imm32)
 
     set(AEGIS_DEPLOY_DIR "C:/AegisSheet" CACHE PATH "Automatic deployment directory (empty to disable)")
     install(TARGETS aegis_gui aegis_cli aegis_mcp_server

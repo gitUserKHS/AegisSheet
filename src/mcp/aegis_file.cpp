@@ -529,7 +529,14 @@ bool save_aegis_file(
         root["scenario_branches"] = std::move(sbarr);
     }
 
-    const std::string payload = root.dump(2);
+    // Compact JSON: indenting put every [row, value] pair on four lines and made a 2-million-row
+    // sheet larger than the reader accepts. A file the reader would refuse is never written.
+    const std::string payload = root.dump();
+    if (payload.size() > kMaxAegisFileBytes) {
+        out_error = "Workbook too large for one .aegis file (" + std::to_string(payload.size() >> 20) +
+                    " MiB > " + std::to_string(kMaxAegisFileBytes >> 20) + " MiB); split it into several workbooks";
+        return false;
+    }
     return security::atomic_write_file_utf8(utf8_path, payload, out_error, expected_version);
 }
 
@@ -546,7 +553,7 @@ bool load_aegis_file(
         return false;
     }
     auto sz = ifs.tellg();
-    if (sz <= 0 || sz > 512LL * 1024 * 1024) {
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxAegisFileBytes) {
         out_error = "Invalid .aegis file size";
         return false;
     }

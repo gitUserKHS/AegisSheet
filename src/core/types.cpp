@@ -198,10 +198,27 @@ Decimal128 Decimal128::from_int64(int64_t v) {
 std::optional<Decimal128> Decimal128::from_double(double v) {
     if (!std::isfinite(v)) return std::nullopt;
     if (std::abs(v) > 1e27) return std::nullopt;
+    // to_chars is locale-independent: snprintf would write "1,5" under a comma-decimal C locale
     char buf[128]{};
-    int len = std::snprintf(buf, sizeof(buf), "%.9f", v);
-    if (len <= 0 || len >= static_cast<int>(sizeof(buf))) return std::nullopt;
-    return parse(std::string_view(buf, static_cast<size_t>(len)));
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, 9);
+    if (ec != std::errc{}) return std::nullopt;
+    return parse(std::string_view(buf, static_cast<size_t>(ptr - buf)));
+}
+
+std::optional<Decimal128> exact_decimal_factor(double factor) noexcept {
+    auto f = Decimal128::from_double(factor);
+    if (!f || f->is_zero()) return std::nullopt;
+    const double back = f->to_double();
+    if (std::abs(back - factor) > std::abs(factor) * 1e-12) return std::nullopt;
+    return f;
+}
+
+std::optional<Decimal128> Decimal128::checked_add(const Decimal128& rhs) const noexcept {
+    try {
+        return *this + rhs;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::optional<Decimal128> Decimal128::parse(std::string_view raw) {
@@ -801,7 +818,10 @@ std::optional<Unit> Unit::parse(std::string_view raw) {
         }
 
         if (sep == std::string_view::npos) break;
-        in_denom = (s[sep] == '/');
+        // Everything after the first '/' is in the denominator ("W/m*K" = W/(m*K), the engineering
+        // convention). build_canonical_symbol writes "kg/m*s^2" for kg/(m*s^2), so reading the
+        // '*' as a return to the numerator turned s^-2 into s^+2 on every round trip.
+        in_denom = in_denom || (s[sep] == '/');
         i = sep + 1;
     }
 
@@ -990,8 +1010,8 @@ std::string CellValue::to_raw_string() const {
             return std::to_string(static_cast<int64_t>(v));
         }
         char buf[64]{};
-        std::snprintf(buf, sizeof(buf), "%.10g", v);
-        return std::string(buf);
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 10);
+        return ec == std::errc{} ? std::string(buf, ptr) : std::string();
     }
     if (is_decimal()) return std::get<Decimal128>(data).to_string();
     if (is_string()) return std::get<std::string>(data);
@@ -1010,8 +1030,8 @@ std::string format_double_roundtrip(double v) {
     auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed);
     if (ec != std::errc{}) {
         char tmp[64]{};
-        std::snprintf(tmp, sizeof(tmp), "%.17g", v);
-        return std::string(tmp);
+        auto [p2, ec2] = std::to_chars(tmp, tmp + sizeof(tmp), v, std::chars_format::general, 17);
+        return ec2 == std::errc{} ? std::string(tmp, p2) : std::string();
     }
     return std::string(buf.data(), ptr);
 }
@@ -1031,8 +1051,8 @@ std::string CellValue::to_text_value() const {
         double v = std::get<double>(data);
         if (std::floor(v) == v && std::abs(v) < 1e15) return std::to_string(static_cast<int64_t>(v));
         char buf[64]{};
-        std::snprintf(buf, sizeof(buf), "%.15g", v);
-        return std::string(buf);
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 15);
+        return ec == std::errc{} ? std::string(buf, ptr) : std::string();
     }
     return to_raw_string();
 }
@@ -1300,11 +1320,21 @@ ParseResult parse_strict_value(std::string_view raw, StrongType target_type, con
                     "Invalid Decimal128 literal (got '" + std::string(num_sv) + "')"};
         }
         if (inline_unit.has_value() && !col_unit.is_empty() && !(eff_unit == col_unit)) {
-            auto factor = Decimal128::from_double(eff_unit.conversion_factor_to(col_unit));
-            if (factor) {
-                *dec = *dec * *factor;
-                eff_unit = col_unit;
+            const double conv = eff_unit.conversion_factor_to(col_unit);
+            std::optional<Decimal128> converted;
+            if (auto factor = exact_decimal_factor(conv)) {
+                try { converted = *dec * *factor; } catch (...) {}
+            } else if (auto d = Decimal128::from_double(dec->to_double() * conv)) {
+                const double want = dec->to_double() * conv;
+                if (!d->is_zero() && std::abs(d->to_double() - want) <= std::abs(want) * 1e-9) converted = d;
             }
+            if (!converted) {
+                return {false, CellValue::from_error(ErrorCode::TypeError),
+                        "The value cannot be stored exactly in " + col_unit.to_string() +
+                        " (Decimal128 keeps 9 decimal places)"};
+            }
+            *dec = *converted;
+            eff_unit = col_unit;
         }
         return {true, CellValue::from_decimal(*dec, eff_unit), ""};
     }

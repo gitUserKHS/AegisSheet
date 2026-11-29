@@ -332,7 +332,12 @@ bool test_safe_io_and_parsers() {
     EXPECT_TRUE(rep.ok);
     EXPECT_EQ(rep.neutralized_injections, 3ULL);
     EXPECT_EQ(wb.get_display_value("Imported", {0, 0}), "00123");
-    EXPECT_EQ(wb.get_display_value("Imported", {0, 1}), "'=cmd|'/C calc'!A0");
+    // Kept exactly as written and stored as text: an import never compiles a formula
+    EXPECT_EQ(wb.get_display_value("Imported", {0, 1}), "=cmd|'/C calc'!A0");
+    EXPECT_TRUE(!wb.get_sheet("Imported")->columns[1].get_formula(0).has_value());
+    EXPECT_EQ(wb.get_display_value("Imported", {1, 1}), "+1+1");
+    // ...and neutralised only when written back out to CSV
+    EXPECT_TRUE(aegis::security::export_csv_safe(wb, "Imported", true, false).find("'=cmd") != std::string::npos);
     EXPECT_EQ(wb.get_display_value("Imported", {0, 2}), "-45.5"); // valid negative number NOT broken!
     EXPECT_EQ(wb.get_display_value("Imported", {1, 0}), "1-2");
 
@@ -3518,7 +3523,7 @@ bool test_phase2_review_fixes() {
         std::ifstream ifs(path, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         ifs.close();
-        const size_t at = text.find("\"enc\": true");
+        const size_t at = text.find("\"enc\":true");
         EXPECT_TRUE(at != std::string::npos);
         text.insert(at, "\"bhash\": \"redacted:0123456789abcdef0123456789abcdef\", ");
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -4149,6 +4154,136 @@ bool test_phase5_review_fixes() {
     return true;
 }
 
+// 52. Code review round 3 (P0): CSV values kept verbatim + BOM/CP949, JSONL UTF-8 safety, compact
+//     .aegis, exact single-range aggregates, unit round trip, exact decimal literals, overflow safety
+bool test_review3_p0_data_integrity() {
+    using namespace aegis;
+
+    // --- CSV import keeps values exactly; BOM and system code page handled ---
+    {
+        Workbook wb;
+        const std::string csv = std::string("\xEF\xBB\xBF") +
+            "Phone,Handle,Weight,Amount\n"
+            "+82-10-1234-5678,@user,-50 kg,\"-1,000\"\n";
+        auto rep = security::import_csv_safe(wb, "C", csv);
+        EXPECT_TRUE(rep.ok);
+        const Sheet* sh = wb.get_sheet("C");
+        EXPECT_EQ(sh->columns[0].schema.name, std::string("Phone")); // no BOM bytes in the header
+        EXPECT_EQ(wb.get_display_value("C", {0, 0}), std::string("+82-10-1234-5678"));
+        EXPECT_EQ(wb.get_display_value("C", {0, 1}), std::string("@user"));
+        EXPECT_EQ(wb.get_display_value("C", {0, 2}), std::string("-50 kg"));
+        EXPECT_TRUE(wb.get_display_value("C", {0, 3}).find('\'') == std::string::npos);
+#ifdef _WIN32
+        if (GetACP() == 949) {
+            Workbook wk;
+            const std::string cp949 = "\xC0\xCC\xB8\xA7\n\xC7\xD1\xB1\xDB\n"; // "이름\n한글" in CP949
+            auto r2 = security::import_csv_safe(wk, "K", cp949);
+            EXPECT_TRUE(r2.ok && r2.converted_from_ansi);
+            EXPECT_EQ(wk.get_sheet("K")->columns[0].schema.name, std::string("이름"));
+            EXPECT_EQ(wk.get_display_value("K", {0, 0}), std::string("한글"));
+        }
+#endif
+    }
+
+    // --- JSONL never stores invalid UTF-8 (a saved .aegis must reopen) ---
+    {
+        std::istringstream iss(std::string("{\"a\":\"ok\"}\n{\"a\":\"\xFF\xFE\"}\n{\"a\":\"\\ud800x\"}\n"));
+        Workbook wb;
+        auto rep = io::import_jsonl_stream(wb, "J", iss);
+        EXPECT_TRUE(rep.ok);
+        EXPECT_EQ(rep.rows_loaded, 2ULL);            // the raw 0xFF line is skipped
+        EXPECT_EQ(rep.malformed_lines_skipped, 1ULL);
+        EXPECT_EQ(wb.get_display_value("J", {1, 0}), std::string("\xEF\xBF\xBDx")); // lone surrogate -> U+FFFD
+        const auto path = std::filesystem::temp_directory_path() / "aegis_r3_jsonl.aegis";
+        const std::string p8 = security::fs_path_to_utf8(path);
+        security::CryptoKeyStore ks;
+        std::string err;
+        EXPECT_TRUE(mcp::save_aegis_file(wb, ks, p8, err));
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            EXPECT_TRUE(text.find("\n  ") == std::string::npos); // compact JSON
+        }
+        Workbook back;
+        security::CryptoKeyStore ks2;
+        EXPECT_TRUE(mcp::load_aegis_file(back, ks2, p8, err));
+        EXPECT_EQ(back.get_display_value("J", {0, 0}), std::string("ok"));
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    // --- Single-range aggregates agree with the cell-by-cell functions ---
+    {
+        Workbook wb;
+        wb.create_sheet("D", {
+            {"Dt", StrongType::IsoDate, {}, false, ""},
+            {"Any", StrongType::Any, {}, false, ""},
+            {"Dbl", StrongType::Double, {}, false, ""},
+            {"Dec", StrongType::Decimal128, {}, false, ""},
+            {"Out", StrongType::Any, {}, false, ""},
+            {"G", StrongType::Decimal128, *Unit::parse("g"), false, ""},
+            {"KG", StrongType::Decimal128, *Unit::parse("kg"), false, ""},
+            {"Big", StrongType::Decimal128, {}, false, ""}
+        });
+        wb.set_cell("D", {0, 0}, "2026-01-01");
+        wb.set_cell("D", {1, 0}, "2026-03-01");
+        wb.set_cell("D", {0, 1}, "100 kg");
+        wb.set_cell("D", {1, 1}, "200 m");
+        wb.set_cell("D", {0, 2}, "1.5");
+        wb.set_cell("D", {1, 2}, "2.5");
+        wb.set_cell("D", {0, 3}, "10");
+        wb.set_cell("D", {1, 3}, "20");
+        wb.set_cell("D", {0, 5}, "500");
+        wb.set_cell("D", {0, 6}, "2");
+        wb.set_cell("D", {0, 7}, "12345678901234567.123456789");
+        wb.set_cell("D", {1, 7}, "12345678901234567.123456788");
+        auto f = [&](uint64_t r, const char* formula) {
+            wb.set_cell("D", {r, 4}, formula);
+            return wb.get_display_value("D", {r, 4});
+        };
+        EXPECT_EQ(f(0, "=COUNT(A1:A2)"), std::string("2"));
+        EXPECT_EQ(f(1, "=MAX(A1:A2)"), std::string("2026-03-01"));
+        EXPECT_EQ(f(2, "=SUM(B1:B2)"), std::string("#UNIT!"));
+        EXPECT_EQ(f(3, "=SUM(C1:D2)"), std::string("34"));
+        EXPECT_EQ(f(4, "=SUM(F1:G1)"), std::string("2500 g"));
+        EXPECT_EQ(f(5, "=MAX(H1:H2)"), std::string("12345678901234567.123456789"));
+        EXPECT_EQ(f(6, "=SUM(C1:C2)"), std::string("4")); // plain numeric column keeps the fast path
+        EXPECT_EQ(f(7, "=0.1+0.2-0.3"), std::string("0"));
+        EXPECT_TRUE(wb.get_cell_value("D", {7, 4}).is_decimal());
+    }
+
+    // --- Decimal128 overflow is a #NUM! value, never an exception on a recalculation thread ---
+    {
+        Workbook wb;
+        wb.create_sheet("O", {{"V", StrongType::Decimal128, {}, false, ""}, {"S", StrongType::Any, {}, false, ""}});
+        EXPECT_TRUE(wb.set_cell("O", {0, 0}, "300000000000000000000000000000").ok);
+        EXPECT_TRUE(wb.set_cell("O", {1, 0}, "300000000000000000000000000000").ok);
+        wb.set_cell("O", {0, 1}, "=SUM(A1:A2)");
+        EXPECT_EQ(wb.get_display_value("O", {0, 1}), std::string("#NUM!"));
+    }
+
+    // --- Units: compound denominators survive a round trip; tiny factors are not rounded to 0 ---
+    {
+        auto u = Unit::parse("kg/m*s^2");
+        EXPECT_TRUE(u.has_value());
+        EXPECT_TRUE(u->mass == 1 && u->length == -1 && u->time == -2);
+        auto again = Unit::parse(u->to_string());
+        EXPECT_TRUE(again && again->same_dimensions(*u));
+
+        Workbook wb;
+        wb.create_sheet("I", {{"Area4", StrongType::Decimal128, *Unit::parse("m^4"), false, ""},
+                              {"X", StrongType::Any, {}, false, ""}});
+        auto r = wb.set_cell("I", {0, 0}, "5 mm^4");
+        EXPECT_TRUE(!r.ok); // 5e-12 m^4 cannot be stored with 9 decimals: refused, not stored as 0
+        EXPECT_TRUE(wb.set_cell("I", {0, 1}, "2 mm^4").ok);
+        EXPECT_TRUE(wb.set_cell("I", {1, 1}, "1 m^4").ok);
+        wb.set_cell("I", {2, 1}, "=B2+B1");
+        const CellValue sum = wb.get_cell_value("I", {2, 1});
+        EXPECT_TRUE(sum.is_numeric() && *sum.as_double() > 1.0); // 1 m^4 + 2e-12 m^4, not 1 + 0
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::cout << "[RUN ] " << name << std::endl; // flushed, so a crash still shows which suite was running
     if (fn()) {
@@ -4215,6 +4350,7 @@ int main() {
     run_test("49. Local Scenario Branches, 3-Way Diff/Merge (Values/Formulas/Styles) & Persistence", test_scenario_branches_and_three_way_merge);
     run_test("50. Platform Abstraction (Crypto/IO) & Fail-Closed Encrypted Scenario Safety", test_platform_abstraction_and_encrypted_branch_safety);
     run_test("51. Review fixes: branch-safe column encryption, merge encryption guard (+ branch switch keeps sheet metadata)", test_phase5_review_fixes);
+    run_test("52. Review round 3 (P0): CSV/JSONL encodings, compact .aegis, exact aggregates, units, overflow", test_review3_p0_data_integrity);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
 }

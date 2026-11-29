@@ -20,6 +20,9 @@ struct CsvImportOptions {
     size_t max_field_bytes = 65536;
     uint32_t max_columns = 1024;
     bool has_header = true;
+    // Imported fields are stored as values and never compiled, so a field such as "=cmd|...",
+    // "+82-10-..." or "@user" stays exactly as written (as text). This only counts them;
+    // export_csv_safe() neutralises them when the data is written back to a CSV file.
     bool neutralize_formula_injection = true;
     bool infer_schema = true;
     // Column contracts, matched to the CSV header by name. When empty and reuse_sheet_contract is
@@ -34,7 +37,8 @@ struct CsvImportReport {
     std::string error;
     uint64_t rows_loaded = 0;
     uint32_t cols_loaded = 0;
-    uint64_t neutralized_injections = 0;
+    uint64_t neutralized_injections = 0; // formula-like fields, kept verbatim as text
+    bool converted_from_ansi = false;    // the file was not UTF-8 (e.g. CP949 from Korean Excel)
     std::vector<std::string> warnings;
     // Schema contract results (zero / empty when no contract applied)
     bool contract_applied = false;

@@ -188,6 +188,7 @@ private:
                             }
                         }
                     }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD; // unpaired surrogate: not encodable in UTF-8
                     append_utf8_codepoint(out, cp);
                     break;
                 }
@@ -581,6 +582,16 @@ JsonlImportReport import_jsonl_stream(
         }
         sv = trim_sv(sv);
         if (sv.empty()) continue;
+        if (!is_valid_utf8(sv)) { // stored as is it would make the saved .aegis unreadable
+            ++rep.malformed_lines_skipped;
+            if (!opts.skip_malformed_lines) {
+                rep.ok = false;
+                rep.error = "JSONL line " + std::to_string(rep.lines_read) + " is not valid UTF-8";
+                break;
+            }
+            if (rep.warnings.size() < 20) rep.warnings.push_back("Skipped non-UTF-8 JSONL line " + std::to_string(rep.lines_read));
+            continue;
+        }
 
         if (oversized) {
             ++rep.malformed_lines_skipped;

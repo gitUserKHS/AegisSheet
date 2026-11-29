@@ -391,6 +391,20 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
         return out;
     }
 
+    // Only plain numeric storage has a columnar summary that matches SUM/MIN/MAX/COUNT cell by cell
+    if (schema.type != StrongType::Double && schema.type != StrongType::Int64 &&
+        schema.type != StrongType::Decimal128 && schema.type != StrongType::Any) {
+        out.needs_general = true;
+        return out;
+    }
+    // A value that is a date or carries its own unit (Any cells, formula results) is counted and
+    // unit-checked by the general function, never summed blindly under the column's unit
+    auto exact_here = [&](const CellValue& v) {
+        if (v.is_date()) return false;
+        if (v.is_numeric() && !(v.unit == schema.unit)) return false;
+        return true;
+    };
+
     const uint64_t first_chunk = r0 / CHUNK_ROWS;
     const uint64_t last_chunk = r1 / CHUNK_ROWS;
     const bool avx2_ok = use_avx2 && simd::cpu_supports_avx2();
@@ -456,7 +470,9 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
             for (size_t i = s; i < e; ++i) {
                 if (!ch.is_present(i)) continue;
                 const Decimal128& v = ch.dec[i];
-                dec_sum = dec_sum + v;
+                auto next = dec_sum.checked_add(v);
+                if (!next) { out.error = ErrorCode::Num; return out; } // Decimal128 overflow
+                dec_sum = *next;
                 if (!has_dec) {
                     dec_mn = v;
                     dec_mx = v;
@@ -471,6 +487,10 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
             for (size_t i = s; i < e; ++i) {
                 if (!ch.is_present(i)) continue;
                 const CellValue& v = ch.any[i];
+                if (!exact_here(v)) {
+                    out.needs_general = true;
+                    return out;
+                }
                 if (auto dv = v.as_double(); dv.has_value() && v.is_numeric()) {
                     sum += *dv;
                     mn = std::min(mn, *dv);
@@ -494,10 +514,16 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
             out.error = val.error();
             return out;
         }
+        if (!exact_here(val)) {
+            out.needs_general = true;
+            return out;
+        }
         if (schema.type == StrongType::Decimal128 && val.as_decimal().has_value()) {
             out.used_decimal = true;
             Decimal128 dv = *val.as_decimal();
-            dec_sum = dec_sum + dv;
+            auto next = dec_sum.checked_add(dv);
+            if (!next) { out.error = ErrorCode::Num; return out; }
+            dec_sum = *next;
             if (!has_dec) {
                 dec_mn = dv;
                 dec_mx = dv;
@@ -520,6 +546,8 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
         out.sum = dec_sum.to_double();
         out.min_val = has_dec ? dec_mn.to_double() : 0.0;
         out.max_val = has_dec ? dec_mx.to_double() : 0.0;
+        out.dec_min = dec_mn;
+        out.dec_max = dec_mx;
     } else if (count > 0) {
         out.sum = sum;
         out.min_val = mn;

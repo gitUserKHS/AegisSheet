@@ -729,8 +729,11 @@ SmartOutline ScientificProfiler::build_smart_outline(
                 if (vv.is_numeric()) {
                     double dv = vv.as_double().value_or(0.0);
                     num_sum += dv;
-                    if (auto dec = vv.as_decimal()) grp.sum = grp.sum + *dec;
-                    else if (auto dec2 = Decimal128::from_double(dv)) grp.sum = grp.sum + *dec2;
+                    std::optional<Decimal128> dec = vv.as_decimal();
+                    if (!dec) dec = Decimal128::from_double(dv);
+                    if (dec) {
+                        if (auto next = grp.sum.checked_add(*dec)) grp.sum = *next;
+                    }
                     ++num_cnt;
                 }
             }
@@ -848,8 +851,11 @@ KpiSummary ScientificProfiler::compute_kpi_summary(
                 kpi.has_sum = true;
                 const double dv = v.as_double().value_or(0.0);
                 kpi.sum_double += dv;
-                if (auto dec = v.as_decimal()) kpi.sum_dec = kpi.sum_dec + *dec;
-                else if (auto dec2 = Decimal128::from_double(dv)) kpi.sum_dec = kpi.sum_dec + *dec2;
+                std::optional<Decimal128> dec = v.as_decimal();
+                if (!dec) dec = Decimal128::from_double(dv);
+                if (dec) {
+                    if (auto next = kpi.sum_dec.checked_add(*dec)) kpi.sum_dec = *next;
+                }
                 if (((r - r0) % sample_step) == 0 && sample.size() < 16384) sample.push_back(dv);
                 if (col0_prof && col0_prof->is_numeric_outlier(dv)) ++kpi.outlier_count;
             }

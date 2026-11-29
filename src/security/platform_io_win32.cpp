@@ -6,6 +6,20 @@
 
 namespace aegis::security {
 
+std::optional<std::string> ansi_to_utf8(std::string_view bytes) {
+    if (bytes.empty()) return std::string();
+    if (bytes.size() > static_cast<size_t>(INT_MAX)) return std::nullopt;
+    const int wlen = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (wlen <= 0) return std::nullopt;
+    std::wstring w(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), w.data(), wlen);
+    const int u8len = WideCharToMultiByte(CP_UTF8, 0, w.data(), wlen, nullptr, 0, nullptr, nullptr);
+    if (u8len <= 0) return std::nullopt;
+    std::string out(static_cast<size_t>(u8len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wlen, out.data(), u8len, nullptr, nullptr);
+    return out;
+}
+
 namespace {
 
 std::wstring utf8_to_wide(std::string_view s) {

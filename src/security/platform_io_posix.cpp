@@ -4,6 +4,10 @@
 
 namespace aegis::security {
 
+std::optional<std::string> ansi_to_utf8(std::string_view /*bytes*/) {
+    return std::nullopt; // POSIX systems are UTF-8; legacy code pages need an iconv backend
+}
+
 std::filesystem::path utf8_to_fs_path(std::string_view utf8_path) {
     return std::filesystem::path(std::u8string(utf8_path.begin(), utf8_path.end()));
 }

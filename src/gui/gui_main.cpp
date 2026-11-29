@@ -13,6 +13,7 @@
 #endif
 
 #include <windows.h>
+#include <imm.h>
 #include <windowsx.h>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -55,6 +56,7 @@
 #include <fstream>
 #include <memory>
 #include <set>
+#include <utility>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -938,8 +940,9 @@ public:
         status_msg_ = "'" + sheet + "' 시트로 " + std::to_string(rep.rows_loaded) + "행 x " +
                       std::to_string(rep.cols_loaded) + "열을 가져왔습니다" +
                       (rep.neutralized_injections > 0
-                           ? (" (수식 주입 " + std::to_string(rep.neutralized_injections) + "건 무력화)")
+                           ? (" (수식처럼 보이는 값 " + std::to_string(rep.neutralized_injections) + "건은 텍스트로 저장)")
                            : "") +
+                      (rep.converted_from_ansi ? " · CP949 등 시스템 인코딩을 UTF-8로 변환" : "") +
                       (rep.rows_quarantined > 0
                            ? (" · 계약 위반 " + std::to_string(rep.rows_quarantined) + "행은 '" + rep.quarantine_sheet + "' 시트로 격리")
                            : "");
@@ -970,6 +973,7 @@ public:
             status_msg_ = "CSV 내보내기 실패";
             return;
         }
+        ofs.write("\xEF\xBB\xBF", 3); // UTF-8 BOM: Korean Excel opens the file with the right encoding
         ofs.write(csv.data(), static_cast<std::streamsize>(csv.size()));
         status_msg_ = "'" + active_sheet_ + "' 시트를 CSV로 내보냈습니다: " + *p;
     }
@@ -4112,6 +4116,17 @@ public:
     void on_key_down(WPARAM vk) {
         bool ctrl = (GetKeyState(VK_CONTROL) < 0);
         bool shift = (GetKeyState(VK_SHIFT) < 0);
+        // Keys that reach the grid while the editor mirrors an IME entry belong to that entry
+        if (ime_mirror_ && formula_edit_) {
+            const bool composing_key = (vk == VK_PROCESSKEY);
+            const WPARAM real = composing_key ? ImmGetVirtualKey(hwnd_) : vk;
+            if (real == VK_RETURN || real == VK_TAB || real == VK_ESCAPE || !composing_key) {
+                ime_active_ = false;
+                ime_handoff();
+                SendMessageW(formula_edit_, WM_KEYDOWN, real, 0); // commit / move / cancel / edit
+            }
+            return; // a key the IME is composing never moves the selection
+        }
 
         if (ctrl) {
             if (vk == 'N') { new_blank_workbook(); return; }
@@ -4197,8 +4212,99 @@ public:
         }
     }
 
+    // ---- IME (Korean/Japanese/Chinese) typed straight onto a selected cell ----
+    // While the grid window has the focus it keeps every composition and the in-cell editor only
+    // mirrors it. The Korean IME ends one composition and starts the next inside the same key
+    // stroke (typing "ㄱ" after "한" commits 한 and opens a new composition for ㄱ), so moving the
+    // focus to the editor when a composition ends would cancel the next syllable ("한글" became
+    // "한ㅡㄹ"). The focus moves only once the IME is idle: from a posted message, or right away
+    // when Enter/Tab/Esc or any other non-IME key arrives.
+    static constexpr UINT kImeHandoffMsg = WM_APP + 77;
+    bool ime_mirror_ = false;  // the editor shows text composed on the grid window
+    bool ime_active_ = false;  // a composition is in progress
+    bool ime_had_editor_ = false;
+    std::wstring ime_base_, ime_committed_;
+
+    [[nodiscard]] bool ime_enabled() const noexcept { return formula_edit_ != nullptr; }
+    static std::wstring ime_string(HIMC imc, DWORD kind) {
+        const LONG bytes = ImmGetCompositionStringW(imc, kind, nullptr, 0);
+        if (bytes <= 0) return {};
+        std::wstring s(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+        ImmGetCompositionStringW(imc, kind, s.data(), static_cast<DWORD>(bytes));
+        return s;
+    }
+    [[nodiscard]] std::wstring editor_wide_text() const {
+        const int len = GetWindowTextLengthW(formula_edit_);
+        std::wstring t(static_cast<size_t>(len) + 1, L'\0');
+        GetWindowTextW(formula_edit_, t.data(), len + 1);
+        t.resize(static_cast<size_t>(len));
+        return t;
+    }
+    void ime_start() {
+        if (!formula_edit_ || ime_active_) return;
+        ime_active_ = true;
+        ime_committed_.clear();
+        if (ime_mirror_) {
+            ime_base_ = editor_wide_text(); // the next syllable of the same entry
+        } else {
+            ime_had_editor_ = inline_;
+            ime_mirror_ = true;
+            if (inline_) {
+                ime_base_ = editor_wide_text();
+            } else {
+                ime_base_.clear(); // typing over a cell replaces its content, like Excel
+                inline_ = true;
+                inline_layout();
+            }
+        }
+        SetWindowTextW(formula_edit_, ime_base_.c_str());
+    }
+    void ime_update(HWND hwnd, LPARAM flags) {
+        if (!formula_edit_) return;
+        if (!ime_active_) ime_start();
+        HIMC imc = ImmGetContext(hwnd);
+        if (!imc) return;
+        if (flags & GCS_RESULTSTR) ime_committed_ += ime_string(imc, GCS_RESULTSTR);
+        const std::wstring comp = (flags & GCS_COMPSTR) ? ime_string(imc, GCS_COMPSTR) : std::wstring();
+        ImmReleaseContext(hwnd, imc);
+        const std::wstring text = ime_base_ + ime_committed_ + comp;
+        SetWindowTextW(formula_edit_, text.c_str());
+        const int end = static_cast<int>(text.size());
+        SendMessageW(formula_edit_, EM_SETSEL, end - static_cast<int>(comp.size()), end); // composing syllable
+    }
+    void ime_end() {
+        if (!ime_active_ || !formula_edit_) return;
+        ime_active_ = false;
+        const std::wstring text = ime_base_ + ime_committed_;
+        SetWindowTextW(formula_edit_, text.c_str());
+        const int end = static_cast<int>(text.size());
+        SendMessageW(formula_edit_, EM_SETSEL, end, end);
+        if (text.empty() && !ime_had_editor_) { // composition cancelled before anything was typed
+            ime_mirror_ = false;
+            finish_editor();
+            sync_formula_bar();
+            return;
+        }
+        PostMessageW(hwnd_, kImeHandoffMsg, 0, 0);
+    }
+    // Gives the keyboard to the editor once no composition is running on the grid window
+    void ime_handoff() {
+        if (!ime_mirror_ || ime_active_ || !formula_edit_) return;
+        ime_mirror_ = false;
+        SetFocus(formula_edit_);
+        const int end = GetWindowTextLengthW(formula_edit_);
+        SendMessageW(formula_edit_, EM_SETSEL, end, end);
+    }
+
     void on_char(wchar_t ch) {
         if (ch < 32 || (GetKeyState(VK_CONTROL) < 0)) return;
+        if (formula_edit_ && inline_) { // the editor is open but the grid still had focus: keep typing in it
+            ime_active_ = false;
+            ime_handoff();
+            SetFocus(formula_edit_);
+            SendMessageW(formula_edit_, WM_CHAR, ch, 0);
+            return;
+        }
         if (formula_edit_) {
             std::wstring s(1, ch);
             start_inline();
@@ -6918,6 +7024,30 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             break;
+        case WM_IME_STARTCOMPOSITION:
+            if (app && app->ime_enabled()) {
+                app->ime_start();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0; // no floating composition window: the cell editor shows it
+            }
+            break;
+        case WM_IME_COMPOSITION:
+            if (app && app->ime_enabled()) {
+                app->ime_update(hwnd, lParam);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0; // the result string is taken here, so no WM_CHAR follows
+            }
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            if (app && app->ime_enabled()) {
+                app->ime_end();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_APP + 77: // AegisApp::kImeHandoffMsg
+            if (app) app->ime_handoff();
+            return 0;
         case WM_CHAR:
             if (app) {
                 app->on_char(static_cast<wchar_t>(wParam));

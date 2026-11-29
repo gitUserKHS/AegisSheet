@@ -592,7 +592,7 @@ TidyAnalysis TidyEngine::analyze(const Workbook& wb, std::string_view sheet_name
                 if (!enc && v.is_numeric()) {
                     Decimal128 d = v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
                     sr.col_totals[c] = d;
-                    sr.row_sum = sr.row_sum + d;
+                    if (auto next = sr.row_sum.checked_add(d)) sr.row_sum = *next;
                 }
             }
             out.subtotal_rows.push_back(std::move(sr));
@@ -705,10 +705,13 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
     // Exact per-column totals of the data rows, reconciled column by column against the
     // sheet's own subtotal rows. A merged numeric block counts once (at its anchor).
     std::map<uint32_t, Decimal128> data_sums;
+    bool sum_overflow = false;
     auto add_measure = [&](uint64_t r, uint32_t c, const CellValue& v) {
         if (!v.is_numeric()) return;
         if (const CellBlock* m = raw->merge_at({r, c}); m && !(m->start == CellCoord{r, c})) return;
-        data_sums[c] = data_sums[c] + v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
+        const Decimal128 d = v.as_decimal().value_or(Decimal128::from_double(v.as_double().value_or(0.0)).value_or(Decimal128{}));
+        if (auto next = data_sums[c].checked_add(d)) data_sums[c] = *next;
+        else sum_overflow = true;
     };
 
     for (uint64_t r = recipe.data_start_row; r < nrows; ++r) {
@@ -770,12 +773,18 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
         reference = grand->col_totals;
     } else {
         for (const auto& sr : ana.subtotal_rows) {
-            for (const auto& [c, d] : sr.col_totals) reference[c] = reference[c] + d;
+            for (const auto& [c, d] : sr.col_totals) {
+                if (auto next = reference[c].checked_add(d)) reference[c] = *next;
+                else sum_overflow = true;
+            }
         }
     }
     Decimal128 tidy_total{};
     if (reference.empty()) {
-        for (const auto& [_, d] : data_sums) tidy_total = tidy_total + d;
+        for (const auto& [_, d] : data_sums) {
+            if (auto next = tidy_total.checked_add(d)) tidy_total = *next;
+            else sum_overflow = true;
+        }
         res.totals_match_exact = true;
     } else {
         Decimal128 ref_total{};
@@ -783,8 +792,8 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
         for (const auto& [c, d] : reference) {
             const auto it = data_sums.find(c);
             const Decimal128 got = (it == data_sums.end()) ? Decimal128{} : it->second;
-            tidy_total = tidy_total + got;
-            ref_total = ref_total + d;
+            if (auto next = tidy_total.checked_add(got)) tidy_total = *next; else sum_overflow = true;
+            if (auto next = ref_total.checked_add(d)) ref_total = *next; else sum_overflow = true;
             if (!(got == d)) {
                 all_match = false;
                 res.mismatched_columns.push_back(c);
@@ -794,6 +803,7 @@ TidyResult TidyEngine::apply(Workbook& wb, std::string_view sheet_name, const Ti
         res.totals_match_exact = all_match;
     }
     res.tidy_grand_total = tidy_total;
+    if (sum_overflow) res.totals_match_exact = false; // a total beyond Decimal128 cannot be reconciled
     // Built now: `raw` (and col_title) must not be used once new sheets are created below
     std::string mismatch_note;
     for (uint32_t c : res.mismatched_columns) mismatch_note += (mismatch_note.empty() ? "" : ", ") + col_title(c);

@@ -79,6 +79,12 @@ struct RangeAggResult {
     bool used_avx2 = false;
     Unit unit{};
     ErrorCode error = ErrorCode::None;
+    // Exact extremes of a Decimal128 column (min_val/max_val are only their double images)
+    Decimal128 dec_min{};
+    Decimal128 dec_max{};
+    // The columnar summary cannot be exact for this slice (dates, values whose unit differs from
+    // the column's, non-numeric column types): the caller must use the cell-by-cell function
+    bool needs_general = false;
 };
 
 // Sparse 4096-row Columnar Chunk with SoA layout for SIMD vectorization

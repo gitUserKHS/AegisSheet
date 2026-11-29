@@ -503,6 +503,18 @@ private:
                     return n;
                 }
             }
+            // A plain decimal literal (no exponent, at most 9 fraction digits) is exact: =0.1+0.2-0.3
+            // must be 0, not the double residue 5.55e-17
+            if (num_str.find_first_of("eE") == std::string::npos) {
+                const size_t dot = num_str.find('.');
+                const size_t frac = (dot == std::string::npos) ? 0 : num_str.size() - dot - 1;
+                if (frac <= 9 && num_str.size() - frac <= 21) {
+                    if (auto d = Decimal128::parse(num_str)) {
+                        n->lit = CellValue::from_decimal(*d);
+                        return n;
+                    }
+                }
+            }
             double dv = 0.0;
             auto [p, ec] = std::from_chars(num_str.data(), num_str.data() + num_str.size(), dv);
             if (ec != std::errc{} || !std::isfinite(dv)) {
@@ -975,13 +987,21 @@ public:
                 else if (node.op == "MIN") agg_op = AggOp::Min;
                 else if (node.op == "MAX") agg_op = AggOp::Max;
                 else if (node.op == "COUNT") agg_op = AggOp::Count;
+                // Layout: [LoadRangeAgg] [Jmp end] [general call] end. The VM skips the Jmp and runs
+                // the general call when the columnar summary cannot be exact for the range.
+                std::optional<size_t> fast_jmp;
                 if (agg_op.has_value() && node.children.size() == 1 && node.children[0]->kind == AstNode::Kind::Range) {
                     uint32_t ridx = add_range_ref(node.children[0]->range);
                     out.code.push_back({Opcode::LoadRangeAgg, ridx, static_cast<uint32_t>(*agg_op)});
-                    return true;
+                    fast_jmp = out.code.size();
+                    out.code.push_back({Opcode::Jmp, 0, 0});
                 }
 
                 const FnSpec* spec = find_function(node.op);
+                if (!spec && fast_jmp) { // alias without a general implementation: fast path only
+                    out.code.pop_back();
+                    return true;
+                }
                 if (!spec) {
                     out.error_msg = "Unknown function: " + node.op;
                     return false;
@@ -1011,6 +1031,7 @@ public:
                 }
                 out.call_sites.push_back(std::move(site));
                 out.code.push_back({Opcode::CallFuncEx, static_cast<uint32_t>(out.call_sites.size() - 1), static_cast<uint32_t>(argc)});
+                if (fast_jmp) out.code[*fast_jmp].arg0 = static_cast<uint32_t>(out.code.size());
                 return true;
             }
         }
@@ -1083,14 +1104,15 @@ CellValue eval_add_sub(const CellValue& a, const CellValue& b, bool is_sub) {
     }
 
     double conv = rhs.unit.conversion_factor_to(lhs.unit);
-    if (lhs.is_decimal() || rhs.is_decimal()) {
+    const bool needs_conv = std::abs(conv - 1.0) > 1e-12;
+    const std::optional<Decimal128> dec_factor = needs_conv ? exact_decimal_factor(conv) : std::nullopt;
+    // A factor Decimal128 cannot hold exactly (1e-12 for mm^4 -> m^4) falls through to double
+    if ((lhs.is_decimal() || rhs.is_decimal()) && (!needs_conv || dec_factor)) {
         auto da = lhs.as_decimal();
         auto db = rhs.as_decimal();
         if (!da || !db) return CellValue::from_error(ErrorCode::ValueError);
-        if (std::abs(conv - 1.0) > 1e-12) {
-            auto f = Decimal128::from_double(conv);
-            if (!f) return CellValue::from_error(ErrorCode::ValueError);
-            *db = *db * *f;
+        if (needs_conv) {
+            try { *db = *db * *dec_factor; } catch (...) { return CellValue::from_error(ErrorCode::Num); }
         }
         try {
             Decimal128 res = is_sub ? (*da - *db) : (*da + *db);
@@ -1244,11 +1266,13 @@ CellValue eval_cmp(const CellValue& a_in, const CellValue& b_in, Opcode op) {
         if (a.is_decimal() || b.is_decimal()) {
             auto da = a.as_decimal();
             auto db = b.as_decimal();
-            if (da && db) {
-                if (std::abs(conv - 1.0) > 1e-12) {
-                    if (auto f = Decimal128::from_double(conv)) *db = *db * *f;
-                }
-                return finish(*da < *db ? -1 : (*da == *db ? 0 : 1));
+            const bool needs_conv = std::abs(conv - 1.0) > 1e-12;
+            const auto f = needs_conv ? exact_decimal_factor(conv) : std::nullopt;
+            if (da && db && (!needs_conv || f)) {
+                try {
+                    if (needs_conv) *db = *db * *f;
+                    return finish(*da < *db ? -1 : (*da == *db ? 0 : 1));
+                } catch (...) {} // beyond Decimal128: compare as double below
             }
         }
         double va = *a.as_double();
@@ -1428,7 +1452,9 @@ double excel_round(double v, int digits, int mode) {
     if (!std::isfinite(v) || v == 0.0) return v;
     digits = std::clamp(digits, -300, 300);
     char buf[64]{};
-    std::snprintf(buf, sizeof(buf), "%.14e", std::abs(v));
+    auto [end_ptr, conv_ec] = std::to_chars(buf, buf + sizeof(buf) - 1, std::abs(v), std::chars_format::scientific, 14);
+    if (conv_ec != std::errc{}) return v;
+    *end_ptr = '\0';
     std::string mant;
     const char* p = buf;
     mant.push_back(*p++);
@@ -3173,9 +3199,12 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                 Unit unit{};
                 bool unit_init = false;
                 ErrorCode err_code = ErrorCode::None;
+                bool general = false;
+                Decimal128 dec_mn{}, dec_mx{};
 
                 for (uint32_t c = rng.start.col; c <= rng.end.col; ++c) {
                     RangeAggResult part = ctx.agg_range(sh, c, rng.start.row, rng.end.row, agg_op);
+                    if (part.needs_general) { general = true; break; }
                     if (part.error != ErrorCode::None) {
                         err_code = part.error;
                         break;
@@ -3184,19 +3213,32 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                     if (!unit_init) {
                         unit = part.unit;
                         unit_init = true;
-                    } else if (!unit.is_compatible_for_add(part.unit)) {
-                        err_code = ErrorCode::UnitMismatch;
+                        use_dec = part.used_decimal;
+                        dec_mn = part.dec_min;
+                        dec_mx = part.dec_max;
+                    } else if (!(part.unit == unit) || part.used_decimal != use_dec) {
+                        // Columns of different units (g and kg) or of Decimal128 and Double: the
+                        // general function converts and combines them exactly
+                        general = true;
                         break;
+                    } else if (use_dec) {
+                        if (part.dec_min < dec_mn) dec_mn = part.dec_min;
+                        if (part.dec_max > dec_mx) dec_mx = part.dec_max;
                     }
-                    double conv = unit_init ? part.unit.conversion_factor_to(unit) : 1.0;
                     if (part.used_decimal) {
-                        use_dec = true;
-                        dec_sum = dec_sum + part.dec_sum;
+                        auto next = dec_sum.checked_add(part.dec_sum);
+                        if (!next) { err_code = ErrorCode::Num; break; }
+                        dec_sum = *next;
                     }
-                    total_sum += part.sum * conv;
-                    mn = std::min(mn, part.min_val * conv);
-                    mx = std::max(mx, part.max_val * conv);
+                    total_sum += part.sum;
+                    mn = std::min(mn, part.min_val);
+                    mx = std::max(mx, part.max_val);
                     count += part.count;
+                }
+                if (general && pc < formula.code.size() && formula.code[pc].op == Opcode::Jmp) {
+                    ++pc; // run the general call compiled right after this instruction
+                    if (record_trace) push_trace(cur_pc, ins.op, "columnar path not exact here -> general function");
+                    continue;
                 }
 
                 CellValue out_val;
@@ -3212,9 +3254,11 @@ DebugEvalResult run_vm(const CompiledFormula& formula, const EvalContext& ctx, b
                     if (count == 0) out_val = CellValue::from_error(ErrorCode::DivZero);
                     else out_val = CellValue::from_double(total_sum / static_cast<double>(count), unit);
                 } else if (agg_op == AggOp::Min) {
-                    out_val = (count == 0) ? CellValue::from_int(0, unit) : CellValue::from_double(mn, unit);
+                    out_val = (count == 0) ? CellValue::from_int(0, unit)
+                            : use_dec ? CellValue::from_decimal(dec_mn, unit) : CellValue::from_double(mn, unit);
                 } else {
-                    out_val = (count == 0) ? CellValue::from_int(0, unit) : CellValue::from_double(mx, unit);
+                    out_val = (count == 0) ? CellValue::from_int(0, unit)
+                            : use_dec ? CellValue::from_decimal(dec_mx, unit) : CellValue::from_double(mx, unit);
                 }
                 stack.push_back(out_val);
                 if (record_trace) {

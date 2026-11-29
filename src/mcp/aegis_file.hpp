@@ -12,6 +12,9 @@
 
 namespace aegis::mcp {
 
+// Largest .aegis document save_aegis_file writes and load_aegis_file reads (compact JSON)
+inline constexpr uint64_t kMaxAegisFileBytes = 2ULL * 1024 * 1024 * 1024 - 1;
+
 // Column-contract file used by `aegis_cli --validate-schema` and contract imports:
 // {
 //   "sheet": "Orders",          (optional: sheet to check inside an .xlsx/.aegis workbook)
