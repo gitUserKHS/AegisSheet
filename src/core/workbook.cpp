@@ -3358,15 +3358,78 @@ bool Workbook::row_hidden(const Sheet& sh, uint64_t row) const {
     return false;
 }
 
+uint64_t Workbook::view_row_bound(const Sheet& sh) const {
+    uint64_t bound = sh.max_row;
+    if (!sh.hidden_rows.empty()) bound = std::max(bound, *sh.hidden_rows.rbegin() + 1);
+    return bound;
+}
+
 std::vector<uint64_t> Workbook::visible_rows(std::string_view sheet_name) const {
     std::vector<uint64_t> out;
     const Sheet* sh = get_sheet(sheet_name);
     if (!sh) return out;
-    out.reserve(static_cast<size_t>(std::min<uint64_t>(sh->max_row, 4'000'000)));
-    for (uint64_t r = 0; r < sh->max_row; ++r) {
-        if (!row_hidden(*sh, r)) out.push_back(r);
+    const uint64_t bound = view_row_bound(*sh);
+    out.reserve(static_cast<size_t>(std::min<uint64_t>(bound, 4'000'000)));
+    for (uint64_t r = 0; r < bound; ++r) {
+        if (sh->hidden_rows.count(r) || row_hidden(*sh, r)) continue; // hidden by hand or by the filter
+        out.push_back(r);
     }
     return out;
+}
+
+bool Workbook::duplicate_sheet(const std::string& name, std::string& out_error, std::string* out_new_name) {
+    const Sheet* src = get_sheet(name);
+    if (!src) {
+        out_error = "Sheet not found: " + name;
+        return false;
+    }
+    for (const auto& col : src->columns) {
+        if (col.schema.encrypted) {
+            out_error = "암호화된 열이 있는 시트는 복제할 수 없습니다. 먼저 열의 암호화를 해제하세요.";
+            return false;
+        }
+    }
+    if (sheets_.size() >= 255) {
+        out_error = "A workbook holds at most 255 sheets";
+        return false;
+    }
+    std::string base = src->name;
+    if (base.size() > 24) base = base.substr(0, 24);
+    std::string candidate;
+    for (int n = 2; n < 1000; ++n) {
+        candidate = base + " (" + std::to_string(n) + ")";
+        if (!get_sheet(candidate)) break;
+    }
+    auto snap = capture_snapshot();
+    Sheet copy = src->clone();
+    copy.name = candidate;
+    copy.code_name.clear();
+    copy.sql_binding = {};
+    for (auto& col : copy.columns) col.schema.enc_uid.clear();
+    const auto pos = static_cast<size_t>(src - sheets_.data()) + 1;
+    sheets_.insert(sheets_.begin() + static_cast<std::ptrdiff_t>(pos), std::move(copy));
+    push_structural_undo(std::move(snap), "시트 복제: " + candidate);
+    rebuild_dag_and_recalc_all();
+    if (out_new_name) *out_new_name = candidate;
+    return true;
+}
+
+bool Workbook::move_sheet(const std::string& name, size_t index, std::string& out_error) {
+    const Sheet* sh = get_sheet(name);
+    if (!sh) {
+        out_error = "Sheet not found: " + name;
+        return false;
+    }
+    const auto from = static_cast<size_t>(sh - sheets_.data());
+    index = std::min(index, sheets_.size() - 1);
+    if (from == index) return true;
+    auto snap = capture_snapshot();
+    Sheet moving = std::move(sheets_[from]);
+    sheets_.erase(sheets_.begin() + static_cast<std::ptrdiff_t>(from));
+    sheets_.insert(sheets_.begin() + static_cast<std::ptrdiff_t>(index), std::move(moving));
+    push_structural_undo(std::move(snap), "시트 이동: " + name);
+    ++revision_;
+    return true;
 }
 
 // ============================================================================

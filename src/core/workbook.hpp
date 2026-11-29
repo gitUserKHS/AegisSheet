@@ -287,6 +287,11 @@ public:
     void create_or_replace_sheet(std::string name, std::vector<ColumnSchema> cols);
     bool rename_sheet(const std::string& old_name, const std::string& new_name, std::string& out_error);
     bool delete_sheet(const std::string& name, std::string& out_error);
+    // Copies a sheet (cells, formats, rules, charts...) next to it under a new name; refuses sheets
+    // with encrypted columns (their ciphertext belongs to one column). Undoable.
+    bool duplicate_sheet(const std::string& name, std::string& out_error, std::string* out_new_name = nullptr);
+    // Moves a sheet tab to position `index` (0 = first). Undoable.
+    bool move_sheet(const std::string& name, size_t index, std::string& out_error);
 
     bool add_column(const std::string& sheet_name, ColumnSchema schema, std::string& out_error);
     bool update_column_schema(
@@ -429,6 +434,8 @@ public:
     bool set_filter_criterion(const std::string& sheet_name, uint32_t col, const std::string& criterion, std::string& out_error, std::optional<FilterClause> second = {}, std::optional<std::set<std::string>> values = {});
     bool clear_filter(const std::string& sheet_name, std::string& out_error);
     [[nodiscard]] bool row_hidden(const Sheet& sh, uint64_t row) const;
+    // Last row the view has to consider (beyond it nothing is hidden): max_row or after the last hidden row
+    [[nodiscard]] uint64_t view_row_bound(const Sheet& sh) const;
     [[nodiscard]] std::vector<uint64_t> visible_rows(std::string_view sheet_name) const; // rows < max_row that pass
 
     // ---- Charts ----

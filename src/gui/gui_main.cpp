@@ -199,7 +199,18 @@ enum MenuCmd {
     CMD_DATA_SQL_REFRESH,
     CMD_SCENARIO_CREATE,
     CMD_SCENARIO_CHECKOUT,
-    CMD_SCENARIO_MERGE
+    CMD_SCENARIO_MERGE,
+    CMD_SHEET_DUPLICATE,
+    CMD_SHEET_MOVE_LEFT,
+    CMD_SHEET_MOVE_RIGHT,
+    CMD_ZOOM_IN,
+    CMD_ZOOM_OUT,
+    CMD_ZOOM_RESET,
+    CMD_FREEZE_FIRST_COL,
+    CMD_ROW_HIDE,
+    CMD_ROW_UNHIDE,
+    CMD_COL_HIDE,
+    CMD_COL_UNHIDE
 };
 
 enum HitId {
@@ -238,6 +249,11 @@ enum HitId {
     HIT_PII_DISMISS,
 
     HIT_SHEET_ADD = 50,
+    HIT_SELECT_ALL,
+    HIT_NAME_BOX,
+    HIT_TAB_PREV,
+    HIT_TAB_NEXT,
+    HIT_STATUS_AGG,
 
     HIT_FMT_BOLD = 60,
     HIT_FMT_ITALIC,
@@ -481,7 +497,7 @@ public:
         IDWriteTextFormat* f = nullptr;
         if (FAILED(dw_factory_->CreateTextFormat(L"Segoe UI", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
                                                  italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
-                                                 DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"ko-kr", &f)) || !f) {
+                                                 DWRITE_FONT_STRETCH_NORMAL, 11.5f * zoom_, L"ko-kr", &f)) || !f) {
             return txt_small_;
         }
         f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -504,7 +520,8 @@ public:
     // ---- AutoFilter view: scroll positions are indices into the visible-row list ----
     void refresh_filter_view() {
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        const bool on = sh && sh->filter.active && !sh->filter.criteria.empty();
+        // Rows hidden by hand use the same row map as rows a filter hides
+        const bool on = sh && ((sh->filter.active && !sh->filter.criteria.empty()) || !sh->hidden_rows.empty());
         if (!on) {
             filt_on_ = false;
             filt_rows_.clear();
@@ -543,7 +560,7 @@ public:
         if (filt_on_) {
             if (v < filt_rows_.size()) return filt_rows_[static_cast<size_t>(v)];
             const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-            return (sh ? sh->max_row : 0) + (v - filt_rows_.size());
+            return (sh ? wb_.view_row_bound(*sh) : 0) + (v - filt_rows_.size());
         }
         if (outline_active()) {
             return smart_outline_.map_view_row(v).sheet_row;
@@ -553,7 +570,7 @@ public:
     [[nodiscard]] uint64_t row_to_view(uint64_t r) const {
         if (filt_on_) {
             const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-            const uint64_t mr = sh ? sh->max_row : 0;
+            const uint64_t mr = sh ? wb_.view_row_bound(*sh) : 0;
             if (r >= mr) return filt_rows_.size() + (r - mr);
             auto it = std::lower_bound(filt_rows_.begin(), filt_rows_.end(), r);
             return static_cast<uint64_t>(it - filt_rows_.begin());
@@ -1232,6 +1249,8 @@ public:
             }
         int64_t nr = static_cast<int64_t>(row_to_view(active_.row)) + dr; // rows hidden by a filter are skipped
         int64_t nc = static_cast<int64_t>(active_.col) + dc;
+        if (sh && dc != 0)
+            while (nc > 0 && nc < static_cast<int64_t>(max_c) - 1 && sh->hidden_cols.count(static_cast<uint32_t>(nc))) nc += dc > 0 ? 1 : -1;
         if (nr < 0) nr = 0;
         if (nc < 0) nc = 0;
         if (static_cast<uint64_t>(nr) >= max_r) nr = static_cast<int64_t>(max_r - 1);
@@ -1673,15 +1692,47 @@ public:
     }
 
     void goto_dialog() {
-        auto dest = aegis::gui::prompt_text_dialog(hwnd_, L"이동", L"셀 주소(예: E500000) 또는 행 번호:", active_.to_a1(), false);
+        auto dest = aegis::gui::prompt_text_dialog(hwnd_, L"이동",
+            L"셀 주소, 범위 또는 이름 (예: G500, Sheet2!B3, A1:C20, 매출):", active_.to_a1(), false);
         if (!dest || aegis::trim_sv(*dest).empty()) return;
-        std::string_view sv = aegis::trim_sv(*dest);
-        if (auto coord = aegis::CellCoord::from_a1(sv)) {
-            anchor_ = active_ = *coord;
-            move_selection(0, 0, false);
-            status_msg_ = coord->to_a1() + "(으)로 이동";
+        std::string target(aegis::trim_sv(*dest));
+        // A defined name goes to the range it stands for
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            if (const auto* d = wb_.find_name(target)) target = std::string(aegis::trim_sv(d->formula));
+        }
+        if (!target.empty() && target.front() == '=') target.erase(0, 1);
+        std::string sheet = active_sheet_;
+        if (auto bang = target.rfind('!'); bang != std::string::npos) {
+            sheet = target.substr(0, bang);
+            if (sheet.size() >= 2 && sheet.front() == '\'' && sheet.back() == '\'') sheet = sheet.substr(1, sheet.size() - 2);
+            target = target.substr(bang + 1);
+        }
+        target.erase(std::remove(target.begin(), target.end(), '$'), target.end());
+        std::string first = target, last = target;
+        if (auto colon = target.find(':'); colon != std::string::npos) {
+            first = target.substr(0, colon);
+            last = target.substr(colon + 1);
+        }
+        auto a = aegis::CellCoord::from_a1(first);
+        auto b = aegis::CellCoord::from_a1(last);
+        if (a && b) {
+            if (sheet != active_sheet_) {
+                auto names = wb_.sheet_names();
+                auto it = std::find_if(names.begin(), names.end(), [&](const std::string& n) { return aegis::ascii_lower(n) == aegis::ascii_lower(sheet); });
+                if (it == names.end()) {
+                    status_msg_ = "시트를 찾을 수 없습니다: " + sheet;
+                    return;
+                }
+                dispatch_hit(HIT_SHEET_BASE + static_cast<int>(it - names.begin()));
+            }
+            anchor_ = *b;
+            active_ = *a;
+            move_selection(0, 0, true);
+            status_msg_ = (a == b ? a->to_a1() : a->to_a1() + ":" + b->to_a1()) + "(으)로 이동했습니다";
             return;
         }
+        std::string_view sv = target;
         try {
             uint64_t r1 = std::stoull(std::string(sv));
             if (r1 >= 1) {
@@ -2398,7 +2449,13 @@ public:
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
         std::string coord_lbl = edit_origin_ ? edit_origin_->sheet + "!" + edit_origin_->active.to_a1()
                                              : active_sheet_ + "!" + active_.to_a1();
-        draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(10, TOOLBAR_H + 6, 140, TOOLBAR_H + 26), br_sel_border_, txt_bold_);
+        {
+            // Name box: click to go to a cell, range or name (Ctrl+G)
+            const D2D1_RECT_F nb = D2D1::RectF(4, TOOLBAR_H + 3, 138, TOOLBAR_H + FORMULA_H - 3);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(nb, 3, 3), br_grid_line_, 1.0f);
+            hits_.push_back({nb, HIT_NAME_BOX});
+        }
+        draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(10, TOOLBAR_H + 6, 136, TOOLBAR_H + 26), br_sel_border_, txt_bold_);
         D2D1_RECT_F fbox = D2D1::RectF(142, TOOLBAR_H + 3, split_x - 10, TOOLBAR_H + FORMULA_H - 3);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_input_);
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 3, 3), br_grid_line_, 1.0f);
@@ -2482,10 +2539,7 @@ public:
         rt_->PushAxisAlignedClip(grid_rect_, D2D1_ANTIALIAS_MODE_ALIASED);
         rt_->FillRectangle(D2D1::RectF(0, grid_top, grid_right, grid_top + COL_HDR_H), br_header_);
 
-        auto get_col_w = [&](uint32_t c) -> float {
-            if (sh && c < sh->columns.size()) return static_cast<float>(sh->columns[c].schema.width_px);
-            return 132.0f;
-        };
+        auto get_col_w = [&](uint32_t c) -> float { return col_width(c); };
         auto col_left = [&](uint32_t c) { return column_x(c); };
         auto row_top = [&](uint64_t r) { return row_y(r); };
 
@@ -2494,6 +2548,7 @@ public:
         for (uint32_t slot = 0; cx < grid_right; ++slot) {
             uint32_t c = slot < pinned_cols() ? slot : slot + scroll_col_;
             if (c >= ncols) break;
+            if (sh && sh->hidden_cols.count(c)) continue; // hidden: no width, nothing drawn
             float cw = get_col_w(c);
             float x1 = cx + cw;
             vis_col_spans.push_back({c, {cx, x1}});
@@ -2580,14 +2635,14 @@ public:
             const auto ol_map = is_ol ? smart_outline_.map_view_row(view) : aegis::SmartOutline::ViewRowMapping{view_to_row(view), -1, false};
             const uint64_t r = ol_map.sheet_row;
             float y0 = row_cursor;
-            float y1 = y0 + (sh ? static_cast<float>(sh->row_height(r)) : ROW_H);
+            float y1 = y0 + (sh ? static_cast<float>(sh->row_height(r)) : ROW_H) * zoom_;
             row_cursor = y1;
             if (y1 <= grid_bottom) ++full_rows;
             row_borders_.push_back({r, y1});
 
             bool row_sel = (r >= sel_s.row && r <= sel_e.row);
             rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
-            const bool filtered_row = filt_on_ && sh && r > sh->filter.header_row && r < sh->max_row;
+            const bool filtered_row = filt_on_ && sh && sh->filter.active && r > sh->filter.header_row && r < sh->max_row;
             if (is_ol && ol_map.is_group_header && ol_map.group_idx >= 0 &&
                 static_cast<size_t>(ol_map.group_idx) < smart_outline_.groups.size()) {
                 const auto& grp = smart_outline_.groups[static_cast<size_t>(ol_map.group_idx)];
@@ -2796,20 +2851,37 @@ public:
         hscroll_thumb_ = D2D1::RectF(hthumb_x, hscroll_track_.top + 2, hthumb_x + hthumb_w, hscroll_track_.bottom - 2);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(hscroll_thumb_, 4, 4), br_muted_);
 
-        // 5. Sheet Tabs Bar
+        // 5. Sheet Tabs Bar (drag a tab to move it; arrows scroll the tabs that do not fit)
         float tab_top = grid_bottom + SB_SIZE;
         rt_->FillRectangle(D2D1::RectF(0, tab_top, split_x, tab_top + SHEET_TAB_H), br_panel_);
-        float sx = 8.0f;
-        int s_idx = 0;
-        for (const auto& sname : wb_.sheet_names()) {
-            float tw = std::max(68.0f, static_cast<float>(aegis::utf8_length(sname)) * 12.0f + 24.0f);
-            bool active = (sname == active_sheet_);
-            draw_btn(HIT_SHEET_BASE + s_idx, sx, tab_top + 3, tw, SHEET_TAB_H - 6,
-                     utf8_to_wide(sname), active ? br_accent_ : br_btn_);
-            sx += tw + 5.0f;
-            ++s_idx;
+        {
+            const auto sheet_list = wb_.sheet_names();
+            auto tab_w = [](const std::string& n) { return std::max(68.0f, static_cast<float>(aegis::utf8_length(n)) * 12.0f + 24.0f); };
+            float all_w = 0.0f;
+            for (const auto& n : sheet_list) all_w += tab_w(n) + 5.0f;
+            const bool overflow = all_w + 8.0f + 34.0f > split_x - 8.0f;
+            if (!overflow) tab_scroll_ = 0;
+            tab_scroll_ = std::min(tab_scroll_, sheet_list.empty() ? size_t(0) : sheet_list.size() - 1);
+            float sx = 8.0f;
+            if (overflow) {
+                draw_btn(HIT_TAB_PREV, sx, tab_top + 3, 24, SHEET_TAB_H - 6, L"◀", tab_scroll_ > 0 ? br_btn_ : br_input_);
+                draw_btn(HIT_TAB_NEXT, sx + 27, tab_top + 3, 24, SHEET_TAB_H - 6, L"▶", br_btn_);
+                sx += 56.0f;
+            }
+            const float tabs_right = split_x - 40.0f;
+            for (size_t s_idx = tab_scroll_; s_idx < sheet_list.size(); ++s_idx) {
+                const float tw = tab_w(sheet_list[s_idx]);
+                if (overflow && sx + tw > tabs_right) break;
+                const bool active = (sheet_list[s_idx] == active_sheet_);
+                draw_btn(HIT_SHEET_BASE + static_cast<int>(s_idx), sx, tab_top + 3, tw, SHEET_TAB_H - 6,
+                         utf8_to_wide(sheet_list[s_idx]), active ? br_accent_ : br_btn_);
+                if (tab_drag_ >= 0 && static_cast<size_t>(tab_drag_) != s_idx && pointer_x_ >= sx && pointer_x_ <= sx + tw &&
+                    pointer_y_ >= tab_top) // drop marker
+                    rt_->FillRectangle(D2D1::RectF(sx - 3.0f, tab_top + 2, sx - 1.0f, tab_top + SHEET_TAB_H - 2), br_sel_border_);
+                sx += tw + 5.0f;
+            }
+            draw_btn(HIT_SHEET_ADD, std::min(sx, tabs_right + 6.0f), tab_top + 3, 28, SHEET_TAB_H - 6, L"+", br_btn_);
         }
-        draw_btn(HIT_SHEET_ADD, sx, tab_top + 3, 28, SHEET_TAB_H - 6, L"+", br_btn_);
 
         // 6. Collapsible Right Inspector Panel
         if (inspector_open_) {
@@ -2845,6 +2917,7 @@ public:
                 aegis::Decimal128 dsum{};
                 bool exact = true; // every number is a whole number or a Decimal: sum without rounding
                 uint64_t ncount = 0;
+                double vmin = std::numeric_limits<double>::infinity(), vmax = -vmin;
                 for (auto i = row_to_view(sel_s.row); view_to_row(i) <= sel_e.row; ++i) {
                     auto r = view_to_row(i);
                     for (uint32_t c = sel_s.col; c <= sel_e.col; ++c) {
@@ -2852,6 +2925,8 @@ public:
                             aegis::CellValue v = wb_.get_cell_value(active_sheet_, {r, c}, false);
                             if (!v.is_numeric()) continue;
                             sum += *v.as_double();
+                            vmin = std::min(vmin, *v.as_double());
+                            vmax = std::max(vmax, *v.as_double());
                             ++ncount;
                             if (exact) {
                                 auto d = (v.is_decimal() || v.is_int()) ? v.as_decimal() : std::nullopt;
@@ -2863,13 +2938,22 @@ public:
                     }
                 }
                 char buf[160]{};
+                if (ncount > 0) {
+                    // Clicking the statistics copies them (tab-separated) for pasting elsewhere
+                    const std::string total = exact ? dsum.to_string() : aegis::format_double_roundtrip(sum);
+                    sel_agg_copy_ = "합계\t" + total + "\n평균\t" + aegis::format_double_roundtrip(sum / static_cast<double>(ncount)) +
+                                    "\n개수\t" + std::to_string(ncount) + "\n최소\t" + aegis::format_double_roundtrip(vmin) +
+                                    "\n최대\t" + aegis::format_double_roundtrip(vmax) + "\n";
+                } else {
+                    sel_agg_copy_.clear();
+                }
                 if (ncount > 0 && exact) {
-                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %s   평균: %.10g",
+                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %s   평균: %.10g   최소: %.10g   최대: %.10g",
                                   static_cast<unsigned long long>(ncount), dsum.to_string().c_str(),
-                                  sum / static_cast<double>(ncount));
+                                  sum / static_cast<double>(ncount), vmin, vmax);
                 } else if (ncount > 0) {
-                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g",
-                                  static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount));
+                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g   최소: %.10g   최대: %.10g",
+                                  static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount), vmin, vmax);
                 } else {
                     std::snprintf(buf, sizeof(buf), "   |   선택: %llu셀", static_cast<unsigned long long>(sel_cells));
                 }
@@ -2882,13 +2966,18 @@ public:
             }
             agg_hud = sel_agg_text_;
         }
-        if (filt_on_ && sh) {
+        if (filt_on_ && sh && sh->filter.active) {
             const uint64_t data_rows = sh->max_row > sh->filter.header_row + 1 ? sh->max_row - sh->filter.header_row - 1 : 0;
             const uint64_t shown = filt_rows_.size() > sh->filter.header_row + 1 ? filt_rows_.size() - (sh->filter.header_row + 1) : 0;
             agg_hud += "   |   필터: " + std::to_string(data_rows) + "행 중 " + std::to_string(shown) + "행 표시";
         }
         std::string status_line = status_msg_ + agg_hud;
         draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 5, W - 200, H - 2), br_text_, txt_small_);
+        if (!agg_hud.empty() && !sel_agg_copy_.empty()) hits_.push_back({D2D1::RectF(0, H - STATUS_H, W - 200, H), HIT_STATUS_AGG});
+        if (zoom_ != 1.0f) {
+            const std::wstring zl = std::to_wstring(static_cast<int>(std::lround(zoom_ * 100))) + L"%";
+            draw_txt(zl, D2D1::RectF(W - 196, H - STATUS_H + 5, W - 150, H - 2), br_muted_, txt_small_);
+        }
 
         char right_hud[96]{};
         std::snprintf(right_hud, sizeof(right_hud), "%llu행 | %.1f ms | %s",
@@ -2908,7 +2997,8 @@ public:
     // ------------------------------------------------------------------------
     float col_width(uint32_t c) const {
         auto* sh = wb_.get_sheet(active_sheet_);
-        return sh && c < sh->columns.size() ? float(sh->columns[c].schema.width_px) : 132.f;
+        if (sh && sh->hidden_cols.count(c)) return 0.0f; // hidden by the user
+        return (sh && c < sh->columns.size() ? float(sh->columns[c].schema.width_px) : 132.f) * zoom_;
     }
     // ---- Grid geometry -------------------------------------------------------
     // The grid has up to four panes: frozen rows/columns never scroll; the scrolling pane starts at
@@ -2917,7 +3007,7 @@ public:
     // squashed onto the line.
     float row_h(uint64_t view) const {
         auto* sh = wb_.get_sheet(active_sheet_);
-        return sh ? float(sh->row_height(view_to_row(view))) : 25.f;
+        return (sh ? float(sh->row_height(view_to_row(view))) : 25.f) * zoom_;
     }
     bool row_visible(uint64_t r) const { return !filt_on_ || view_to_row(row_to_view(r)) == r; }
     float span_h(uint64_t a, uint64_t b) const { // total height of view rows [a, b)
@@ -2929,7 +3019,7 @@ public:
             for (auto it = sh->row_heights.lower_bound(ra); it != sh->row_heights.end() && it->first < rb; ++it)
                 if (row_visible(it->first)) total += double(it->second) - 25.0;
         }
-        return float(total);
+        return float(total) * zoom_;
     }
     [[nodiscard]] float col_hdr_h() const noexcept { return profile_mode_ ? 64.0f : 32.0f; }
     float body_top() const { return grid_rect_.top + col_hdr_h(); }
@@ -3085,7 +3175,8 @@ public:
         std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
         auto* sh = wb_.get_sheet(active_sheet_);
         if (!sh) return;
-        Coord split = cmd == CMD_FREEZE_TOP ? Coord{1, 0} : cmd == CMD_FREEZE_CELL ? active_ : Coord{};
+        Coord split = cmd == CMD_FREEZE_TOP ? Coord{1, 0} : cmd == CMD_FREEZE_FIRST_COL ? Coord{0, 1}
+                    : cmd == CMD_FREEZE_CELL ? active_ : Coord{};
         wb_.freeze_panes(active_sheet_, split);
         scroll_col_ = 0;
         scroll_row_ = 0;
@@ -3647,6 +3738,14 @@ public:
             SetCapture(hwnd_);
             return;
         }
+        // 0a. Corner box above the row numbers: select the whole sheet
+        if (mx < 64.0f && my >= grid_rect_.top && my <= body_top()) {
+            active_ = {0, 0};
+            anchor_ = {last_row_index(), last_col_index()};
+            sync_formula_bar();
+            status_msg_ = "시트 전체를 선택했습니다";
+            return;
+        }
         // 0b. Row border in the row header: drag to resize the row
         if (mx < 64.0f && my > body_top()) {
             for (const auto& [row, y] : row_borders_) {
@@ -3675,19 +3774,37 @@ public:
             }
         }
 
-        // 2. Check scrollbar drags
+        // 2. Scrollbars: drag the thumb (it stays where it was grabbed); a click on the track pages
         if (mx >= vscroll_track_.left && mx <= vscroll_track_.right && my >= vscroll_track_.top &&
             my <= vscroll_track_.bottom) {
-            dragging_vscroll_ = true;
-            SetCapture(hwnd_);
-            drag_vscroll_to(my);
+            if (my >= vscroll_thumb_.top && my <= vscroll_thumb_.bottom) {
+                dragging_vscroll_ = true;
+                vdrag_off_ = my - vscroll_thumb_.top;
+                SetCapture(hwnd_);
+            } else {
+                const uint64_t page = std::max<uint64_t>(1, last_vis_rows_ > 1 ? last_vis_rows_ - 1 : 1);
+                if (my < vscroll_thumb_.top) scroll_row_ = scroll_row_ > page ? scroll_row_ - page : 0;
+                else scroll_row_ += page;
+                refresh_filter_view();
+                const uint64_t total = view_total();
+                scroll_row_ = std::min(scroll_row_, total > last_vis_rows_ ? total - last_vis_rows_ : 0);
+            }
             return;
         }
         if (mx >= hscroll_track_.left && mx <= hscroll_track_.right && my >= hscroll_track_.top &&
             my <= hscroll_track_.bottom) {
-            dragging_hscroll_ = true;
-            SetCapture(hwnd_);
-            drag_hscroll_to(mx);
+            if (mx >= hscroll_thumb_.left && mx <= hscroll_thumb_.right) {
+                dragging_hscroll_ = true;
+                hdrag_off_ = mx - hscroll_thumb_.left;
+                SetCapture(hwnd_);
+            } else {
+                const uint32_t page = std::max<uint32_t>(1, last_vis_cols_ > 1 ? last_vis_cols_ - 1 : 1);
+                if (mx < hscroll_thumb_.left) scroll_col_ = scroll_col_ > page ? scroll_col_ - page : 0;
+                else scroll_col_ += page;
+                const aegis::Sheet* hs = wb_.get_sheet(active_sheet_);
+                const uint32_t ncols = hs ? static_cast<uint32_t>(std::max<size_t>(hs->columns.size(), 12)) : 12;
+                scroll_col_ = std::min(scroll_col_, ncols > last_vis_cols_ ? ncols - last_vis_cols_ : 0);
+            }
             return;
         }
 
@@ -3695,6 +3812,10 @@ public:
         for (const auto& h : hits_) {
             if (mx >= h.rect.left && mx <= h.rect.right && my >= h.rect.top && my <= h.rect.bottom) {
                 const int id = h.id; // hits_ may be rebuilt by a paint while a dialog is open
+                if (id >= HIT_SHEET_BASE && id < HIT_FILTER_BASE) {
+                    tab_drag_ = id - HIT_SHEET_BASE; // dropped on another tab: the sheet moves there
+                    SetCapture(hwnd_);
+                }
                 lock.unlock();
                 dispatch_hit(id);
                 return;
@@ -3784,6 +3905,12 @@ public:
 
     void on_lbutton_dblclk(float mx, float my) {
         std::unique_lock<std::recursive_mutex> lock(gk_.mutex()); // released before dialogs, see on_lbutton_down
+        if (int tab = sheet_tab_at(mx, my); tab >= 0) {
+            dispatch_hit(HIT_SHEET_BASE + tab);
+            lock.unlock();
+            rename_sheet_dialog();
+            return;
+        }
         if (inside(handle_, mx, my)) {
             double_fill();
             return;
@@ -3859,7 +3986,7 @@ public:
             return;
         }
         if (resizing_row_ >= 0) {
-            const int h = std::clamp(static_cast<int>(resize_orig_h_) + static_cast<int>(my - resize_start_y_), 8, 600);
+            const int h = std::clamp(static_cast<int>(resize_orig_h_) + static_cast<int>((my - resize_start_y_) / zoom_), 8, 600);
             if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_)) sh->row_heights[static_cast<uint64_t>(resizing_row_)] = uint32_t(h);
             status_msg_ = "행 높이: " + std::to_string(h) + "px";
             return;
@@ -3876,7 +4003,7 @@ public:
         if (resizing_col_ >= 0) {
             float dx = mx - resize_start_x_;
             uint32_t nw = static_cast<uint32_t>(
-                std::clamp<int>(static_cast<int>(resize_orig_w_) + static_cast<int>(dx), 52, 1790));
+                std::clamp<int>(static_cast<int>(resize_orig_w_) + static_cast<int>(dx / zoom_), 52, 1790));
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
             if (aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
                 sh && static_cast<size_t>(resizing_col_) < sh->columns.size()) {
@@ -3953,6 +4080,24 @@ public:
     }
     void on_lbutton_up(float mx, float my) {
         std::lock_guard<std::recursive_mutex> lock(gk_.mutex());
+        if (tab_drag_ >= 0) {
+            const int from = tab_drag_;
+            tab_drag_ = -1;
+            ReleaseCapture();
+            const int to = sheet_tab_at(mx, my);
+            const auto names = wb_.sheet_names();
+            if (to >= 0 && to != from && static_cast<size_t>(from) < names.size()) {
+                std::string err;
+                if (wb_.move_sheet(names[static_cast<size_t>(from)], static_cast<size_t>(to), err)) {
+                    dirty_ = true;
+                    update_title();
+                    status_msg_ = "시트 '" + names[static_cast<size_t>(from)] + "'을(를) 옮겼습니다";
+                } else {
+                    status_msg_ = err;
+                }
+            }
+            return;
+        }
         Coord released{};
         auto x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
         auto y = std::clamp(my, body_top() + 0.1f, std::max(body_top() + 0.1f, grid_rect_.bottom - 1));
@@ -4060,7 +4205,11 @@ public:
                 dispatch_hit(h.id);
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_SHEET_ADD, L"시트 추가...");
-                AppendMenuW(m, MF_STRING, CMD_SHEET_RENAME, L"이름 바꾸기...");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_RENAME, L"이름 바꾸기...\t더블클릭");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_DUPLICATE, L"시트 복제");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_MOVE_LEFT, L"왼쪽으로 이동");
+                AppendMenuW(m, MF_STRING, CMD_SHEET_MOVE_RIGHT, L"오른쪽으로 이동");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_SHEET_DELETE, L"삭제");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
                 DestroyMenu(m);
@@ -4086,6 +4235,8 @@ public:
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_ROW_HEIGHT, L"행 높이...");
                 AppendMenuW(m, MF_STRING, CMD_ROW_AUTOFIT, L"행 높이 자동 맞춤");
+                AppendMenuW(m, MF_STRING, CMD_ROW_HIDE, L"숨기기");
+                AppendMenuW(m, MF_STRING, CMD_ROW_UNHIDE, L"숨기기 취소");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_EDIT_CUT, L"잘라내기\tCtrl+X");
                 AppendMenuW(m, MF_STRING, CMD_EDIT_COPY, L"복사\tCtrl+C");
@@ -4113,6 +4264,8 @@ public:
                 AppendMenuW(m, MF_STRING, CMD_COL_ADD, L"열 추가...");
                 AppendMenuW(m, MF_STRING, CMD_COL_INSERT, (L"왼쪽에 열 " + n + L"개 삽입").c_str());
                 AppendMenuW(m, MF_STRING, CMD_COL_DELETE, (L"열 " + n + L"개 삭제").c_str());
+                AppendMenuW(m, MF_STRING, CMD_COL_HIDE, L"숨기기");
+                AppendMenuW(m, MF_STRING, CMD_COL_UNHIDE, L"숨기기 취소");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_SORT_ASC, L"오름차순 정렬 (가→하, 0→9)");
                 AppendMenuW(m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
@@ -4164,7 +4317,25 @@ public:
         }
     }
 
-    void on_wheel(int delta) {
+    void set_zoom(float z) {
+        z = std::clamp(std::round(z * 10.0f) / 10.0f, 0.5f, 2.0f);
+        if (z == zoom_) return;
+        zoom_ = z;
+        for (auto& [_, f] : fmt_cache_) safe_release(f); // fonts are built at the zoomed size
+        fmt_cache_.clear();
+        status_msg_ = "확대/축소 " + std::to_string(static_cast<int>(std::lround(zoom_ * 100))) + "%";
+        if (inline_) inline_layout();
+    }
+
+    void on_wheel(int delta, float mx = -1.0f) {
+        if (GetKeyState(VK_CONTROL) < 0) { // Ctrl+wheel zooms the grid
+            set_zoom(zoom_ + (delta > 0 ? 0.1f : -0.1f));
+            return;
+        }
+        if (inspector_open_ && mx >= split_x_) { // the wheel scrolls the panel it is over
+            insp_scroll_ = std::clamp(insp_scroll_ + (delta > 0 ? -60.0f : 60.0f), 0.0f, 20000.0f);
+            return;
+        }
         if (GetKeyState(VK_SHIFT) < 0) {
             auto* sh=wb_.get_sheet(active_sheet_);
             auto cols=sh ? std::max<size_t>(12,sh->columns.size()) : 12;
@@ -4581,7 +4752,87 @@ public:
             case CMD_AI_APPROVE: dispatch_hit(HIT_APPROVE_DIFF); break;
             case CMD_AI_REJECT: dispatch_hit(HIT_REJECT_DIFF); break;
 
-            case CMD_FREEZE_TOP: case CMD_FREEZE_CELL: case CMD_UNFREEZE: freeze_at(id); break;
+            case CMD_FREEZE_TOP: case CMD_FREEZE_CELL: case CMD_UNFREEZE: case CMD_FREEZE_FIRST_COL: freeze_at(id); break;
+            case CMD_ZOOM_IN: set_zoom(zoom_ + 0.1f); break;
+            case CMD_ZOOM_OUT: set_zoom(zoom_ - 0.1f); break;
+            case CMD_ZOOM_RESET: set_zoom(1.0f); break;
+            case CMD_SHEET_DUPLICATE: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                std::string err, made;
+                if (wb_.duplicate_sheet(active_sheet_, err, &made)) {
+                    active_sheet_ = made;
+                    anchor_ = active_ = {0, 0};
+                    scroll_row_ = 0;
+                    scroll_col_ = 0;
+                    dirty_ = true;
+                    sync_formula_bar();
+                    update_title();
+                    status_msg_ = "시트를 복제했습니다: " + made;
+                } else {
+                    status_msg_ = "시트를 복제하지 못했습니다: " + err;
+                }
+                break;
+            }
+            case CMD_SHEET_MOVE_LEFT:
+            case CMD_SHEET_MOVE_RIGHT: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                const auto names = wb_.sheet_names();
+                const auto it = std::find(names.begin(), names.end(), active_sheet_);
+                if (it == names.end()) break;
+                const size_t at = static_cast<size_t>(it - names.begin());
+                if (id == CMD_SHEET_MOVE_LEFT && at == 0) break;
+                std::string err;
+                if (wb_.move_sheet(active_sheet_, id == CMD_SHEET_MOVE_LEFT ? at - 1 : at + 1, err)) {
+                    dirty_ = true;
+                    update_title();
+                }
+                break;
+            }
+            case CMD_ROW_HIDE:
+            case CMD_ROW_UNHIDE: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                auto [rs, re] = selection_bounds();
+                std::vector<uint64_t> rows;
+                if (id == CMD_ROW_HIDE) {
+                    rows = selected_visible_rows();
+                } else if (const aegis::Sheet* hs = wb_.get_sheet(active_sheet_)) {
+                    // Unhide every hidden row inside (or right around) the selection
+                    const uint64_t lo = rs.row > 0 ? rs.row - 1 : 0;
+                    for (auto it = hs->hidden_rows.lower_bound(lo); it != hs->hidden_rows.end() && *it <= re.row + 1; ++it) rows.push_back(*it);
+                    if (rows.empty() && full_rows_selected() == false) rows.assign(hs->hidden_rows.begin(), hs->hidden_rows.end());
+                }
+                std::string err;
+                if (!rows.empty() && wb_.set_rows_hidden(active_sheet_, rows, id == CMD_ROW_HIDE, err)) {
+                    dirty_ = true;
+                    update_title();
+                    status_msg_ = std::to_string(rows.size()) + (id == CMD_ROW_HIDE ? "개 행을 숨겼습니다" : "개 행을 다시 표시했습니다");
+                } else if (!err.empty()) {
+                    status_msg_ = err;
+                }
+                break;
+            }
+            case CMD_COL_HIDE:
+            case CMD_COL_UNHIDE: {
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                auto [cs, ce] = selection_bounds();
+                std::vector<uint32_t> cols;
+                if (id == CMD_COL_HIDE) {
+                    for (uint32_t c = cs.col; c <= ce.col && c < 1024; ++c) cols.push_back(c);
+                } else if (const aegis::Sheet* hs = wb_.get_sheet(active_sheet_)) {
+                    const uint32_t lo = cs.col > 0 ? cs.col - 1 : 0;
+                    for (auto it = hs->hidden_cols.lower_bound(lo); it != hs->hidden_cols.end() && *it <= ce.col + 1; ++it) cols.push_back(*it);
+                    if (cols.empty()) cols.assign(hs->hidden_cols.begin(), hs->hidden_cols.end());
+                }
+                std::string err;
+                if (!cols.empty() && wb_.set_cols_hidden(active_sheet_, cols, id == CMD_COL_HIDE, err)) {
+                    dirty_ = true;
+                    update_title();
+                    status_msg_ = std::to_string(cols.size()) + (id == CMD_COL_HIDE ? "개 열을 숨겼습니다" : "개 열을 다시 표시했습니다");
+                } else if (!err.empty()) {
+                    status_msg_ = err;
+                }
+                break;
+            }
             case CMD_VIEW_TOGGLE_INSP: set_inspector(!inspector_open_, tab_); break;
             case CMD_VIEW_XRAY: toggle_xray(); break;
             case CMD_VIEW_PROFILE:
@@ -6009,6 +6260,14 @@ private:
     bool profile_mode_ = false;
     bool outlier_highlight_ = false;
     bool kpi_bar_visible_ = true;
+    float zoom_ = 1.0f;          // grid zoom (Ctrl+wheel), 0.5 .. 2.0
+    size_t tab_scroll_ = 0;      // first sheet tab shown when the tabs do not fit
+    int tab_drag_ = -1;          // sheet tab being dragged to a new position
+    float insp_scroll_ = 0.0f;   // inspector panel scroll offset (wheel over the panel)
+    int insp_scroll_tab_ = -1;
+    float vdrag_off_ = 0.0f;     // where the scroll thumb was grabbed
+    float hdrag_off_ = 0.0f;
+    std::string sel_agg_copy_;   // tab-separated selection statistics (status bar click copies them)
     aegis::SheetProfile cached_profile_;
     uint64_t cached_profile_rev_ = 0;
     std::string cached_profile_sheet_;
@@ -6420,8 +6679,9 @@ private:
         refresh_filter_view();
         uint64_t total = view_total();
         uint64_t max_scroll = (total > last_vis_rows_) ? (total - last_vis_rows_) : 0;
-        float h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top);
-        float frac = std::clamp((my - vscroll_track_.top) / h, 0.0f, 1.0f);
+        const float thumb = vscroll_thumb_.bottom - vscroll_thumb_.top;
+        float h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top - thumb);
+        float frac = std::clamp((my - vdrag_off_ - vscroll_track_.top) / h, 0.0f, 1.0f);
         scroll_row_ = static_cast<uint64_t>(static_cast<double>(frac) * static_cast<double>(max_scroll));
     }
 
@@ -6430,14 +6690,23 @@ private:
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         uint32_t ncols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 12)) : 12;
         uint32_t max_scroll = (ncols > last_vis_cols_) ? (ncols - last_vis_cols_) : 0;
-        float w = std::max(1.0f, hscroll_track_.right - hscroll_track_.left);
-        float frac = std::clamp((mx - hscroll_track_.left) / w, 0.0f, 1.0f);
+        const float thumb = hscroll_thumb_.right - hscroll_thumb_.left;
+        float w = std::max(1.0f, hscroll_track_.right - hscroll_track_.left - thumb);
+        float frac = std::clamp((mx - hdrag_off_ - hscroll_track_.left) / w, 0.0f, 1.0f);
         scroll_col_ = static_cast<uint32_t>(frac * static_cast<float>(max_scroll));
     }
 
     void dispatch_hit(int id) {
         switch (id) {
             case HIT_BTN_NEW: new_blank_workbook(); break;
+            case HIT_SELECT_ALL: break;
+            case HIT_NAME_BOX: goto_dialog(); break;
+            case HIT_TAB_PREV: if (tab_scroll_ > 0) --tab_scroll_; tab_drag_ = -1; break;
+            case HIT_TAB_NEXT: ++tab_scroll_; tab_drag_ = -1; break;
+            case HIT_STATUS_AGG:
+                if (!sel_agg_copy_.empty() && aegis::gui::clipboard_set_text(hwnd_, sel_agg_copy_))
+                    status_msg_ = "선택 영역 통계를 클립보드에 복사했습니다";
+                break;
             case HIT_BTN_OPEN: open_aegis_interactive(); break;
             case HIT_BTN_SAVE: save_current(); break;
             case HIT_BTN_CSV: import_csv_interactive(); break;
@@ -6594,6 +6863,10 @@ private:
 
     template <class DrawTxt, class DrawBtn>
     void render_inspector(D2D1_RECT_F rc, DrawTxt& draw_txt, DrawBtn& draw_btn) {
+        if (insp_scroll_tab_ != static_cast<int>(tab_)) { // a new tab starts at the top
+            insp_scroll_tab_ = static_cast<int>(tab_);
+            insp_scroll_ = 0.0f;
+        }
         float x0 = rc.left + 4.0f;
         float x1 = rc.right - 4.0f;
         float y = rc.top + 4.0f;
@@ -6931,7 +7204,12 @@ HMENU build_main_menu() {
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(ai_m), L"AI / MCP(&A)");
 
     HMENU view_m = CreatePopupMenu();
+    AppendMenuW(view_m, MF_STRING, CMD_ZOOM_IN, L"확대\tCtrl+휠 위");
+    AppendMenuW(view_m, MF_STRING, CMD_ZOOM_OUT, L"축소\tCtrl+휠 아래");
+    AppendMenuW(view_m, MF_STRING, CMD_ZOOM_RESET, L"100%로 보기");
+    AppendMenuW(view_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view_m, MF_STRING, CMD_FREEZE_TOP,L"첫 행 고정");
+    AppendMenuW(view_m, MF_STRING, CMD_FREEZE_FIRST_COL, L"첫 열 고정");
     AppendMenuW(view_m, MF_STRING, CMD_FREEZE_CELL,L"현재 셀 기준 틀 고정");
     AppendMenuW(view_m, MF_STRING, CMD_UNFREEZE,L"틀 고정 해제");
     AppendMenuW(view_m, MF_STRING, CMD_VIEW_TOGGLE_INSP, L"검사기 패널 표시/숨기기(&T)");
@@ -7112,7 +7390,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_MOUSEWHEEL:
             if (app) {
-                app->on_wheel(GET_WHEEL_DELTA_WPARAM(wParam));
+                POINT wp{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}; // screen coordinates
+                ScreenToClient(hwnd, &wp);
+                app->on_wheel(GET_WHEEL_DELTA_WPARAM(wParam), app->to_dip(wp.x));
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
