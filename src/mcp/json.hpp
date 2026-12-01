@@ -27,6 +27,15 @@ struct JsonValue {
     Storage data{nullptr};
 
     JsonValue() = default;
+    // Moves are declared noexcept: std::map's move constructor is not (MSVC allocates a node), so
+    // without this every std::vector<JsonValue> regrowth deep-copied its elements, which made
+    // saving and opening a 4-million-cell workbook several seconds slower. A move only throws when
+    // memory runs out, where terminating is the only outcome anyway.
+    JsonValue(const JsonValue&) = default;
+    JsonValue(JsonValue&&) noexcept = default;
+    JsonValue& operator=(const JsonValue&) = default;
+    JsonValue& operator=(JsonValue&&) noexcept = default;
+    ~JsonValue() = default;
     JsonValue(std::nullptr_t) : data(nullptr) {}
     JsonValue(bool b) : data(b) {}
     JsonValue(int i) : data(static_cast<int64_t>(i)) {}

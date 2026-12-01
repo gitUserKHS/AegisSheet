@@ -1786,11 +1786,10 @@ bool Workbook::delete_rows(const std::string& sheet_name, std::vector<uint64_t> 
     // bottom; cell styles and row heights are remapped once
     for (uint64_t at_row : rows) shift_annotations_rows(*sh, at_row, false, false);
     {
-        std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
-        moved.reserve(sh->styles.size());
-        for (auto& [cc, st] : sh->styles) {
+        StyleMap moved;
+        for (const auto& [cc, st] : sh->styles) {
             if (is_deleted(cc.row)) continue;
-            moved[CellCoord{mapped(cc.row), cc.col}] = std::move(st);
+            moved.set(CellCoord{mapped(cc.row), cc.col}, st);
         }
         sh->styles = std::move(moved);
         std::map<uint64_t, uint32_t> heights;
@@ -1905,10 +1904,7 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
             if (r >= first_row) sh->columns[c].clear_cell(r);
         }
     }
-    for (auto it = sh->styles.begin(); it != sh->styles.end();) {
-        if (it->first.row >= first_row && it->first.row < sh->max_row) it = sh->styles.erase(it);
-        else ++it;
-    }
+    sh->styles.erase_if([&](CellCoord cc, const CellStyle&) { return cc.row >= first_row && cc.row < sh->max_row; });
     // Row heights move with their rows too (they stayed at their old row numbers)
     std::map<uint64_t, uint32_t> old_heights;
     for (auto it = sh->row_heights.lower_bound(first_row); it != sh->row_heights.end() && it->first < sh->max_row;) {
@@ -1920,7 +1916,7 @@ bool Workbook::sort_sheet_by_column(const std::string& sheet_name, uint32_t col_
         RowPack& rp = rows[static_cast<size_t>(idx)];
         const uint64_t new_r = first_row + idx;
         if (auto rs = row_styles.find(rp.orig_row); rs != row_styles.end()) {
-            for (const auto& [c, st] : rs->second) sh->styles[CellCoord{new_r, c}] = st; // formatting moves with its row
+            for (const auto& [c, st] : rs->second) sh->styles.set(CellCoord{new_r, c}, st); // formatting moves with its row
         }
         if (auto h = old_heights.find(rp.orig_row); h != old_heights.end()) sh->row_heights[new_r] = h->second;
         const int64_t delta = static_cast<int64_t>(new_r) - static_cast<int64_t>(rp.orig_row);
@@ -2133,10 +2129,10 @@ EditResult Workbook::set_cells_batch(
     UndoEntry transaction{std::move(undo_changes), nullptr, message};
     transaction.sheet = sh->name;
     for (const auto& [coord, style] : styles) {
-        auto it = sh->styles.find(coord);
-        transaction.styles.push_back({coord, it == sh->styles.end() ? CellStyle{} : it->second, style});
+        const CellStyle* cur = sh->styles.get(coord);
+        transaction.styles.push_back({coord, cur ? *cur : CellStyle{}, style});
         if (style.is_default()) sh->styles.erase(coord);
-        else sh->styles[coord] = style;
+        else sh->styles.set(coord, style);
     }
     for (auto [row, height] : row_heights) {
         if (height == Sheet::kDefaultRowHeight) height = 0;
@@ -2224,7 +2220,7 @@ static void replay_formatting(Sheet* sheet, const UndoEntry& tx, bool forward) {
         if (style.is_default())
             sheet->styles.erase(change.coord);
         else
-            sheet->styles[change.coord] = style;
+            sheet->styles.set(change.coord, style);
     }
 }
 
@@ -2497,13 +2493,13 @@ void Workbook::shift_annotations_rows(Sheet& sh, uint64_t at, bool insert, bool 
         });
     }
     if (move_cell_formats) {
-        std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
-        for (auto& [cc, st] : sh.styles) {
+        StyleMap moved;
+        for (const auto& [cc, st] : sh.styles) {
             if (!insert && cc.row == at) continue;
             CellCoord n = cc;
             if (insert && cc.row >= at) ++n.row;
             if (!insert && cc.row > at) --n.row;
-            moved[n] = std::move(st);
+            moved.set(n, st);
         }
         sh.styles = std::move(moved);
     }
@@ -2619,13 +2615,13 @@ void Workbook::shift_annotations_cols(Sheet& sh, uint32_t at, bool insert) {
             return false;
         });
     }
-    std::unordered_map<CellCoord, CellStyle, CellCoordHash> moved;
-    for (auto& [cc, st] : sh.styles) {
+    StyleMap moved;
+    for (const auto& [cc, st] : sh.styles) {
         if (!insert && cc.col == at) continue;
         CellCoord n = cc;
         if (insert && cc.col >= at) ++n.col;
         if (!insert && cc.col > at) --n.col;
-        moved[n] = std::move(st);
+        moved.set(n, st);
     }
     sh.styles = std::move(moved);
 
@@ -2780,8 +2776,7 @@ bool Workbook::delete_columns(const std::string& sheet_name, uint32_t at_col, ui
 const CellStyle* Workbook::cell_style(std::string_view sheet_name, CellCoord coord) const {
     const Sheet* sh = get_sheet(sheet_name);
     if (!sh) return nullptr;
-    auto it = sh->styles.find(coord);
-    return it == sh->styles.end() ? nullptr : &it->second;
+    return sh->styles.get(coord);
 }
 
 bool Workbook::apply_style(const std::string& sheet_name, CellCoord s, CellCoord e,
@@ -2804,12 +2799,12 @@ bool Workbook::apply_style(const std::string& sheet_name, CellCoord s, CellCoord
         for (uint32_t c = s.col; c <= e.col; ++c) {
             CellCoord cc{r, c};
             CellStyle before;
-            if (auto it = sh->styles.find(cc); it != sh->styles.end()) before = it->second;
+            if (const CellStyle* cur = sh->styles.get(cc)) before = *cur;
             CellStyle st = before;
             mutate(st);
             if (st == before) continue;
             if (st.is_default()) sh->styles.erase(cc);
-            else sh->styles[cc] = st;
+            else sh->styles.set(cc, st);
             tx.styles.push_back({cc, std::move(before), std::move(st)});
         }
     }

@@ -44,6 +44,7 @@ add_library(aegis_core STATIC
     src/core/types.cpp
     src/core/simd_kernels.cpp
     src/core/storage.cpp
+    src/core/style_map.cpp
     src/core/formula.cpp
     src/core/dag.cpp
     src/core/versioning.cpp

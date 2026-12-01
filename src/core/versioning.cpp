@@ -1059,7 +1059,7 @@ bool VersionControl::apply_scenario_snapshot(Workbook& wb, const ScenarioSnapsho
                 sh->max_row = std::max(sh->max_row, coord.row + 1);
             }
             if (cd.style.has_value() && !cd.style->is_default()) {
-                sh->styles[coord] = *cd.style;
+                sh->styles.set(coord, *cd.style);
             }
         }
     }

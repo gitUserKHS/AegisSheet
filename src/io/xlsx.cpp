@@ -418,13 +418,20 @@ std::vector<uint8_t> deflate_impl(std::span<const uint8_t> in) {
         prev[p & (kWindow - 1)] = head[h];
         head[h] = static_cast<int64_t>(p);
     };
+    // Big parts (the sheet XML of a 4-million-cell workbook is ~200 MB) use zlib's fast strategy:
+    // a short hash chain, an early stop on a long match, and no hash inserts inside long matches.
+    // Small parts keep the thorough search. Both are plain DEFLATE that any reader inflates.
+    const bool fast = n > (4u << 20);
+    const int max_chain = fast ? 8 : 48;
+    const size_t nice_len = fast ? 64 : 258;
+    const size_t max_insert = fast ? 16 : 258;
     size_t i = 0;
     while (i < n) {
         size_t best_len = 0, best_dist = 0;
         if (i + 2 < n) {
             const size_t maxlen = std::min<size_t>(258, n - i);
             int64_t cand = head[hash(i)];
-            for (int chain = 0; cand >= 0 && chain < 48; ++chain) {
+            for (int chain = 0; cand >= 0 && chain < max_chain && best_len < nice_len; ++chain) {
                 const size_t c = static_cast<size_t>(cand);
                 const size_t dist = i - c;
                 if (dist == 0 || dist > kWindow) break;
@@ -451,7 +458,12 @@ std::vector<uint8_t> deflate_impl(std::span<const uint8_t> in) {
             while (dbase[di] > best_dist) --di;
             bs.huff(static_cast<uint32_t>(di), 5);
             if (dext[di]) bs.bits(static_cast<uint32_t>(best_dist - dbase[di]), dext[di]);
-            for (size_t k = 0; k < best_len; ++k) insert(i + k);
+            if (best_len <= max_insert) {
+                for (size_t k = 0; k < best_len; ++k) insert(i + k);
+            } else { // a long repeat: index its start and end only
+                insert(i);
+                for (size_t k = best_len - 3; k < best_len; ++k) insert(i + k);
+            }
             i += best_len;
         } else {
             put_literal(bs, in[i]);
@@ -1044,7 +1056,7 @@ static void apply_table_look(Sheet& sh, CellCoord a, CellCoord b, bool has_heade
         const bool header = has_header && r == a.row;
         const uint64_t data_i = r - a.row - (has_header ? 1 : 0); // 0-based data row
         for (uint32_t col = a.col; col <= b.col; ++col) {
-            CellStyle& st = sh.styles[CellCoord{r, col}];
+            CellStyle st = sh.styles.get(CellCoord{r, col}) ? *sh.styles.get(CellCoord{r, col}) : CellStyle{};
             const bool had_fill = st.fill_color.has_value();
             if (header) {
                 if (look.header_bold) st.bold = true;
@@ -1071,6 +1083,9 @@ static void apply_table_look(Sheet& sh, CellCoord a, CellCoord b, bool has_heade
                 if (col == a.col) pen(st, 0, *look.outline);
                 if (col == b.col) pen(st, 1, *look.outline);
             }
+            // A plain body cell of a style without fills or lines stays unstyled (no empty entries)
+            if (st.is_default()) sh.styles.erase(CellCoord{r, col});
+            else sh.styles.set(CellCoord{r, col}, st);
         }
     }
 }
@@ -1516,7 +1531,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         std::vector<std::string> custom_filters;
         auto apply_style_of = [&](int st_idx) {
             if (st_idx > 0 && static_cast<size_t>(st_idx) < xf_style.size() && !xf_style[static_cast<size_t>(st_idx)].is_default()) {
-                sh->styles[cur] = xf_style[static_cast<size_t>(st_idx)];
+                sh->styles.set(cur, xf_style[static_cast<size_t>(st_idx)]);
             }
         };
         auto parse_range = [](std::string_view ref) -> std::optional<std::pair<CellCoord, CellCoord>> {
@@ -1615,7 +1630,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                     val = dt ? CellValue::from_date(*dt) : CellValue::from_double(d);
                     const auto si = static_cast<size_t>(style);
                     if (dt && dt->has_time() && si < xf_date_code.size() && !xf_date_code[si].empty())
-                        sh->styles[cur].num_format = xf_date_code[si];
+                        sh->styles.edit(cur, [&](CellStyle& cs) { cs.num_format = xf_date_code[si]; });
                 } else {
                     Unit u{};
                     if (style >= 0 && static_cast<size_t>(style) < xf_unit.size() && xf_unit[static_cast<size_t>(style)]) {
@@ -2891,15 +2906,49 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     for (size_t si = 0; si < names.size(); ++si) {
         const Sheet* sh = wb.get_sheet(names[si]);
         const uint64_t shift = has_header(sh->name) ? 1 : 0;
-        std::map<uint64_t, std::map<uint32_t, std::string>> grid;
+        // Cells are produced column by column but written row by row. One vector per row (instead of
+        // a map node per cell) keeps a 4-million-cell sheet from costing seconds and gigabytes here.
+        struct GridRow {
+            std::vector<std::pair<uint32_t, std::string>> cells;
+            bool sorted = true;
+        };
+        std::map<uint64_t, GridRow> grid;
+        auto put_cell = [&](uint64_t xr, uint32_t c, std::string cell) {
+            GridRow& row = grid[xr];
+            if (!row.cells.empty() && row.cells.back().first >= c) row.sorted = false;
+            row.cells.emplace_back(c, std::move(cell));
+        };
+        auto normalize = [](GridRow& row) { // column order; a later write to the same cell wins
+            if (row.sorted) return;
+            std::stable_sort(row.cells.begin(), row.cells.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<std::pair<uint32_t, std::string>> out;
+            out.reserve(row.cells.size());
+            for (auto& cell : row.cells) {
+                if (!out.empty() && out.back().first == cell.first) out.back() = std::move(cell);
+                else out.push_back(std::move(cell));
+            }
+            row.cells = std::move(out);
+            row.sorted = true;
+        };
+        auto has_cell = [&](uint64_t xr, uint32_t c) {
+            auto it = grid.find(xr);
+            if (it == grid.end()) return false;
+            normalize(it->second);
+            const auto& cells = it->second.cells;
+            auto pos = std::lower_bound(cells.begin(), cells.end(), c, [](const auto& e, uint32_t col) { return e.first < col; });
+            return pos != cells.end() && pos->first == c;
+        };
+        // The xf index of a cell depends only on its style and on whether it holds a date (with or
+        // without a time); numbers with a unit get a format of their own and are not cached
+        std::unordered_map<uintptr_t, int> xf_cache;
         bool truncated = false;
         bool redacted = false;
 
         if (shift) {
             for (uint32_t c = 0; c < sh->columns.size(); ++c) {
                 std::string ref = CellCoord{0, c}.to_a1();
-                grid[0][c] = "<c r=\"" + ref + "\" t=\"inlineStr\" s=\"" + std::to_string(styles.for_cell(nullptr, CellValue{}, true)) +
-                             "\"><is><t xml:space=\"preserve\">" + xml_escape(sh->columns[c].schema.name) + "</t></is></c>";
+                put_cell(0, c, "<c r=\"" + ref + "\" t=\"inlineStr\" s=\"" + std::to_string(styles.for_cell(nullptr, CellValue{}, true)) +
+                             "\"><is><t xml:space=\"preserve\">" + xml_escape(sh->columns[c].schema.name) + "</t></is></c>");
             }
         }
 
@@ -2907,9 +2956,19 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             const uint64_t xr = r + shift;
             if (xr >= kExcelMaxRows) { truncated = true; return false; }
             const std::string ref = CellCoord{xr, c}.to_a1();
-            auto it = sh->styles.find(CellCoord{r, c});
-            const CellStyle* st = (it == sh->styles.end()) ? nullptr : &it->second;
-            const int s = styles.for_cell(st, v);
+            const CellStyle* st = sh->styles.get(CellCoord{r, c});
+            int s = 0;
+            const Unit& vu = v.unit;
+            const bool plain_unit = vu.symbol.empty() && vu.is_dimensionless() && vu.currency == CurrencyCode::None;
+            if (v.is_numeric() && !plain_unit) {
+                s = styles.for_cell(st, v);
+            } else {
+                const uintptr_t kind = v.is_date() ? (std::get<IsoDate>(v.data).has_time() ? 2 : 1) : 0;
+                const uintptr_t key = reinterpret_cast<uintptr_t>(st) * 4 + kind; // style pointers are stable
+                auto [it, fresh] = xf_cache.try_emplace(key, 0);
+                if (fresh) it->second = styles.for_cell(st, v);
+                s = it->second;
+            }
             auto open = [&](const char* t) {
                 std::string o = "<c r=\"" + ref + "\"";
                 if (f_xml.starts_with("<f t=\"array\"")) { o += " cm=\"1\""; has_dynamic = true; }
@@ -2940,7 +2999,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             } else {
                 return false;
             }
-            grid[xr][c] = std::move(cell);
+            put_cell(xr, c, std::move(cell));
             ++rep.cells;
             return true;
         };
@@ -3018,12 +3077,17 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
                     return rep;
                 }
                 for (uint64_t r = start.row; r <= std::max(p.output.end.row, bottom); ++r) {
-                    if (!p.output.contains({r, c}) && grid.contains(r + shift) && grid.at(r + shift).contains(c)) {
+                    if (!p.output.contains({r, c}) && has_cell(r + shift, c)) {
                         rep.ok = false;
                         rep.error = "Move cells below the pivot before exporting";
                         return rep;
                     }
-                    if (grid.contains(r + shift)) rep.cells -= grid.at(r + shift).erase(c);
+                    if (has_cell(r + shift, c)) { // has_cell left the row sorted
+                        auto& cells = grid.at(r + shift).cells;
+                        cells.erase(std::lower_bound(cells.begin(), cells.end(), c,
+                                                     [](const auto& e, uint32_t col) { return e.first < col; }));
+                        --rep.cells;
+                    }
                 }
             }
             auto title = wb.get_cell_value(sh->name, start);
@@ -3040,7 +3104,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         // Formatting on otherwise empty cells
         for (const auto& [cc, st] : sh->styles) {
             const uint64_t xr = cc.row + shift;
-            if (xr < kExcelMaxRows && (!grid.count(xr) || !grid[xr].count(cc.col))) emit_value(cc.row, cc.col, CellValue{}, "");
+            if (xr < kExcelMaxRows && !has_cell(xr, cc.col)) emit_value(cc.row, cc.col, CellValue{}, "");
         }
         if (truncated) rep.warnings.push_back("Sheet '" + sh->name + "' exceeds Excel's 1,048,576-row limit; extra rows were not exported");
         if (redacted) rep.warnings.push_back("Encrypted columns in '" + sh->name + "' were exported as [ENCRYPTED]");
@@ -3101,7 +3165,8 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             }
             x += ">";
             if (auto it = grid.find(r); it != grid.end()) {
-                for (auto& [c, cell] : it->second) x += cell;
+                normalize(it->second);
+                for (auto& [c, cell] : it->second.cells) x += cell;
             }
             x += "</row>";
         }

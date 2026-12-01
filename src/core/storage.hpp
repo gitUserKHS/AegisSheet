@@ -99,7 +99,20 @@ struct ColumnChunk {
     std::vector<std::string> str;
     std::vector<IsoDate> date;
     std::vector<uint8_t> bl;
-    std::vector<CellValue> any;
+
+    // Any-typed cells (every column of an imported Excel file) are kept compact: a 1-byte kind and an
+    // 8-byte payload per row hold numbers, dates, booleans and errors; text lives in any_str and
+    // anything else (values with a unit, Decimal128, ...) in any_obj, both allocated only when such a
+    // value first appears in the chunk. A full CellValue per row was 88 bytes.
+    enum class AnyKind : uint8_t { Empty = 0, Int, Double, Text, Date, Bool, Error, Object };
+    std::vector<uint8_t> any_kind;
+    std::vector<uint64_t> any_word;
+    std::vector<std::string> any_str;
+    std::vector<CellValue> any_obj;
+
+    [[nodiscard]] CellValue any_get(size_t local) const;
+    void any_set(size_t local, const CellValue& v);
+    void any_clear(size_t local);
 
     explicit ColumnChunk(StrongType type);
 

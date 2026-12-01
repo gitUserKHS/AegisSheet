@@ -6,6 +6,7 @@
 #include "core/formula.hpp"
 #include "core/schema_contract.hpp"
 #include "core/storage.hpp"
+#include "core/style_map.hpp"
 #include "core/types.hpp"
 #include "core/versioning.hpp"
 
@@ -185,7 +186,7 @@ struct Sheet {
     SqlViewBinding sql_binding{};
     std::vector<Column> columns;
     uint64_t max_row = 0;
-    std::unordered_map<CellCoord, CellStyle, CellCoordHash> styles;
+    StyleMap styles; // cell formatting, stored as per-column runs of shared styles
     std::string code_name;
     std::map<std::string, CellMacro> macros;
     std::vector<PivotTable> pivots;

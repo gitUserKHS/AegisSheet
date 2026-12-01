@@ -70,9 +70,100 @@ ColumnChunk::ColumnChunk(StrongType type) {
             break;
         case StrongType::Any:
         default:
-            any.resize(CHUNK_ROWS);
+            any_kind.assign(CHUNK_ROWS, static_cast<uint8_t>(AnyKind::Empty));
+            any_word.assign(CHUNK_ROWS, 0);
             break;
     }
+}
+
+namespace {
+
+// Only a value with no unit at all fits the compact slots; anything else keeps its full CellValue
+bool unitless(const Unit& u) noexcept {
+    return u.mass == 0 && u.length == 0 && u.time == 0 && u.temp == 0 && u.currency == CurrencyCode::None &&
+           u.currency_exp == 0 && u.scale_to_base == 1.0 && u.symbol.empty();
+}
+
+// IsoDate packed into 64 bits: year (24-bit signed), month (4), day (5), secs + 1 (18)
+std::optional<uint64_t> pack_date(const IsoDate& d) noexcept {
+    if (d.year < -(1 << 23) || d.year >= (1 << 23) || d.month > 15 || d.day > 31 || d.secs < -1 || d.secs >= (1 << 18) - 1)
+        return std::nullopt;
+    return (static_cast<uint64_t>(static_cast<uint32_t>(d.year) & 0xFFFFFFu) << 27) |
+           (static_cast<uint64_t>(d.month) << 23) | (static_cast<uint64_t>(d.day) << 18) |
+           static_cast<uint64_t>(d.secs + 1);
+}
+
+IsoDate unpack_date(uint64_t w) noexcept {
+    IsoDate d;
+    int32_t y = static_cast<int32_t>((w >> 27) & 0xFFFFFFu);
+    if (y & 0x800000) y -= 0x1000000; // sign-extend 24 bits
+    d.year = y;
+    d.month = static_cast<uint8_t>((w >> 23) & 0xF);
+    d.day = static_cast<uint8_t>((w >> 18) & 0x1F);
+    d.secs = static_cast<int32_t>(w & 0x3FFFF) - 1;
+    return d;
+}
+
+} // namespace
+
+CellValue ColumnChunk::any_get(size_t local) const {
+    if (local >= any_kind.size()) return CellValue::empty();
+    const uint64_t w = any_word[local];
+    switch (static_cast<AnyKind>(any_kind[local])) {
+        case AnyKind::Empty: return CellValue::empty();
+        case AnyKind::Int: return CellValue::from_int(static_cast<int64_t>(w));
+        case AnyKind::Double: return CellValue::from_double(std::bit_cast<double>(w));
+        case AnyKind::Text: return CellValue::from_string(any_str[local]);
+        case AnyKind::Date: return CellValue::from_date(unpack_date(w));
+        case AnyKind::Bool: return CellValue::from_bool(w != 0);
+        case AnyKind::Error: return CellValue::from_error(static_cast<ErrorCode>(w));
+        case AnyKind::Object: return any_obj[local];
+    }
+    return CellValue::empty();
+}
+
+void ColumnChunk::any_clear(size_t local) {
+    if (local >= any_kind.size()) return;
+    const auto kind = static_cast<AnyKind>(any_kind[local]);
+    if (kind == AnyKind::Text) std::string().swap(any_str[local]);
+    else if (kind == AnyKind::Object) any_obj[local] = CellValue::empty();
+    any_kind[local] = static_cast<uint8_t>(AnyKind::Empty);
+    any_word[local] = 0;
+}
+
+void ColumnChunk::any_set(size_t local, const CellValue& v) {
+    if (any_kind.empty()) { // a chunk created for another type: give it the Any slots
+        any_kind.assign(CHUNK_ROWS, static_cast<uint8_t>(AnyKind::Empty));
+        any_word.assign(CHUNK_ROWS, 0);
+    }
+    any_clear(local);
+    AnyKind kind = AnyKind::Object;
+    uint64_t w = 0;
+    if (v.is_empty()) {
+        kind = AnyKind::Empty;
+    } else if (unitless(v.unit)) {
+        if (const auto* i = std::get_if<int64_t>(&v.data)) {
+            kind = AnyKind::Int, w = static_cast<uint64_t>(*i);
+        } else if (const auto* d = std::get_if<double>(&v.data)) {
+            kind = AnyKind::Double, w = std::bit_cast<uint64_t>(*d);
+        } else if (const auto* s = std::get_if<std::string>(&v.data)) {
+            if (any_str.empty()) any_str.resize(CHUNK_ROWS);
+            any_str[local] = *s;
+            kind = AnyKind::Text;
+        } else if (const auto* dt = std::get_if<IsoDate>(&v.data)) {
+            if (auto p = pack_date(*dt)) kind = AnyKind::Date, w = *p;
+        } else if (const auto* b = std::get_if<bool>(&v.data)) {
+            kind = AnyKind::Bool, w = *b ? 1 : 0;
+        } else if (const auto* e = std::get_if<ErrorCode>(&v.data)) {
+            kind = AnyKind::Error, w = static_cast<uint64_t>(*e);
+        }
+    }
+    if (kind == AnyKind::Object) {
+        if (any_obj.empty()) any_obj.resize(CHUNK_ROWS);
+        any_obj[local] = v;
+    }
+    any_kind[local] = static_cast<uint8_t>(kind);
+    any_word[local] = w;
 }
 
 void ColumnChunk::set_present(size_t local_row, bool present) noexcept {
@@ -95,11 +186,13 @@ size_t ColumnChunk::memory_bytes() const noexcept {
     bytes += dec.capacity() * sizeof(Decimal128);
     bytes += date.capacity() * sizeof(IsoDate);
     bytes += bl.capacity() * sizeof(uint8_t);
-    bytes += any.capacity() * sizeof(CellValue);
-    bytes += str.capacity() * sizeof(std::string);
-    for (const auto& s : str) {
-        if (s.capacity() > 15) bytes += s.capacity();
-    }
+    bytes += any_kind.capacity() + any_word.capacity() * sizeof(uint64_t);
+    bytes += any_obj.capacity() * sizeof(CellValue);
+    bytes += str.capacity() * sizeof(std::string) + any_str.capacity() * sizeof(std::string);
+    for (const auto* pool : {&str, &any_str})
+        for (const auto& s : *pool) {
+            if (s.capacity() > 15) bytes += s.capacity();
+        }
     return bytes;
 }
 
@@ -151,7 +244,7 @@ void Column::set_value(uint64_t row, const CellValue& val) {
         if (ch) {
             ch->set_present(local, false);
             if (schema.type == StrongType::String && local < ch->str.size()) ch->str[local].clear();
-            if (schema.type == StrongType::Any && local < ch->any.size()) ch->any[local] = CellValue::empty();
+            if (schema.type == StrongType::Any) ch->any_clear(local);
             prune_chunk_if_empty(chunk_id);
         }
         return;
@@ -182,7 +275,7 @@ void Column::set_value(uint64_t row, const CellValue& val) {
             break;
         case StrongType::Any:
         default:
-            ch.any[local] = val;
+            ch.any_set(local, val);
             break;
     }
 }
@@ -213,7 +306,7 @@ void Column::clear_cell(uint64_t row) {
     if (auto* ch = const_cast<ColumnChunk*>(find_chunk(chunk_id))) {
         ch->set_present(local, false);
         if (schema.type == StrongType::String && local < ch->str.size()) ch->str[local].clear();
-        if (schema.type == StrongType::Any && local < ch->any.size()) ch->any[local] = CellValue::empty();
+        if (schema.type == StrongType::Any) ch->any_clear(local);
         prune_chunk_if_empty(chunk_id);
     }
 }
@@ -240,7 +333,7 @@ CellValue Column::get_raw_non_formula_value(uint64_t row) const {
             return CellValue::from_bool(ch->bl[local] != 0);
         case StrongType::Any:
         default:
-            return ch->any[local];
+            return ch->any_get(local);
     }
 }
 
@@ -313,7 +406,7 @@ void Column::bulk_load_doubles(uint64_t start_row, std::span<const double> value
             }
         } else {
             for (size_t j = 0; j < take; ++j) {
-                ch.any[local + j] = CellValue::from_double(values[idx + j], schema.unit);
+                ch.any_set(local + j, CellValue::from_double(values[idx + j], schema.unit));
                 ch.set_present(local + j, true);
             }
         }
@@ -352,7 +445,7 @@ void Column::bulk_load_ints(uint64_t start_row, std::span<const int64_t> values)
             }
         } else {
             for (size_t j = 0; j < take; ++j) {
-                ch.any[local + j] = CellValue::from_int(values[idx + j], schema.unit);
+                ch.any_set(local + j, CellValue::from_int(values[idx + j], schema.unit));
                 ch.set_present(local + j, true);
             }
         }
@@ -486,7 +579,7 @@ RangeAggResult Column::aggregate_range(uint64_t r0, uint64_t r1, bool use_avx2) 
         } else if (schema.type == StrongType::Any) {
             for (size_t i = s; i < e; ++i) {
                 if (!ch.is_present(i)) continue;
-                const CellValue& v = ch.any[i];
+                const CellValue v = ch.any_get(i);
                 if (!exact_here(v)) {
                     out.needs_general = true;
                     return out;

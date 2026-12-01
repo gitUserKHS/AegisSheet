@@ -274,6 +274,17 @@ private:
         ++pos_;
         std::string out;
         while (pos_ < src_.size()) {
+            // Copy the run of ordinary bytes up to the next quote, escape or control byte in one go
+            // (byte-by-byte push_back made opening a big workbook several seconds slower)
+            size_t run = pos_;
+            while (run < src_.size()) {
+                const auto u = static_cast<unsigned char>(src_[run]);
+                if (u == '"' || u == '\\' || u < 0x20) break;
+                ++run;
+            }
+            out.append(src_.data() + pos_, run - pos_);
+            pos_ = run;
+            if (pos_ >= src_.size()) break;
             char c = src_[pos_++];
             if (c == '"') return out;
             if (static_cast<unsigned char>(c) < 0x20) {
@@ -358,6 +369,7 @@ private:
     std::optional<JsonValue> parse_array(int depth) {
         ++pos_; // '['
         JsonArray arr;
+        arr.reserve(4); // most arrays in a workbook are [row, value] pairs: no regrowth for those
         skip_ws();
         if (peek() == ']') { ++pos_; return JsonValue(std::move(arr)); }
         while (true) {

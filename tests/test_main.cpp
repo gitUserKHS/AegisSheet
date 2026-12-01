@@ -2878,7 +2878,8 @@ bool test_bloat_and_formula_optimizer() {
     EXPECT_EQ(dry_rep.vlookup_formulas_collapsed, 10'000ULL);
     EXPECT_EQ(dry_rep.vlookup_array_anchors_created, 2ULL);
     EXPECT_TRUE(dry_rep.whole_col_formulas_tightened >= 1);
-    EXPECT_TRUE(dry_rep.memory_after_bytes * 2 < dry_rep.memory_before_bytes);
+    // Ghost styles are cheap runs in memory now; the collapsed VLOOKUPs still shrink the estimate
+    EXPECT_TRUE(dry_rep.memory_after_bytes < dry_rep.memory_before_bytes);
     // Original workbook untouched after dry-run!
     EXPECT_EQ(wb.get_sheet("Orders")->styles.size(), size_t(500'000));
     EXPECT_EQ(wb.get_sheet("Orders")->columns[1].formulas_map().size(), size_t(N_ROWS));
@@ -3844,7 +3845,7 @@ bool test_scenario_branches_and_three_way_merge() {
     wb.set_cell("Budget", {1, 1}, "350");
     aegis::CellStyle bold_st;
     bold_st.bold = true;
-    wb.get_sheet("Budget")->styles[{1, 0}] = bold_st;
+    wb.get_sheet("Budget")->styles.set({1, 0}, bold_st);
     EXPECT_EQ(wb.get_display_value("Budget", {2, 1}), std::string("450"));
 
     // 2. Switch back to main -> verify scenario edits are isolated, then edit different cell B1
@@ -3872,7 +3873,7 @@ bool test_scenario_branches_and_three_way_merge() {
     EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "scenario_style_split", err));
     aegis::CellStyle fill_st;
     fill_st.fill_color = 0xDDEEFFU;
-    wb.get_sheet("Budget")->styles[{0, 1}] = fill_st;
+    wb.get_sheet("Budget")->styles.set({0, 1}, fill_st);
     EXPECT_TRUE(wb.versioning().checkout_scenario_branch(wb, "main", err));
     wb.set_cell("Budget", {0, 1}, "130");
 
@@ -3939,7 +3940,7 @@ bool test_scenario_branches_and_three_way_merge() {
     wb_ours.set_cell("S", {0, 0}, "15");
     wb_theirs.set_cell("S", {1, 0}, "25");
     aegis::CellStyle st_red; st_red.font_color = 0xCC0000U;
-    wb_theirs.get_sheet("S")->styles[{1, 0}] = st_red;
+    wb_theirs.get_sheet("S")->styles.set({1, 0}, st_red);
 
     auto diff2 = aegis::VersionControl::diff_workbooks_2way(wb_ours, wb_theirs);
     EXPECT_EQ(diff2.entries.size(), 2U);
@@ -4479,8 +4480,8 @@ bool test_review3_perf_equivalence() {
         Sheet* sh = wb.get_sheet("S");
         CellStyle bold;
         bold.bold = true;
-        sh->styles[{4, 0}] = bold;  // deleted with its row
-        sh->styles[{8, 1}] = bold;  // moves up 3
+        sh->styles.set({4, 0}, bold);  // deleted with its row
+        sh->styles.set({8, 1}, bold);  // moves up 3
         sh->row_heights[2] = 40;    // deleted
         sh->row_heights[11] = 55;   // moves up 4
         CondRule rule{{2, 1}, {9, 1}, "=B3>2", {}};
@@ -4548,7 +4549,7 @@ bool test_review3_perf_equivalence() {
     {
         Workbook wb;
         wb.create_sheet("F", {{"A", StrongType::Any, {}, false, ""}, {"B", StrongType::Any, {}, false, ""}});
-        wb.get_sheet("F")->styles[{0, 0}].italic = true;
+        wb.get_sheet("F")->styles.edit({0, 0}, [](aegis::CellStyle& cs_) { cs_.italic = true; });
         const auto before = wb.get_sheet("F")->styles;
         EXPECT_TRUE(wb.apply_style("F", {0, 0}, {2, 1}, [](CellStyle& st) { st.bold = true; }, "Bold", err));
         EXPECT_EQ(wb.get_sheet("F")->styles.size(), size_t(6));
@@ -5070,7 +5071,7 @@ bool test_roadmap_sheets_notes_links() {
         Workbook wb = create_blank_workbook();
         wb.set_cell("Sheet1", {0, 0}, "5");
         wb.set_cell("Sheet1", {0, 1}, "=A1*2");
-        wb.get_sheet("Sheet1")->styles[{0, 0}].bold = true;
+        wb.get_sheet("Sheet1")->styles.edit({0, 0}, [](aegis::CellStyle& cs_) { cs_.bold = true; });
         std::string made;
         EXPECT_TRUE(wb.duplicate_sheet("Sheet1", err, &made));
         EXPECT_EQ(made, std::string("Sheet1 (2)"));
@@ -5175,7 +5176,7 @@ bool test_aegis_v3_container() {
     wb.set_cell("Notes", {0, 0}, "hello");
     EXPECT_TRUE(wb.define_name("Total", "=Sheet1!$C$1", err));
     EXPECT_TRUE(wb.set_note("Notes", {0, 0}, "note", err));
-    wb.get_sheet("Sheet1")->styles[{0, 0}].bold = true;
+    wb.get_sheet("Sheet1")->styles.edit({0, 0}, [](aegis::CellStyle& cs_) { cs_.bold = true; });
     security::CryptoKeyStore ks;
     ks.attach_to_workbook(wb);
 
@@ -5630,10 +5631,10 @@ bool test_real_world_workbook_fixes() {
     aegis::CellStyle date;
     date.num_format = "yyyy-mm-dd";
     for (uint64_t r = 0; r < 60'000; ++r) {
-        sh->styles[{r, 0}] = right;
-        if (r % 3 != 0) sh->styles[{r, 1}] = date; // broken runs too
+        sh->styles.set({r, 0}, right);
+        if (r % 3 != 0) sh->styles.set({r, 1}, date); // broken runs too
     }
-    sh->styles[{7, 0}].bold = true;
+    sh->styles.edit({7, 0}, [](aegis::CellStyle& cs_) { cs_.bold = true; });
     const auto path = std::filesystem::temp_directory_path() / L"aegis_style_runs.aegis";
     const std::string p8 = aegis::security::fs_path_to_utf8(path.wstring());
     aegis::security::CryptoKeyStore ks;
@@ -5650,6 +5651,87 @@ bool test_real_world_workbook_fixes() {
     }
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    return true;
+}
+
+// Memory layout of big sheets: StyleMap keeps runs of shared styles per column, and Any-typed
+// columns store cells in compact slots. Both must behave exactly like the containers they replaced.
+bool test_compact_storage() {
+    using aegis::CellCoord;
+    using aegis::CellStyle;
+    aegis::StyleMap m;
+    CellStyle bold;
+    bold.bold = true;
+    CellStyle red;
+    red.font_color = 0xFF0000;
+    for (uint64_t r = 0; r < 1000; ++r) m.set({r, 2}, bold);
+    EXPECT_EQ(m.size(), size_t(1000));
+    EXPECT_EQ(m.run_count(), size_t(1)); // one run for the whole column
+    m.set({500, 2}, red);                  // split
+    EXPECT_EQ(m.run_count(), size_t(3));
+    EXPECT_TRUE(m.at({500, 2}).font_color == 0xFF0000u && m.at({499, 2}).bold && m.at({501, 2}).bold);
+    m.set({500, 2}, bold); // joins back
+    EXPECT_EQ(m.run_count(), size_t(1));
+    EXPECT_EQ(m.erase({0, 2}), size_t(1));
+    EXPECT_EQ(m.erase({0, 2}), size_t(0));
+    EXPECT_EQ(m.erase({10, 2}), size_t(1));
+    EXPECT_TRUE(m.size() == 998 && m.count({10, 2}) == 0 && m.count({11, 2}) == 1 && m.get({10, 2}) == nullptr);
+    m.edit({10, 2}, [](CellStyle& s) { s.italic = true; });
+    EXPECT_TRUE(m.at({10, 2}).italic && !m.at({10, 2}).bold);
+    EXPECT_TRUE(m.emplace({2000, 0}, red) && !m.emplace({2000, 0}, bold));
+    size_t seen = 0, bold_seen = 0;
+    for (const auto& [cc, st] : m) {
+        ++seen;
+        if (st.bold) ++bold_seen;
+        EXPECT_TRUE(m.get(cc) && *m.get(cc) == st);
+    }
+    EXPECT_TRUE(seen == m.size() && seen == 1000 && bold_seen == 998);
+    auto it = m.find({2000, 0});
+    EXPECT_TRUE(it != m.end() && it->first == (CellCoord{2000, 0}) && it->second.font_color == 0xFF0000u);
+    aegis::StyleMap copy = m;
+    EXPECT_TRUE(copy == m);
+    copy.set({3000, 5}, bold);
+    EXPECT_TRUE(!(copy == m));
+    EXPECT_EQ(m.erase_if([](CellCoord cc, const CellStyle&) { return cc.row >= 900; }), size_t(101));
+    EXPECT_EQ(m.size(), size_t(899));
+    const CellStyle* keep = m.get({20, 2});
+    for (uint32_t c = 10; c < 200; ++c) { // many new styles: earlier pointers stay valid
+        CellStyle s;
+        s.fill_color = c;
+        m.set({0, c}, s);
+    }
+    EXPECT_TRUE(keep == m.get({20, 2}) && keep->bold);
+
+    // Compact Any slots: every kind of value round-trips, overwrites and clears
+    aegis::Column col(aegis::ColumnSchema{"A", aegis::StrongType::Any, aegis::Unit{}, false, "", 100});
+    aegis::IsoDate when{2026, 11, 5, 18 * 3600 + 30 * 60};
+    const std::vector<aegis::CellValue> vals = {
+        aegis::CellValue::from_int(-9'007'199'254'740'993LL),
+        aegis::CellValue::from_double(-0.0),
+        aegis::CellValue::from_double(3.25),
+        aegis::CellValue::from_string("a long text value that does not fit the small-string buffer"),
+        aegis::CellValue::from_string(""),
+        aegis::CellValue::from_date(when),
+        aegis::CellValue::from_date(aegis::IsoDate{1899, 12, 31, -1}),
+        aegis::CellValue::from_bool(true),
+        aegis::CellValue::from_error(aegis::ErrorCode::DivZero),
+        aegis::CellValue::from_decimal(*aegis::Decimal128::parse("12345.678901")),
+        aegis::CellValue::from_double(5.0, aegis::Unit::parse("kg").value()),
+    };
+    for (size_t i = 0; i < vals.size(); ++i) col.set_value(5000 + i, vals[i]);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        const aegis::CellValue got = col.get_raw_non_formula_value(5000 + i);
+        const bool same = got.data == vals[i].data && got.unit == vals[i].unit;
+        if (!same) std::cout << "  compact slot " << i << " differs: " << got.to_display_string(false) << "\n";
+        EXPECT_TRUE(same);
+    }
+    EXPECT_TRUE(std::signbit(*col.get_raw_non_formula_value(5001).as_double())); // -0.0 kept bit for bit
+    col.set_value(5003, aegis::CellValue::from_int(7)); // text slot reused for a number
+    EXPECT_TRUE(col.get_raw_non_formula_value(5003).is_int());
+    col.set_value(5004, aegis::CellValue::from_string("again"));
+    col.clear_cell(5004);
+    EXPECT_TRUE(col.get_raw_non_formula_value(5004).is_empty());
+    EXPECT_EQ(col.cell_count(), uint64_t(vals.size() - 1));
     return true;
 }
 
@@ -5846,6 +5928,7 @@ int main() {
     run_test("64. Chart Enhancements: Hidden Rows, Row/Col Switch, Area/Stacked/Doughnut Round-Trip", test_chart_enhancements);
     run_test("65. XLSX Tables & Accounting Format Fill", test_xlsx_tables_and_accounting_format);
     run_test("66. Real-World Workbooks: Date Text in Formulas, Style Runs", test_real_world_workbook_fixes);
+    run_test("67. Compact Storage: Style Runs & Any-Typed Cell Slots", test_compact_storage);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

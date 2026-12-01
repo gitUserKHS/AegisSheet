@@ -1025,7 +1025,7 @@ bool load_aegis_file(
                 if (*(*ea)[0].as_int() < 0 || *(*ea)[1].as_int() < 0 || *(*ea)[1].as_int() >= 1024) continue;
                 CellStyle st = style_from_json((*ea)[2]);
                 if (!st.is_default()) {
-                    sh->styles[CellCoord{static_cast<uint64_t>(*(*ea)[0].as_int()), static_cast<uint32_t>(*(*ea)[1].as_int())}] = st;
+                    sh->styles.set(CellCoord{static_cast<uint64_t>(*(*ea)[0].as_int()), static_cast<uint32_t>(*(*ea)[1].as_int())}, st);
                 }
             }
         }
@@ -1047,7 +1047,7 @@ bool load_aegis_file(
                 total += static_cast<uint64_t>(*last - *first + 1);
                 if (total > 64'000'000) break; // a forged file cannot make us allocate without bound
                 for (int64_t r = *first; r <= *last; ++r)
-                    sh->styles[CellCoord{static_cast<uint64_t>(r), static_cast<uint32_t>(*col)}] = st;
+                    sh->styles.set(CellCoord{static_cast<uint64_t>(r), static_cast<uint32_t>(*col)}, st);
             }
         }
         if (auto list = sh_v.get("cell_macros"); list && list->as_array())

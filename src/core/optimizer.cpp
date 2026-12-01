@@ -13,6 +13,7 @@ namespace aegis {
 namespace {
 
 constexpr size_t kStyleMapEntryBytes = sizeof(CellCoord) + sizeof(CellStyle) + 48;
+constexpr size_t kStyleRunBytes = 64; // one map node of a StyleMap column (first row, last row, style id)
 constexpr size_t kCondRuleBytes = sizeof(CondRule) + 64;
 constexpr size_t kDagNodeBytes = 192;
 
@@ -344,21 +345,10 @@ bool apply_optimizations_inplace(Workbook& wb, const OptimizeOptions& opts, Opti
         const uint32_t data_cols = compute_actual_data_cols(*sh);
 
         if (opts.remove_ghost_styles && !sh->styles.empty()) {
-            size_t removed = 0;
-            for (auto it = sh->styles.begin(); it != sh->styles.end();) {
-                if (it->second.is_default() || is_ghost_style_cell(*sh, it->first, actual_max, data_cols)) {
-                    it = sh->styles.erase(it);
-                    ++removed;
-                } else {
-                    ++it;
-                }
-            }
-            if (removed > 0) {
-                // Rehash to reclaim bucket memory after massive ghost style removal
-                std::unordered_map<CellCoord, CellStyle, CellCoordHash> shrunk(sh->styles.begin(), sh->styles.end());
-                sh->styles.swap(shrunk);
-                rep.ghost_styles_removed += removed;
-            }
+            const size_t removed = sh->styles.erase_if([&](CellCoord cc, const CellStyle& st) {
+                return st.is_default() || is_ghost_style_cell(*sh, cc, actual_max, data_cols);
+            });
+            rep.ghost_styles_removed += removed;
         }
 
         if (opts.dedup_cond_rules && sh->cond_rules.size() > 1) {
@@ -506,8 +496,8 @@ size_t SheetOptimizer::estimate_workbook_memory(const Workbook& wb) {
         for (const auto& col : sh->columns) {
             total += col.memory_bytes();
         }
-        total += sh->styles.size() * kStyleMapEntryBytes;
-        total += sh->styles.bucket_count() * sizeof(void*) * 2;
+        // Styles are per-column runs of shared styles (see StyleMap)
+        total += sh->styles.run_count() * kStyleRunBytes + sh->styles.distinct_styles() * (sizeof(CellStyle) + 64);
         total += sh->cond_rules.size() * kCondRuleBytes;
         total += sh->row_heights.size() * 48;
     }
