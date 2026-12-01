@@ -8,6 +8,9 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 
 namespace aegis::mcp {
 
@@ -31,6 +34,28 @@ JsonValue style_to_json(const CellStyle& st) {
     if (!st.num_format.empty()) o["nf"] = st.num_format;
     if (st.wrap) o["wrap"] = true;
     return o;
+}
+
+// Sheets with at most this many styled cells keep the plain [row, col, style] list, which every
+// AegisSheet version reads; bigger ones are written as a style table plus runs (see save).
+constexpr size_t kStyleListLimit = 50'000;
+
+// Byte key identifying a style, used to give each distinct style one table entry
+std::string style_key(const CellStyle& st) {
+    std::string k;
+    k.reserve(48 + st.num_format.size());
+    auto put32 = [&](uint32_t v) { k.append(reinterpret_cast<const char*>(&v), sizeof v); };
+    k.push_back(static_cast<char>(st.borders));
+    for (const auto& p : st.pens) {
+        k.push_back(static_cast<char>(p.pattern));
+        put32(p.rgb ? *p.rgb : 0xFF000000u);
+    }
+    k.push_back(static_cast<char>((st.bold ? 1 : 0) | (st.italic ? 2 : 0) | (st.underline ? 4 : 0) | (st.wrap ? 8 : 0)));
+    put32(st.font_color ? *st.font_color : 0xFF000000u);
+    put32(st.fill_color ? *st.fill_color : 0xFF000000u);
+    k.push_back(static_cast<char>(st.align));
+    k += st.num_format;
+    return k;
 }
 
 CellStyle style_from_json(const JsonValue& o) {
@@ -406,15 +431,46 @@ bool save_aegis_file(
         sh_obj["columns"] = std::move(cols_arr);
 
         // Presentation layer: formatting, conditional formats, filter, charts
-        JsonArray styles_arr;
-        for (const auto& [cc, st] : sh->styles) {
-            JsonArray e;
-            e.emplace_back(static_cast<int64_t>(cc.row));
-            e.emplace_back(static_cast<int64_t>(cc.col));
-            e.push_back(style_to_json(st));
-            styles_arr.push_back(std::move(e));
+        if (sh->styles.size() <= kStyleListLimit) {
+            JsonArray styles_arr;
+            for (const auto& [cc, st] : sh->styles) {
+                JsonArray e;
+                e.emplace_back(static_cast<int64_t>(cc.row));
+                e.emplace_back(static_cast<int64_t>(cc.col));
+                e.push_back(style_to_json(st));
+                styles_arr.push_back(std::move(e));
+            }
+            sh_obj["styles"] = std::move(styles_arr);
+        } else {
+            // A big imported sheet repeats a few styles down whole columns (2 million entries for a
+            // 540,000-row Excel export). Writing each distinct style once plus [col, first_row,
+            // last_row, style] runs makes saving and opening such a file several times faster.
+            std::unordered_map<std::string, int64_t> palette;
+            JsonArray table;
+            std::vector<std::tuple<uint32_t, uint64_t, int64_t>> cells;
+            cells.reserve(sh->styles.size());
+            for (const auto& [cc, st] : sh->styles) {
+                auto [it, fresh] = palette.try_emplace(style_key(st), static_cast<int64_t>(table.size()));
+                if (fresh) table.push_back(style_to_json(st));
+                cells.emplace_back(cc.col, cc.row, it->second);
+            }
+            std::sort(cells.begin(), cells.end());
+            JsonArray runs;
+            for (size_t i = 0; i < cells.size();) {
+                const auto [col, first, idx] = cells[i];
+                uint64_t last = first;
+                size_t j = i + 1;
+                while (j < cells.size() && std::get<0>(cells[j]) == col && std::get<1>(cells[j]) == last + 1 &&
+                       std::get<2>(cells[j]) == idx) {
+                    ++last;
+                    ++j;
+                }
+                runs.emplace_back(JsonArray{int64_t(col), int64_t(first), int64_t(last), idx});
+                i = j;
+            }
+            sh_obj["style_table"] = std::move(table);
+            sh_obj["style_runs"] = std::move(runs);
         }
-        sh_obj["styles"] = std::move(styles_arr);
         JsonArray macros;
         for (const auto& [name, m] : sh->macros) {
             JsonValue t = JsonValue::object();
@@ -525,6 +581,10 @@ bool save_aegis_file(
             o["anchor"] = coord_json(ch.anchor);
             o["w"] = static_cast<int64_t>(ch.width_px);
             o["h"] = static_cast<int64_t>(ch.height_px);
+            if (ch.show_data_labels) o["labels"] = true;
+            if (!ch.show_legend) o["legend"] = false;
+            if (!ch.show_gridlines) o["grid"] = false;
+            if (ch.switch_row_col) o["switch_rc"] = true;
             charts_arr.push_back(std::move(o));
         }
         sh_obj["charts"] = std::move(charts_arr);
@@ -969,6 +1029,27 @@ bool load_aegis_file(
                 }
             }
         }
+        // Compact form written for very large sheets: a style table and [col, first, last, index] runs
+        if (const auto* tv = sh_v.get("style_table"), *rv = sh_v.get("style_runs"); tv && rv && tv->as_array() && rv->as_array()) {
+            std::vector<CellStyle> table;
+            table.reserve(tv->as_array()->size());
+            for (const auto& s : *tv->as_array()) table.push_back(style_from_json(s));
+            uint64_t total = 0;
+            for (const auto& e : *rv->as_array()) {
+                const auto* ea = e.as_array();
+                if (!ea || ea->size() < 4) continue;
+                const auto col = (*ea)[0].as_int(), first = (*ea)[1].as_int(), last = (*ea)[2].as_int(), idx = (*ea)[3].as_int();
+                if (!col || !first || !last || !idx || *col < 0 || *col >= 1024 || *first < 0 || *last < *first ||
+                    *last >= 1048576 || *idx < 0 || static_cast<size_t>(*idx) >= table.size())
+                    continue;
+                const CellStyle& st = table[static_cast<size_t>(*idx)];
+                if (st.is_default()) continue;
+                total += static_cast<uint64_t>(*last - *first + 1);
+                if (total > 64'000'000) break; // a forged file cannot make us allocate without bound
+                for (int64_t r = *first; r <= *last; ++r)
+                    sh->styles[CellCoord{static_cast<uint64_t>(r), static_cast<uint32_t>(*col)}] = st;
+            }
+        }
         if (auto list = sh_v.get("cell_macros"); list && list->as_array())
             for (const auto& t : *list->as_array()) {
                 auto a = coord_from(t.get("origin"));
@@ -1107,10 +1188,14 @@ bool load_aegis_file(
                 ch.data_start = *a;
                 ch.data_end = *b;
                 ch.anchor = *an;
-                if (const auto* v = o.get("type"); v && v->as_int()) ch.type = static_cast<ChartType>(std::clamp<int64_t>(*v->as_int(), 0, 3));
+                if (const auto* v = o.get("type"); v && v->as_int()) ch.type = static_cast<ChartType>(std::clamp<int64_t>(*v->as_int(), 0, 6));
                 if (const auto* v = o.get("title"); v && v->as_string()) ch.title = *v->as_string();
                 if (const auto* v = o.get("w"); v && v->as_int()) ch.width_px = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 160, 2000));
                 if (const auto* v = o.get("h"); v && v->as_int()) ch.height_px = static_cast<uint32_t>(std::clamp<int64_t>(*v->as_int(), 120, 1500));
+                if (const auto* v = o.get("labels"); v && v->as_bool()) ch.show_data_labels = *v->as_bool();
+                if (const auto* v = o.get("legend"); v && v->as_bool()) ch.show_legend = *v->as_bool();
+                if (const auto* v = o.get("grid"); v && v->as_bool()) ch.show_gridlines = *v->as_bool();
+                if (const auto* v = o.get("switch_rc"); v && v->as_bool()) ch.switch_row_col = *v->as_bool();
                 sh->charts.push_back(std::move(ch));
             }
         }

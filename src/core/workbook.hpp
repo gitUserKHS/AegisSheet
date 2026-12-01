@@ -53,7 +53,15 @@ struct AutoFilter {
     std::map<uint32_t, std::set<std::string>> values;
 };
 
-enum class ChartType : uint8_t { Column = 0, Bar, Line, Pie };
+enum class ChartType : uint8_t {
+    Column = 0,
+    Bar = 1,
+    Line = 2,
+    Pie = 3,
+    Area = 4,
+    StackedColumn = 5,
+    Doughnut = 6
+};
 
 struct ChartSpec {
     ChartType type = ChartType::Column;
@@ -63,18 +71,26 @@ struct ChartSpec {
     CellCoord anchor{};     // top-left cell the chart is drawn over
     uint32_t width_px = 480;
     uint32_t height_px = 300;
+    bool show_data_labels = false;
+    bool show_legend = true;
+    bool show_gridlines = true;
+    bool switch_row_col = false;
 };
 
 // How a chart's data block is read: optional header row (series names) and optional
 // first column (category labels); every other column is one numeric series.
 struct ChartSeries {
     std::string name;
-    uint32_t col = 0;
+    uint32_t col = 0;  // series in columns: the column holding the values
+    uint64_t row = 0;  // series in rows (ChartSpec::switch_row_col): the row holding the values
     std::vector<std::optional<double>> values;
 };
 struct ChartData {
     bool header_row = false;
     bool category_col = false;
+    bool has_encrypted = false;
+    std::string value_format;
+    std::string value_unit;
     std::vector<std::string> categories;
     std::vector<ChartSeries> series;
 };

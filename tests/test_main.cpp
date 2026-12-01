@@ -5534,6 +5534,249 @@ bool test_auto_update_parsing_and_verification() {
     return true;
 }
 
+// Real-world workbooks (e.g. Microsoft's "Financial Sample") use accounting formats and Excel
+// tables: "$" sits flush left via the "*" fill, and the table style must survive the import.
+bool test_xlsx_tables_and_accounting_format() {
+    using aegis::CellValue;
+    const std::string acct = "_(\"$\"* #,##0.00_);_(\"$\"* \\(#,##0.00\\);_(\"$\"* \"-\"??_);_(@_)";
+    auto split = [&](double x) -> std::pair<std::string, std::string> {
+        const CellValue v = CellValue::from_double(x);
+        const std::string s = aegis::format_with_pattern(v, acct);
+        const auto at = aegis::format_fill_position(v, acct);
+        if (!at || *at > s.size()) return {"<none>", s};
+        return {s.substr(0, *at), s.substr(*at)};
+    };
+    EXPECT_EQ(split(32370).first, std::string(" $"));
+    EXPECT_EQ(split(32370).second, std::string("32,370.00 "));
+    EXPECT_EQ(split(-5).second, std::string("(5.00)"));
+    EXPECT_EQ(split(0).second, std::string("-   ")); // "-" plus two "?" digit places and the "_)" gap
+    EXPECT_TRUE(!aegis::format_fill_position(CellValue::from_double(1), "#,##0").has_value());
+    EXPECT_EQ(aegis::format_with_pattern(CellValue::from_double(5), "??"), std::string(" 5"));
+
+    // An Excel table (TableStyleMedium2) imports with its header, banded rows and filter buttons
+    const std::string sheet =
+        R"(<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>)"
+        R"(<row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Qty</t></is></c></row>)"
+        R"(<row r="2"><c r="A2" t="inlineStr"><is><t>a</t></is></c><c r="B2"><v>1</v></c></row>)"
+        R"(<row r="3"><c r="A3" t="inlineStr"><is><t>b</t></is></c><c r="B3"><v>2</v></c></row>)"
+        R"(</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>)";
+    auto parts = aegis_fuzz::xlsx_parts(sheet, aegis_fuzz::kShared, aegis_fuzz::kStyles);
+    parts.push_back({"xl/worksheets/_rels/sheet1.xml.rels", aegis_fuzz::to_bytes(
+        R"(<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>)")});
+    parts.push_back({"xl/tables/table1.xml", aegis_fuzz::to_bytes(
+        R"(<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:B3"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Qty"/></tableColumns><tableStyleInfo name="TableStyleMedium2" showRowStripes="1"/></table>)")});
+    parts.push_back({"xl/theme/theme1.xml", aegis_fuzz::to_bytes(
+        R"(<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="t"><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme></a:themeElements></a:theme>)")});
+    aegis::Workbook wb;
+    auto im = aegis::io::import_xlsx(wb, aegis_fuzz::make_zip(parts));
+    EXPECT_TRUE(im.ok);
+    if (!im.ok) { std::cout << "  table import: " << im.error << "\n"; return false; }
+    const aegis::Sheet* sh = wb.get_sheet("Fuzz");
+    EXPECT_TRUE(sh != nullptr);
+    if (!sh) return false;
+    EXPECT_TRUE(sh->filter.active && sh->filter.header_row == 0 && sh->filter.c0 == 0 && sh->filter.c1 == 1);
+    const aegis::CellStyle* hdr = wb.cell_style("Fuzz", {0, 0});
+    EXPECT_TRUE(hdr && hdr->bold && hdr->fill_color == 0x4472C4u && hdr->font_color == 0xFFFFFFu);
+    const aegis::CellStyle* band = wb.cell_style("Fuzz", {1, 1});
+    EXPECT_TRUE(band && band->fill_color == 0xDAE3F3u); // accent1 mixed 80% with white
+    const aegis::CellStyle* plain = wb.cell_style("Fuzz", {2, 1});
+    EXPECT_TRUE(plain && !plain->fill_color && (plain->borders & 8)); // unbanded row, row line below
+    return true;
+}
+
+// Large real-world workbooks: EIA's STEO tables compute YEAR() of the text "November 2026", and a
+// 540,000-row export carries millions of styled cells that must save and load compactly.
+bool test_real_world_workbook_fixes() {
+    aegis::Workbook wb;
+    wb.create_sheet("D", {
+        aegis::ColumnSchema{"A", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+        aegis::ColumnSchema{"B", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+    });
+    auto val = [&](uint64_t r) { return wb.get_cell_value("D", {r, 1}).to_display_string(false); };
+    wb.set_cell("D", {0, 0}, "November 2026", "t", "t");
+    EXPECT_TRUE(wb.get_cell_value("D", {0, 0}).is_string()); // stored text is never coerced
+    wb.set_cell("D", {0, 1}, "=YEAR(A1)-4", "t", "t");
+    EXPECT_EQ(val(0), std::string("2022"));
+    wb.set_cell("D", {1, 1}, "=IF(MONTH(A1)>1,100*YEAR(A1)+MONTH(A1)-1,100*(YEAR(A1)-1)+12)", "t", "t");
+    EXPECT_EQ(val(1), std::string("202610"));
+    const std::pair<const char*, const char*> cases[] = {
+        {"=DATEVALUE(\"Nov 5, 2026\")", "46331"},
+        {"=DATEVALUE(\"Thursday, November 5, 2026\")", "46331"},
+        {"=DATEVALUE(\"5-Nov-26\")", "46331"},
+        {"=DATEVALUE(\"2026/11/5\")", "46331"},
+        {"=DATEVALUE(\"2026년 11월 5일\")", "46331"},
+        {"=DATEVALUE(\"2026-11-05\")", "46331"},
+        {"=DAY(\"February 30, 2026\")", "#VALUE!"},
+        {"=YEAR(\"May 5\")", "#VALUE!"},        // no year: not guessed
+        {"=DATEVALUE(\"hello 2026\")", "#VALUE!"},
+    };
+    uint64_t row = 2;
+    for (const auto& [f, want] : cases) {
+        wb.set_cell("D", {row, 1}, f, "t", "t");
+        if (val(row) != want) std::cout << "  " << f << " -> " << val(row) << "\n";
+        EXPECT_EQ(val(row), std::string(want));
+        ++row;
+    }
+
+    // Style table + runs: a sheet with more styled cells than the plain list limit round-trips
+    aegis::Workbook big;
+    big.create_sheet("S", {aegis::ColumnSchema{"A", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+                           aegis::ColumnSchema{"B", aegis::StrongType::Any, aegis::Unit{}, false, "", 100}});
+    aegis::Sheet* sh = big.get_sheet("S");
+    EXPECT_TRUE(sh != nullptr);
+    if (!sh) return false;
+    aegis::CellStyle right;
+    right.align = aegis::HAlign::Right;
+    aegis::CellStyle date;
+    date.num_format = "yyyy-mm-dd";
+    for (uint64_t r = 0; r < 60'000; ++r) {
+        sh->styles[{r, 0}] = right;
+        if (r % 3 != 0) sh->styles[{r, 1}] = date; // broken runs too
+    }
+    sh->styles[{7, 0}].bold = true;
+    const auto path = std::filesystem::temp_directory_path() / L"aegis_style_runs.aegis";
+    const std::string p8 = aegis::security::fs_path_to_utf8(path.wstring());
+    aegis::security::CryptoKeyStore ks;
+    std::string err;
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(big, ks, p8, err));
+    aegis::Workbook back;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(back, ks, p8, err));
+    const aegis::Sheet* bs = back.get_sheet("S");
+    EXPECT_TRUE(bs && bs->styles.size() == sh->styles.size());
+    if (bs) {
+        auto at = [&](uint64_t r, uint32_t c) { auto it = bs->styles.find({r, c}); return it == bs->styles.end() ? aegis::CellStyle{} : it->second; };
+        EXPECT_TRUE(at(59'999, 0).align == aegis::HAlign::Right && at(7, 0).bold && !at(8, 0).bold);
+        EXPECT_TRUE(at(4, 1).num_format == "yyyy-mm-dd" && bs->styles.count({3, 1}) == 0);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return true;
+}
+
+bool test_chart_enhancements() {
+    aegis::Workbook wb;
+    wb.create_sheet("Sales", {
+        aegis::ColumnSchema{"A", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+        aegis::ColumnSchema{"B", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+        aegis::ColumnSchema{"C", aegis::StrongType::Any, aegis::Unit{}, false, "", 100},
+    });
+    wb.set_cell("Sales", {0, 0}, "품목", "t", "t");
+    wb.set_cell("Sales", {0, 1}, "1분기", "t", "t");
+    wb.set_cell("Sales", {0, 2}, "2분기", "t", "t");
+    wb.set_cell("Sales", {1, 0}, "노트북", "t", "t");
+    wb.set_cell("Sales", {1, 1}, "1200000", "t", "t");
+    wb.set_cell("Sales", {1, 2}, "1500000", "t", "t");
+    wb.set_cell("Sales", {2, 0}, "모니터", "t", "t");
+    wb.set_cell("Sales", {2, 1}, "400000", "t", "t");
+    wb.set_cell("Sales", {2, 2}, "500000", "t", "t");
+    wb.set_cell("Sales", {3, 0}, "키보드", "t", "t");
+    wb.set_cell("Sales", {3, 1}, "150000", "t", "t");
+    wb.set_cell("Sales", {3, 2}, "180000", "t", "t");
+    std::string err;
+    wb.apply_style("Sales", {1, 1}, {3, 2}, [](aegis::CellStyle& s) { s.num_format = "₩#,##0"; }, "t", err);
+
+    // 1. Format hint + hidden row exclusion
+    aegis::ChartSpec ch;
+    ch.type = aegis::ChartType::StackedColumn;
+    ch.title = "분기별 매출";
+    ch.data_start = {0, 0};
+    ch.data_end = {3, 2};
+    ch.anchor = {5, 0};
+    ch.show_data_labels = true;
+    ch.show_legend = true;
+    ch.show_gridlines = false;
+    EXPECT_TRUE(wb.add_chart("Sales", ch, err));
+
+    auto cd0 = wb.chart_data("Sales", ch);
+    EXPECT_EQ(cd0.categories.size(), size_t(3));
+    EXPECT_EQ(cd0.series.size(), size_t(2));
+    EXPECT_EQ(cd0.value_format, std::string("₩#,##0"));
+
+    // Strongly-typed sheet with schema names & KRW unit (no in-cell header row)
+    wb.create_sheet("Typed", {
+        aegis::ColumnSchema{"Item", aegis::StrongType::String, aegis::Unit{}, false, "", 100},
+        aegis::ColumnSchema{"Revenue", aegis::StrongType::Decimal128, aegis::Unit::parse("KRW").value(), false, "", 100},
+    });
+    wb.set_cell("Typed", {0, 0}, "Seoul", "t", "t");
+    wb.set_cell("Typed", {0, 1}, "1000000", "t", "t");
+    wb.set_cell("Typed", {1, 0}, "Busan", "t", "t");
+    wb.set_cell("Typed", {1, 1}, "800000", "t", "t");
+    aegis::ChartSpec ch_typed;
+    ch_typed.data_start = {0, 0};
+    ch_typed.data_end = {1, 1};
+    auto cd_typed = wb.chart_data("Typed", ch_typed);
+    EXPECT_EQ(cd_typed.series.size(), size_t(1));
+    EXPECT_EQ(cd_typed.series[0].name, std::string("Revenue"));
+    EXPECT_EQ(cd_typed.value_unit, std::string("KRW"));
+
+    // Hide row 2 ("모니터") -> chart_data must skip it (plotVisOnly)
+    EXPECT_TRUE(wb.set_rows_hidden("Sales", {2}, true, err));
+    auto cd_hid = wb.chart_data("Sales", ch);
+    EXPECT_EQ(cd_hid.categories.size(), size_t(2));
+    EXPECT_EQ(cd_hid.categories[0], std::string("노트북"));
+    EXPECT_EQ(cd_hid.categories[1], std::string("키보드"));
+    EXPECT_TRUE(wb.set_rows_hidden("Sales", {2}, false, err));
+
+    // 2. Switch Row/Column mode
+    aegis::ChartSpec ch_rc = ch;
+    ch_rc.type = aegis::ChartType::Area;
+    ch_rc.switch_row_col = true;
+    auto cd_rc = wb.chart_data("Sales", ch_rc);
+    EXPECT_EQ(cd_rc.categories.size(), size_t(2));
+    EXPECT_EQ(cd_rc.categories[0], std::string("1분기"));
+    EXPECT_EQ(cd_rc.categories[1], std::string("2분기"));
+    EXPECT_EQ(cd_rc.series.size(), size_t(3));
+    EXPECT_EQ(cd_rc.series[0].name, std::string("노트북"));
+
+    // 3. Doughnut + Area + StackedColumn .aegis v3 round-trip
+    aegis::ChartSpec ch_d = ch;
+    ch_d.type = aegis::ChartType::Doughnut;
+    ch_d.title = "비중";
+    ch_d.show_legend = false;
+    EXPECT_TRUE(wb.add_chart("Sales", ch_rc, err));
+    EXPECT_TRUE(wb.add_chart("Sales", ch_d, err));
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string aegis_p = aegis::security::fs_path_to_utf8((tmp_dir / L"aegis_chart_enh.aegis").wstring());
+    const std::string xlsx_p = aegis::security::fs_path_to_utf8((tmp_dir / L"aegis_chart_enh.xlsx").wstring());
+    aegis::security::CryptoKeyStore ks;
+    EXPECT_TRUE(aegis::mcp::save_aegis_file(wb, ks, aegis_p, err));
+
+    aegis::Workbook wb2;
+    EXPECT_TRUE(aegis::mcp::load_aegis_file(wb2, ks, aegis_p, err));
+    const auto* sh2 = wb2.get_sheet("Sales");
+    EXPECT_TRUE(sh2 != nullptr && sh2->charts.size() == 3);
+    EXPECT_TRUE(sh2->charts[0].type == aegis::ChartType::StackedColumn);
+    EXPECT_TRUE(sh2->charts[0].show_data_labels && !sh2->charts[0].show_gridlines);
+    EXPECT_TRUE(sh2->charts[1].type == aegis::ChartType::Area && sh2->charts[1].switch_row_col);
+    EXPECT_TRUE(sh2->charts[2].type == aegis::ChartType::Doughnut && !sh2->charts[2].show_legend);
+
+    // 4. .xlsx round-trip preserves StackedColumn, Area, Doughnut, data labels, and legend toggle
+    EXPECT_TRUE(aegis::io::export_xlsx_file(wb, xlsx_p).ok);
+    aegis::Workbook wb3;
+    EXPECT_TRUE(aegis::io::import_xlsx_file(wb3, xlsx_p).ok);
+    const auto* sh3 = wb3.get_sheet("Sales");
+    EXPECT_TRUE(sh3 != nullptr && sh3->charts.size() == 3);
+    EXPECT_TRUE(sh3->charts[0].type == aegis::ChartType::StackedColumn && sh3->charts[0].show_data_labels);
+    EXPECT_TRUE(sh3->charts[1].type == aegis::ChartType::Area);
+    EXPECT_TRUE(sh3->charts[2].type == aegis::ChartType::Doughnut && !sh3->charts[2].show_legend);
+    // Series in rows survive the .xlsx round trip: each series references its own row
+    EXPECT_TRUE(!sh3->charts[0].switch_row_col && sh3->charts[1].switch_row_col);
+    auto cd_rc3 = wb3.chart_data("Sales", sh3->charts[1]);
+    EXPECT_EQ(cd_rc3.series.size(), size_t(3));
+    EXPECT_EQ(cd_rc3.categories.size(), size_t(2));
+    if (cd_rc3.series.size() == 3) {
+        EXPECT_EQ(cd_rc3.series[1].name, std::string("모니터"));
+        EXPECT_TRUE(cd_rc3.series[1].values.size() == 2 && cd_rc3.series[1].values[1] &&
+                    *cd_rc3.series[1].values[1] == 500000.0);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_dir / L"aegis_chart_enh.aegis", ec);
+    std::filesystem::remove(tmp_dir / L"aegis_chart_enh.xlsx", ec);
+    return true;
+}
+
 int main() {
     std::cout << "=== AegisSheet Comprehensive Test Suite (31 Pillars) ===\n";
     run_test("01. Strong Typing & Anti-Mangling", test_strong_typing_and_anti_mangling);
@@ -5600,6 +5843,9 @@ int main() {
     run_test("61. Local MCP transport: named pipe / Unix socket, one owner per name, removed on stop", test_local_mcp_transport);
     run_test("62. Mixed-type SQL (ISNUMERIC/TRY_CAST/ORDER BY) & MCP tidy_sheet/import_xlsx", test_sql_mixed_types_and_mcp_xlsx_tidy);
     run_test("63. Auto-Updater SemVer, HTTPS Allowlist, Release JSON & SHA256SUMS", test_auto_update_parsing_and_verification);
+    run_test("64. Chart Enhancements: Hidden Rows, Row/Col Switch, Area/Stacked/Doughnut Round-Trip", test_chart_enhancements);
+    run_test("65. XLSX Tables & Accounting Format Fill", test_xlsx_tables_and_accounting_format);
+    run_test("66. Real-World Workbooks: Date Text in Formulas, Style Runs", test_real_world_workbook_fixes);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;

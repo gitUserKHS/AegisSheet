@@ -238,6 +238,14 @@ enum MenuCmd {
     CMD_THEME_TOGGLE,
     CMD_HELP_CHECK_UPDATE,
     CMD_HELP_AUTO_UPDATE,
+    CMD_CHART_AREA,
+    CMD_CHART_STACKED_COL,
+    CMD_CHART_DOUGHNUT,
+    CMD_CHART_RANGE,
+    CMD_CHART_TOGGLE_LABELS,
+    CMD_CHART_TOGGLE_LEGEND,
+    CMD_CHART_TOGGLE_GRID,
+    CMD_CHART_SWITCH_RC,
     CMD_RECENT_BASE = 3000, // + index into the recent-files list
     CMD_TB_BASE = 3100      // + hit id: toolbar buttons that did not fit (the » menu)
 };
@@ -315,6 +323,12 @@ enum HitId {
     HIT_DEC_INC,
     HIT_DEC_DEC,
 
+    HIT_FX_BTN = 120,
+    HIT_ZOOM_OUT,
+    HIT_ZOOM_RESET,
+    HIT_ZOOM_IN,
+    HIT_THEME_TOGGLE,
+
     HIT_SHEET_BASE = 200,
     HIT_FILTER_BASE = 5000, // + column index: AutoFilter dropdown buttons
     HIT_OUTLINE_BASE = 10000 // + group index: Smart Outline fold/expand toggles
@@ -374,6 +388,15 @@ public:
         safe_release(txt_btn_);
         safe_release(txt_hdr_);
         safe_release(txt_row_hdr_);
+        safe_release(txt_fx_);
+        safe_release(txt_tab_bold_);
+        safe_release(txt_kpi_lbl_);
+        safe_release(txt_kpi_val_);
+        safe_release(txt_chart_title_);
+        safe_release(txt_chart_axis_c_);
+        safe_release(txt_chart_axis_r_);
+        safe_release(txt_chart_axis_l_);
+        safe_release(txt_chart_val_);
         for (auto& [_, f] : fmt_cache_) safe_release(f);
         safe_release(dash_stroke_);
         safe_release(dw_factory_);
@@ -412,15 +435,29 @@ public:
             return false;
         };
 
-        if (!mk_fmt(L"Malgun Gothic", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_ui_) ||
+        if (!mk_fmt(L"Malgun Gothic", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_ui_) ||
             !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_) ||
-            !mk_fmt(L"Consolas", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_mono_) ||
-            !mk_fmt(L"Malgun Gothic", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_) ||
-            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_right_) ||
+            !mk_fmt(L"Consolas", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_mono_) ||
+            !mk_fmt(L"Malgun Gothic", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_bold_) ||
+            !mk_fmt(L"Malgun Gothic", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_small_right_) ||
             !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, &txt_btn_) ||
             !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_hdr_) ||
-            !mk_fmt(L"Malgun Gothic", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_row_hdr_)) {
+            !mk_fmt(L"Malgun Gothic", 11.0f, DWRITE_FONT_WEIGHT_NORMAL, &txt_row_hdr_) ||
+            !mk_fmt(L"Malgun Gothic", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_tab_bold_) ||
+            !mk_fmt(L"Malgun Gothic", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_kpi_lbl_) ||
+            !mk_fmt(L"Malgun Gothic", 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_kpi_val_) ||
+            !mk_fmt(L"Malgun Gothic", 13.5f, DWRITE_FONT_WEIGHT_BOLD, &txt_chart_title_) ||
+            !mk_fmt(L"Malgun Gothic", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_chart_axis_c_) ||
+            !mk_fmt(L"Malgun Gothic", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_chart_axis_r_) ||
+            !mk_fmt(L"Malgun Gothic", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, &txt_chart_axis_l_) ||
+            !mk_fmt(L"Malgun Gothic", 10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &txt_chart_val_)) {
             return false;
+        }
+        dw_factory_->CreateTextFormat(L"Cambria", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC,
+                                      DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"en-us", &txt_fx_);
+        if (txt_fx_) {
+            txt_fx_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            txt_fx_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         txt_small_right_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); // numbers align right like Excel
         txt_small_right_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -430,6 +467,20 @@ public:
         txt_hdr_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         txt_row_hdr_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         txt_row_hdr_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_tab_bold_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_tab_bold_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_kpi_lbl_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_kpi_val_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_chart_title_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_chart_title_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_chart_axis_c_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_chart_axis_c_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_chart_axis_r_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        txt_chart_axis_r_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_chart_axis_l_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        txt_chart_axis_l_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        txt_chart_val_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        txt_chart_val_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         {
             float dashes[] = {3.0f, 2.0f};
             d2d_factory_->CreateStrokeStyle(
@@ -511,35 +562,49 @@ public:
             rt_->CreateSolidColorBrush(D2D1::ColorF(rgb, a), &b);
             return b;
         };
-        const bool L = light_theme_; // light theme for bright rooms and printouts; dark is the default
-        br_bg_ = mk(L ? 0xFFFFFF : 0x0D1321);
-        br_panel_ = mk(L ? 0xF8FAFC : 0x141C2F);
-        br_header_ = mk(L ? 0xF1F5F9 : 0x1B263B);
-        br_grid_line_ = mk(L ? 0xE2E8F0 : 0x26344B);
-        br_sel_ = mk(L ? 0x2563EB : 0x3B82F6, L ? 0.13f : 0.22f);
-        br_sel_border_ = mk(L ? 0x1D4ED8 : 0x38BDF8);
-        br_accent_ = mk(L ? 0x2563EB : 0x2563EB);
+        const bool L = light_theme_; // crisp modern Excel light theme by default; sleek carbon slate in dark mode
+        br_bg_ = mk(L ? 0xFFFFFF : 0x10151D);
+        br_panel_ = mk(L ? 0xF3F5F8 : 0x161D28);
+        br_header_ = mk(L ? 0xF7F9FB : 0x1B2331);
+        br_hdr_hover_ = mk(L ? 0xE7EDF3 : 0x243043);
+        br_grid_line_ = mk(L ? 0xE2E7EE : 0x232E40);
+        br_grid_strong_ = mk(L ? 0xCBD5E1 : 0x334155);
+        br_sel_ = mk(L ? 0x107C41 : 0x10B981, L ? 0.11f : 0.18f);
+        br_sel_border_ = mk(L ? 0x107C41 : 0x34D399);
+        br_accent_ = mk(L ? 0x0F766E : 0x0D9488);
+        br_toggle_bg_ = mk(L ? 0xDCFCE7 : 0x0B3B31);
+        br_toggle_border_ = mk(L ? 0x107C41 : 0x34D399);
+        br_toggle_txt_ = mk(L ? 0x065F46 : 0x6EE7B7);
         br_green_ = mk(L ? 0x059669 : 0x10B981);
-        br_red_ = mk(L ? 0xDC2626 : 0xEF4444);
-        br_amber_ = mk(L ? 0xD97706 : 0xF59E0B);
-        br_text_ = mk(L ? 0x0F172A : 0xF1F5F9);
+        br_red_ = mk(L ? 0xDC2626 : 0xF87171);
+        br_amber_ = mk(L ? 0xD97706 : 0xFBBF24);
+        br_text_ = mk(L ? 0x111827 : 0xF1F5F9);
         br_muted_ = mk(L ? 0x64748B : 0x94A3B8);
-        br_btn_ = mk(L ? 0xFFFFFF : 0x233147);
-        br_btn_hover_ = mk(L ? 0xE2E8F0 : 0x314461);
+        br_btn_ = mk(L ? 0xFFFFFF : 0x1E293B);
+        br_btn_hover_ = mk(L ? 0xE5EAF1 : 0x29374D);
         br_on_accent_ = mk(0xFFFFFF);
-        br_input_ = mk(L ? 0xFFFFFF : 0x0A0F1A);
+        br_input_ = mk(L ? 0xFFFFFF : 0x0C1118);
+        br_card_ = mk(L ? 0xFFFFFF : 0x161E2B);
+        br_scroll_thumb_ = mk(L ? 0x64748B : 0x94A3B8, L ? 0.40f : 0.35f);
+        br_scroll_hover_ = mk(L ? 0x475569 : 0xCBD5E1, L ? 0.72f : 0.65f);
         br_dyn_ = mk(0xFFFFFF);
-        return br_bg_ && br_text_ && br_accent_ && br_dyn_ && br_btn_hover_ && br_on_accent_;
+        return br_bg_ && br_text_ && br_accent_ && br_dyn_ && br_btn_hover_ && br_on_accent_ &&
+               br_hdr_hover_ && br_grid_strong_ && br_toggle_bg_ && br_card_ && br_scroll_thumb_;
     }
 
     void discard_device_resources() {
         safe_release(br_bg_);
         safe_release(br_panel_);
         safe_release(br_header_);
+        safe_release(br_hdr_hover_);
         safe_release(br_grid_line_);
+        safe_release(br_grid_strong_);
         safe_release(br_sel_);
         safe_release(br_sel_border_);
         safe_release(br_accent_);
+        safe_release(br_toggle_bg_);
+        safe_release(br_toggle_border_);
+        safe_release(br_toggle_txt_);
         safe_release(br_green_);
         safe_release(br_red_);
         safe_release(br_amber_);
@@ -549,6 +614,9 @@ public:
         safe_release(br_btn_hover_);
         safe_release(br_on_accent_);
         safe_release(br_input_);
+        safe_release(br_card_);
+        safe_release(br_scroll_thumb_);
+        safe_release(br_scroll_hover_);
         safe_release(br_dyn_);
         safe_release(rt_);
     }
@@ -574,9 +642,59 @@ public:
         DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
         f->SetTrimming(&trim, nullptr);
         f->SetTextAlignment(align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : (align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING));
+        f->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         fmt_cache_[key] = f;
         return f;
     }
+
+    float measure_text_w(const std::wstring& s, IDWriteTextFormat* fmt, float max_w = 1000.0f) {
+        if (s.empty() || !dw_factory_ || !fmt) return 0.0f;
+        IDWriteTextLayout* layout = nullptr;
+        float w = 0.0f;
+        if (SUCCEEDED(dw_factory_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, max_w, 40.0f, &layout)) && layout) {
+            DWRITE_TEXT_METRICS m{};
+            if (SUCCEEDED(layout->GetMetrics(&m))) w = m.widthIncludingTrailingWhitespace;
+            layout->Release();
+        }
+        return w;
+    }
+
+    static std::string format_number_commas(const std::string& num_str) {
+        if (num_str.empty()) return num_str;
+        if (num_str.find('e') != std::string::npos || num_str.find('E') != std::string::npos) return num_str;
+        size_t start = (num_str[0] == '-' || num_str[0] == '+') ? 1 : 0;
+        size_t dot = num_str.find('.', start);
+        size_t int_end = (dot == std::string::npos) ? num_str.size() : dot;
+        if (int_end <= start + 3) return num_str;
+        std::string out = num_str.substr(0, start);
+        const size_t digits = int_end - start;
+        for (size_t i = 0; i < digits; ++i) {
+            if (i > 0 && (digits - i) % 3 == 0) out.push_back(',');
+            out.push_back(num_str[start + i]);
+        }
+        if (dot != std::string::npos) out += num_str.substr(dot);
+        return out;
+    }
+
+    static std::string format_double_pretty(double v, const std::string& num_fmt = {}, const std::string& unit = {}) {
+        if (!std::isfinite(v)) return "";
+        if (std::abs(v) < 1e-12) v = 0.0;
+        if (!num_fmt.empty()) {
+            std::string f = aegis::format_with_pattern(aegis::CellValue::from_double(v), num_fmt);
+            if (!f.empty()) return f;
+        }
+        char buf[64]{};
+        if (std::abs(v - std::round(v)) < 1e-9 && std::abs(v) < 1e15) {
+            std::snprintf(buf, sizeof(buf), "%.0f", std::round(v));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.10g", v);
+        }
+        std::string s = format_number_commas(buf);
+        if (!unit.empty()) s += " " + unit;
+        return s;
+    }
+
+    static float snap_half(float v) noexcept { return std::floor(v) + 0.5f; }
 
     ID2D1SolidColorBrush* dyn_brush(uint32_t rgb) {
         br_dyn_->SetColor(D2D1::ColorF(rgb));
@@ -1327,13 +1445,16 @@ public:
 
         refresh_filter_view();
         if (filt_on_) max_r = view_total();
+        // Like Excel, Shift+arrow moves the far corner of the selection and the active cell (the
+        // typing target, shown in the name box) stays where the selection started.
+        aegis::CellCoord& mv = extend_sel ? anchor_ : active_;
         if (sh)
-            if (const auto* m = sh->merge_at(active_)) {
-                if (dc > 0) active_.col = m->end.col;
-                if (dr > 0) active_.row = m->end.row;
+            if (const auto* m = sh->merge_at(mv)) {
+                if (dc > 0) mv.col = m->end.col;
+                if (dr > 0) mv.row = m->end.row;
             }
-        int64_t nr = static_cast<int64_t>(row_to_view(active_.row)) + dr; // rows hidden by a filter are skipped
-        int64_t nc = static_cast<int64_t>(active_.col) + dc;
+        int64_t nr = static_cast<int64_t>(row_to_view(mv.row)) + dr; // rows hidden by a filter are skipped
+        int64_t nc = static_cast<int64_t>(mv.col) + dc;
         if (sh && dc != 0)
             while (nc > 0 && nc < static_cast<int64_t>(max_c) - 1 && sh->hidden_cols.count(static_cast<uint32_t>(nc))) nc += dc > 0 ? 1 : -1;
         if (nr < 0) nr = 0;
@@ -1341,8 +1462,8 @@ public:
         if (static_cast<uint64_t>(nr) >= max_r) nr = static_cast<int64_t>(max_r - 1);
         if (static_cast<uint32_t>(nc) >= max_c) nc = static_cast<int64_t>(max_c - 1);
 
-        active_ = {view_to_row(static_cast<uint64_t>(nr)), static_cast<uint32_t>(nc)};
-        if (sh) if (auto* m = sh->merge_at(active_)) active_ = m->start;
+        mv = {view_to_row(static_cast<uint64_t>(nr)), static_cast<uint32_t>(nc)};
+        if (sh) if (auto* m = sh->merge_at(mv)) mv = m->start;
         if (!extend_sel) anchor_ = active_;
         selected_chart_ = -1;
 
@@ -1350,9 +1471,9 @@ public:
         const uint64_t av = static_cast<uint64_t>(nr);
         if (av >= pinned_rows() && av < scroll_row_+pinned_rows()) scroll_row_ = av-pinned_rows();
         if (av >= scroll_row_ + vis_r) scroll_row_ = av - vis_r + 1;
-        if (active_.col >= pinned_cols() && active_.col < scroll_col_+pinned_cols()) scroll_col_ = active_.col-pinned_cols();
-        if (active_.col >= scroll_col_ + std::max<uint32_t>(1, last_vis_cols_ - 1)) {
-            scroll_col_ = active_.col - std::max<uint32_t>(1, last_vis_cols_ - 1) + 1;
+        if (mv.col >= pinned_cols() && mv.col < scroll_col_+pinned_cols()) scroll_col_ = mv.col-pinned_cols();
+        if (mv.col >= scroll_col_ + std::max<uint32_t>(1, last_vis_cols_ - 1)) {
+            scroll_col_ = mv.col - std::max<uint32_t>(1, last_vis_cols_ - 1) + 1;
         }
         sync_formula_bar();
     }
@@ -1484,10 +1605,10 @@ public:
         const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
         uint64_t rows = sh ? std::max<uint64_t>(sh->max_row, 1) : 1;
         uint32_t cols = sh ? static_cast<uint32_t>(std::max<size_t>(sh->columns.size(), 1)) : 1;
-        anchor_ = {0, 0};
-        active_ = {rows - 1, cols - 1};
+        active_ = {0, 0};
+        anchor_ = {rows - 1, cols - 1};
         sync_formula_bar();
-        status_msg_ = "전체 선택 (" + std::to_string(rows) + "행 x " + std::to_string(cols) + "열)";
+        status_msg_ = "전체 선택 ("+ std::to_string(rows) + "행 x " + std::to_string(cols) + "열)";
     }
 
     enum class PasteMode { All, Values, Formulas, Formats, Transpose };
@@ -2616,7 +2737,7 @@ public:
         const float grid_right = split_x - SB_SIZE;
 
         rt_->BeginDraw();
-        rt_->Clear(D2D1::ColorF(light_theme_ ? 0xFFFFFF : 0x0D1321));
+        rt_->Clear(D2D1::ColorF(light_theme_ ? 0xFFFFFF : 0x10151D));
 
         auto draw_txt = [&](const std::wstring& w, D2D1_RECT_F rc, ID2D1SolidColorBrush* br, IDWriteTextFormat* fmt = nullptr) {
             rt_->DrawText(w.c_str(), static_cast<UINT32>(w.size()), fmt ? fmt : txt_ui_, rc, br);
@@ -2627,46 +2748,73 @@ public:
             const bool is_disabled = (fill == br_input_);
             const bool hovered = (id != 0 && id == hover_hit_ && !is_disabled);
             ID2D1SolidColorBrush* eff_fill = (hovered && !is_accent) ? br_btn_hover_ : fill;
-            ID2D1SolidColorBrush* eff_border = hovered ? br_sel_border_ : (is_accent ? fill : br_grid_line_);
+            ID2D1SolidColorBrush* eff_border = hovered ? br_sel_border_ : (is_accent ? fill : br_grid_strong_);
             ID2D1SolidColorBrush* eff_txt = is_accent ? br_on_accent_ : (is_disabled ? br_muted_ : br_text_);
             rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), eff_fill);
             rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), eff_border, hovered ? 1.2f : 1.0f);
             draw_txt(label, D2D1::RectF(x + 3.0f, y, x + bw - 3.0f, y + bh), eff_txt, txt_btn_);
             hits_.push_back({rc, id});
         };
+        // Fluent flat toolbar button: clean ghost surface at rest, crisp pill on hover or active/accent state
+        auto draw_tb_btn = [&](int id, float x, float y, float bw, float bh, const std::wstring& label,
+                               ID2D1SolidColorBrush* accent_fill, bool disabled = false) {
+            D2D1_RECT_F rc = D2D1::RectF(x, y, x + bw, y + bh);
+            const bool is_accent = (accent_fill != nullptr && !disabled);
+            const bool hovered = (id != 0 && id == hover_hit_ && !disabled);
+            if (is_accent) {
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), accent_fill);
+                if (hovered) rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_on_accent_, 1.0f);
+            } else if (hovered) {
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_btn_hover_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_grid_strong_, 1.0f);
+            }
+            ID2D1SolidColorBrush* eff_txt = is_accent ? br_on_accent_ : (disabled ? br_muted_ : br_text_);
+            draw_txt(label, D2D1::RectF(x + 3.0f, y, x + bw - 3.0f, y + bh), eff_txt, txt_btn_);
+            hits_.push_back({rc, id});
+        };
 
-        // 1. Toolbar
+        // 1. Modern Fluent Two-Row Ribbon Toolbar (TOOLBAR_H = 76 DIPs)
         rt_->FillRectangle(D2D1::RectF(0, 0, W, TOOLBAR_H), br_panel_);
         float bx = 8.0f;
         tb_overflow_.clear();
-        auto add_tb = [&](int id, float bw, const std::wstring& lbl, ID2D1SolidColorBrush* fill) {
+        auto add_tb = [&](int id, float bw, const std::wstring& lbl, ID2D1SolidColorBrush* accent = nullptr, bool disabled = false) {
             if (bx + bw < W - 40.0f) {
-                draw_btn(id, bx, 6.0f, bw, 28.0f, lbl, fill);
-                bx += bw + 6.0f;
+                draw_tb_btn(id, bx, 5.0f, bw, 28.0f, lbl, accent, disabled);
+                bx += bw + 3.0f;
             } else {
                 tb_overflow_.push_back({id, lbl}); // reachable from the » button
             }
         };
-        add_tb(HIT_BTN_NEW, 54, L"새 문서", br_btn_);
-        add_tb(HIT_BTN_OPEN, 46, L"열기", br_btn_);
-        add_tb(HIT_BTN_SAVE, 46, L"저장", dirty_ ? br_accent_ : br_btn_);
-        add_tb(HIT_BTN_XLSX, 96, L"Excel 내보내기", br_btn_);
-        add_tb(HIT_BTN_CSV, 90, L"CSV 가져오기", br_btn_);
-        add_tb(HIT_BTN_ADD_COL, 52, L"+ 열", br_btn_);
-        add_tb(HIT_BTN_SCHEMA, 62, L"열 설정", br_btn_);
+        auto tb_sep = [&]() {
+            if (bx + 6.0f < W - 40.0f) {
+                const float sx = snap_half(bx + 3.0f);
+                rt_->DrawLine(D2D1::Point2F(sx, 10.0f), D2D1::Point2F(sx, 28.0f), br_grid_strong_, 1.0f);
+            }
+            bx += 8.0f;
+        };
+        add_tb(HIT_BTN_NEW, 54, L"새 문서");
+        add_tb(HIT_BTN_OPEN, 44, L"열기");
+        add_tb(HIT_BTN_SAVE, 48, L"저장", dirty_ ? br_accent_ : nullptr);
+        add_tb(HIT_BTN_XLSX, 94, L"Excel 내보내기");
+        add_tb(HIT_BTN_CSV, 88, L"CSV 가져오기");
+        tb_sep();
+        add_tb(HIT_BTN_UNDO, 64, L"실행 취소", nullptr, !wb_.can_undo());
+        add_tb(HIT_BTN_REDO, 64, L"다시 실행", nullptr, !wb_.can_redo());
+        add_tb(HIT_BTN_FIND, 44, L"찾기");
+        tb_sep();
+        add_tb(HIT_BTN_ADD_COL, 48, L"+ 열");
+        add_tb(HIT_BTN_SCHEMA, 58, L"열 설정");
         bool any_unlocked = !keystore_.all_key_metadata().empty() &&
                             keystore_.is_unlocked(keystore_.all_key_metadata().begin()->first);
-        add_tb(HIT_BTN_LOCK_TOGGLE, 78, any_unlocked ? L"키 잠그기" : L"잠금 해제",
-               any_unlocked ? br_amber_ : br_btn_);
-        add_tb(HIT_BTN_UNDO, 66, L"실행 취소", wb_.can_undo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_REDO, 66, L"다시 실행", wb_.can_redo() ? br_btn_ : br_input_);
-        add_tb(HIT_BTN_FIND, 46, L"찾기", br_btn_);
-        add_tb(HIT_BTN_PIPE, 80, pipe_server_.is_running() ? L"MCP: 켜짐" : L"MCP 파이프",
-               pipe_server_.is_running() ? br_green_ : br_btn_);
-        add_tb(HIT_BTN_INSP_TOGGLE, 88, inspector_open_ ? L"검사기 숨기기" : L"검사기", br_btn_);
+        add_tb(HIT_BTN_LOCK_TOGGLE, 74, any_unlocked ? L"키 잠그기" : L"잠금 해제",
+               any_unlocked ? br_amber_ : nullptr);
+        tb_sep();
+        add_tb(HIT_BTN_PIPE, 80, pipe_server_.is_running() ? L"● MCP 켜짐" : L"MCP 파이프",
+               pipe_server_.is_running() ? br_green_ : nullptr);
+        add_tb(HIT_BTN_INSP_TOGGLE, 86, inspector_open_ ? L"검사기 숨기기" : L"검사기 보기");
 
-        // Formatting row
-        rt_->DrawLine(D2D1::Point2F(0, 39.5f), D2D1::Point2F(W, 39.5f), br_grid_line_, 1.0f);
+        // Formatting row (clean ribbon strip with soft emerald toggle pills)
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(38.0f)), D2D1::Point2F(W, snap_half(38.0f)), br_grid_line_, 1.0f);
         const aegis::CellStyle* act_style = wb_.cell_style(active_sheet_, active_);
         const aegis::Sheet* act_sheet = wb_.get_sheet(active_sheet_);
         float fx = 8.0f;
@@ -2676,110 +2824,165 @@ public:
                 return;
             }
             const bool hovered = (id != 0 && id == hover_hit_);
-            D2D1_RECT_F rc = D2D1::RectF(fx, 44.0f, fx + bw, 71.0f);
-            ID2D1SolidColorBrush* fill = on ? br_accent_ : (hovered ? br_btn_hover_ : br_btn_);
-            ID2D1SolidColorBrush* border = on ? br_accent_ : (hovered ? br_sel_border_ : br_grid_line_);
-            ID2D1SolidColorBrush* tbr = on ? br_on_accent_ : br_text_;
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), fill);
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), border, hovered ? 1.2f : 1.0f);
-            D2D1_RECT_F trc = tf ? D2D1::RectF(fx + 2.0f, 49.0f + y_nudge, fx + bw - 2.0f, 70.0f)
-                                 : D2D1::RectF(fx + 2.0f, 44.0f + y_nudge, fx + bw - 2.0f, 71.0f + y_nudge);
+            D2D1_RECT_F rc = D2D1::RectF(fx, 43.0f, fx + bw, 70.0f);
+            if (on) {
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_toggle_bg_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_toggle_border_, 1.0f);
+            } else if (hovered) {
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_btn_hover_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), br_grid_strong_, 1.0f);
+            }
+            ID2D1SolidColorBrush* tbr = on ? br_toggle_txt_ : br_text_;
+            D2D1_RECT_F trc = D2D1::RectF(fx + 2.0f, 43.0f + y_nudge, fx + bw - 2.0f, 70.0f + y_nudge);
             rt_->DrawText(lbl.c_str(), static_cast<UINT32>(lbl.size()), tf ? tf : txt_btn_, trc, tbr);
             hits_.push_back({rc, id});
-            fx += bw + 4.0f;
+            fx += bw + 3.0f;
         };
         auto sep = [&]() {
-            if (fx + 4.0f < W - 40.0f) {
-                rt_->DrawLine(D2D1::Point2F(fx + 2.0f, 48.0f), D2D1::Point2F(fx + 2.0f, 67.0f), br_grid_line_, 1.0f);
+            if (fx + 5.0f < W - 40.0f) {
+                const float sx = snap_half(fx + 2.0f);
+                rt_->DrawLine(D2D1::Point2F(sx, 48.0f), D2D1::Point2F(sx, 65.0f), br_grid_strong_, 1.0f);
             }
-            fx += 8.0f;
+            fx += 7.0f;
         };
-        add_fmt(HIT_FMT_BOLD, 28, L"B", act_style && act_style->bold, cell_format(true, false, 1));
-        add_fmt(HIT_FMT_ITALIC, 28, L"I", act_style && act_style->italic, cell_format(false, true, 1));
-        add_fmt(HIT_FMT_UNDERLINE, 28, L"U", act_style && act_style->underline);
+        add_fmt(HIT_FMT_BOLD, 28, L"B", act_style && act_style->bold, txt_hdr_);
+        add_fmt(HIT_FMT_ITALIC, 28, L"I", act_style && act_style->italic, txt_fx_ ? txt_fx_ : txt_btn_);
         {
-            add_fmt(HIT_FMT_FONT_COLOR, 54, L"글자색", false, nullptr, -2.0f);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(fx - 50.0f, 65.5f, fx - 8.0f, 68.5f), 1.5f, 1.5f), dyn_brush(last_font_color_));
-            add_fmt(HIT_FMT_FILL, 54, L"채우기", false, nullptr, -2.0f);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(fx - 50.0f, 65.5f, fx - 8.0f, 68.5f), 1.5f, 1.5f), dyn_brush(last_fill_color_));
+            const bool u_on = act_style && act_style->underline;
+            const float ux0 = fx;
+            add_fmt(HIT_FMT_UNDERLINE, 28, L"U", u_on, nullptr, -1.0f);
+            if (ux0 + 28.0f < W - 40.0f) {
+                rt_->DrawLine(D2D1::Point2F(ux0 + 9.0f, 64.5f), D2D1::Point2F(ux0 + 19.0f, 64.5f),
+                              u_on ? br_toggle_txt_ : br_text_, 1.2f);
+            }
         }
-        add_fmt(HIT_FMT_CLEAR, 72, L"서식 지우기", false);
+        {
+            const float fcx = fx;
+            add_fmt(HIT_FMT_FONT_COLOR, 52, L"글자색", false, nullptr, -2.5f);
+            if (fcx + 52.0f < W - 40.0f) {
+                D2D1_RECT_F sw = D2D1::RectF(fcx + 8.0f, 64.5f, fcx + 44.0f, 68.0f);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(sw, 1.5f, 1.5f), dyn_brush(last_font_color_));
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(sw, 1.5f, 1.5f), br_grid_strong_, 0.6f);
+            }
+            const float flx = fx;
+            add_fmt(HIT_FMT_FILL, 52, L"채우기", false, nullptr, -2.5f);
+            if (flx + 52.0f < W - 40.0f) {
+                D2D1_RECT_F sw = D2D1::RectF(flx + 8.0f, 64.5f, flx + 44.0f, 68.0f);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(sw, 1.5f, 1.5f), dyn_brush(last_fill_color_));
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(sw, 1.5f, 1.5f), br_grid_strong_, 0.6f);
+            }
+        }
+        add_fmt(HIT_FMT_CLEAR, 70, L"서식 지우기", false);
         add_fmt(HIT_FMT_PAINTER, 62, L"서식 복사", painter_.has_value());
         add_fmt(HIT_BORDERS, 58, L"테두리 ▾", false);
         sep();
         const std::string nf = act_style ? act_style->num_format : std::string();
-        add_fmt(HIT_NF_GENERAL, 40, L"일반", nf.empty());
-        add_fmt(HIT_NF_THOUSANDS, 52, L"#,##0", nf == "#,##0");
-        add_fmt(HIT_NF_DEC2, 40, L"0.00", nf == "#,##0.00");
-        add_fmt(HIT_NF_PERCENT, 30, L"%", nf == "0.0%");
-        add_fmt(HIT_NF_WON, 30, L"₩", nf == "₩#,##0");
-        add_fmt(HIT_NF_DATE, 40, L"날짜", nf == "yyyy-mm-dd");
+        add_fmt(HIT_NF_GENERAL, 38, L"일반", nf.empty());
+        add_fmt(HIT_NF_THOUSANDS, 48, L"#,##0", nf == "#,##0");
+        add_fmt(HIT_NF_DEC2, 38, L"0.00", nf == "#,##0.00");
+        add_fmt(HIT_NF_PERCENT, 28, L"%", nf == "0.0%");
+        add_fmt(HIT_NF_WON, 28, L"₩", nf == "₩#,##0");
+        add_fmt(HIT_NF_DATE, 38, L"날짜", nf == "yyyy-mm-dd");
         add_fmt(HIT_DEC_INC, 34, L".0+", false);
         add_fmt(HIT_DEC_DEC, 34, L".0-", false);
         sep();
         const aegis::HAlign al = act_style ? act_style->align : aegis::HAlign::General;
-        add_fmt(HIT_AL_LEFT, 40, L"왼쪽", al == aegis::HAlign::Left);
-        add_fmt(HIT_AL_CENTER, 50, L"가운데", al == aegis::HAlign::Center);
-        add_fmt(HIT_AL_RIGHT, 50, L"오른쪽", al == aegis::HAlign::Right);
-        add_fmt(HIT_FMT_WRAP, 56, L"줄 바꿈", act_style && act_style->wrap);
+        add_fmt(HIT_AL_LEFT, 38, L"왼쪽", al == aegis::HAlign::Left);
+        add_fmt(HIT_AL_CENTER, 48, L"가운데", al == aegis::HAlign::Center);
+        add_fmt(HIT_AL_RIGHT, 48, L"오른쪽", al == aegis::HAlign::Right);
+        add_fmt(HIT_FMT_WRAP, 54, L"줄 바꿈", act_style && act_style->wrap);
         sep();
-        add_fmt(HIT_CF, 84, L"조건부 서식 ▾", false);
-        add_fmt(HIT_FILTER_TOGGLE, 50, L"필터", act_sheet && act_sheet->filter.active);
-        add_fmt(HIT_CHART, 60, L"차트 ▾", false);
+        add_fmt(HIT_CF, 82, L"조건부 서식 ▾", false);
+        add_fmt(HIT_FILTER_TOGGLE, 46, L"필터", act_sheet && act_sheet->filter.active);
+        add_fmt(HIT_CHART, 58, L"차트 ▾", false);
         sep();
-        add_fmt(HIT_COL_INSERT, 62, L"열 삽입", false);
-        add_fmt(HIT_COL_DELETE, 62, L"열 삭제", false);
-        if (!tb_overflow_.empty()) draw_btn(HIT_TB_MORE, W - 34.0f, 6.0f, 28.0f, 28.0f, L"»", br_btn_);
-        rt_->DrawLine(D2D1::Point2F(0, TOOLBAR_H - 0.5f), D2D1::Point2F(W, TOOLBAR_H - 0.5f), br_grid_line_, 1.0f);
+        add_fmt(HIT_COL_INSERT, 54, L"열 삽입", false);
+        add_fmt(HIT_COL_DELETE, 54, L"열 삭제", false);
+        if (!tb_overflow_.empty()) draw_tb_btn(HIT_TB_MORE, W - 34.0f, 5.0f, 28.0f, 28.0f, L"»", nullptr);
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(TOOLBAR_H - 1.0f)), D2D1::Point2F(W, snap_half(TOOLBAR_H - 1.0f)), br_grid_strong_, 1.0f);
 
-        // 2. Formula Bar Background (native EDIT sits at x=146..split_x-14)
+        // 2. Formula Bar Background (Name Box 6..114, fx button 117..139, native EDIT 146..split_x-14)
         rt_->FillRectangle(D2D1::RectF(0, TOOLBAR_H, W, TOOLBAR_H + FORMULA_H), br_header_);
-        rt_->DrawLine(D2D1::Point2F(0, TOOLBAR_H + FORMULA_H - 0.5f), D2D1::Point2F(split_x, TOOLBAR_H + FORMULA_H - 0.5f), br_grid_line_, 1.0f);
-        std::string coord_lbl = edit_origin_ ? edit_origin_->sheet + "!" + edit_origin_->active.to_a1()
-                                             : active_sheet_ + "!" + active_.to_a1();
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(TOOLBAR_H + FORMULA_H - 1.0f)), D2D1::Point2F(split_x, snap_half(TOOLBAR_H + FORMULA_H - 1.0f)), br_grid_strong_, 1.0f);
+        // Like Excel's name box: just the cell (the sheet is in the tabs). While a formula from another
+        // sheet is being edited, the cell it belongs to is shown with its sheet.
+        std::string coord_lbl = !edit_origin_ ? active_.to_a1()
+                                : edit_origin_->sheet == active_sheet_ ? edit_origin_->active.to_a1()
+                                                                       : edit_origin_->sheet + "!" + edit_origin_->active.to_a1();
         {
-            // Name box: click to go to a cell, range or name (Ctrl+G)
-            const D2D1_RECT_F nb = D2D1::RectF(6, TOOLBAR_H + 3, 136, TOOLBAR_H + FORMULA_H - 3);
+            const D2D1_RECT_F nb = D2D1::RectF(6, TOOLBAR_H + 4, 114, TOOLBAR_H + FORMULA_H - 4);
             const bool nb_hover = (hover_hit_ == HIT_NAME_BOX);
             rt_->FillRoundedRectangle(D2D1::RoundedRect(nb, 4, 4), nb_hover ? br_btn_hover_ : br_input_);
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(nb, 4, 4), nb_hover ? br_sel_border_ : br_grid_line_, 1.0f);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(nb, 4, 4), nb_hover ? br_sel_border_ : br_grid_strong_, 1.0f);
+            draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(nb.left + 6, nb.top + 1, nb.right - 16, nb.bottom - 1), br_sel_border_, txt_bold_);
+            draw_txt(L"▾", D2D1::RectF(nb.right - 16, nb.top, nb.right - 2, nb.bottom), br_muted_, txt_btn_);
             hits_.push_back({nb, HIT_NAME_BOX});
         }
-        draw_txt(utf8_to_wide(coord_lbl), D2D1::RectF(12, TOOLBAR_H + 5, 132, TOOLBAR_H + 27), br_sel_border_, txt_bold_);
-        D2D1_RECT_F fbox = D2D1::RectF(142, TOOLBAR_H + 3, split_x - 10, TOOLBAR_H + FORMULA_H - 3);
+        {
+            const D2D1_RECT_F fxb = D2D1::RectF(117, TOOLBAR_H + 4, 139, TOOLBAR_H + FORMULA_H - 4);
+            const bool fx_hover = (hover_hit_ == HIT_FX_BTN);
+            if (fx_hover) {
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(fxb, 4, 4), br_btn_hover_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(fxb, 4, 4), br_grid_strong_, 1.0f);
+            }
+            draw_txt(L"fx", fxb, fx_hover ? br_sel_border_ : br_muted_, txt_fx_ ? txt_fx_ : txt_btn_);
+            hits_.push_back({fxb, HIT_FX_BTN});
+        }
+        D2D1_RECT_F fbox = D2D1::RectF(143, TOOLBAR_H + 4, split_x - 10, TOOLBAR_H + FORMULA_H - 4);
         const bool fbox_focus = (GetFocus() == formula_edit_ || inline_);
         rt_->FillRoundedRectangle(D2D1::RoundedRect(fbox, 4, 4), br_input_);
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 4, 4), fbox_focus ? br_sel_border_ : br_grid_line_, fbox_focus ? 1.4f : 1.0f);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(fbox, 4, 4), fbox_focus ? br_sel_border_ : br_grid_strong_, fbox_focus ? 1.5f : 1.0f);
 
-        if (inline_) draw_txt(editor_text(), D2D1::RectF(fbox.left + 6.0f, fbox.top + 4.0f, fbox.right - 6.0f, fbox.bottom - 2.0f), br_text_, txt_small_);
+        if (inline_) draw_txt(editor_text(), D2D1::RectF(fbox.left + 6.0f, fbox.top + 3.0f, fbox.right - 6.0f, fbox.bottom - 2.0f), br_text_, txt_small_);
 
-        // 2a. Live Top KPI Bar (selection / active filtered column summary)
+        // 2a. Live Top KPI Bar (clean metric chips, KPI_BAR_H = 26 DIPs)
         if (kpi_bar_visible_) {
             const float ky0 = TOOLBAR_H + FORMULA_H;
             const float ky1 = ky0 + KPI_BAR_H;
-            rt_->FillRectangle(D2D1::RectF(0, ky0, split_x, ky1), dyn_brush(light_theme_ ? 0xEFF6FF : 0x111E33));
-            rt_->DrawLine(D2D1::Point2F(0, ky1 - 0.5f), D2D1::Point2F(split_x, ky1 - 0.5f), br_grid_line_, 1.0f);
+            rt_->FillRectangle(D2D1::RectF(0, ky0, split_x, ky1), dyn_brush(light_theme_ ? 0xF8FAFC : 0x131A25));
+            rt_->DrawLine(D2D1::Point2F(0, snap_half(ky1 - 1.0f)), D2D1::Point2F(split_x, snap_half(ky1 - 1.0f)), br_grid_line_, 1.0f);
             auto [ks, ke] = selection_bounds();
             refresh_kpi_cache(ks, ke);
-            std::string kline = "KPI [" + cached_kpi_.scope_label + "]   ";
+            float kx = 8.0f;
+            auto draw_chip = [&](const std::wstring& lbl, const std::wstring& val, ID2D1SolidColorBrush* val_br, bool pill = false) {
+                const float lw = lbl.empty() ? 0.0f : (measure_text_w(lbl, txt_kpi_lbl_) + 4.0f);
+                const float vw = measure_text_w(val, txt_kpi_val_);
+                const float cw = lw + vw + (pill ? 14.0f : 6.0f);
+                if (kx + cw > split_x - 8.0f) return;
+                if (pill) {
+                    D2D1_RECT_F pr = D2D1::RectF(kx, ky0 + 4.0f, kx + cw, ky1 - 4.0f);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(pr, 4.0f, 4.0f), br_toggle_bg_);
+                    draw_txt(val, D2D1::RectF(pr.left + 7.0f, ky0, pr.right - 5.0f, ky1), br_toggle_txt_, txt_kpi_val_);
+                } else {
+                    if (!lbl.empty()) {
+                        draw_txt(lbl, D2D1::RectF(kx, ky0, kx + lw, ky1), br_muted_, txt_kpi_lbl_);
+                    }
+                    draw_txt(val, D2D1::RectF(kx + lw, ky0, kx + lw + vw + 4.0f, ky1), val_br, txt_kpi_val_);
+                }
+                kx += cw + 12.0f;
+            };
+            draw_chip(L"", utf8_to_wide(cached_kpi_.scope_label), br_toggle_txt_, true);
             if (cached_kpi_.encrypted_redacted) {
-                kline += "행: " + std::to_string(cached_kpi_.row_count) + "  |  🔒 Encrypted (****)";
+                draw_chip(L"행", utf8_to_wide(format_number_commas(std::to_string(cached_kpi_.row_count))), br_text_);
+                draw_chip(L"", L"🔒 Encrypted (****)", br_amber_);
             } else {
-                kline += "행: " + std::to_string(cached_kpi_.row_count);
+                draw_chip(L"행", utf8_to_wide(format_number_commas(std::to_string(cached_kpi_.row_count))), br_text_);
                 if (cached_kpi_.has_sum) {
-                    kline += "  |  합계: " + cached_kpi_.sum_dec.to_string() +
-                             (cached_kpi_.unit.empty() ? "" : (" " + cached_kpi_.unit));
+                    std::string sum_s = format_number_commas(cached_kpi_.sum_dec.to_string()) +
+                                        (cached_kpi_.unit.empty() ? "" : (" " + cached_kpi_.unit));
+                    draw_chip(L"합계", utf8_to_wide(sum_s), br_sel_border_);
                 }
                 if (cached_kpi_.has_median) {
-                    kline += "  |  중앙값: " + aegis::format_double_roundtrip(cached_kpi_.median);
+                    draw_chip(L"중앙값", utf8_to_wide(format_double_pretty(cached_kpi_.median)), br_text_);
                 }
-                kline += "  |  결측: " + std::to_string(cached_kpi_.missing_count);
-                kline += "  |  이상치: " + std::to_string(cached_kpi_.outlier_count);
+                draw_chip(L"결측", utf8_to_wide(format_number_commas(std::to_string(cached_kpi_.missing_count))),
+                          cached_kpi_.missing_count > 0 ? br_amber_ : br_muted_);
+                draw_chip(L"이상치", utf8_to_wide(format_number_commas(std::to_string(cached_kpi_.outlier_count))),
+                          cached_kpi_.outlier_count > 0 ? br_red_ : br_muted_);
                 if (outline_active()) {
-                    kline += "  |  아웃라인 그룹: " + std::to_string(smart_outline_.groups.size());
+                    draw_chip(L"그룹", std::to_wstring(smart_outline_.groups.size()), br_sel_border_);
                 }
             }
-            draw_txt(utf8_to_wide(kline), D2D1::RectF(10.0f, ky0 + 4.0f, split_x - 10.0f, ky1 - 2.0f), br_sel_border_, txt_small_);
         }
 
         // 2a-2. Non-blocking Auto-Update Ready banner (shown only when a newer GitHub Release is available)
@@ -2869,6 +3072,27 @@ public:
         }
         rt_->PushAxisAlignedClip(grid_rect_, D2D1_ANTIALIAS_MODE_ALIASED);
         rt_->FillRectangle(D2D1::RectF(0, grid_top, grid_right, grid_top + COL_HDR_H), br_header_);
+        // Excel-style top-left Select-All corner triangle
+        {
+            const bool corner_hover = (pointer_x_ >= 0.0f && pointer_x_ < ROW_HDR_W && pointer_y_ >= grid_top && pointer_y_ < grid_top + COL_HDR_H);
+            if (corner_hover) rt_->FillRectangle(D2D1::RectF(0, grid_top, ROW_HDR_W, grid_top + COL_HDR_H), br_hdr_hover_);
+            ID2D1PathGeometry* tri = nullptr;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&tri)) && tri) {
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(tri->Open(&sink)) && sink) {
+                    const float tx = ROW_HDR_W - 6.0f;
+                    const float ty = grid_top + COL_HDR_H - 6.0f;
+                    sink->BeginFigure(D2D1::Point2F(tx - 11.0f, ty), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(tx, ty));
+                    sink->AddLine(D2D1::Point2F(tx, ty - 11.0f));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    sink->Release();
+                    rt_->FillGeometry(tri, corner_hover ? br_sel_border_ : br_grid_strong_);
+                }
+                tri->Release();
+            }
+        }
 
         auto get_col_w = [&](uint32_t c) -> float { return col_width(c); };
         auto col_left = [&](uint32_t c) { return column_x(c); };
@@ -2889,28 +3113,36 @@ public:
             std::string letter = aegis::CellCoord{0, c}.to_a1();
             while (!letter.empty() && letter.back() >= '0' && letter.back() <= '9') letter.pop_back();
             std::string hdr = letter;
+            std::string badge_txt;
+            bool col_locked = false;
             if (sh && c < sh->columns.size()) {
                 // Excel-like: plain letters for ordinary columns; name/type/unit/lock only when customised
                 const auto& sc = sh->columns[c].schema;
-                if (sc.name != letter) hdr += "  " + sc.name;
-                std::string extra;
-                if (sc.type != aegis::StrongType::Any) extra += std::string(aegis::to_string(sc.type));
+                if (sc.name != letter) hdr = letter + " · " + sc.name;
+                if (sc.type != aegis::StrongType::Any) badge_txt += std::string(aegis::to_string(sc.type));
                 std::string u = sc.unit.to_string();
-                if (!u.empty()) extra += (extra.empty() ? "" : "·") + u;
-                if (sc.encrypted) extra += (extra.empty() ? "" : "·") + std::string("🔒");
-                if (!extra.empty()) hdr += " [" + extra + "]";
+                if (!u.empty()) badge_txt += (badge_txt.empty() ? "" : "·") + u;
+                col_locked = sc.encrypted;
             }
-            bool col_sel = (c >= sel_s.col && c <= sel_e.col);
+            const bool col_sel = (c >= sel_s.col && c <= sel_e.col);
+            const bool col_hover = (!col_sel && pointer_x_ >= cx && pointer_x_ < x1 && pointer_y_ >= grid_top && pointer_y_ < grid_top + COL_HDR_H);
             if (col_sel) {
                 rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_sel_);
-                rt_->FillRectangle(D2D1::RectF(cx, grid_top + COL_HDR_H - 2.0f, x1, grid_top + COL_HDR_H), br_sel_border_);
+                rt_->FillRectangle(D2D1::RectF(cx, grid_top + COL_HDR_H - 2.5f, x1, grid_top + COL_HDR_H), br_sel_border_);
+            } else if (col_hover) {
+                rt_->FillRectangle(D2D1::RectF(cx, grid_top, x1, grid_top + COL_HDR_H), br_hdr_hover_);
             }
-            const bool plain_hdr = (hdr == letter);
-            draw_txt(utf8_to_wide(hdr),
-                     plain_hdr ? D2D1::RectF(cx + 2, grid_top + 1, x1 - 2, grid_top + 30)
-                               : D2D1::RectF(cx + 6, grid_top + 5, x1 - 6, grid_top + 26),
-                     col_sel ? br_sel_border_ : br_text_,
-                     plain_hdr ? txt_hdr_ : txt_small_);
+            const bool plain_hdr = (hdr == letter && badge_txt.empty() && !col_locked);
+            if (plain_hdr) {
+                draw_txt(utf8_to_wide(hdr), D2D1::RectF(cx + 2, grid_top + 1, x1 - 2, grid_top + 30),
+                         col_sel ? br_sel_border_ : br_text_, txt_hdr_);
+            } else {
+                std::string full_hdr = hdr;
+                if (!badge_txt.empty()) full_hdr += " [" + badge_txt + "]";
+                if (col_locked) full_hdr += " 🔒";
+                draw_txt(utf8_to_wide(full_hdr), D2D1::RectF(cx + 6, grid_top + 2, x1 - 6, grid_top + 28),
+                         col_sel ? br_sel_border_ : br_text_, txt_kpi_val_);
+            }
             if (profile_mode_ && sh && c < sh->columns.size()) {
                 refresh_profile_cache();
                 if (c < cached_profile_.columns.size()) {
@@ -2925,7 +3157,6 @@ public:
                         draw_txt(L"Encrypted (****)", D2D1::RectF(badge.left + 4, badge.top + 3, badge.right - 2, badge.bottom),
                                  dyn_brush(light_theme_ ? 0x92400E : 0xFBBF24), txt_small_);
                     } else {
-                        // Missing-rate bar (green present vs red missing)
                         const float fill_frac = std::clamp(1.0f - static_cast<float>(cp.missing_pct / 100.0), 0.0f, 1.0f);
                         const float bar_y0 = grid_top + 26.0f;
                         const float bar_y1 = grid_top + 31.0f;
@@ -2933,7 +3164,6 @@ public:
                         if (fill_frac > 0.0f) {
                             rt_->FillRectangle(D2D1::RectF(inner_l, bar_y0, inner_l + inner_w * fill_frac, bar_y1), br_green_);
                         }
-                        // 16-bin mini histogram sparkline
                         uint64_t max_bin = 0;
                         for (uint64_t b : cp.histogram) max_bin = std::max(max_bin, b);
                         const float hist_y0 = grid_top + 34.0f;
@@ -2957,9 +3187,13 @@ public:
                     }
                 }
             }
-            rt_->DrawLine(D2D1::Point2F(x1, grid_top), D2D1::Point2F(x1, grid_bottom), br_grid_line_, 1.0f);
+            const float gx = snap_half(x1);
+            rt_->DrawLine(D2D1::Point2F(gx, grid_top), D2D1::Point2F(gx, grid_top + COL_HDR_H), br_grid_strong_, 1.0f);
+            rt_->DrawLine(D2D1::Point2F(gx, grid_top + COL_HDR_H), D2D1::Point2F(gx, grid_bottom), br_grid_line_, 1.0f);
             cx = x1;
         }
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(grid_top + COL_HDR_H - 0.5f)),
+                      D2D1::Point2F(grid_right, snap_half(grid_top + COL_HDR_H - 0.5f)), br_grid_strong_, 1.0f);
         last_vis_cols_ = static_cast<uint32_t>(std::max<size_t>(1, vis_col_spans.size()));
 
         aegis::CondExtentCache extents;
@@ -2967,6 +3201,19 @@ public:
         row_borders_.clear();
         const uint64_t pinned_r = pinned_rows();
         uint64_t full_rows = 0;
+        // Cell borders sit on the gridlines (shared by two cells), so they are drawn after every
+        // fill: a neighbour's fill would otherwise paint over half of a border drawn earlier.
+        std::vector<std::pair<aegis::CellStyle, D2D1_RECT_F>> deferred_borders;
+        // Text that runs on into empty cells to its right (Excel's overflow). It is drawn after every
+        // cell so a neighbour's fill cannot cover it, and the gridlines it crosses are hidden.
+        struct OverflowText {
+            std::wstring text;
+            IDWriteTextFormat* fmt;
+            D2D1_RECT_F rc;
+            D2D1_COLOR_F color;
+        };
+        std::vector<OverflowText> overflow_texts;
+        std::vector<std::pair<D2D1_POINT_2F, D2D1_POINT_2F>> hidden_gridlines;
         float row_cursor = grid_top + COL_HDR_H;
         for (uint64_t vr = 0; row_cursor < grid_bottom; ++vr) {
             const uint64_t view = vr < pinned_r ? vr : vr + scroll_row_;
@@ -2980,12 +3227,14 @@ public:
             if (y1 <= grid_bottom) ++full_rows;
             row_borders_.push_back({r, y1});
 
-            bool row_sel = (r >= sel_s.row && r <= sel_e.row);
-            rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : br_header_);
+            const bool row_sel = (r >= sel_s.row && r <= sel_e.row);
+            const bool row_hover = (!row_sel && pointer_x_ >= 0.0f && pointer_x_ < ROW_HDR_W && pointer_y_ >= y0 && pointer_y_ < y1);
+            rt_->FillRectangle(D2D1::RectF(0, y0, ROW_HDR_W, y1), row_sel ? br_sel_ : (row_hover ? br_hdr_hover_ : br_header_));
             if (row_sel) {
-                rt_->FillRectangle(D2D1::RectF(ROW_HDR_W - 2.0f, y0, ROW_HDR_W, y1), br_sel_border_);
+                rt_->FillRectangle(D2D1::RectF(ROW_HDR_W - 2.5f, y0, ROW_HDR_W, y1), br_sel_border_);
             }
             const bool filtered_row = filt_on_ && sh && sh->filter.active && r > sh->filter.header_row && r < sh->max_row;
+            const float gy = snap_half(y1);
             if (is_ol && ol_map.is_group_header && ol_map.group_idx >= 0 &&
                 static_cast<size_t>(ol_map.group_idx) < smart_outline_.groups.size()) {
                 const auto& grp = smart_outline_.groups[static_cast<size_t>(ol_map.group_idx)];
@@ -2995,24 +3244,28 @@ public:
                          grp.collapsed ? br_on_accent_ : br_text_, txt_btn_);
                 hits_.push_back({ob, HIT_OUTLINE_BASE + ol_map.group_idx});
                 draw_txt(std::to_wstring(r + 1), D2D1::RectF(23, y0, ROW_HDR_W - 6, y1), br_sel_border_, txt_row_hdr_);
-                rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
+                rt_->DrawLine(D2D1::Point2F(0, gy), D2D1::Point2F(ROW_HDR_W, gy), br_grid_strong_, 1.0f);
+                rt_->DrawLine(D2D1::Point2F(ROW_HDR_W, gy), D2D1::Point2F(grid_right, gy), br_grid_line_, 1.0f);
                 if (grp.collapsed) {
-                    rt_->FillRectangle(D2D1::RectF(ROW_HDR_W, y0, grid_right, y1), dyn_brush(light_theme_ ? 0xEFF6FF : 0x182A44));
+                    rt_->FillRectangle(D2D1::RectF(ROW_HDR_W, y0, grid_right, y1), br_toggle_bg_);
                     std::string sum_s = "▶ [" + grp.label + "]   (" + std::to_string(grp.count) + "건";
                     if (grp.has_numeric_agg) {
-                        sum_s += " · 합계: " + grp.sum.to_string() + " · 평균: " + aegis::format_double_roundtrip(std::round(grp.avg * 100.0) / 100.0);
+                        sum_s += " · 합계: " + format_number_commas(grp.sum.to_string()) +
+                                 " · 평균: " + format_double_pretty(std::round(grp.avg * 100.0) / 100.0);
                     }
                     sum_s += ")";
-                    draw_txt(utf8_to_wide(sum_s), D2D1::RectF(ROW_HDR_W + 10.0f, y0 + 4.0f, grid_right - 8.0f, y1 - 2.0f), br_sel_border_, txt_bold_);
+                    draw_txt(utf8_to_wide(sum_s), D2D1::RectF(ROW_HDR_W + 10.0f, y0, grid_right - 8.0f, y1), br_toggle_txt_, txt_kpi_val_);
                     continue;
                 }
             } else {
                 draw_txt(std::to_wstring(r + 1), D2D1::RectF(4, y0, ROW_HDR_W - 8, y1),
                          (row_sel || filtered_row) ? br_sel_border_ : br_muted_, txt_row_hdr_);
-                rt_->DrawLine(D2D1::Point2F(0, y1), D2D1::Point2F(grid_right, y1), br_grid_line_, 1.0f);
+                rt_->DrawLine(D2D1::Point2F(0, gy), D2D1::Point2F(ROW_HDR_W, gy), br_grid_strong_, 1.0f);
+                rt_->DrawLine(D2D1::Point2F(ROW_HDR_W, gy), D2D1::Point2F(grid_right, gy), br_grid_line_, 1.0f);
             }
 
-            for (const auto& [c, span] : vis_col_spans) {
+            for (size_t ci = 0; ci < vis_col_spans.size(); ++ci) {
+                const auto& [c, span] = vis_col_spans[ci];
                 float x0 = span.first;
                 float x1 = span.second;
                 aegis::CellValue cv;
@@ -3034,11 +3287,13 @@ public:
                 }
                 if (bar) {
                     float axis = x0 + 2 + (x1 - x0 - 4) * float(bar->axis), end = x0 + 2 + (x1 - x0 - 4) * float(bar->fraction);
-                    rt_->FillRectangle({std::min(axis, end), y0 + 3, std::max(axis, end), y1 - 3}, dyn_brush(bar->color));
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect({std::min(axis, end), y0 + 3, std::max(axis, end), y1 - 3}, 2.0f, 2.0f), dyn_brush(bar->color));
                 }
-                draw_borders(st, {x0, y0, x1, y1});
+                if (st.borders) deferred_borders.emplace_back(st, D2D1_RECT_F{x0, y0, x1, y1});
+                // Excel-style multi-cell selection: keep the active cell unshaded so you clearly see the typing target
+                const bool is_active_cell = (show_sel && r == active_.row && c == active_.col);
                 if (r >= sel_s.row && r <= sel_e.row && c >= sel_s.col && c <= sel_e.col) {
-                    rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
+                    if (!is_active_cell) rt_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br_sel_);
                 } else if (show_sel && !extra_sel_.empty()) {
                     for (const auto& [ea, eb] : extra_sel_) {
                         if (r >= std::min(ea.row, eb.row) && r <= std::max(ea.row, eb.row) && c >= std::min(ea.col, eb.col) &&
@@ -3048,7 +3303,7 @@ public:
                         }
                     }
                 }
-                if (in_sheet && !sh->notes.empty() && sh->notes.count({r, c})) { // note marker: red corner
+                if (in_sheet && !sh->notes.empty() && sh->notes.count({r, c})) { // note marker: crisp crimson corner
                     ID2D1PathGeometry* tri = nullptr;
                     if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&tri)) && tri) {
                         ID2D1GeometrySink* sink = nullptr;
@@ -3064,8 +3319,8 @@ public:
                         tri->Release();
                     }
                 }
-                if (show_sel && r == active_.row && c == active_.col) {
-                    rt_->DrawRectangle(D2D1::RectF(x0 + 1, y0 + 1, x1 - 1, y1 - 1), br_sel_border_, 1.8f);
+                if (is_active_cell && sel_s != sel_e) {
+                    rt_->DrawRectangle(D2D1::RectF(x0 + 1.0f, y0 + 1.0f, x1 - 1.0f, y1 - 1.0f), br_sel_border_, 1.2f);
                 }
                 if (!in_sheet) continue;
                 const std::string disp = st.num_format.empty() ? cv.to_display_string(true) : aegis::format_with_pattern(cv, st.num_format);
@@ -3074,9 +3329,13 @@ public:
                 if (filter_hdr) {
                     // AutoFilter dropdown button (highlighted when the column has a criterion)
                     const bool on = sh->filter.criteria.count(c) > 0;
-                    D2D1_RECT_F b = D2D1::RectF(x1 - 18.0f, y0 + 4.0f, x1 - 3.0f, y1 - 4.0f);
-                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b, 3, 3), on ? br_accent_ : br_btn_);
-                    draw_txt(L"▾", D2D1::RectF(b.left, b.top - 1, b.right, b.bottom), on ? br_on_accent_ : br_text_, txt_btn_);
+                    const float btn_y0 = std::max(y0 + 3.0f, (y0 + y1) * 0.5f - 8.5f);
+                    D2D1_RECT_F b = D2D1::RectF(x1 - 19.0f, btn_y0, x1 - 3.0f, std::min(y1 - 3.0f, btn_y0 + 17.0f));
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b, 3, 3), on ? br_accent_ : (st.fill_color ? alpha_brush(0xFFFFFF, 0.22f) : br_btn_));
+                    if (!on && !st.fill_color) rt_->DrawRoundedRectangle(D2D1::RoundedRect(b, 3, 3), br_grid_strong_, 0.8f);
+                    ID2D1SolidColorBrush* f_txt = on ? br_on_accent_
+                        : (st.fill_color ? dyn_brush(luminance(*st.fill_color) > 0.55f ? 0x111827 : 0xFFFFFF) : br_muted_);
+                    draw_txt(L"▾", D2D1::RectF(b.left, b.top - 1, b.right, b.bottom), f_txt, txt_btn_);
                     hits_.push_back({b, HIT_FILTER_BASE + static_cast<int>(c)});
                     text_right = std::min(text_right, x1 - 22.0f);
                 }
@@ -3087,7 +3346,7 @@ public:
                     ((!light_theme_ && luminance(*st.font_color) < 0.25f) ||
                      (light_theme_ && luminance(*st.font_color) > 0.90f));
                 if (st.font_color && !invisible_on_canvas) tbr = dyn_brush(*st.font_color);
-                else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.55f ? 0x0F172A : 0xF8FAFC);
+                else if (st.fill_color) tbr = dyn_brush(luminance(*st.fill_color) > 0.55f ? 0x111827 : 0xF8FAFC);
                 else if (cv.is_error()) tbr = br_red_;
                 const bool is_link = !sh->links.empty() && sh->links.count({r, c});
                 if (is_link && !st.font_color) tbr = dyn_brush(light_theme_ ? 0x2563EB : 0x60A5FA);
@@ -3097,9 +3356,78 @@ public:
                 else if (st.align == aegis::HAlign::General && (cv.is_numeric() || cv.is_date())) align = 2;
                 IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align, st.wrap);
                 const std::wstring wtxt = utf8_to_wide(disp);
-                // Wrapped text starts at the top; a single line sits on the bottom of a tall row like Excel
-                const D2D1_RECT_F trc = st.wrap ? D2D1::RectF(x0 + 6, y0 + 3, std::max(x0 + 8.0f, text_right), y1 - 2)
-                                                : D2D1::RectF(x0 + 6, std::max(y0 + 4, y1 - 21), std::max(x0 + 8.0f, text_right), y1 - 2);
+                // Crisp vertical centering for single-line cells at every zoom level. Wrapped text that
+                // fits the row is centred the same way (a one-line label in a short row was cut off at
+                // the bottom); only text taller than the row starts at the top.
+                D2D1_RECT_F trc = st.wrap ? D2D1::RectF(x0 + 6, y0 + 3, std::max(x0 + 8.0f, text_right), y1 - 2)
+                                          : D2D1::RectF(x0 + 6, y0 + 1, std::max(x0 + 8.0f, text_right), y1 - 1);
+                bool wrap_clip = false;
+                if (st.wrap) {
+                    IDWriteTextLayout* lay = nullptr;
+                    if (SUCCEEDED(dw_factory_->CreateTextLayout(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt,
+                                                                 trc.right - trc.left, 10000.0f, &lay)) && lay) {
+                        DWRITE_TEXT_METRICS m{};
+                        // One line is centred even in a row lower than our font (Excel files often use
+                        // 8pt text in 11pt rows); several lines that do not fit start at the top
+                        if (SUCCEEDED(lay->GetMetrics(&m)) && (m.height <= (y1 - y0) - 1.0f || m.lineCount <= 1)) {
+                            trc.top = y0 + ((y1 - y0) - m.height) * 0.5f;
+                            trc.bottom = trc.top + m.height;
+                            wrap_clip = trc.top < y0 || trc.bottom > y1; // keep a too-tall line inside its row
+                        }
+                        lay->Release();
+                    }
+                }
+                // Excel overflow: left-aligned text that is wider than its cell runs on into the empty
+                // cells to its right (up to a filled cell, a merge or the frozen-pane divider)
+                if (!st.wrap && !st.underline && !is_link && !filter_hdr && cv.is_string() &&
+                    (st.align == aegis::HAlign::Left || st.align == aegis::HAlign::General) && ci + 1 < vis_col_spans.size()) {
+                    const uint32_t nc = vis_col_spans[ci + 1].first;
+                    const bool next_empty = (nc >= sh->columns.size() || wb_.get_cell_value(active_sheet_, {r, nc}, false).is_empty()) &&
+                                            !sh->merge_at({r, nc});
+                    if (next_empty) {
+                        const float need = trc.left + measure_text_w(wtxt, fmt, 4000.0f) + 2.0f;
+                        if (need > trc.right) {
+                            float right = trc.right, prev_end = x1;
+                            const aegis::CellStyle* here = wb_.cell_style(active_sheet_, {r, c});
+                            bool left_filled = here && here->fill_color;
+                            for (size_t k = ci + 1; k < vis_col_spans.size() && right < need; ++k) {
+                                const auto& [kc, ksp] = vis_col_spans[k];
+                                if (std::abs(ksp.first - prev_end) > 0.5f) break; // frozen-pane divider
+                                if (k > ci + 1 && ((kc < sh->columns.size() && !wb_.get_cell_value(active_sheet_, {r, kc}, false).is_empty()) ||
+                                                   sh->merge_at({r, kc})))
+                                    break;
+                                const aegis::CellStyle* ks = wb_.cell_style(active_sheet_, {r, kc});
+                                const bool filled = ks && ks->fill_color;
+                                const bool in_sel = show_sel && r >= sel_s.row && r <= sel_e.row && kc >= sel_s.col && kc <= sel_e.col + 1;
+                                if (!left_filled && !filled && !in_sel) // hide the gridline the text crosses
+                                    hidden_gridlines.push_back({{snap_half(prev_end), y0 + 1.0f}, {snap_half(prev_end), y1 - 1.0f}});
+                                left_filled = filled;
+                                right = std::min(ksp.second, grid_right) - 6.0f;
+                                prev_end = ksp.second;
+                            }
+                            if (right > trc.right) {
+                                overflow_texts.push_back({wtxt, fmt, D2D1::RectF(trc.left, trc.top, right, trc.bottom), tbr->GetColor()});
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Accounting-style formats (_("$"* #,##0.00_)): the "*" fill pushes the currency sign to
+                // the left edge and the number to the right edge, as in Excel
+                if (!st.wrap && !st.num_format.empty() && !st.underline && !is_link) {
+                    if (const auto fill_at = aegis::format_fill_position(cv, st.num_format); fill_at && *fill_at <= disp.size()) {
+                        // "?" and "_x" padding is a digit-wide gap; a figure space keeps it at the line end
+                        auto pad = [](std::wstring w) { std::replace(w.begin(), w.end(), L' ', L'\u2007'); return w; };
+                        const std::wstring lw = utf8_to_wide(disp.substr(0, *fill_at));
+                        const std::wstring rw = pad(utf8_to_wide(disp.substr(*fill_at)));
+                        rt_->DrawText(lw.c_str(), static_cast<UINT32>(lw.size()), cell_format(st.bold, st.italic, 0, false), trc, tbr,
+                                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        rt_->DrawText(rw.c_str(), static_cast<UINT32>(rw.size()), cell_format(st.bold, st.italic, 2, false), trc, tbr,
+                                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        continue;
+                    }
+                }
+                if (wrap_clip) rt_->PushAxisAlignedClip(D2D1::RectF(x0, y0, x1, y1), D2D1_ANTIALIAS_MODE_ALIASED);
                 if (st.underline || is_link) {
                     IDWriteTextLayout* layout = nullptr;
                     if (SUCCEEDED(dw_factory_->CreateTextLayout(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt,
@@ -3111,35 +3439,45 @@ public:
                 } else {
                     rt_->DrawText(wtxt.c_str(), static_cast<UINT32>(wtxt.size()), fmt, trc, tbr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
+                if (wrap_clip) rt_->PopAxisAlignedClip();
             }
         }
+        for (const auto& [a, b] : hidden_gridlines) rt_->DrawLine(a, b, br_bg_, 1.0f);
+        for (const auto& [bst, brc] : deferred_borders) draw_borders(bst, brc);
+        for (const auto& ot : overflow_texts) {
+            br_dyn_->SetColor(ot.color);
+            rt_->DrawText(ot.text.c_str(), static_cast<UINT32>(ot.text.size()), ot.fmt, ot.rc, br_dyn_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
         last_vis_rows_ = std::max<uint64_t>(1, full_rows);
-        rt_->DrawLine(D2D1::Point2F(ROW_HDR_W, grid_top), D2D1::Point2F(ROW_HDR_W, grid_bottom), br_grid_line_, 1.2f);
+        rt_->DrawLine(D2D1::Point2F(snap_half(ROW_HDR_W), grid_top), D2D1::Point2F(snap_half(ROW_HDR_W), grid_bottom), br_grid_strong_, 1.0f);
 
         if (sh && !sh->merges.empty()) {
             for (const auto& m : sh->merges) {
                 auto value = wb_.get_cell_value(active_sheet_, m.start, false);
                 auto style = wb_.effective_style(active_sheet_, m.start, value);
+                const bool m_sel = show_sel && m.overlaps(aegis::CellBlock{sel_s, sel_e});
+                const bool m_act = show_sel && m.contains(active_);
                 for_each_pane(m.start, m.end, [&](D2D1_RECT_F rect, D2D1_RECT_F) {
                     rt_->FillRectangle(rect, style.fill_color ? dyn_brush(*style.fill_color) : br_bg_);
-                    rt_->DrawRectangle(rect, show_sel && m.contains(active_) ? br_sel_border_ : style.borders ? br_muted_ : br_grid_line_);
+                    if (m_sel && !m_act) rt_->FillRectangle(rect, br_sel_);
+                    rt_->DrawRectangle(rect, m_act ? br_sel_border_ : style.borders ? br_muted_ : br_grid_line_, m_act ? 1.8f : 1.0f);
                     draw_borders(style, rect);
-                    rect.left += 6;
-                    rect.top += 4;
-                    rect.right -= 6;
+                    D2D1_RECT_F tr = D2D1::RectF(rect.left + 6, rect.top + (style.wrap ? 3.0f : 1.0f),
+                                                 std::max(rect.left + 8.0f, rect.right - 6), rect.bottom - 1);
                     auto text = style.num_format.empty() ? value.to_display_string(true) : aegis::format_with_pattern(value, style.num_format);
                     ID2D1SolidColorBrush* mtbr = br_text_;
                     const bool m_invisible = style.font_color && !style.fill_color &&
                         ((!light_theme_ && luminance(*style.font_color) < 0.25f) ||
                          (light_theme_ && luminance(*style.font_color) > 0.90f));
                     if (style.font_color && !m_invisible) mtbr = dyn_brush(*style.font_color);
-                    else if (style.fill_color) mtbr = dyn_brush(luminance(*style.fill_color) > 0.55f ? 0x0F172A : 0xF8FAFC);
-                    draw_txt(utf8_to_wide(text), rect, mtbr,
-                             cell_format(style.bold, style.italic,
-                                         style.align == aegis::HAlign::Center  ? 1
-                                         : style.align == aegis::HAlign::Right ? 2
-                                                                               : 0,
-                                         style.wrap));
+                    else if (style.fill_color) mtbr = dyn_brush(luminance(*style.fill_color) > 0.55f ? 0x111827 : 0xF8FAFC);
+                    int malign = 0;
+                    if (style.align == aegis::HAlign::Center) malign = 1;
+                    else if (style.align == aegis::HAlign::Right) malign = 2;
+                    else if (style.align == aegis::HAlign::General && (value.is_numeric() || value.is_date())) malign = 2;
+                    IDWriteTextFormat* mfmt = cell_format(style.bold, style.italic, malign, style.wrap);
+                    const std::wstring mw = utf8_to_wide(text);
+                    rt_->DrawText(mw.c_str(), static_cast<UINT32>(mw.size()), mfmt, tr, mtbr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 });
             }
         }
@@ -3216,6 +3554,33 @@ public:
                 }
             }
         }
+        // Highlight source data range on the grid whenever a chart is selected (Excel-style)
+        if (sh && selected_chart_ >= 0 && static_cast<size_t>(selected_chart_) < sh->charts.size()) {
+            const auto& sch = sh->charts[static_cast<size_t>(selected_chart_)];
+            const auto scd = wb_.chart_data(active_sheet_, sch);
+            const uint64_t r0 = sch.data_start.row;
+            const uint64_t r1 = sch.data_end.row;
+            const uint32_t c0 = sch.data_start.col;
+            const uint32_t c1 = sch.data_end.col;
+            if (!sch.switch_row_col && scd.category_col && c1 > c0) {
+                const uint64_t cat_r0 = scd.header_row ? r0 + 1 : r0;
+                if (cat_r0 <= r1) {
+                    for_each_pane({cat_r0, c0}, {r1, c0}, [&](D2D1_RECT_F rc, D2D1_RECT_F) {
+                        rt_->FillRectangle(rc, alpha_brush(0x7C3AED, 0.08f));
+                        rt_->DrawRectangle(rc, dyn_brush(0x7C3AED), 1.8f);
+                    });
+                }
+                for_each_pane({r0, c0 + 1}, {r1, c1}, [&](D2D1_RECT_F rc, D2D1_RECT_F) {
+                    rt_->FillRectangle(rc, alpha_brush(0x2563EB, 0.08f));
+                    rt_->DrawRectangle(rc, dyn_brush(0x2563EB), 1.8f);
+                });
+            } else {
+                for_each_pane(sch.data_start, sch.data_end, [&](D2D1_RECT_F rc, D2D1_RECT_F) {
+                    rt_->FillRectangle(rc, alpha_brush(0x2563EB, 0.08f));
+                    rt_->DrawRectangle(rc, dyn_brush(0x2563EB), 1.8f);
+                });
+            }
+        }
         // Charts float over the grid
         chart_rects_.clear();
         if (sh) {
@@ -3239,41 +3604,48 @@ public:
         }
         rt_->PopAxisAlignedClip();
 
-        // 4. Draggable Vertical & Horizontal Virtualized Scrollbars
+        // 4. Sleek Draggable Vertical & Horizontal Virtualized Scrollbars
         vscroll_track_ = D2D1::RectF(grid_right, grid_top + COL_HDR_H, split_x, grid_bottom);
         const uint64_t vis_rows = last_vis_rows_;
-        rt_->FillRectangle(vscroll_track_, br_input_);
+        rt_->FillRectangle(vscroll_track_, br_panel_);
+        rt_->DrawLine(D2D1::Point2F(snap_half(grid_right), grid_top), D2D1::Point2F(snap_half(grid_right), grid_bottom), br_grid_line_, 1.0f);
         float vsb_h = std::max(1.0f, vscroll_track_.bottom - vscroll_track_.top);
-        float vthumb_h = std::max(26.0f, vsb_h * std::min(1.0f, static_cast<float>(vis_rows) / static_cast<float>(total_rows)));
+        float vthumb_h = std::max(28.0f, vsb_h * std::min(1.0f, static_cast<float>(vis_rows) / static_cast<float>(total_rows)));
         float vfrac = (total_rows > vis_rows) ? static_cast<float>(scroll_row_) / static_cast<float>(total_rows - vis_rows) : 0.0f;
         float vthumb_y = vscroll_track_.top + vfrac * (vsb_h - vthumb_h);
-        vscroll_thumb_ = D2D1::RectF(vscroll_track_.left + 2, vthumb_y, vscroll_track_.right - 2, vthumb_y + vthumb_h);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(vscroll_thumb_, 4, 4), br_muted_);
+        vscroll_thumb_ = D2D1::RectF(vscroll_track_.left + 3, vthumb_y + 1, vscroll_track_.right - 3, vthumb_y + vthumb_h - 1);
+        const bool v_hot = dragging_vscroll_ || inside(vscroll_track_, pointer_x_, pointer_y_);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(vscroll_thumb_, 4, 4), v_hot ? br_scroll_hover_ : br_scroll_thumb_);
 
         hscroll_track_ = D2D1::RectF(ROW_HDR_W, grid_bottom, grid_right, grid_bottom + SB_SIZE);
-        rt_->FillRectangle(D2D1::RectF(0, grid_bottom, split_x, grid_bottom + SB_SIZE), br_input_);
+        rt_->FillRectangle(D2D1::RectF(0, grid_bottom, split_x, grid_bottom + SB_SIZE), br_panel_);
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(grid_bottom)), D2D1::Point2F(split_x, snap_half(grid_bottom)), br_grid_line_, 1.0f);
         float hsb_w = std::max(1.0f, hscroll_track_.right - hscroll_track_.left);
         float hthumb_w = std::max(30.0f, hsb_w * std::min(1.0f, static_cast<float>(last_vis_cols_) / static_cast<float>(ncols)));
         float hfrac = (ncols > last_vis_cols_) ? static_cast<float>(scroll_col_) / static_cast<float>(ncols - last_vis_cols_) : 0.0f;
         float hthumb_x = hscroll_track_.left + hfrac * (hsb_w - hthumb_w);
-        hscroll_thumb_ = D2D1::RectF(hthumb_x, hscroll_track_.top + 2, hthumb_x + hthumb_w, hscroll_track_.bottom - 2);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(hscroll_thumb_, 4, 4), br_muted_);
+        hscroll_thumb_ = D2D1::RectF(hthumb_x + 1, hscroll_track_.top + 3, hthumb_x + hthumb_w - 1, hscroll_track_.bottom - 3);
+        const bool h_hot = dragging_hscroll_ || inside(hscroll_track_, pointer_x_, pointer_y_);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(hscroll_thumb_, 4, 4), h_hot ? br_scroll_hover_ : br_scroll_thumb_);
 
-        // 5. Sheet Tabs Bar (drag a tab to move it; arrows scroll the tabs that do not fit)
+        // 5. Excel-Style Sheet Tabs Bar (flush active tab with emerald bottom accent)
         float tab_top = grid_bottom + SB_SIZE;
         rt_->FillRectangle(D2D1::RectF(0, tab_top, split_x, tab_top + SHEET_TAB_H), br_panel_);
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(tab_top)), D2D1::Point2F(split_x, snap_half(tab_top)), br_grid_strong_, 1.0f);
         {
             const auto sheet_list = wb_.sheet_names();
-            auto tab_w = [](const std::string& n) { return std::max(68.0f, static_cast<float>(aegis::utf8_length(n)) * 12.0f + 24.0f); };
+            auto tab_w = [&](const std::string& n) {
+                return std::max(72.0f, measure_text_w(utf8_to_wide(n), txt_tab_bold_) + 28.0f);
+            };
             float all_w = 0.0f;
-            for (const auto& n : sheet_list) all_w += tab_w(n) + 5.0f;
-            const bool overflow = all_w + 8.0f + 34.0f > split_x - 8.0f;
+            for (const auto& n : sheet_list) all_w += tab_w(n) + 2.0f;
+            const bool overflow = all_w + 8.0f + 36.0f > split_x - 8.0f;
             if (!overflow) tab_scroll_ = 0;
             tab_scroll_ = std::min(tab_scroll_, sheet_list.empty() ? size_t(0) : sheet_list.size() - 1);
             float sx = 8.0f;
             if (overflow) {
-                draw_btn(HIT_TAB_PREV, sx, tab_top + 3, 24, SHEET_TAB_H - 6, L"◀", tab_scroll_ > 0 ? br_btn_ : br_input_);
-                draw_btn(HIT_TAB_NEXT, sx + 27, tab_top + 3, 24, SHEET_TAB_H - 6, L"▶", br_btn_);
+                draw_tb_btn(HIT_TAB_PREV, sx, tab_top + 3, 24, SHEET_TAB_H - 6, L"◀", nullptr, tab_scroll_ == 0);
+                draw_tb_btn(HIT_TAB_NEXT, sx + 26, tab_top + 3, 24, SHEET_TAB_H - 6, L"▶", nullptr, false);
                 sx += 56.0f;
             }
             const float tabs_right = split_x - 40.0f;
@@ -3281,30 +3653,61 @@ public:
                 const float tw = tab_w(sheet_list[s_idx]);
                 if (overflow && sx + tw > tabs_right) break;
                 const bool active = (sheet_list[s_idx] == active_sheet_);
-                draw_btn(HIT_SHEET_BASE + static_cast<int>(s_idx), sx, tab_top + 3, tw, SHEET_TAB_H - 6,
-                         utf8_to_wide(sheet_list[s_idx]), active ? br_accent_ : br_btn_);
+                const int hid = HIT_SHEET_BASE + static_cast<int>(s_idx);
+                const bool hovered = (hover_hit_ == hid);
+                const D2D1_RECT_F trc = D2D1::RectF(sx, tab_top, sx + tw, tab_top + SHEET_TAB_H);
+                if (active) {
+                    rt_->FillRectangle(D2D1::RectF(sx, tab_top, sx + tw, tab_top + SHEET_TAB_H), br_bg_);
+                    rt_->DrawLine(D2D1::Point2F(snap_half(sx), tab_top), D2D1::Point2F(snap_half(sx), tab_top + SHEET_TAB_H), br_grid_strong_, 1.0f);
+                    rt_->DrawLine(D2D1::Point2F(snap_half(sx + tw), tab_top), D2D1::Point2F(snap_half(sx + tw), tab_top + SHEET_TAB_H), br_grid_strong_, 1.0f);
+                    rt_->FillRectangle(D2D1::RectF(sx + 1.0f, tab_top + SHEET_TAB_H - 2.8f, sx + tw - 1.0f, tab_top + SHEET_TAB_H), br_sel_border_);
+                } else {
+                    if (hovered) rt_->FillRectangle(D2D1::RectF(sx + 1.0f, tab_top + 2.0f, sx + tw - 1.0f, tab_top + SHEET_TAB_H - 2.0f), br_btn_hover_);
+                    rt_->DrawLine(D2D1::Point2F(snap_half(sx + tw), tab_top + 6.0f), D2D1::Point2F(snap_half(sx + tw), tab_top + SHEET_TAB_H - 6.0f), br_grid_strong_, 1.0f);
+                }
+                draw_txt(utf8_to_wide(sheet_list[s_idx]), D2D1::RectF(sx + 4, tab_top + 1, sx + tw - 4, tab_top + SHEET_TAB_H - 2),
+                         active ? br_sel_border_ : (hovered ? br_text_ : br_muted_), active ? txt_tab_bold_ : txt_btn_);
+                hits_.push_back({trc, hid});
                 if (tab_drag_ >= 0 && static_cast<size_t>(tab_drag_) != s_idx && pointer_x_ >= sx && pointer_x_ <= sx + tw &&
                     pointer_y_ >= tab_top) // drop marker
-                    rt_->FillRectangle(D2D1::RectF(sx - 3.0f, tab_top + 2, sx - 1.0f, tab_top + SHEET_TAB_H - 2), br_sel_border_);
-                sx += tw + 5.0f;
+                    rt_->FillRectangle(D2D1::RectF(sx - 2.0f, tab_top + 2, sx + 1.0f, tab_top + SHEET_TAB_H - 2), br_sel_border_);
+                sx += tw + 1.0f;
             }
-            draw_btn(HIT_SHEET_ADD, std::min(sx, tabs_right + 6.0f), tab_top + 3, 28, SHEET_TAB_H - 6, L"+", br_btn_);
+            draw_tb_btn(HIT_SHEET_ADD, std::min(sx + 5.0f, tabs_right + 6.0f), tab_top + 3, 24, SHEET_TAB_H - 6, L"+", nullptr);
         }
 
-        // 6. Collapsible Right Inspector Panel
+        // 6. Collapsible Right Inspector Panel (sleek underline tabs)
         if (inspector_open_) {
             rt_->FillRectangle(D2D1::RectF(split_x, TOOLBAR_H, W, H - STATUS_H), br_panel_);
-            rt_->DrawLine(D2D1::Point2F(split_x, TOOLBAR_H), D2D1::Point2F(split_x, H - STATUS_H), br_grid_line_, 1.5f);
+            rt_->DrawLine(D2D1::Point2F(snap_half(split_x), TOOLBAR_H), D2D1::Point2F(snap_half(split_x), H - STATUS_H), br_grid_strong_, 1.0f);
 
-            float ty = TOOLBAR_H + 4.0f;
-            float tw = (W - split_x - 30.0f) / 5.0f;
-            draw_btn(HIT_TAB_DAG, split_x + 6, ty, tw, 25, L"DAG", tab_ == InspectorTab::DagAndDebug ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_HIST, split_x + 10 + tw, ty, tw, 25, L"변경 기록", tab_ == InspectorTab::GitHistory ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_DIFF, split_x + 14 + tw * 2, ty, tw, 25, L"AI 제안", tab_ == InspectorTab::AiDiff ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_SQL, split_x + 18 + tw * 3, ty, tw, 25, L"SQL", tab_ == InspectorTab::Sql ? br_accent_ : br_btn_);
-            draw_btn(HIT_TAB_AUDIT, split_x + 22 + tw * 4, ty, tw, 25, L"감사 로그", tab_ == InspectorTab::AuditAndMcp ? br_accent_ : br_btn_);
+            const float ty = TOOLBAR_H;
+            const float th = FORMULA_H;
+            const float panel_w = std::max(80.0f, W - split_x);
+            const float tw = panel_w / 5.0f;
+            rt_->FillRectangle(D2D1::RectF(split_x + 1.0f, ty, W, ty + th), br_header_);
+            rt_->DrawLine(D2D1::Point2F(split_x, snap_half(ty + th - 1.0f)), D2D1::Point2F(W, snap_half(ty + th - 1.0f)), br_grid_strong_, 1.0f);
+            auto draw_insp_tab = [&](int id, int idx, const std::wstring& lbl, bool active) {
+                const float tx0 = split_x + static_cast<float>(idx) * tw;
+                const D2D1_RECT_F tr = D2D1::RectF(tx0, ty, tx0 + tw, ty + th);
+                const bool hov = (hover_hit_ == id);
+                if (active) {
+                    rt_->FillRectangle(D2D1::RectF(tx0 + 1.0f, ty, tx0 + tw, ty + th - 1.0f), br_panel_);
+                    rt_->FillRectangle(D2D1::RectF(tx0 + 6.0f, ty + th - 2.8f, tx0 + tw - 6.0f, ty + th - 0.3f), br_sel_border_);
+                } else if (hov) {
+                    rt_->FillRectangle(D2D1::RectF(tx0 + 1.0f, ty + 2.0f, tx0 + tw - 1.0f, ty + th - 2.0f), br_btn_hover_);
+                }
+                draw_txt(lbl, D2D1::RectF(tx0 + 2.0f, ty, tx0 + tw - 2.0f, ty + th - 2.0f),
+                         active ? br_sel_border_ : (hov ? br_text_ : br_muted_), active ? txt_tab_bold_ : txt_btn_);
+                hits_.push_back({tr, id});
+            };
+            draw_insp_tab(HIT_TAB_DAG, 0, L"DAG", tab_ == InspectorTab::DagAndDebug);
+            draw_insp_tab(HIT_TAB_HIST, 1, L"변경 기록", tab_ == InspectorTab::GitHistory);
+            draw_insp_tab(HIT_TAB_DIFF, 2, L"AI 제안", tab_ == InspectorTab::AiDiff);
+            draw_insp_tab(HIT_TAB_SQL, 3, L"SQL", tab_ == InspectorTab::Sql);
+            draw_insp_tab(HIT_TAB_AUDIT, 4, L"감사 로그", tab_ == InspectorTab::AuditAndMcp);
 
-            D2D1_RECT_F insp_body = D2D1::RectF(split_x + 8, ty + 32, W - 8, H - STATUS_H - 6);
+            D2D1_RECT_F insp_body = D2D1::RectF(split_x + 8, ty + th + 6, W - 8, H - STATUS_H - 6);
             rt_->PushAxisAlignedClip(insp_body, D2D1_ANTIALIAS_MODE_ALIASED);
             render_inspector(insp_body, draw_txt, draw_btn);
             rt_->PopAxisAlignedClip();
@@ -3314,28 +3717,30 @@ public:
         if (tooltip_on_ && hover_hit_) {
             if (const wchar_t* tip = tooltip_text(hover_hit_)) {
                 const std::wstring t = tip;
-                const float tw = std::min(460.0f, 16.0f + 7.2f * static_cast<float>(t.size()));
-                const float tx = std::clamp(hover_rect_.left, 4.0f, W - tw - 4.0f), ty = hover_rect_.bottom + 4.0f;
+                const float tw = std::min(460.0f, measure_text_w(t, txt_small_) + 18.0f);
+                const float tx = std::clamp(hover_rect_.left, 4.0f, W - tw - 4.0f);
+                float ty = hover_rect_.bottom + 5.0f;
+                if (ty + 26.0f > H - 4.0f) ty = std::max(4.0f, hover_rect_.top - 29.0f);
                 const D2D1_RECT_F box = D2D1::RectF(tx, ty, tx + tw, ty + 24.0f);
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br_panel_);
-                rt_->DrawRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br_sel_border_, 1.0f);
-                draw_txt(t, D2D1::RectF(box.left + 8, box.top + 4, box.right - 4, box.bottom), br_text_, txt_small_);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left + 1, box.top + 2, box.right + 1, box.bottom + 2), 4, 4), alpha_brush(0x000000, 0.16f));
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(box, 4, 4), br_card_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(box, 4, 4), br_grid_strong_, 1.0f);
+                draw_txt(t, D2D1::RectF(box.left + 8, box.top + 4, box.right - 6, box.bottom - 2), br_text_, txt_small_);
             }
         }
 
-        // 7. Bottom Status Bar + Live Selection Stats
+        // 7. Bottom Status Bar + Live Selection Stats + Zoom Controls + Theme Toggle
         rt_->FillRectangle(D2D1::RectF(0, H - STATUS_H, W, H), br_header_);
-        rt_->DrawLine(D2D1::Point2F(0, H - STATUS_H + 0.5f), D2D1::Point2F(W, H - STATUS_H + 0.5f), br_grid_line_, 1.0f);
+        rt_->DrawLine(D2D1::Point2F(0, snap_half(H - STATUS_H)), D2D1::Point2F(W, snap_half(H - STATUS_H)), br_grid_strong_, 1.0f);
         std::string agg_hud;
         uint64_t sel_cells = (row_to_view(sel_e.row) - row_to_view(sel_s.row) + 1) * (sel_e.col - sel_s.col + 1);
-        if (sel_cells > 1 && sel_cells <= 200'000 && sh) {
-            // Up to 200,000 cells were re-read on every paint (mouse moves, caret blinks). The sum
-            // only changes with the workbook revision, the selection or the filter.
+        // Cached per revision/selection, so a whole 540,000-row column is summed once, not per paint
+        if (sel_cells > 1 && sel_cells <= 2'000'000 && sh) {
             if (sel_agg_rev_ != wb_.revision() || sel_agg_sheet_ != active_sheet_ || sel_agg_s_ != sel_s ||
                 sel_agg_e_ != sel_e || sel_agg_filt_ != filt_on_) {
                 double sum = 0.0;
                 aegis::Decimal128 dsum{};
-                bool exact = true; // every number is a whole number or a Decimal: sum without rounding
+                bool exact = true;
                 uint64_t ncount = 0;
                 double vmin = std::numeric_limits<double>::infinity(), vmax = -vmin;
                 for (auto i = row_to_view(sel_s.row); view_to_row(i) <= sel_e.row; ++i) {
@@ -3357,27 +3762,22 @@ public:
                         }
                     }
                 }
-                char buf[160]{};
                 if (ncount > 0) {
-                    // Clicking the statistics copies them (tab-separated) for pasting elsewhere
-                    const std::string total = exact ? dsum.to_string() : aegis::format_double_roundtrip(sum);
-                    sel_agg_copy_ = "합계\t" + total + "\n평균\t" + aegis::format_double_roundtrip(sum / static_cast<double>(ncount)) +
+                    const std::string total_raw = exact ? dsum.to_string() : aegis::format_double_roundtrip(sum);
+                    const std::string total_p = format_number_commas(total_raw);
+                    const std::string avg_p = format_double_pretty(sum / static_cast<double>(ncount));
+                    const std::string min_p = format_double_pretty(vmin);
+                    const std::string max_p = format_double_pretty(vmax);
+                    sel_agg_copy_ = "합계\t" + total_raw + "\n평균\t" + aegis::format_double_roundtrip(sum / static_cast<double>(ncount)) +
                                     "\n개수\t" + std::to_string(ncount) + "\n최소\t" + aegis::format_double_roundtrip(vmin) +
                                     "\n최대\t" + aegis::format_double_roundtrip(vmax) + "\n";
+                    sel_agg_text_ = "   |   개수: " + format_number_commas(std::to_string(ncount)) +
+                                    "   합계: " + total_p + "   평균: " + avg_p +
+                                    "   최소: " + min_p + "   최대: " + max_p;
                 } else {
                     sel_agg_copy_.clear();
+                    sel_agg_text_ = "   |   선택: " + format_number_commas(std::to_string(sel_cells)) + "셀";
                 }
-                if (ncount > 0 && exact) {
-                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %s   평균: %.10g   최소: %.10g   최대: %.10g",
-                                  static_cast<unsigned long long>(ncount), dsum.to_string().c_str(),
-                                  sum / static_cast<double>(ncount), vmin, vmax);
-                } else if (ncount > 0) {
-                    std::snprintf(buf, sizeof(buf), "   |   개수: %llu   합계: %.12g   평균: %.10g   최소: %.10g   최대: %.10g",
-                                  static_cast<unsigned long long>(ncount), sum, sum / static_cast<double>(ncount), vmin, vmax);
-                } else {
-                    std::snprintf(buf, sizeof(buf), "   |   선택: %llu셀", static_cast<unsigned long long>(sel_cells));
-                }
-                sel_agg_text_ = buf;
                 sel_agg_rev_ = wb_.revision();
                 sel_agg_sheet_ = active_sheet_;
                 sel_agg_s_ = sel_s;
@@ -3391,20 +3791,41 @@ public:
             const uint64_t shown = filt_rows_.size() > sh->filter.header_row + 1 ? filt_rows_.size() - (sh->filter.header_row + 1) : 0;
             agg_hud += "   |   필터: " + std::to_string(data_rows) + "행 중 " + std::to_string(shown) + "행 표시";
         }
+        // Right-side status widgets: [행·ms·AVX2]  [-  100%  +]  [다크/라이트 테마]
+        const float st_y = H - STATUS_H;
+        const float theme_w = 68.0f;
+        const float theme_x = W - theme_w - 6.0f;
+        const float z_plus_x = theme_x - 24.0f;
+        const float z_pct_x = z_plus_x - 42.0f;
+        const float z_minus_x = z_pct_x - 22.0f;
+        const float perf_right = z_minus_x - 10.0f;
+        const float perf_left = std::max(260.0f, perf_right - 165.0f);
+
         std::string status_line = localize_status(status_msg_) + agg_hud;
-        draw_txt(utf8_to_wide(status_line), D2D1::RectF(10, H - STATUS_H + 4, W - 266, H - 2), br_text_, txt_small_);
-        if (!agg_hud.empty() && !sel_agg_copy_.empty()) hits_.push_back({D2D1::RectF(0, H - STATUS_H, W - 266, H), HIT_STATUS_AGG});
-        if (zoom_ != 1.0f) {
-            const std::wstring zl = std::to_wstring(static_cast<int>(std::lround(zoom_ * 100))) + L"%";
-            draw_txt(zl, D2D1::RectF(W - 262, H - STATUS_H + 2, W - 210, H - 2), br_sel_border_, txt_small_right_);
-        }
+        const D2D1_RECT_F agg_rc = D2D1::RectF(10, st_y + 4, std::max(120.0f, perf_left - 8.0f), H - 2);
+        draw_txt(utf8_to_wide(status_line), agg_rc, hover_hit_ == HIT_STATUS_AGG ? br_sel_border_ : br_text_, txt_small_);
+        if (!agg_hud.empty() && !sel_agg_copy_.empty()) hits_.push_back({D2D1::RectF(0, st_y, perf_left - 8.0f, H), HIT_STATUS_AGG});
 
         char right_hud[96]{};
-        std::snprintf(right_hud, sizeof(right_hud), "%llu행 | %.1f ms | %s",
-                      static_cast<unsigned long long>(sh ? sh->max_row : 0),
+        std::snprintf(right_hud, sizeof(right_hud), "%s행 · %.1fms · %s",
+                      format_number_commas(std::to_string(sh ? sh->max_row : 0)).c_str(),
                       last_frame_ms_,
                       aegis::simd::cpu_supports_avx2() ? "AVX2" : "Scalar");
-        draw_txt(utf8_to_wide(right_hud), D2D1::RectF(W - 204, H - STATUS_H + 2, W - 10, H - 2), br_muted_, txt_small_right_);
+        draw_txt(utf8_to_wide(right_hud), D2D1::RectF(perf_left, st_y + 2, perf_right, H - 2), br_muted_, txt_small_right_);
+
+        // Clickable Zoom Controls (- 100% +) and Theme Switcher
+        auto draw_st_pill = [&](int id, float x, float w, const std::wstring& lbl, bool accent_txt = false) {
+            D2D1_RECT_F rc = D2D1::RectF(x, st_y + 3.0f, x + w, H - 3.0f);
+            const bool hov = (hover_hit_ == id);
+            if (hov) rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 3.0f, 3.0f), br_btn_hover_);
+            draw_txt(lbl, D2D1::RectF(x, st_y + 1.0f, x + w, H - 1.0f),
+                     (accent_txt || hov) ? br_sel_border_ : br_muted_, txt_btn_);
+            hits_.push_back({rc, id});
+        };
+        draw_st_pill(HIT_ZOOM_OUT, z_minus_x, 20.0f, L"−");
+        draw_st_pill(HIT_ZOOM_RESET, z_pct_x, 40.0f, std::to_wstring(static_cast<int>(std::lround(zoom_ * 100))) + L"%", zoom_ != 1.0f);
+        draw_st_pill(HIT_ZOOM_IN, z_plus_x, 20.0f, L"+");
+        draw_st_pill(HIT_THEME_TOGGLE, theme_x, theme_w, light_theme_ ? L"다크 테마" : L"라이트 테마"); // Malgun Gothic has no ☀ glyph
 
         HRESULT end_hr = rt_->EndDraw();
         if (end_hr == D2DERR_RECREATE_TARGET) discard_device_resources();
@@ -3651,8 +4072,18 @@ public:
             else
                 e.col = tip.col;
         }
-        anchor_ = s;
-        active_ = e;
+        // Excel keeps the active cell after a fill; the selection grows to cover the filled cells.
+        // The selection is spanned by the active cell and its far corner, so the active cell can
+        // stay only while it is still a corner of the filled block.
+        const bool at_row_edge = active_.row == s.row || active_.row == e.row;
+        const bool at_col_edge = active_.col == s.col || active_.col == e.col;
+        if (at_row_edge && at_col_edge && active_.row >= s.row && active_.row <= e.row &&
+            active_.col >= s.col && active_.col <= e.col) {
+            anchor_ = {active_.row == s.row ? e.row : s.row, active_.col == s.col ? e.col : s.col};
+        } else {
+            active_ = s;
+            anchor_ = e;
+        }
         sync_formula_bar();
         if (vertical ? tip.row < fill_.start.row || tip.row > fill_.end.row
                      : tip.col < fill_.start.col || tip.col > fill_.end.col) {
@@ -3709,7 +4140,7 @@ public:
         // part scrolled under the frozen pane is clipped instead of being drawn on the divider.
         D2D1_RECT_F corner{};
         for_each_pane(s, e, [&](D2D1_RECT_F rc, D2D1_RECT_F clip) {
-            rt_->DrawRectangle(rc, br_sel_border_, 1.6f);
+            rt_->DrawRectangle(rc, br_sel_border_, 2.0f);
             if (rc.right >= clip.left && rc.right <= clip.right + 1 && rc.bottom >= clip.top && rc.bottom <= clip.bottom + 1)
                 corner = rc;
         });
@@ -3717,12 +4148,15 @@ public:
                                  D2D1_ANTIALIAS_MODE_ALIASED);
         const auto rc = corner;
         if (rc.right > rc.left && rc.bottom > rc.top) {
-            handle_ = {rc.right - 4, rc.bottom - 4, rc.right + 4, rc.bottom + 4};
-            rt_->FillRectangle(handle_, br_sel_border_);
+            handle_ = {rc.right - 4.0f, rc.bottom - 4.0f, rc.right + 4.0f, rc.bottom + 4.0f};
+            // Excel-style white/canvas cutout border around the fill handle so it stands out cleanly
+            rt_->FillRectangle({rc.right - 5.0f, rc.bottom - 5.0f, rc.right + 5.0f, rc.bottom + 5.0f}, br_bg_);
+            rt_->FillRectangle({rc.right - 3.5f, rc.bottom - 3.5f, rc.right + 3.5f, rc.bottom + 3.5f}, br_sel_border_);
             if (tag_revision_ && tag_revision_ == wb_.revision() && tag_sheet_ == active_sheet_) {
-                tag_ = {rc.right + 5, rc.bottom + 5, rc.right + 26, rc.bottom + 25};
-                rt_->FillRectangle(tag_, br_header_);
-                draw_text_c(L"▾", tag_, br_sel_border_, txt_small_);
+                tag_ = {rc.right + 6, rc.bottom + 6, rc.right + 28, rc.bottom + 26};
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(tag_, 4, 4), br_card_);
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(tag_, 4, 4), br_sel_border_, 1.0f);
+                draw_text_c(L"▾", tag_, br_sel_border_, txt_btn_);
             }
         }
         if (filling_) {
@@ -4142,11 +4576,12 @@ public:
         refresh_filter_view();
         auto* sh = wb_.get_sheet(active_sheet_);
         if (!sh) return;
-        auto pos = dr ? int64_t(row_to_view(active_.row)) : int64_t(active_.col);
+        aegis::CellCoord& mv = extend ? anchor_ : active_; // Ctrl+Shift+arrow moves the far corner
+        auto pos = dr ? int64_t(row_to_view(mv.row)) : int64_t(mv.col);
         auto limit = dr ? int64_t(view_total()) : int64_t(std::max<size_t>(12, sh->columns.size()));
         auto step = dr ? dr : dc;
         auto coord = [&](int64_t i) {
-            return dr ? Coord{view_to_row(i), active_.col} : Coord{active_.row, uint32_t(i)};
+            return dr ? Coord{view_to_row(i), mv.col} : Coord{mv.row, uint32_t(i)};
         };
         auto used = [&](int64_t i) {
             auto c = coord(i);
@@ -4158,7 +4593,7 @@ public:
         bool block = used(pos) && used(i);
         while (i + step >= 0 && i + step < limit && (block ? used(i + step) : !used(i)))
             i += step;
-        active_ = coord(i);
+        mv = coord(i);
         move_selection(0, 0, extend);
     }
 
@@ -4337,9 +4772,10 @@ public:
             uint64_t view = 0;
             if (hit_view_row(my, view)) {
                 const uint64_t r = view_to_row(view);
-                if (!shift_down || !full_rows_selected()) anchor_ = {r, last_col_index()};
-                anchor_.col = last_col_index();
-                active_ = {r, 0};
+                // Active cell = first cell of the clicked row; Shift+click or a drag moves the far row
+                if (!shift_down || !full_rows_selected()) active_ = {r, 0};
+                active_.col = 0;
+                anchor_ = {r, last_col_index()};
                 dragging_rows_ = true;
                 SetTimer(hwnd_, 71, 80, nullptr);
                 SetCapture(hwnd_);
@@ -4351,9 +4787,9 @@ public:
         if (mx > 64.0f && my >= grid_rect_.top && my < body_top()) {
             uint32_t c = 0;
             if (hit_col(mx, c)) {
-                if (!shift_down || !full_cols_selected()) anchor_ = {last_row_index(), c};
-                anchor_.row = last_row_index();
-                active_ = {0, c};
+                if (!shift_down || !full_cols_selected()) active_ = {0, c};
+                active_.row = 0;
+                anchor_ = {last_row_index(), c};
                 dragging_cols_ = true;
                 SetTimer(hwnd_, 71, 80, nullptr);
                 SetCapture(hwnd_);
@@ -4377,8 +4813,9 @@ public:
             } else if (!shift) {
                 extra_sel_.clear();
             }
-            active_ = hit;
-            if (!shift) anchor_ = hit;
+            // Shift+click moves the far corner; the active cell stays where the selection began
+            anchor_ = hit;
+            if (!shift) active_ = hit;
             dragging_sel_ = true;
             SetTimer(hwnd_, 71, 80, nullptr);
             SetCapture(hwnd_);
@@ -4488,6 +4925,11 @@ public:
             case HIT_COL_DELETE: return L"선택한 열 삭제";
             case HIT_TB_MORE: return L"창에 다 표시되지 않은 단추";
             case HIT_NAME_BOX: return L"셀·범위·이름으로 이동 (Ctrl+G)";
+            case HIT_FX_BTN: return L"사용 가능한 함수 목록 보기";
+            case HIT_ZOOM_OUT: return L"축소 (Ctrl+휠 아래로)";
+            case HIT_ZOOM_RESET: return L"확대/축소 100%로 초기화";
+            case HIT_ZOOM_IN: return L"확대 (Ctrl+휠 위로)";
+            case HIT_THEME_TOGGLE: return L"라이트 / 다크 테마 전환";
             default: return nullptr;
         }
     }
@@ -4566,8 +5008,8 @@ public:
             const float x = std::clamp(mx, 64.1f, std::max(64.1f, grid_rect_.right - 1));
             uint64_t view = 0;
             uint32_t c = 0;
-            if (dragging_rows_ && hit_view_row(y, view)) active_ = {view_to_row(view), 0};
-            if (dragging_cols_ && hit_col(x, c)) active_ = {0, c};
+            if (dragging_rows_ && hit_view_row(y, view)) anchor_ = {view_to_row(view), last_col_index()};
+            if (dragging_cols_ && hit_col(x, c)) anchor_ = {last_row_index(), c};
             return;
         }
         if (resizing_col_ >= 0) {
@@ -4597,15 +5039,31 @@ public:
         if (dragging_sel_) {
             aegis::CellCoord hit{};
             if (hit_grid_cell(mx, my, hit)) {
-                active_ = hit;
+                anchor_ = hit; // the drag moves the far corner; the active cell stays put (Excel)
                 sync_formula_bar();
             }
             return;
         }
 
-        // Update resize cursor when hovering over column divider
+        // Update cursor when hovering over chart, column/row divider, splitter, or fill handle
+        bool on_chart_resize = false;
+        bool on_chart_body = false;
+        bool over_any_chart = false;
+        for (auto it = chart_rects_.rbegin(); it != chart_rects_.rend(); ++it) {
+            const D2D1_RECT_F& rc = it->second;
+            if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
+                over_any_chart = true;
+                if (mx >= rc.right - 14.0f && my >= rc.bottom - 14.0f) on_chart_resize = true;
+                else if (static_cast<int>(it->first) == selected_chart_) on_chart_body = true;
+                break;
+            }
+        }
+        if (over_any_chart || chart_hover_active_) {
+            chart_hover_active_ = over_any_chart;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         bool on_border = false;
-        if (my >= grid_rect_.top && my <= body_top()) {
+        if (!over_any_chart && my >= grid_rect_.top && my <= body_top()) {
             for (const auto& [_, xb] : col_borders_) {
                 if (std::abs(mx - xb) <= 5.0f) {
                     on_border = true;
@@ -4614,10 +5072,13 @@ public:
             }
         }
         const bool sizing_we = on_border || on_splitter(mx, my);
-        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(inside(handle_, mx, my) ? 32515
-                                                        : sizing_we           ? 32644
-                                                        : on_row_border(mx, my) ? 32645
-                                                                                : 32512)));
+        const WORD cursor_id = on_chart_resize              ? 32642 // IDC_SIZENWSE
+                             : on_chart_body                ? 32646 // IDC_SIZEALL
+                             : inside(handle_, mx, my)      ? 32515 // IDC_CROSS
+                             : sizing_we                    ? 32644 // IDC_SIZEWE
+                             : on_row_border(mx, my)        ? 32645 // IDC_SIZENS
+                                                            : 32512; // IDC_ARROW
+        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(cursor_id)));
     }
 
     void cancel_chart_drag() {
@@ -4681,7 +5142,7 @@ public:
         }
         if ((dragging_sel_ || ref_drag_ || filling_) && hit_grid_cell(x, y, released)) {
             if (dragging_sel_) {
-                active_ = released;
+                anchor_ = released;
                 sync_formula_bar();
             }
             if (ref_drag_) update_reference(released);
@@ -4764,13 +5225,29 @@ public:
             const D2D1_RECT_F& rc = it->second;
             if (mx >= rc.left && mx <= rc.right && my >= rc.top && my <= rc.bottom) {
                 selected_chart_ = static_cast<int>(it->first);
+                aegis::ChartSpec cur{};
+                {
+                    std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                    const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+                    if (sh && it->first < sh->charts.size()) cur = sh->charts[it->first];
+                }
+                auto chk = [](bool on) -> UINT { return MF_STRING | (on ? MF_CHECKED : 0); };
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_CHART_TITLE, L"차트 제목 바꾸기...");
+                AppendMenuW(m, MF_STRING, CMD_CHART_RANGE, L"데이터 범위 변경...");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, CMD_CHART_COLUMN, L"세로 막대형으로");
-                AppendMenuW(m, MF_STRING, CMD_CHART_BAR, L"가로 막대형으로");
-                AppendMenuW(m, MF_STRING, CMD_CHART_LINE, L"꺾은선형으로");
-                AppendMenuW(m, MF_STRING, CMD_CHART_PIE, L"원형으로");
+                AppendMenuW(m, chk(cur.show_data_labels), CMD_CHART_TOGGLE_LABELS, L"데이터 레이블(값) 표시");
+                AppendMenuW(m, chk(cur.show_legend), CMD_CHART_TOGGLE_LEGEND, L"범례 표시");
+                AppendMenuW(m, chk(cur.show_gridlines), CMD_CHART_TOGGLE_GRID, L"눈금선 표시");
+                AppendMenuW(m, chk(cur.switch_row_col), CMD_CHART_SWITCH_RC, L"행/열 전환");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Column), CMD_CHART_COLUMN, L"세로 막대형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::StackedColumn), CMD_CHART_STACKED_COL, L"누적 세로 막대형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Bar), CMD_CHART_BAR, L"가로 막대형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Line), CMD_CHART_LINE, L"꺾은선형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Area), CMD_CHART_AREA, L"영역형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Pie), CMD_CHART_PIE, L"원형");
+                AppendMenuW(m, chk(cur.type == aegis::ChartType::Doughnut), CMD_CHART_DOUGHNUT, L"도넛형");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_CHART_DELETE, L"차트 삭제\tDel");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, screen_x, screen_y, 0, hwnd_, nullptr);
@@ -5396,11 +5873,28 @@ public:
                 return;
             }
             if (vk == 'A') { select_all(); return; }
-            if (vk == VK_HOME) {
-                anchor_ = active_ = {0, 0};
+            if (vk == VK_HOME) { // Ctrl+Home: A1; Ctrl+Shift+Home: select from the active cell to A1
+                if (shift) anchor_ = {0, 0};
+                else anchor_ = active_ = {0, 0};
                 scroll_row_ = 0;
                 scroll_col_ = 0;
                 sync_formula_bar();
+                return;
+            }
+            if (vk == VK_END) { // Ctrl+End: the last used row and column, as in Excel (Shift extends)
+                std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+                const auto* sh = wb_.get_sheet(active_sheet_);
+                uint64_t mr = (sh && sh->max_row > 0) ? sh->max_row - 1 : 0;
+                uint32_t mc = 0;
+                if (sh)
+                    for (size_t c = sh->columns.size(); c-- > 0;)
+                        if (!sh->columns[c].occupied_rows().empty()) {
+                            mc = static_cast<uint32_t>(c);
+                            break;
+                        }
+                if (shift) anchor_ = {mr, mc};
+                else anchor_ = active_ = {mr, mc};
+                move_selection(0, 0, shift);
                 return;
             }
         }
@@ -5419,8 +5913,8 @@ public:
         if (vk == VK_PRIOR) { move_selection(-20, 0, shift); return; }
         if (vk == VK_NEXT) { move_selection(20, 0, shift); return; }
         if (vk == VK_HOME) {
-            active_ = {active_.row, 0};
-            if (!shift) anchor_ = active_;
+            if (shift) anchor_ = {anchor_.row, 0};
+            else anchor_ = active_ = {active_.row, 0};
             scroll_col_ = 0;
             sync_formula_bar();
             return;
@@ -5429,8 +5923,8 @@ public:
             std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
             const auto* sh = wb_.get_sheet(active_sheet_);
             uint64_t mr = (sh && sh->max_row > 0) ? sh->max_row - 1 : 0;
-            active_ = {mr, active_.col};
-            if (!shift) anchor_ = active_;
+            if (shift) anchor_ = {mr, anchor_.col};
+            else anchor_ = active_ = {mr, active_.col};
             move_selection(0, 0, shift);
             return;
         }
@@ -5739,11 +6233,19 @@ public:
             case CMD_FILTER_COLUMN: filter_column_dialog(active_.col); break;
             case CMD_FILTER_CLEAR_CRITERIA: clear_filter_criteria(); break;
             case CMD_CHART_COLUMN: chart_command(aegis::ChartType::Column); break;
+            case CMD_CHART_STACKED_COL: chart_command(aegis::ChartType::StackedColumn); break;
             case CMD_CHART_BAR: chart_command(aegis::ChartType::Bar); break;
             case CMD_CHART_LINE: chart_command(aegis::ChartType::Line); break;
+            case CMD_CHART_AREA: chart_command(aegis::ChartType::Area); break;
             case CMD_CHART_PIE: chart_command(aegis::ChartType::Pie); break;
+            case CMD_CHART_DOUGHNUT: chart_command(aegis::ChartType::Doughnut); break;
             case CMD_CHART_DELETE: delete_selected_chart(); break;
             case CMD_CHART_TITLE: retitle_chart(); break;
+            case CMD_CHART_RANGE: edit_chart_range(); break;
+            case CMD_CHART_TOGGLE_LABELS: toggle_chart_option(0); break;
+            case CMD_CHART_TOGGLE_LEGEND: toggle_chart_option(1); break;
+            case CMD_CHART_TOGGLE_GRID: toggle_chart_option(2); break;
+            case CMD_CHART_SWITCH_RC: toggle_chart_option(3); break;
             case CMD_COL_INSERT: insert_column_left(); break;
             case CMD_COL_DELETE: delete_current_column(); break;
             case CMD_FMT_WRAP: toggle_wrap(); break;
@@ -5943,7 +6445,7 @@ public:
     // The native edit boxes (formula bar, SQL, autocomplete) follow the theme
     void refresh_edit_brush() {
         if (edit_bg_brush_) DeleteObject(edit_bg_brush_);
-        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(10, 15, 26));
+        edit_bg_brush_ = CreateSolidBrush(light_theme_ ? RGB(255, 255, 255) : RGB(12, 17, 24));
         if (formula_edit_) InvalidateRect(formula_edit_, nullptr, TRUE);
         if (sql_edit_) InvalidateRect(sql_edit_, nullptr, TRUE);
         if (suggestions_) InvalidateRect(suggestions_, nullptr, TRUE);
@@ -6536,6 +7038,7 @@ public:
         if (selected_chart_ >= 0 && static_cast<size_t>(selected_chart_) < sh->charts.size()) {
             aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
             ch.type = type;
+            if (type == aegis::ChartType::Pie || type == aegis::ChartType::Doughnut) ch.show_legend = true;
             wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
             dirty_ = true;
             update_title();
@@ -6552,8 +7055,14 @@ public:
         ch.data_start = s;
         ch.data_end = e;
         ch.anchor = {s.row, e.col + 2};
+        ch.width_px = 500;
+        ch.height_px = 290;
         auto cd = wb_.chart_data(active_sheet_, ch);
-        if (cd.series.size() == 1) ch.title = cd.series[0].name;
+        const bool is_circular = (type == aegis::ChartType::Pie || type == aegis::ChartType::Doughnut);
+        if (cd.series.size() == 1) {
+            ch.title = cd.series[0].name;
+            if (!is_circular) ch.show_legend = false;
+        }
         if (!wb_.add_chart(active_sheet_, ch, err)) {
             status_msg_ = "차트 삽입 실패: " + err;
             return;
@@ -6577,15 +7086,83 @@ public:
     }
 
     void retitle_chart() {
-        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
-        if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
-        aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        aegis::ChartSpec ch;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+            if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
+            ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        }
         auto t = aegis::gui::prompt_text_dialog(hwnd_, L"차트 제목", L"차트 제목:", ch.title, false);
         if (!t) return;
         ch.title = *t;
         std::string err;
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err);
+        dirty_ = true;
+        update_title();
+    }
+
+    void edit_chart_range() {
+        aegis::ChartSpec ch;
+        {
+            std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+            const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+            if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
+            ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        }
+        std::string cur = ch.data_start.to_a1() + ":" + ch.data_end.to_a1();
+        auto input = aegis::gui::prompt_text_dialog(hwnd_, L"차트 데이터 범위", L"데이터 범위 (예: A1:C10):", cur, false);
+        if (!input) return;
+        std::string s = std::string(aegis::trim_sv(*input));
+        s.erase(std::remove(s.begin(), s.end(), '$'), s.end());
+        auto colon = s.find(':');
+        if (colon == std::string::npos) {
+            status_msg_ = "올바른 범위를 입력하세요 (예: A1:C10)";
+            return;
+        }
+        auto a = aegis::CellCoord::from_a1(aegis::trim_sv(std::string_view(s).substr(0, colon)));
+        auto b = aegis::CellCoord::from_a1(aegis::trim_sv(std::string_view(s).substr(colon + 1)));
+        if (!a || !b) {
+            status_msg_ = "셀 주소를 해석할 수 없습니다: " + s;
+            return;
+        }
+        ch.data_start = {std::min(a->row, b->row), std::min(a->col, b->col)};
+        ch.data_end = {std::max(a->row, b->row), std::max(a->col, b->col)};
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        if (!wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err)) {
+            status_msg_ = "데이터 범위 변경 실패: " + err;
+            return;
+        }
+        dirty_ = true;
+        update_title();
+        status_msg_ = "차트 데이터 범위를 " + ch.data_start.to_a1() + ":" + ch.data_end.to_a1() + "로 변경했습니다";
+    }
+
+    void toggle_chart_option(int which) {
+        std::string err;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh || selected_chart_ < 0 || static_cast<size_t>(selected_chart_) >= sh->charts.size()) return;
+        aegis::ChartSpec ch = sh->charts[static_cast<size_t>(selected_chart_)];
+        if (which == 0) {
+            ch.show_data_labels = !ch.show_data_labels;
+            status_msg_ = ch.show_data_labels ? "차트 데이터 레이블(값)을 표시합니다" : "차트 데이터 레이블을 숨겼습니다";
+        } else if (which == 1) {
+            ch.show_legend = !ch.show_legend;
+            status_msg_ = ch.show_legend ? "차트 범례를 표시합니다" : "차트 범례를 숨겼습니다";
+        } else if (which == 2) {
+            ch.show_gridlines = !ch.show_gridlines;
+            status_msg_ = ch.show_gridlines ? "차트 눈금선을 표시합니다" : "차트 눈금선을 숨겼습니다";
+        } else if (which == 3) {
+            ch.switch_row_col = !ch.switch_row_col;
+            status_msg_ = ch.switch_row_col ? "차트 행/열을 전환했습니다 (행 기준 계열)" : "차트 행/열을 기본(열 기준 계열)으로 돌렸습니다";
+        }
+        if (!wb_.update_chart(active_sheet_, static_cast<size_t>(selected_chart_), ch, err)) {
+            status_msg_ = err;
+            return;
+        }
         dirty_ = true;
         update_title();
     }
@@ -6602,7 +7179,7 @@ public:
         if (moved) {
             aegis::CellCoord hit{};
             float x = std::clamp(chart_original_rect_.left + chart_drag_dx_ + 2, grid_rect_.left + 65, grid_rect_.right - 1);
-            float y = std::clamp(chart_original_rect_.top + chart_drag_dy_ + 2, grid_rect_.top + 33, grid_rect_.bottom - 1);
+            float y = std::clamp(chart_original_rect_.top + chart_drag_dy_ + 2, body_top() + 1, grid_rect_.bottom - 1);
             if (hit_grid_cell(x, y, hit)) ch.anchor = hit;
         } else if (resized) {
             ch.width_px = static_cast<uint32_t>(std::max(200.0f, static_cast<float>(ch.width_px) + chart_drag_dx_));
@@ -6622,183 +7199,592 @@ public:
             auto* brush = pen.rgb ? dyn_brush(*pen.rgb) : br_muted_;
             float width = pen.pattern == 5 ? 3.f : pen.pattern == 2 || pen.pattern == 8 || pen.pattern == 10 || pen.pattern == 12 ? 2.f : 1.f;
             bool dashed = pen.pattern == 3 || pen.pattern == 4 || pen.pattern >= 8;
+            // Like Excel, the border replaces the gridline it sits on, so the shared edge of two
+            // bordered neighbours is one line instead of two parallel ones. Odd widths are snapped
+            // to a pixel centre, even widths to a pixel edge, which keeps every width crisp.
+            auto snap = [&](float v) { return width == 2.f ? std::round(v) : snap_half(v); };
+            if (ax == bx) ax = bx = snap(ax);
+            else ay = by = snap(ay);
             rt_->DrawLine({ax, ay}, {bx, by}, brush, width, dashed ? dash_stroke_ : nullptr);
             if (pen.pattern == 6) {
                 float dx = i == 0 ? 2.f : i == 1 ? -2.f : 0.f, dy = i == 2 ? 2.f : i == 3 ? -2.f : 0.f;
                 rt_->DrawLine({ax + dx, ay + dy}, {bx + dx, by + dy}, brush);
             }
         };
-        edge(0, r.left + 1, r.top, r.left + 1, r.bottom);
-        edge(1, r.right - 1, r.top, r.right - 1, r.bottom);
-        edge(2, r.left, r.top + 1, r.right, r.top + 1);
-        edge(3, r.left, r.bottom - 1, r.right, r.bottom - 1);
+        edge(0, r.left, r.top, r.left, r.bottom);
+        edge(1, r.right, r.top, r.right, r.bottom);
+        edge(2, r.left, r.top, r.right, r.top);
+        edge(3, r.left, r.bottom, r.right, r.bottom);
+    }
+
+    // Draw a bar rounded only on its outer tip (top for positive vertical bars, right for positive horizontal bars)
+    void draw_tip_rounded_bar(D2D1_RECT_F br, bool horiz, bool positive, float rad, ID2D1SolidColorBrush* fill, bool hovered) {
+        const float w = br.right - br.left;
+        const float h = br.bottom - br.top;
+        if (w <= 0.5f || h <= 0.5f) return;
+        const float r = std::min({rad, w * 0.45f, h * 0.45f});
+        if (r < 1.2f || !d2d_factory_) {
+            rt_->FillRectangle(br, fill);
+            if (hovered) rt_->DrawRectangle(br, br_text_, 1.2f);
+            return;
+        }
+        ID2D1PathGeometry* geo = nullptr;
+        if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&geo)) && geo) {
+            ID2D1GeometrySink* sink = nullptr;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                if (!horiz && positive) {
+                    sink->BeginFigure({br.left, br.bottom}, D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine({br.left, br.top + r});
+                    sink->AddArc(D2D1::ArcSegment({br.left + r, br.top}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.right - r, br.top});
+                    sink->AddArc(D2D1::ArcSegment({br.right, br.top + r}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.right, br.bottom});
+                } else if (!horiz && !positive) {
+                    sink->BeginFigure({br.left, br.top}, D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine({br.right, br.top});
+                    sink->AddLine({br.right, br.bottom - r});
+                    sink->AddArc(D2D1::ArcSegment({br.right - r, br.bottom}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.left + r, br.bottom});
+                    sink->AddArc(D2D1::ArcSegment({br.left, br.bottom - r}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                } else if (horiz && positive) {
+                    sink->BeginFigure({br.left, br.top}, D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine({br.right - r, br.top});
+                    sink->AddArc(D2D1::ArcSegment({br.right, br.top + r}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.right, br.bottom - r});
+                    sink->AddArc(D2D1::ArcSegment({br.right - r, br.bottom}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.left, br.bottom});
+                } else {
+                    sink->BeginFigure({br.right, br.top}, D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine({br.right, br.bottom});
+                    sink->AddLine({br.left + r, br.bottom});
+                    sink->AddArc(D2D1::ArcSegment({br.left, br.bottom - r}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->AddLine({br.left, br.top + r});
+                    sink->AddArc(D2D1::ArcSegment({br.left + r, br.top}, {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                }
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                sink->Release();
+            }
+            rt_->FillGeometry(geo, fill);
+            if (hovered) rt_->DrawGeometry(geo, br_text_, 1.2f);
+            geo->Release();
+        }
     }
 
     void draw_chart(const aegis::ChartSpec& ch, const aegis::ChartData& cd, D2D1_RECT_F rc, bool selected) {
-        static const uint32_t kPalette[] = {0x4E79A7, 0xF28E2B, 0xE15759, 0x76B7B2, 0x59A14F, 0xEDC948, 0xB07AA1, 0xFF9DA7};
-        const uint32_t card_rgb = light_theme_ ? 0xF8FAFC : 0x162033;
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), dyn_brush(card_rgb));
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6, 6), selected ? br_sel_border_ : br_grid_line_, selected ? 2.0f : 1.0f);
-        float top = rc.top + 8.0f;
-        if (!ch.title.empty()) {
-            draw_text_c(utf8_to_wide(ch.title), D2D1::RectF(rc.left + 8, top, rc.right - 8, top + 20), br_text_, cell_format(true, false, 1));
-            top += 24.0f;
-        }
-        const bool pie = ch.type == aegis::ChartType::Pie;
-        const size_t nser = pie ? std::min<size_t>(cd.series.size(), 1) : cd.series.size();
-        const size_t ncat = cd.categories.size();
-        // Legend
-        float legend_h = 20.0f;
-        {
-            float lx = rc.left + 12.0f;
-            const float ly = rc.bottom - legend_h;
-            const size_t items = pie ? std::min<size_t>(ncat, 8) : nser;
-            for (size_t i = 0; i < items; ++i) {
-                std::wstring name = utf8_to_wide(pie ? cd.categories[i] : cd.series[i].name);
-                rt_->FillRectangle(D2D1::RectF(lx, ly + 5, lx + 10, ly + 15), dyn_brush(kPalette[i % 8]));
-                const float tw = std::min(140.0f, 12.0f + static_cast<float>(name.size()) * 8.0f);
-                draw_text_c(name, D2D1::RectF(lx + 14, ly + 1, lx + 14 + tw, ly + 19), br_muted_, txt_small_);
-                lx += tw + 22.0f;
-                if (lx > rc.right - 40.0f) break;
-            }
-        }
-        if (selected) rt_->FillRectangle(D2D1::RectF(rc.right - 10, rc.bottom - 10, rc.right - 2, rc.bottom - 2), br_sel_border_);
-        const D2D1_RECT_F plot = D2D1::RectF(rc.left + (pie ? 12.0f : 58.0f), top + 4.0f, rc.right - 14.0f, rc.bottom - legend_h - (pie ? 6.0f : 26.0f));
-        if (plot.right - plot.left < 40 || plot.bottom - plot.top < 30 || nser == 0 || ncat == 0) return;
+        static const uint32_t kLightPal[10] = {0x0F766E, 0x2563EB, 0xF97316, 0x7C3AED, 0xE11D48, 0xD97706, 0x0891B2, 0x4F46E5, 0x65A30D, 0x64748B};
+        static const uint32_t kDarkPal[10]  = {0x14B8A6, 0x3B82F6, 0xFB923C, 0xA78BFA, 0xFB7185, 0xFBBF24, 0x22D3EE, 0x818CF8, 0xA3E635, 0x94A3B8};
+        const uint32_t* pal = light_theme_ ? kLightPal : kDarkPal;
+        const uint32_t card_rgb = light_theme_ ? 0xFFFFFF : 0x161E2B;
 
-        if (pie) {
-            double total = 0.0;
-            for (const auto& v : cd.series[0].values) if (v && *v > 0) total += *v;
-            if (total <= 0.0) return;
-            const float r = std::min(plot.right - plot.left, plot.bottom - plot.top) / 2.0f - 4.0f;
-            const D2D1_POINT_2F c = D2D1::Point2F((plot.left + plot.right) / 2.0f, (plot.top + plot.bottom) / 2.0f);
-            double angle = -90.0;
-            for (size_t i = 0; i < cd.series[0].values.size(); ++i) {
-                const auto& v = cd.series[0].values[i];
-                if (!v || *v <= 0) continue;
-                const double sweep = *v / total * 360.0;
-                const double a0 = angle * 3.14159265358979 / 180.0;
-                const double a1 = (angle + sweep) * 3.14159265358979 / 180.0;
-                ID2D1PathGeometry* geo = nullptr;
-                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&geo)) && geo) {
-                    ID2D1GeometrySink* sink = nullptr;
-                    if (SUCCEEDED(geo->Open(&sink)) && sink) {
-                        sink->BeginFigure(c, D2D1_FIGURE_BEGIN_FILLED);
-                        sink->AddLine(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(a0)), c.y + r * static_cast<float>(std::sin(a0))));
-                        if (sweep >= 359.99) {
-                            const double am = a0 + 3.14159265358979;
-                            sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(am)), c.y + r * static_cast<float>(std::sin(am))),
-                                                          D2D1::SizeF(r, r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-                        }
-                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(c.x + r * static_cast<float>(std::cos(a1)), c.y + r * static_cast<float>(std::sin(a1))),
-                                                      D2D1::SizeF(r, r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                                      (sweep > 180.0 && sweep < 359.99) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                        sink->Close();
-                        sink->Release();
-                    }
-                    rt_->FillGeometry(geo, dyn_brush(kPalette[i % 8]));
-                    rt_->DrawGeometry(geo, dyn_brush(card_rgb), 1.5f);
-                    geo->Release();
-                }
-                if (sweep > 18.0) {
-                    const double am = (angle + sweep / 2.0) * 3.14159265358979 / 180.0;
-                    const float lx = c.x + r * 0.62f * static_cast<float>(std::cos(am));
-                    const float ly = c.y + r * 0.62f * static_cast<float>(std::sin(am));
-                    wchar_t pct[16];
-                    swprintf(pct, 16, L"%.0f%%", sweep / 3.6);
-                    draw_text_c(pct, D2D1::RectF(lx - 24, ly - 9, lx + 24, ly + 9), dyn_brush(0xFFFFFF), cell_format(true, false, 1));
-                }
-                angle += sweep;
-            }
-            return;
-        }
+        // Soft multi-layer elevation shadow behind the chart card
+        rt_->FillRoundedRectangle(D2D1::RoundedRect({rc.left + 2, rc.top + 4, rc.right + 3, rc.bottom + 5}, 8, 8),
+                                  alpha_brush(0x000000, light_theme_ ? 0.08f : 0.30f));
+        rt_->FillRoundedRectangle(D2D1::RoundedRect({rc.left + 1, rc.top + 2, rc.right + 1, rc.bottom + 2}, 8, 8),
+                                  alpha_brush(0x000000, light_theme_ ? 0.05f : 0.22f));
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 8, 8), dyn_brush(card_rgb));
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 8, 8), selected ? br_sel_border_ : br_grid_strong_, selected ? 2.0f : 1.0f);
 
-        // Value axis with "nice" ticks
-        double vmin = 0.0, vmax = 0.0;
-        bool any = false;
-        for (size_t s = 0; s < nser; ++s) {
-            for (const auto& v : cd.series[s].values) {
-                if (!v) continue;
-                vmin = any ? std::min(vmin, *v) : std::min(0.0, *v);
-                vmax = any ? std::max(vmax, *v) : std::max(0.0, *v);
-                any = true;
+        const bool can_hover = (!dragging_chart_ && !resizing_chart_ && inside(rc, pointer_x_, pointer_y_));
+        bool has_hover = false;
+        D2D1_POINT_2F hover_pt{};
+        uint32_t hover_rgb = pal[0];
+        std::wstring hover_title;
+        std::wstring hover_value;
+
+        auto fmt_axis = [&](double v, double step_ref) -> std::wstring {
+            if (std::abs(v) < step_ref * 1e-9) v = 0.0;
+            const bool is_pct = cd.value_format.find('%') != std::string::npos;
+            const bool is_won = cd.value_format.find("₩") != std::string::npos || cd.value_unit == "KRW";
+            if (is_pct) {
+                wchar_t b[32];
+                swprintf(b, 32, L"%.3g%%", v * 100.0);
+                return b;
             }
-        }
-        if (!any) return;
-        if (vmax == vmin) vmax = vmin + 1.0;
-        const double raw_step = (vmax - vmin) / 5.0;
-        const double mag = std::pow(10.0, std::floor(std::log10(raw_step)));
-        const double norm = raw_step / mag;
-        const double step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
-        vmin = std::floor(vmin / step) * step;
-        vmax = std::ceil(vmax / step) * step;
-        const bool horiz = ch.type == aegis::ChartType::Bar;
-        auto vpos = [&](double v) -> float {
-            const double t = (v - vmin) / (vmax - vmin);
-            return horiz ? plot.left + static_cast<float>(t) * (plot.right - plot.left)
-                         : plot.bottom - static_cast<float>(t) * (plot.bottom - plot.top);
-        };
-        auto label_of = [&](double v) {
             const double a = std::abs(v);
-            wchar_t b[32];
-            if (a >= 1e8) swprintf(b, 32, L"%.3g억", v / 1e8);
-            else if (a >= 1e4) swprintf(b, 32, L"%.3g만", v / 1e4);
-            else swprintf(b, 32, L"%.6g", v);
-            return std::wstring(b);
+            std::wstring pfx = is_won ? L"₩" : L"";
+            wchar_t b[48];
+            if (a >= 1e8) { swprintf(b, 48, L"%.3g억", v / 1e8); return pfx + b; }
+            if (a >= 1e4) { swprintf(b, 48, L"%.3g만", v / 1e4); return pfx + b; }
+            return pfx + utf8_to_wide(format_double_pretty(v));
         };
-        for (double t = vmin; t <= vmax + step * 0.5; t += step) {
-            const float p = vpos(t);
-            if (horiz) {
-                rt_->DrawLine(D2D1::Point2F(p, plot.top), D2D1::Point2F(p, plot.bottom), br_grid_line_, 0.8f);
-                draw_text_c(label_of(t), D2D1::RectF(p - 30, plot.bottom + 3, p + 30, plot.bottom + 19), br_muted_, cell_format(false, false, 1));
+        auto fmt_val = [&](double v) -> std::wstring {
+            return utf8_to_wide(format_double_pretty(v, cd.value_format, cd.value_unit));
+        };
+
+        rt_->PushAxisAlignedClip(rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        do {
+            float top = rc.top + 10.0f;
+            if (!ch.title.empty()) {
+                draw_text_c(utf8_to_wide(ch.title), D2D1::RectF(rc.left + 12, top, rc.right - 12, top + 22), br_text_, txt_chart_title_);
+                top += 26.0f;
+            }
+            const bool is_pie = (ch.type == aegis::ChartType::Pie || ch.type == aegis::ChartType::Doughnut);
+            const bool is_donut = (ch.type == aegis::ChartType::Doughnut);
+            const bool is_stacked = (ch.type == aegis::ChartType::StackedColumn);
+            const bool is_line = (ch.type == aegis::ChartType::Line);
+            const bool is_area = (ch.type == aegis::ChartType::Area);
+            const bool horiz = (ch.type == aegis::ChartType::Bar);
+            const size_t nser = is_pie ? std::min<size_t>(cd.series.size(), 1) : cd.series.size();
+            const size_t ncat = cd.categories.size();
+
+            // Centered, DirectWrite-measured legend at bottom (zero Korean truncation/overlap)
+            float legend_h = 0.0f;
+            const size_t leg_items = ch.show_legend ? (is_pie ? std::min<size_t>(ncat, 10) : std::min<size_t>(nser, 10)) : 0;
+            if (leg_items > 0) {
+                legend_h = 24.0f;
+                const float ly = rc.bottom - legend_h + 2.0f;
+                struct LegItem { std::wstring name; float tw; uint32_t rgb; };
+                std::vector<LegItem> items;
+                float total_w = 0.0f;
+                const float avail_w = std::max(40.0f, (rc.right - rc.left) - 24.0f);
+                for (size_t i = 0; i < leg_items; ++i) {
+                    std::wstring nm = utf8_to_wide(is_pie ? cd.categories[i] : cd.series[i].name);
+                    if (nm.empty()) nm = L"-";
+                    float tw = std::min(120.0f, measure_text_w(nm, txt_chart_axis_l_) + 4.0f);
+                    float item_w = 14.0f + tw + 12.0f;
+                    if (!items.empty() && total_w + item_w > avail_w) break;
+                    items.push_back({std::move(nm), tw, pal[i % 10]});
+                    total_w += item_w;
+                }
+                float lx = rc.left + ((rc.right - rc.left) - std::max(0.0f, total_w - 12.0f)) * 0.5f;
+                for (const auto& it : items) {
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect({lx, ly + 5.0f, lx + 9.0f, ly + 14.0f}, 2.5f, 2.5f), dyn_brush(it.rgb));
+                    draw_text_c(it.name, D2D1::RectF(lx + 13.0f, ly, lx + 13.0f + it.tw, ly + 19.0f), br_muted_, txt_chart_axis_l_);
+                    lx += 14.0f + it.tw + 12.0f;
+                }
+            }
+
+            if (nser == 0 || ncat == 0) {
+                const wchar_t* msg = cd.has_encrypted ? L"🔒 암호화된 열은 잠금 해제 후 차트에 표시됩니다" : L"표시할 데이터가 없습니다";
+                draw_text_c(msg, D2D1::RectF(rc.left + 12, top, rc.right - 12, rc.bottom - legend_h - 8), br_muted_, txt_chart_axis_c_);
+                break;
+            }
+
+            if (is_pie) {
+                const D2D1_RECT_F plot = D2D1::RectF(rc.left + 14.0f, top + 4.0f, rc.right - 14.0f, rc.bottom - legend_h - 8.0f);
+                if (plot.right - plot.left < 40 || plot.bottom - plot.top < 30) break;
+                double total = 0.0;
+                for (const auto& v : cd.series[0].values) if (v && *v > 0) total += *v;
+                if (total <= 0.0) {
+                    const wchar_t* msg = cd.has_encrypted ? L"🔒 암호화된 열은 잠금 해제 후 표시됩니다" : L"원형/도넛 차트는 0보다 큰 양수 값이 필요합니다";
+                    draw_text_c(msg, plot, br_muted_, txt_chart_axis_c_);
+                    break;
+                }
+                const float r = std::max(12.0f, std::min(plot.right - plot.left, plot.bottom - plot.top) * 0.5f - 8.0f);
+                const float inner_r = is_donut ? r * 0.55f : 0.0f;
+                const D2D1_POINT_2F c = D2D1::Point2F((plot.left + plot.right) * 0.5f, (plot.top + plot.bottom) * 0.5f);
+                // Determine hovered slice by polar coordinates
+                int hov_slice = -1;
+                if (can_hover) {
+                    const float dx = pointer_x_ - c.x;
+                    const float dy = pointer_y_ - c.y;
+                    const float dist = std::hypot(dx, dy);
+                    if (dist >= inner_r && dist <= r + 4.0f) {
+                        double deg = std::atan2(dy, dx) * 180.0 / 3.14159265358979;
+                        if (deg < -90.0) deg += 360.0;
+                        double a_chk = -90.0;
+                        for (size_t i = 0; i < cd.series[0].values.size(); ++i) {
+                            const auto& v = cd.series[0].values[i];
+                            if (!v || *v <= 0) continue;
+                            const double sw = *v / total * 360.0;
+                            if (deg >= a_chk && deg <= a_chk + sw) { hov_slice = static_cast<int>(i); break; }
+                            a_chk += sw;
+                        }
+                    }
+                }
+                double angle = -90.0;
+                for (size_t i = 0; i < cd.series[0].values.size(); ++i) {
+                    const auto& v = cd.series[0].values[i];
+                    if (!v || *v <= 0) continue;
+                    const double sweep = *v / total * 360.0;
+                    const double a0 = angle * 3.14159265358979 / 180.0;
+                    const double a1 = (angle + sweep) * 3.14159265358979 / 180.0;
+                    const double am = (angle + sweep * 0.5) * 3.14159265358979 / 180.0;
+                    const bool is_hov = (static_cast<int>(i) == hov_slice);
+                    const float off = is_hov ? 5.0f : 0.0f;
+                    const D2D1_POINT_2F sc = D2D1::Point2F(c.x + off * static_cast<float>(std::cos(am)), c.y + off * static_cast<float>(std::sin(am)));
+                    const uint32_t srgb = pal[i % 10];
+                    ID2D1PathGeometry* geo = nullptr;
+                    if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&geo)) && geo) {
+                        ID2D1GeometrySink* sink = nullptr;
+                        if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                            sink->BeginFigure(sc, D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine({sc.x + r * static_cast<float>(std::cos(a0)), sc.y + r * static_cast<float>(std::sin(a0))});
+                            if (sweep >= 359.99) {
+                                const double ah = a0 + 3.14159265358979;
+                                sink->AddArc(D2D1::ArcSegment({sc.x + r * static_cast<float>(std::cos(ah)), sc.y + r * static_cast<float>(std::sin(ah))},
+                                                              {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                            }
+                            sink->AddArc(D2D1::ArcSegment({sc.x + r * static_cast<float>(std::cos(a1)), sc.y + r * static_cast<float>(std::sin(a1))},
+                                                          {r, r}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                                          (sweep > 180.0 && sweep < 359.99) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            sink->Release();
+                        }
+                        rt_->FillGeometry(geo, dyn_brush(srgb));
+                        rt_->DrawGeometry(geo, dyn_brush(card_rgb), 2.0f);
+                        geo->Release();
+                    }
+                    if (sweep > 16.0) {
+                        const float label_r = is_donut ? (r + inner_r) * 0.5f : r * 0.64f;
+                        const float lx = sc.x + label_r * static_cast<float>(std::cos(am));
+                        const float ly = sc.y + label_r * static_cast<float>(std::sin(am));
+                        wchar_t pct[32];
+                        swprintf(pct, 32, L"%.0f%%", sweep / 3.6);
+                        std::wstring ltxt = ch.show_data_labels ? (fmt_val(*v) + L" (" + pct + L")") : std::wstring(pct);
+                        const uint32_t txt_rgb = luminance(srgb) > 0.58f ? 0x111827 : 0xFFFFFF;
+                        draw_text_c(ltxt, D2D1::RectF(lx - 42, ly - 9, lx + 42, ly + 9), dyn_brush(txt_rgb), txt_chart_val_);
+                    }
+                    if (is_hov) {
+                        has_hover = true;
+                        hover_pt = {pointer_x_, pointer_y_};
+                        hover_rgb = srgb;
+                        hover_title = utf8_to_wide(i < cd.categories.size() ? cd.categories[i] : "");
+                        wchar_t pb[24];
+                        swprintf(pb, 24, L" (%.1f%%)", sweep / 3.6);
+                        hover_value = fmt_val(*v) + pb;
+                    }
+                    angle += sweep;
+                }
+                if (is_donut) {
+                    rt_->FillEllipse(D2D1::Ellipse(c, inner_r, inner_r), dyn_brush(card_rgb));
+                    if (inner_r >= 26.0f) {
+                        draw_text_c(L"합계", D2D1::RectF(c.x - inner_r + 4, c.y - 17, c.x + inner_r - 4, c.y - 2), br_muted_, txt_chart_axis_c_);
+                        draw_text_c(fmt_val(total), D2D1::RectF(c.x - inner_r + 4, c.y - 1, c.x + inner_r - 4, c.y + 17), br_text_, txt_kpi_val_);
+                    }
+                }
+                break;
+            }
+
+            // Compute value bounds (stacked uses cumulative positive/negative sums per category)
+            double vmin = 0.0, vmax = 0.0;
+            bool any = false;
+            if (is_stacked) {
+                for (size_t i = 0; i < ncat; ++i) {
+                    double pos_sum = 0.0, neg_sum = 0.0;
+                    for (size_t s = 0; s < nser; ++s) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) continue;
+                        const double v = *cd.series[s].values[i];
+                        if (v >= 0.0) pos_sum += v;
+                        else neg_sum += v;
+                        any = true;
+                    }
+                    vmin = std::min(vmin, neg_sum);
+                    vmax = std::max(vmax, pos_sum);
+                }
             } else {
-                rt_->DrawLine(D2D1::Point2F(plot.left, p), D2D1::Point2F(plot.right, p), br_grid_line_, 0.8f);
-                draw_text_c(label_of(t), D2D1::RectF(rc.left + 2, p - 8, plot.left - 4, p + 8), br_muted_, cell_format(false, false, 2));
-            }
-        }
-        const float span = horiz ? (plot.bottom - plot.top) : (plot.right - plot.left);
-        const float group = span / static_cast<float>(ncat);
-        // Category labels
-        for (size_t i = 0; i < ncat; ++i) {
-            const float c0 = (horiz ? plot.top : plot.left) + group * static_cast<float>(i);
-            std::wstring lbl = utf8_to_wide(cd.categories[i]);
-            if (horiz) draw_text_c(lbl, D2D1::RectF(rc.left + 2, c0 + group / 2 - 8, plot.left - 4, c0 + group / 2 + 8), br_muted_, cell_format(false, false, 2));
-            else if (group > 18.0f) draw_text_c(lbl, D2D1::RectF(c0, plot.bottom + 3, c0 + group, plot.bottom + 19), br_muted_, cell_format(false, false, 1));
-        }
-        const float zero = vpos(0.0);
-        if (ch.type == aegis::ChartType::Line) {
-            for (size_t s = 0; s < nser; ++s) {
-                ID2D1SolidColorBrush* b = dyn_brush(kPalette[s % 8]);
-                bool have_prev = false;
-                D2D1_POINT_2F prev{};
-                for (size_t i = 0; i < ncat; ++i) {
-                    const auto& v = cd.series[s].values[i];
-                    if (!v) { have_prev = false; continue; }
-                    D2D1_POINT_2F p = D2D1::Point2F(plot.left + group * (static_cast<float>(i) + 0.5f), vpos(*v));
-                    if (have_prev) rt_->DrawLine(prev, p, b, 2.2f);
-                    rt_->FillEllipse(D2D1::Ellipse(p, 3.5f, 3.5f), b);
-                    prev = p;
-                    have_prev = true;
+                for (size_t s = 0; s < nser; ++s) {
+                    for (const auto& v : cd.series[s].values) {
+                        if (!v) continue;
+                        vmin = any ? std::min(vmin, *v) : std::min(0.0, *v);
+                        vmax = any ? std::max(vmax, *v) : std::max(0.0, *v);
+                        any = true;
+                    }
                 }
             }
-        } else {
-            const float bar = group * 0.75f / static_cast<float>(nser);
-            for (size_t s = 0; s < nser; ++s) {
-                ID2D1SolidColorBrush* b = dyn_brush(kPalette[s % 8]);
+            if (!any) {
+                const wchar_t* msg = cd.has_encrypted ? L"🔒 암호화된 열은 잠금 해제 후 차트에 표시됩니다" : L"표시할 숫자 데이터가 없습니다";
+                draw_text_c(msg, D2D1::RectF(rc.left + 12, top, rc.right - 12, rc.bottom - legend_h - 8), br_muted_, txt_chart_axis_c_);
+                break;
+            }
+            if (vmax == vmin) vmax = vmin + 1.0;
+            const double raw_step = (vmax - vmin) / 5.0;
+            const double mag = std::pow(10.0, std::floor(std::log10(raw_step)));
+            const double norm = raw_step / mag;
+            const double step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+            vmin = std::floor(vmin / step) * step;
+            vmax = std::ceil(vmax / step) * step;
+            if (ch.show_data_labels && !horiz && vmax > 0) {
+                // Extra headroom so top value labels never collide with the chart title
+                vmax += step * 0.25;
+            }
+
+            // Dynamic left margin measured from actual axis / category labels
+            float left_pad = 44.0f;
+            if (horiz) {
                 for (size_t i = 0; i < ncat; ++i) {
-                    const auto& v = cd.series[s].values[i];
-                    if (!v) continue;
-                    const float c0 = (horiz ? plot.top : plot.left) + group * static_cast<float>(i) + group * 0.125f + bar * static_cast<float>(s);
-                    const float p = vpos(*v);
-                    D2D1_RECT_F br = horiz ? D2D1::RectF(std::min(zero, p), c0, std::max(zero, p), c0 + bar - 1.0f)
-                                           : D2D1::RectF(c0, std::min(zero, p), c0 + bar - 1.0f, std::max(zero, p));
-                    rt_->FillRectangle(br, b);
+                    left_pad = std::max(left_pad, measure_text_w(utf8_to_wide(cd.categories[i]), txt_chart_axis_r_) + 14.0f);
+                }
+                left_pad = std::min(left_pad, std::max(60.0f, (rc.right - rc.left) * 0.30f));
+            } else {
+                for (double t = vmin; t <= vmax + step * 0.01; t += step) {
+                    left_pad = std::max(left_pad, measure_text_w(fmt_axis(t, step), txt_chart_axis_r_) + 14.0f);
+                }
+                left_pad = std::clamp(left_pad, 44.0f, 96.0f);
+            }
+            const float right_pad = (horiz && ch.show_data_labels) ? 54.0f : 16.0f;
+            const float top_pad = top + (ch.show_data_labels && !horiz ? 14.0f : 6.0f);
+            const D2D1_RECT_F plot = D2D1::RectF(rc.left + left_pad, top_pad, rc.right - right_pad, rc.bottom - legend_h - 24.0f);
+            if (plot.right - plot.left < 40 || plot.bottom - plot.top < 30) break;
+
+            auto vpos = [&](double v) -> float {
+                const double t = (v - vmin) / (vmax - vmin);
+                return horiz ? plot.left + static_cast<float>(t) * (plot.right - plot.left)
+                             : plot.bottom - static_cast<float>(t) * (plot.bottom - plot.top);
+            };
+
+            // Value axis gridlines (subtle dashed lines) + crisp tick labels
+            ID2D1SolidColorBrush* grid_br = alpha_brush(light_theme_ ? 0x94A3B8 : 0x64748B, light_theme_ ? 0.32f : 0.30f);
+            for (int ti = 0; ti <= 24; ++ti) {
+                const double t = vmin + step * static_cast<double>(ti);
+                if (t > vmax + step * 0.05) break;
+                const float p = snap_half(vpos(t));
+                if (horiz) {
+                    if (ch.show_gridlines && p >= plot.left - 1 && p <= plot.right + 1)
+                        rt_->DrawLine({p, plot.top}, {p, plot.bottom}, grid_br, 1.0f, dash_stroke_);
+                    draw_text_c(fmt_axis(t, step), D2D1::RectF(p - 34, plot.bottom + 4, p + 34, plot.bottom + 20), br_muted_, txt_chart_axis_c_);
+                } else {
+                    if (ch.show_gridlines && p >= plot.top - 1 && p <= plot.bottom + 1)
+                        rt_->DrawLine({plot.left, p}, {plot.right, p}, grid_br, 1.0f, dash_stroke_);
+                    draw_text_c(fmt_axis(t, step), D2D1::RectF(rc.left + 4, p - 8, plot.left - 6, p + 8), br_muted_, txt_chart_axis_r_);
                 }
             }
+
+            const float span = horiz ? (plot.bottom - plot.top) : (plot.right - plot.left);
+            const float group = span / static_cast<float>(ncat);
+
+            // Category axis labels with smart striding so dense charts stay legible
+            const size_t cat_stride = horiz ? std::max<size_t>(1, static_cast<size_t>(std::ceil(18.0f / std::max(1.0f, group))))
+                                            : std::max<size_t>(1, static_cast<size_t>(std::ceil(42.0f / std::max(1.0f, group))));
+            for (size_t i = 0; i < ncat; i += cat_stride) {
+                const float c0 = (horiz ? plot.top : plot.left) + group * static_cast<float>(i);
+                std::wstring lbl = utf8_to_wide(cd.categories[i]);
+                if (horiz) {
+                    draw_text_c(lbl, D2D1::RectF(rc.left + 4, c0 + group * 0.5f - 9, plot.left - 6, c0 + group * 0.5f + 9), br_muted_, txt_chart_axis_r_);
+                } else {
+                    const float lw = std::max(group, 42.0f);
+                    const float cx = c0 + group * 0.5f;
+                    draw_text_c(lbl, D2D1::RectF(cx - lw * 0.5f, plot.bottom + 4, cx + lw * 0.5f, plot.bottom + 20), br_muted_, txt_chart_axis_c_);
+                }
+            }
+
+            const float zero = vpos(0.0);
+
+            if (is_line || is_area) {
+                // Find hovered category column for crisp crosshair + nearest series point
+                int hov_cat = -1;
+                int hov_ser = -1;
+                if (can_hover && inside(plot, pointer_x_, pointer_y_)) {
+                    hov_cat = std::clamp(static_cast<int>((pointer_x_ - plot.left) / std::max(1.0f, group)), 0, static_cast<int>(ncat - 1));
+                    float best_d = 1e9f;
+                    for (size_t s = 0; s < nser; ++s) {
+                        if (static_cast<size_t>(hov_cat) >= cd.series[s].values.size() || !cd.series[s].values[static_cast<size_t>(hov_cat)]) continue;
+                        const float py = vpos(*cd.series[s].values[static_cast<size_t>(hov_cat)]);
+                        const float d = std::abs(pointer_y_ - py);
+                        if (d < best_d) { best_d = d; hov_ser = static_cast<int>(s); }
+                    }
+                    if (hov_ser >= 0) {
+                        const float hx = snap_half(plot.left + group * (static_cast<float>(hov_cat) + 0.5f));
+                        rt_->DrawLine({hx, plot.top}, {hx, plot.bottom}, alpha_brush(light_theme_ ? 0x475569 : 0xCBD5E1, 0.45f), 1.0f, dash_stroke_);
+                    }
+                }
+                for (size_t s = 0; s < nser; ++s) {
+                    const uint32_t srgb = pal[s % 10];
+                    // Area gradient fill (full Area chart, or subtle 12% wash for single-series Line chart)
+                    const bool draw_fill_area = is_area || (is_line && nser == 1);
+                    if (draw_fill_area && d2d_factory_) {
+                        size_t i = 0;
+                        while (i < ncat) {
+                            while (i < ncat && (i >= cd.series[s].values.size() || !cd.series[s].values[i])) ++i;
+                            size_t seg_start = i;
+                            while (i < ncat && i < cd.series[s].values.size() && cd.series[s].values[i]) ++i;
+                            if (i - seg_start >= 2) {
+                                ID2D1PathGeometry* ageo = nullptr;
+                                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&ageo)) && ageo) {
+                                    ID2D1GeometrySink* sink = nullptr;
+                                    if (SUCCEEDED(ageo->Open(&sink)) && sink) {
+                                        const float x_first = plot.left + group * (static_cast<float>(seg_start) + 0.5f);
+                                        const float x_last = plot.left + group * (static_cast<float>(i - 1) + 0.5f);
+                                        sink->BeginFigure({x_first, zero}, D2D1_FIGURE_BEGIN_FILLED);
+                                        for (size_t k = seg_start; k < i; ++k) {
+                                            sink->AddLine({plot.left + group * (static_cast<float>(k) + 0.5f), vpos(*cd.series[s].values[k])});
+                                        }
+                                        sink->AddLine({x_last, zero});
+                                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                        sink->Close();
+                                        sink->Release();
+                                    }
+                                    D2D1_GRADIENT_STOP stops[2] = {
+                                        {0.0f, D2D1::ColorF(srgb, is_area ? 0.34f : 0.13f)},
+                                        {1.0f, D2D1::ColorF(srgb, 0.02f)}
+                                    };
+                                    ID2D1GradientStopCollection* gsc = nullptr;
+                                    if (SUCCEEDED(rt_->CreateGradientStopCollection(stops, 2, &gsc)) && gsc) {
+                                        ID2D1LinearGradientBrush* lgb = nullptr;
+                                        if (SUCCEEDED(rt_->CreateLinearGradientBrush(
+                                                D2D1::LinearGradientBrushProperties({plot.left, plot.top}, {plot.left, plot.bottom}), gsc, &lgb)) && lgb) {
+                                            rt_->FillGeometry(ageo, lgb);
+                                            lgb->Release();
+                                        }
+                                        gsc->Release();
+                                    }
+                                    ageo->Release();
+                                }
+                            }
+                        }
+                    }
+                    // Polyline + ringed markers
+                    bool have_prev = false;
+                    D2D1_POINT_2F prev{};
+                    for (size_t i = 0; i < ncat; ++i) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) { have_prev = false; continue; }
+                        const double val = *cd.series[s].values[i];
+                        D2D1_POINT_2F p = {plot.left + group * (static_cast<float>(i) + 0.5f), vpos(val)};
+                        if (have_prev) rt_->DrawLine(prev, p, dyn_brush(srgb), 2.4f);
+                        prev = p;
+                        have_prev = true;
+                    }
+                    const bool show_dots = (group >= 12.0f);
+                    for (size_t i = 0; i < ncat; ++i) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) continue;
+                        const double val = *cd.series[s].values[i];
+                        D2D1_POINT_2F p = {plot.left + group * (static_cast<float>(i) + 0.5f), vpos(val)};
+                        const bool is_hov = (static_cast<int>(i) == hov_cat && static_cast<int>(s) == hov_ser);
+                        if (is_hov) {
+                            rt_->FillEllipse(D2D1::Ellipse(p, 7.5f, 7.5f), alpha_brush(srgb, 0.24f));
+                            rt_->FillEllipse(D2D1::Ellipse(p, 4.8f, 4.8f), dyn_brush(card_rgb));
+                            rt_->FillEllipse(D2D1::Ellipse(p, 3.6f, 3.6f), dyn_brush(srgb));
+                            has_hover = true;
+                            hover_pt = p;
+                            hover_rgb = srgb;
+                            hover_title = utf8_to_wide((nser > 1 ? cd.series[s].name + " · " : "") + cd.categories[i]);
+                            hover_value = fmt_val(val);
+                        } else if (show_dots) {
+                            rt_->FillEllipse(D2D1::Ellipse(p, 4.4f, 4.4f), dyn_brush(card_rgb));
+                            rt_->FillEllipse(D2D1::Ellipse(p, 3.1f, 3.1f), dyn_brush(srgb));
+                        }
+                        if (ch.show_data_labels && (i % cat_stride == 0)) {
+                            draw_text_c(fmt_val(val), D2D1::RectF(p.x - 40, p.y - 19, p.x + 40, p.y - 4), br_text_, txt_chart_val_);
+                        }
+                    }
+                }
+            } else if (is_stacked) {
+                const float bw = std::clamp(group * 0.62f, 4.0f, 64.0f);
+                for (size_t i = 0; i < ncat; ++i) {
+                    const float x0 = plot.left + group * static_cast<float>(i) + (group - bw) * 0.5f;
+                    double pos_acc = 0.0, neg_acc = 0.0;
+                    int last_pos = -1, last_neg = -1;
+                    for (size_t s = 0; s < nser; ++s) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) continue;
+                        if (*cd.series[s].values[i] >= 0.0) last_pos = static_cast<int>(s);
+                        else last_neg = static_cast<int>(s);
+                    }
+                    for (size_t s = 0; s < nser; ++s) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) continue;
+                        const double val = *cd.series[s].values[i];
+                        const bool pos = val >= 0.0;
+                        const double base = pos ? pos_acc : neg_acc;
+                        const double top_v = base + val;
+                        if (pos) pos_acc = top_v;
+                        else neg_acc = top_v;
+                        const float y_base = vpos(base);
+                        const float y_top = vpos(top_v);
+                        D2D1_RECT_F br = {x0, std::min(y_base, y_top), x0 + bw, std::max(y_base, y_top)};
+                        const bool is_hov = can_hover && inside(br, pointer_x_, pointer_y_);
+                        const uint32_t srgb = pal[s % 10];
+                        const bool round_tip = (pos && static_cast<int>(s) == last_pos) || (!pos && static_cast<int>(s) == last_neg);
+                        draw_tip_rounded_bar(br, false, pos, round_tip ? 3.5f : 0.0f, dyn_brush(srgb), is_hov);
+                        if (is_hov) {
+                            has_hover = true;
+                            hover_pt = {(br.left + br.right) * 0.5f, br.top};
+                            hover_rgb = srgb;
+                            hover_title = utf8_to_wide(cd.series[s].name + " · " + cd.categories[i]);
+                            hover_value = fmt_val(val);
+                        }
+                    }
+                    if (ch.show_data_labels && pos_acc > 0.0) {
+                        const float yt = vpos(pos_acc);
+                        draw_text_c(fmt_val(pos_acc), D2D1::RectF(x0 - 24, yt - 17, x0 + bw + 24, yt - 2), br_text_, txt_chart_val_);
+                    }
+                }
+            } else {
+                // Clustered Column or Horizontal Bar
+                const float group_fill = (nser == 1) ? 0.58f : 0.76f;
+                const float gap = (nser > 1) ? 2.0f : 0.0f;
+                const float raw_bar = (group * group_fill - gap * static_cast<float>(nser - 1)) / static_cast<float>(nser);
+                const float bar = std::clamp(raw_bar, 2.0f, 64.0f);
+                const float cluster_w = bar * static_cast<float>(nser) + gap * static_cast<float>(nser - 1);
+                for (size_t i = 0; i < ncat; ++i) {
+                    const float c_start = (horiz ? plot.top : plot.left) + group * static_cast<float>(i) + (group - cluster_w) * 0.5f;
+                    for (size_t s = 0; s < nser; ++s) {
+                        if (i >= cd.series[s].values.size() || !cd.series[s].values[i]) continue;
+                        const double val = *cd.series[s].values[i];
+                        const float c0 = c_start + (bar + gap) * static_cast<float>(s);
+                        const float p = vpos(val);
+                        D2D1_RECT_F br = horiz ? D2D1::RectF(std::min(zero, p), c0, std::max(zero, p), c0 + bar)
+                                               : D2D1::RectF(c0, std::min(zero, p), c0 + bar, std::max(zero, p));
+                        const bool is_hov = can_hover && inside(br, pointer_x_, pointer_y_);
+                        // For single-series Column/Bar, use clean primary Emerald; multi-series uses palette
+                        const uint32_t srgb = pal[s % 10];
+                        draw_tip_rounded_bar(br, horiz, val >= 0.0, 3.5f, dyn_brush(srgb), is_hov);
+                        if (ch.show_data_labels && (i % cat_stride == 0)) {
+                            std::wstring vl = fmt_val(val);
+                            if (horiz) {
+                                const float lx = val >= 0.0 ? (br.right + 4.0f) : (br.left - 54.0f);
+                                draw_text_c(vl, D2D1::RectF(lx, br.top - 2, lx + 50.0f, br.bottom + 2), br_text_,
+                                            val >= 0.0 ? txt_chart_axis_l_ : txt_chart_axis_r_);
+                            } else {
+                                const float ly = val >= 0.0 ? (br.top - 16.0f) : (br.bottom + 2.0f);
+                                const float cx_bar = (br.left + br.right) * 0.5f;
+                                draw_text_c(vl, D2D1::RectF(cx_bar - 44, ly, cx_bar + 44, ly + 15), br_text_, txt_chart_val_);
+                            }
+                        }
+                        if (is_hov) {
+                            has_hover = true;
+                            hover_pt = horiz ? D2D1::Point2F(br.right, (br.top + br.bottom) * 0.5f)
+                                             : D2D1::Point2F((br.left + br.right) * 0.5f, br.top);
+                            hover_rgb = srgb;
+                            hover_title = utf8_to_wide((nser > 1 ? cd.series[s].name + " · " : "") + cd.categories[i]);
+                            hover_value = fmt_val(val);
+                        }
+                    }
+                }
+            }
+
+            // Crisp baseline axis at zero
+            const float z_snap = snap_half(zero);
+            rt_->DrawLine(horiz ? D2D1::Point2F(z_snap, plot.top) : D2D1::Point2F(plot.left, z_snap),
+                          horiz ? D2D1::Point2F(z_snap, plot.bottom) : D2D1::Point2F(plot.right, z_snap),
+                          br_grid_strong_, 1.2f);
+        } while (false);
+
+        // Interactive hover callout tooltip inside chart card
+        if (has_hover) {
+            const float w1 = measure_text_w(hover_title, txt_chart_axis_l_) + 26.0f;
+            const float w2 = measure_text_w(hover_value, txt_kpi_val_) + 18.0f;
+            const float tw = std::clamp(std::max(w1, w2), 84.0f, std::max(84.0f, (rc.right - rc.left) - 16.0f));
+            const float th = 38.0f;
+            float tx = std::clamp(hover_pt.x - tw * 0.5f, rc.left + 6.0f, rc.right - tw - 6.0f);
+            float ty = hover_pt.y - th - 10.0f;
+            if (ty < rc.top + 6.0f) ty = std::min(hover_pt.y + 12.0f, rc.bottom - th - 6.0f);
+            D2D1_RECT_F tip = {tx, ty, tx + tw, ty + th};
+            rt_->FillRoundedRectangle(D2D1::RoundedRect({tip.left + 1, tip.top + 2, tip.right + 1, tip.bottom + 2}, 6, 6), alpha_brush(0x000000, 0.16f));
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(tip, 6, 6), dyn_brush(light_theme_ ? 0x1E293B : 0x0B111A));
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(tip, 6, 6), dyn_brush(hover_rgb), 1.0f);
+            rt_->FillEllipse(D2D1::Ellipse({tip.left + 11.0f, tip.top + 11.0f}, 3.5f, 3.5f), dyn_brush(hover_rgb));
+            draw_text_c(hover_title, D2D1::RectF(tip.left + 19, tip.top + 3, tip.right - 6, tip.top + 19), dyn_brush(0xCBD5E1), txt_chart_axis_l_);
+            draw_text_c(hover_value, D2D1::RectF(tip.left + 10, tip.top + 18, tip.right - 6, tip.bottom - 3), dyn_brush(0xFFFFFF), txt_kpi_val_);
         }
-        rt_->DrawLine(horiz ? D2D1::Point2F(zero, plot.top) : D2D1::Point2F(plot.left, zero),
-                      horiz ? D2D1::Point2F(zero, plot.bottom) : D2D1::Point2F(plot.right, zero), br_muted_, 1.2f);
+        rt_->PopAxisAlignedClip();
+
+        // Excel-style 8-point selection handles around the selected chart card
+        if (selected) {
+            const float mx = (rc.left + rc.right) * 0.5f;
+            const float my = (rc.top + rc.bottom) * 0.5f;
+            const D2D1_POINT_2F pts[8] = {
+                {rc.left, rc.top}, {mx, rc.top}, {rc.right, rc.top},
+                {rc.left, my}, {rc.right, my},
+                {rc.left, rc.bottom}, {mx, rc.bottom}, {rc.right, rc.bottom}
+            };
+            for (int k = 0; k < 8; ++k) {
+                const bool is_br = (k == 7);
+                const float r = is_br ? 4.8f : 3.6f;
+                rt_->FillEllipse(D2D1::Ellipse(pts[k], r, r), is_br ? br_sel_border_ : br_card_);
+                rt_->DrawEllipse(D2D1::Ellipse(pts[k], r, r), is_br ? br_bg_ : br_sel_border_, 1.5f);
+            }
+        }
     }
 
     // Function argument hint under the formula editor: "VLOOKUP(찾을_값, 범위, 열_번호, [정확히_일치])"
@@ -7479,6 +8465,15 @@ private:
     IDWriteTextFormat* txt_btn_ = nullptr;
     IDWriteTextFormat* txt_hdr_ = nullptr;
     IDWriteTextFormat* txt_row_hdr_ = nullptr;
+    IDWriteTextFormat* txt_fx_ = nullptr;
+    IDWriteTextFormat* txt_tab_bold_ = nullptr;
+    IDWriteTextFormat* txt_kpi_lbl_ = nullptr;
+    IDWriteTextFormat* txt_kpi_val_ = nullptr;
+    IDWriteTextFormat* txt_chart_title_ = nullptr;
+    IDWriteTextFormat* txt_chart_axis_c_ = nullptr;
+    IDWriteTextFormat* txt_chart_axis_r_ = nullptr;
+    IDWriteTextFormat* txt_chart_axis_l_ = nullptr;
+    IDWriteTextFormat* txt_chart_val_ = nullptr;
     std::map<int, IDWriteTextFormat*> fmt_cache_;
     ID2D1SolidColorBrush* br_dyn_ = nullptr;
     ID2D1StrokeStyle* dash_stroke_ = nullptr;
@@ -7506,10 +8501,15 @@ private:
     ID2D1SolidColorBrush* br_bg_ = nullptr;
     ID2D1SolidColorBrush* br_panel_ = nullptr;
     ID2D1SolidColorBrush* br_header_ = nullptr;
+    ID2D1SolidColorBrush* br_hdr_hover_ = nullptr;
     ID2D1SolidColorBrush* br_grid_line_ = nullptr;
+    ID2D1SolidColorBrush* br_grid_strong_ = nullptr;
     ID2D1SolidColorBrush* br_sel_ = nullptr;
     ID2D1SolidColorBrush* br_sel_border_ = nullptr;
     ID2D1SolidColorBrush* br_accent_ = nullptr;
+    ID2D1SolidColorBrush* br_toggle_bg_ = nullptr;
+    ID2D1SolidColorBrush* br_toggle_border_ = nullptr;
+    ID2D1SolidColorBrush* br_toggle_txt_ = nullptr;
     ID2D1SolidColorBrush* br_green_ = nullptr;
     ID2D1SolidColorBrush* br_red_ = nullptr;
     ID2D1SolidColorBrush* br_amber_ = nullptr;
@@ -7519,7 +8519,11 @@ private:
     ID2D1SolidColorBrush* br_btn_hover_ = nullptr;
     ID2D1SolidColorBrush* br_on_accent_ = nullptr;
     ID2D1SolidColorBrush* br_input_ = nullptr;
+    ID2D1SolidColorBrush* br_card_ = nullptr;
+    ID2D1SolidColorBrush* br_scroll_thumb_ = nullptr;
+    ID2D1SolidColorBrush* br_scroll_hover_ = nullptr;
     bool mouse_tracked_ = false;
+    bool chart_hover_active_ = false;
 
     aegis::Workbook wb_;
     aegis::security::CryptoKeyStore keystore_;
@@ -7607,7 +8611,7 @@ private:
     std::vector<RefBox> ref_hl_boxes_;
     std::vector<bool> match_is_call_;                         // autocomplete entry is a function
     std::atomic<bool> busy_{false};      // a long job runs on a worker thread (the window waits)
-    bool light_theme_ = false;
+    bool light_theme_ = true; // crisp modern Excel light theme by default (dark selectable via View/Status bar)
     std::vector<std::pair<int, std::wstring>> tb_overflow_; // toolbar buttons that did not fit
     int hover_hit_ = 0;                  // toolbar button under the mouse
     bool tooltip_on_ = false;
@@ -8076,6 +9080,11 @@ private:
                 break;
             }
             case HIT_NAME_BOX: goto_dialog(); break;
+            case HIT_FX_BTN: show_function_list(); break;
+            case HIT_ZOOM_OUT: set_zoom(zoom_ - 0.1f); break;
+            case HIT_ZOOM_RESET: set_zoom(1.0f); break;
+            case HIT_ZOOM_IN: set_zoom(zoom_ + 0.1f); break;
+            case HIT_THEME_TOGGLE: toggle_theme(); break;
             case HIT_TAB_PREV: if (tab_scroll_ > 0) --tab_scroll_; tab_drag_ = -1; break;
             case HIT_TAB_NEXT: ++tab_scroll_; tab_drag_ = -1; break;
             case HIT_STATUS_AGG:
@@ -8143,9 +9152,14 @@ private:
             case HIT_CHART: {
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, CMD_CHART_COLUMN, L"세로 막대형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_STACKED_COL, L"누적 세로 막대형 차트");
                 AppendMenuW(m, MF_STRING, CMD_CHART_BAR, L"가로 막대형 차트");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_CHART_LINE, L"꺾은선형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_AREA, L"영역형 차트");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, CMD_CHART_PIE, L"원형 차트");
+                AppendMenuW(m, MF_STRING, CMD_CHART_DOUGHNUT, L"도넛형 차트");
                 POINT pt{};
                 GetCursorPos(&pt);
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
@@ -8273,7 +9287,8 @@ private:
         }
         float x0 = rc.left + 4.0f;
         float x1 = rc.right - 4.0f;
-        float y = rc.top + 4.0f;
+        // Apply wheel scroll offset for non-SQL tabs (SQL keeps its native EDIT pinned at the top)
+        float y = rc.top + 4.0f - (tab_ == InspectorTab::Sql ? 0.0f : insp_scroll_);
 
         if (tab_ == InspectorTab::DagAndDebug) {
             auto insp = wb_.inspect_dag(active_sheet_, active_, 2);
@@ -8477,16 +9492,22 @@ private:
             }
             draw_txt(utf8_to_wide(hdr), D2D1::RectF(x0, y, x1, y + 18), br_sel_border_, txt_mono_);
             y += 22.0f;
+            D2D1_RECT_F sql_rows_clip = D2D1::RectF(x0, y, x1, rc.bottom);
+            rt_->PushAxisAlignedClip(sql_rows_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            float ry = y - insp_scroll_;
             for (const auto& r : sql_result_.rows) {
-                if (y + 18 > rc.bottom) break;
-                std::string row_s;
-                for (size_t c = 0; c < r.size(); ++c) {
-                    if (c > 0) row_s += " | ";
-                    row_s += r[c].to_display_string(true);
+                if (ry > rc.bottom) break;
+                if (ry + 19.0f >= sql_rows_clip.top) {
+                    std::string row_s;
+                    for (size_t c = 0; c < r.size(); ++c) {
+                        if (c > 0) row_s += " | ";
+                        row_s += r[c].to_display_string(true);
+                    }
+                    draw_txt(utf8_to_wide(row_s), D2D1::RectF(x0, ry, x1, ry + 18), br_text_, txt_mono_);
                 }
-                draw_txt(utf8_to_wide(row_s), D2D1::RectF(x0, y, x1, y + 18), br_text_, txt_mono_);
-                y += 19.0f;
+                ry += 19.0f;
             }
+            rt_->PopAxisAlignedClip();
             return;
         }
 
@@ -8711,9 +9732,12 @@ HMENU build_main_menu() {
     AppendMenuW(data_m, MF_STRING, CMD_SORT_DESC, L"내림차순 정렬");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_CHART_COLUMN, L"차트 삽입 - 세로 막대형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_STACKED_COL, L"차트 삽입 - 누적 세로 막대형");
     AppendMenuW(data_m, MF_STRING, CMD_CHART_BAR, L"차트 삽입 - 가로 막대형");
     AppendMenuW(data_m, MF_STRING, CMD_CHART_LINE, L"차트 삽입 - 꺾은선형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_AREA, L"차트 삽입 - 영역형");
     AppendMenuW(data_m, MF_STRING, CMD_CHART_PIE, L"차트 삽입 - 원형");
+    AppendMenuW(data_m, MF_STRING, CMD_CHART_DOUGHNUT, L"차트 삽입 - 도넛형");
     AppendMenuW(data_m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(data_m, MF_STRING, CMD_COL_INSERT, L"선택한 열 수만큼 왼쪽에 삽입");
     AppendMenuW(data_m, MF_STRING, CMD_COL_DELETE, L"선택한 열 삭제");
@@ -8750,8 +9774,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 const bool light = app->light_theme();
-                SetTextColor(hdc, light ? RGB(15, 23, 42) : RGB(241, 245, 249));
-                SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(10, 15, 26));
+                SetTextColor(hdc, light ? RGB(17, 24, 39) : RGB(241, 245, 249));
+                SetBkColor(hdc, light ? RGB(255, 255, 255) : RGB(12, 17, 24));
                 return reinterpret_cast<LRESULT>(app->edit_bg_brush());
             }
             break;

@@ -918,6 +918,163 @@ std::optional<std::vector<std::pair<std::string, std::string>>> zip_unpack(std::
     return out;
 }
 
+// ---- Excel tables (ListObjects) ---------------------------------------------------------------
+// AegisSheet has no table object, so an imported table keeps its look the way Excel draws it:
+// the built-in table style is applied as ordinary cell styles (header fill, banded rows, lines)
+// and the table's filter buttons become the sheet's AutoFilter.
+
+// Theme accent colours accent1..accent6 (Office 2016+ defaults when the theme part is missing)
+static std::array<uint32_t, 6> theme_accents(const std::optional<std::string>& theme_xml) {
+    std::array<uint32_t, 6> acc{0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47};
+    if (!theme_xml) return acc;
+    const std::string& t = *theme_xml;
+    for (int i = 0; i < 6; ++i) {
+        const std::string tag = "<a:accent" + std::to_string(i + 1) + ">";
+        const size_t at = t.find(tag);
+        if (at == std::string::npos) continue;
+        const size_t end = t.find("</a:accent", at);
+        // srgbClr val="RRGGBB" or sysClr ... lastClr="RRGGBB"
+        for (const char* key : {"lastClr=\"", "val=\""}) {
+            const size_t v = t.find(key, at);
+            if (v == std::string::npos || v > end) continue;
+            const size_t s = v + std::strlen(key);
+            if (s + 6 <= t.size()) {
+                const std::string hex = t.substr(s, 6);
+                if (hex.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+                    acc[static_cast<size_t>(i)] = static_cast<uint32_t>(std::stoul(hex, nullptr, 16));
+                    break;
+                }
+            }
+        }
+    }
+    return acc;
+}
+
+// Mixes a colour with white: f = 0.8 gives the pale band colour Excel uses for striped rows
+static uint32_t tint_rgb(uint32_t rgb, double f) {
+    auto ch = [&](int shift) {
+        const double c = static_cast<double>((rgb >> shift) & 0xFF);
+        return static_cast<uint32_t>(std::lround(c + (255.0 - c) * f)) << shift;
+    };
+    return ch(16) | ch(8) | ch(0);
+}
+
+struct TableLook {
+    std::optional<uint32_t> header_fill, header_font, header_line, stripe_fill, body_fill, row_line, outline;
+    bool header_bold = true;
+    bool body_white_text = false;
+};
+
+// Approximates Excel's built-in TableStyleLight1..21 / Medium1..28 / Dark1..11 families
+static TableLook table_look(std::string_view name, const std::array<uint32_t, 6>& accents) {
+    TableLook look;
+    int n = 0;
+    std::string_view family;
+    for (std::string_view f : {"TableStyleLight", "TableStyleMedium", "TableStyleDark"}) {
+        if (name.starts_with(f)) {
+            family = f;
+            n = std::atoi(std::string(name.substr(f.size())).c_str());
+            break;
+        }
+    }
+    if (n <= 0) return look; // custom or unknown style: a bold header row only
+    const int idx = (n - 1) % 7; // 0 = black/grey, 1..6 = accent1..accent6
+    const uint32_t c = idx == 0 ? 0x000000 : accents[static_cast<size_t>(idx - 1)];
+    const int block = (n - 1) / 7;
+    const uint32_t stripe = idx == 0 ? 0xD9D9D9 : tint_rgb(c, 0.8);
+    if (family == "TableStyleLight") {
+        if (block == 0) {        // Light 1-7: header underline, pale stripes
+            look.header_line = c;
+            look.outline = c;
+            look.stripe_fill = stripe;
+        } else if (block == 1) { // Light 8-14: solid header, thin outline
+            look.header_fill = c;
+            look.header_font = 0xFFFFFF;
+            look.outline = c;
+        } else {                 // Light 15-21: full grid, pale stripes
+            look.header_line = c;
+            look.row_line = c;
+            look.outline = c;
+            look.stripe_fill = stripe;
+        }
+    } else if (family == "TableStyleMedium") {
+        if (block == 0) {        // Medium 1-7 (Medium2 is Excel's default table style)
+            look.header_fill = c;
+            look.header_font = 0xFFFFFF;
+            look.stripe_fill = stripe;
+            look.row_line = idx == 0 ? 0xBFBFBF : tint_rgb(c, 0.4);
+            look.outline = look.row_line;
+        } else if (block == 1) { // Medium 8-14: solid header, shaded body
+            look.header_fill = c;
+            look.header_font = 0xFFFFFF;
+            look.body_fill = stripe;
+            look.stripe_fill = idx == 0 ? 0xBFBFBF : tint_rgb(c, 0.6);
+        } else if (block == 2) { // Medium 15-21: header underline, grey stripes
+            look.header_line = c;
+            look.stripe_fill = 0xD9D9D9;
+            look.outline = c;
+        } else {                 // Medium 22-28: shaded grid
+            look.header_fill = idx == 0 ? 0xBFBFBF : tint_rgb(c, 0.6);
+            look.body_fill = stripe;
+            look.stripe_fill = idx == 0 ? 0xBFBFBF : tint_rgb(c, 0.6);
+            look.row_line = c;
+            look.outline = c;
+        }
+    } else { // Dark: black header, dark body with white text
+        look.header_fill = 0x000000;
+        look.header_font = 0xFFFFFF;
+        look.body_fill = idx == 0 ? 0x404040 : c;
+        look.stripe_fill = idx == 0 ? 0x262626 : tint_rgb(c, 0.25);
+        look.body_white_text = true;
+    }
+    return look;
+}
+
+// Applies one imported table's style to its cells. Explicit cell fills, font colours and borders
+// win over the table style, as they do in Excel.
+static void apply_table_look(Sheet& sh, CellCoord a, CellCoord b, bool has_header, bool stripes, const TableLook& look) {
+    if (b.row < a.row || b.col < a.col) return;
+    if ((b.row - a.row + 1) * static_cast<uint64_t>(b.col - a.col + 1) > 500'000) return;
+    auto pen = [](CellStyle& st, int edge, uint32_t rgb) {
+        if (st.borders & (1 << edge)) return;
+        st.borders = static_cast<uint8_t>(st.borders | (1 << edge));
+        st.pens[static_cast<size_t>(edge)] = BorderPen{1, rgb};
+    };
+    for (uint64_t r = a.row; r <= b.row; ++r) {
+        const bool header = has_header && r == a.row;
+        const uint64_t data_i = r - a.row - (has_header ? 1 : 0); // 0-based data row
+        for (uint32_t col = a.col; col <= b.col; ++col) {
+            CellStyle& st = sh.styles[CellCoord{r, col}];
+            const bool had_fill = st.fill_color.has_value();
+            if (header) {
+                if (look.header_bold) st.bold = true;
+                if (!had_fill && look.header_fill) {
+                    st.fill_color = look.header_fill;
+                    if (!st.font_color && look.header_font) st.font_color = look.header_font;
+                }
+                if (look.header_line) pen(st, 3, *look.header_line);
+            } else {
+                std::optional<uint32_t> fill = look.body_fill;
+                if (stripes && data_i % 2 == 0 && look.stripe_fill) fill = look.stripe_fill;
+                if (!had_fill && fill) {
+                    st.fill_color = fill;
+                    if (!st.font_color && look.body_white_text) st.font_color = 0xFFFFFF;
+                }
+                if (look.row_line) {
+                    pen(st, 2, *look.row_line);
+                    pen(st, 3, *look.row_line);
+                }
+            }
+            if (look.outline) {
+                if (r == a.row) pen(st, 2, *look.outline);
+                if (r == b.row) pen(st, 3, *look.outline);
+                if (col == a.col) pen(st, 0, *look.outline);
+                if (col == b.col) pen(st, 1, *look.outline);
+            }
+        }
+    }
+}
+
 XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const XlsxImportOptions& opts) {
     XlsxImportReport rep;
     auto fail = [&](std::string e) {
@@ -948,6 +1105,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
         }
         return s;
     };
+    std::optional<std::array<uint32_t, 6>> theme_acc; // read on the first table that needs it
 
     // 1. Locate the workbook part through the package relationships
     std::string wb_path = "xl/workbook.xml";
@@ -1796,6 +1954,42 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
             };
             std::vector<std::string> pivot_paths;
             auto srels = rels_of(sheet_dir,sheet_file,&pivot_paths);
+            for (const auto& [rid, part] : srels) {
+                // Excel tables: keep the look of the built-in table style and the filter buttons
+                if (part.find("/tables/") == std::string::npos || !zip.has(part)) continue;
+                auto tx = read_part(part);
+                if (!tx) continue;
+                std::string ref, style_name;
+                bool header = true, stripes = true, has_filter = false;
+                uint64_t totals = 0;
+                SaxHandler tbh;
+                tbh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                    if (nm == "table") {
+                        if (const auto* v = attr(a, "ref")) ref = *v;
+                        if (const auto* v = attr(a, "headerRowCount")) header = *v != "0";
+                        if (const auto* v = attr(a, "totalsRowCount")) totals = std::strtoull(v->c_str(), nullptr, 10);
+                    } else if (nm == "autoFilter") {
+                        has_filter = true;
+                    } else if (nm == "tableStyleInfo") {
+                        if (const auto* v = attr(a, "name")) style_name = *v;
+                        if (const auto* v = attr(a, "showRowStripes")) stripes = *v != "0" && *v != "false";
+                    }
+                };
+                std::string te;
+                if (!sax_parse(*tx, tbh, te)) continue;
+                auto blk = parse_range(ref);
+                if (!blk || blk->second.col >= 1024 || blk->second.row >= 1048576) continue;
+                if (!theme_acc) {
+                    std::optional<std::string> theme_xml;
+                    if (zip.has("xl/theme/theme1.xml")) theme_xml = read_part("xl/theme/theme1.xml");
+                    theme_acc = theme_accents(theme_xml);
+                }
+                CellCoord body_end = blk->second;
+                if (totals > 0 && body_end.row >= totals) body_end.row -= totals; // the totals row keeps its own style
+                apply_table_look(*sh, blk->first, body_end, header, stripes, table_look(style_name, *theme_acc));
+                if (header && has_filter && !sh->filter.active)
+                    sh->filter = AutoFilter{true, blk->first.row, blk->first.col, blk->second.col, {}};
+            }
             if (!hyperlink_refs.empty()) {
                 // External hyperlink targets (only web and mail links are kept)
                 std::map<std::string, std::string> external;
@@ -1937,7 +2131,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         ch.width_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.col > an.from.col ? an.to.col - an.from.col : 5) * 110), 240, 1600));
                         ch.height_px = static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int64_t>((an.to.row > an.from.row ? an.to.row - an.from.row : 14) * 20), 160, 1200));
                         if (an.width && an.height) { ch.width_px=an.width; ch.height_px=an.height; }
-                        bool found_type = false;
+                        bool found_type = false, in_dlbls = false, saw_legend = false;
                         std::string cur_f, title, cur_ref_kind;
                         bool in_title = false, in_f_el = false;
                         std::vector<std::pair<std::string, std::string>> refs; // (kind tx/cat/val, ref)
@@ -1946,9 +2140,20 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                             if (!found_type) {
                                 if (nm == "barChart" || nm == "bar3DChart") { ch.type = ChartType::Column; found_type = true; }
                                 else if (nm == "lineChart" || nm == "line3DChart") { ch.type = ChartType::Line; found_type = true; }
-                                else if (nm == "pieChart" || nm == "pie3DChart" || nm == "doughnutChart") { ch.type = ChartType::Pie; found_type = true; }
+                                else if (nm == "areaChart" || nm == "area3DChart") { ch.type = ChartType::Area; found_type = true; }
+                                else if (nm == "doughnutChart") { ch.type = ChartType::Doughnut; found_type = true; }
+                                else if (nm == "pieChart" || nm == "pie3DChart") { ch.type = ChartType::Pie; found_type = true; }
                             }
                             if (nm == "barDir") { if (const auto* v = attr(a, "val"); v && *v == "bar") ch.type = ChartType::Bar; }
+                            else if (nm == "grouping") {
+                                if (const auto* v = attr(a, "val"); v && (*v == "stacked" || *v == "percentStacked") && ch.type == ChartType::Column)
+                                    ch.type = ChartType::StackedColumn;
+                            }
+                            else if (nm == "dLbls") in_dlbls = true;
+                            else if (in_dlbls && nm == "showVal") {
+                                if (const auto* v = attr(a, "val"); !v || *v != "0") ch.show_data_labels = true;
+                            }
+                            else if (nm == "legend") saw_legend = true;
                             else if (nm == "title") in_title = true;
                             else if (nm == "tx" || nm == "cat" || nm == "val") cur_ref_kind = std::string(nm);
                             else if (nm == "f") { in_f_el = true; cur_f.clear(); }
@@ -1959,6 +2164,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         };
                         chh.on_end = [&](std::string_view nm) {
                             if (nm == "title") in_title = false;
+                            else if (nm == "dLbls") in_dlbls = false;
                             else if (nm == "f") {
                                 in_f_el = false;
                                 if (!in_title) refs.emplace_back(cur_ref_kind, xml_unescape(cur_f));
@@ -1966,6 +2172,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         };
                         std::string e4;
                         sax_parse(*cx, chh, e4);
+                        if (!saw_legend) ch.show_legend = false;
                         ch.title = std::string(trim_sv(title));
                         std::optional<std::pair<CellCoord, CellCoord>> block;
                         auto widen = [&](const std::pair<CellCoord, CellCoord>& r) {
@@ -1976,7 +2183,12 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                             block->second.col = std::max(block->second.col, r.second.col);
                         };
                         for (const auto& [kind, ref] : refs) {
-                            if (auto r = parse_range(ref)) widen(*r);
+                            if (auto r = parse_range(ref)) {
+                                widen(*r);
+                                // A series whose values run along one row: Excel's "series in rows"
+                                if (kind == "val" && r->first.row == r->second.row && r->first.col < r->second.col)
+                                    ch.switch_row_col = true;
+                            }
                         }
                         if (!block) continue;
                         ch.data_start = block->first;
@@ -2507,45 +2719,77 @@ std::string chart_xml(const Workbook& wb, const std::string& sheet, const ChartS
     const uint64_t r0 = ch.data_start.row + shift;
     const uint64_t first = r0 + (cd.header_row ? 1 : 0);
     const uint64_t last = ch.data_end.row + shift;
+    // Series in rows (switch_row_col): each series is one row, the first column names it and the
+    // header row holds the categories. Otherwise each series is one column (the default).
+    const bool by_row = ch.switch_row_col;
+    const uint32_t c0 = ch.data_start.col;
+    const uint32_t first_c = c0 + (cd.category_col ? 1 : 0);
+    const uint32_t last_c = ch.data_end.col;
     std::string sers;
     for (size_t i = 0; i < cd.series.size(); ++i) {
         const auto& s = cd.series[i];
+        const uint64_t sr = s.row + shift;
         std::string ser = "<c:ser><c:idx val=\"" + std::to_string(i) + "\"/><c:order val=\"" + std::to_string(i) + "\"/>";
-        if (cd.header_row) ser += "<c:tx><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {r0, s.col}, {r0, s.col})) + "</c:f></c:strRef></c:tx>";
-        else ser += "<c:tx><c:v>" + xml_escape(s.name) + "</c:v></c:tx>";
-        if (ch.type == ChartType::Line) ser += "<c:marker><c:symbol val=\"circle\"/></c:marker>";
-        if (cd.category_col) {
-            ser += "<c:cat><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {first, ch.data_start.col}, {last, ch.data_start.col})) + "</c:f></c:strRef></c:cat>";
+        const bool named_by_cell = by_row ? cd.category_col : cd.header_row;
+        if (named_by_cell) {
+            const CellCoord name_at = by_row ? CellCoord{sr, c0} : CellCoord{r0, s.col};
+            ser += "<c:tx><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, name_at, name_at)) + "</c:f></c:strRef></c:tx>";
+        } else {
+            ser += "<c:tx><c:v>" + xml_escape(s.name) + "</c:v></c:tx>";
         }
-        ser += "<c:val><c:numRef><c:f>" + xml_escape(sheet_ref(sheet, {first, s.col}, {last, s.col})) + "</c:f></c:numRef></c:val>";
+        if (ch.type == ChartType::Line) ser += "<c:marker><c:symbol val=\"circle\"/></c:marker>";
+        if (by_row) {
+            if (cd.header_row)
+                ser += "<c:cat><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {r0, first_c}, {r0, last_c})) + "</c:f></c:strRef></c:cat>";
+            ser += "<c:val><c:numRef><c:f>" + xml_escape(sheet_ref(sheet, {sr, first_c}, {sr, last_c})) + "</c:f></c:numRef></c:val>";
+        } else {
+            if (cd.category_col)
+                ser += "<c:cat><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, {first, c0}, {last, c0})) + "</c:f></c:strRef></c:cat>";
+            ser += "<c:val><c:numRef><c:f>" + xml_escape(sheet_ref(sheet, {first, s.col}, {last, s.col})) + "</c:f></c:numRef></c:val>";
+        }
         if (ch.type == ChartType::Line) ser += "<c:smooth val=\"0\"/>";
         sers += ser + "</c:ser>";
-        if (ch.type == ChartType::Pie) break; // a pie shows one series
+        if (ch.type == ChartType::Pie || ch.type == ChartType::Doughnut) break; // pie/doughnut show one series
     }
+    const std::string dlbls = ch.show_data_labels
+        ? "<c:dLbls><c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/></c:dLbls>"
+        : "";
     std::string plot;
     const std::string axes_ids = "<c:axId val=\"500000001\"/><c:axId val=\"500000002\"/>";
+    const std::string grid_xml = ch.show_gridlines ? "<c:majorGridlines/>" : "";
     const std::string axes =
         "<c:catAx><c:axId val=\"500000001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
         "<c:axPos val=\"" + std::string(ch.type == ChartType::Bar ? "l" : "b") + "\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>"
         "<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/>"
         "<c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/></c:catAx>"
         "<c:valAx><c:axId val=\"500000002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
-        "<c:axPos val=\"" + std::string(ch.type == ChartType::Bar ? "b" : "l") + "\"/><c:majorGridlines/>"
+        "<c:axPos val=\"" + std::string(ch.type == ChartType::Bar ? "b" : "l") + "\"/>" + grid_xml +
         "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000001\"/>"
         "<c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>";
     switch (ch.type) {
         case ChartType::Column:
         case ChartType::Bar:
             plot = "<c:barChart><c:barDir val=\"" + std::string(ch.type == ChartType::Bar ? "bar" : "col") +
-                   "\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>" + sers + "<c:gapWidth val=\"150\"/>" + axes_ids +
+                   "\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>" + sers + dlbls + "<c:gapWidth val=\"150\"/>" + axes_ids +
                    "</c:barChart>" + axes;
             break;
+        case ChartType::StackedColumn:
+            plot = "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"stacked\"/><c:varyColors val=\"0\"/>" + sers + dlbls +
+                   "<c:gapWidth val=\"150\"/><c:overlap val=\"100\"/>" + axes_ids + "</c:barChart>" + axes;
+            break;
         case ChartType::Line:
-            plot = "<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>" + sers +
+            plot = "<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>" + sers + dlbls +
                    "<c:marker val=\"1\"/>" + axes_ids + "</c:lineChart>" + axes;
             break;
+        case ChartType::Area:
+            plot = "<c:areaChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>" + sers + dlbls +
+                   axes_ids + "</c:areaChart>" + axes;
+            break;
         case ChartType::Pie:
-            plot = "<c:pieChart><c:varyColors val=\"1\"/>" + sers + "<c:firstSliceAng val=\"0\"/></c:pieChart>";
+            plot = "<c:pieChart><c:varyColors val=\"1\"/>" + sers + dlbls + "<c:firstSliceAng val=\"0\"/></c:pieChart>";
+            break;
+        case ChartType::Doughnut:
+            plot = "<c:doughnutChart><c:varyColors val=\"1\"/>" + sers + dlbls + "<c:firstSliceAng val=\"0\"/><c:holeSize val=\"55\"/></c:doughnutChart>";
             break;
     }
     std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
@@ -2558,8 +2802,12 @@ std::string chart_xml(const Workbook& wb, const std::string& sheet, const ChartS
     } else {
         x += "<c:autoTitleDeleted val=\"1\"/>";
     }
-    x += "<c:plotArea><c:layout/>" + plot + "</c:plotArea><c:legend><c:legendPos val=\"" +
-         std::string(ch.type == ChartType::Pie ? "r" : "b") + "\"/><c:overlay val=\"0\"/></c:legend><c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>";
+    x += "<c:plotArea><c:layout/>" + plot + "</c:plotArea>";
+    if (ch.show_legend) {
+        const bool right_leg = (ch.type == ChartType::Pie || ch.type == ChartType::Doughnut);
+        x += "<c:legend><c:legendPos val=\"" + std::string(right_leg ? "r" : "b") + "\"/><c:overlay val=\"0\"/></c:legend>";
+    }
+    x += "<c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>";
     return x;
 }
 

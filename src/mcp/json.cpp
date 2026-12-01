@@ -68,79 +68,90 @@ JsonValue& JsonValue::operator[](const std::string& key) {
 
 namespace {
 
-void escape_json_string(std::ostringstream& oss, std::string_view s) {
-    oss << '"';
-    for (unsigned char c : s) {
+// Appends straight into one std::string: a stream wrote big workbooks (millions of cells) several
+// times slower. The text is byte-for-byte what the stream produced.
+void escape_json_string(std::string& out, std::string_view s) {
+    out += '"';
+    size_t plain = 0; // start of the run of bytes that need no escaping
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const char* esc = nullptr;
         switch (c) {
-            case '"': oss << "\\\""; break;
-            case '\\': oss << "\\\\"; break;
-            case '\b': oss << "\\b"; break;
-            case '\f': oss << "\\f"; break;
-            case '\n': oss << "\\n"; break;
-            case '\r': oss << "\\r"; break;
-            case '\t': oss << "\\t"; break;
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
             default:
-                if (c < 0x20) {
-                    char buf[8]{};
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    oss << buf;
-                } else {
-                    oss << static_cast<char>(c);
-                }
-                break;
+                if (c >= 0x20) continue;
+        }
+        out.append(s.data() + plain, i - plain);
+        plain = i + 1;
+        if (esc) {
+            out += esc;
+        } else {
+            char buf[8]{};
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
         }
     }
-    oss << '"';
+    out.append(s.data() + plain, s.size() - plain);
+    out += '"';
 }
 
-void dump_impl(std::ostringstream& oss, const JsonValue& v, int indent, int depth) {
+void dump_impl(std::string& out, const JsonValue& v, int indent, int depth) {
     auto nl = [&](int d) {
         if (indent >= 0) {
-            oss << '\n' << std::string(static_cast<size_t>(d * indent), ' ');
+            out += '\n';
+            out.append(static_cast<size_t>(d * indent), ' ');
         }
     };
 
     if (v.is_null()) {
-        oss << "null";
+        out += "null";
     } else if (v.is_bool()) {
-        oss << (std::get<bool>(v.data) ? "true" : "false");
+        out += std::get<bool>(v.data) ? "true" : "false";
     } else if (v.is_int()) {
-        oss << std::get<int64_t>(v.data);
+        char buf[24];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof buf, std::get<int64_t>(v.data));
+        out.append(buf, p);
     } else if (v.is_double()) {
         double d = std::get<double>(v.data);
-        if (!std::isfinite(d)) oss << "null";
+        if (!std::isfinite(d)) out += "null";
         else {
             char buf[64]{};
             std::snprintf(buf, sizeof(buf), "%.12g", d);
-            oss << buf;
+            out += buf;
         }
     } else if (v.is_string()) {
-        escape_json_string(oss, std::get<std::string>(v.data));
+        escape_json_string(out, std::get<std::string>(v.data));
     } else if (v.is_array()) {
         const auto& arr = std::get<JsonArray>(v.data);
-        if (arr.empty()) { oss << "[]"; return; }
-        oss << '[';
+        if (arr.empty()) { out += "[]"; return; }
+        out += '[';
         for (size_t i = 0; i < arr.size(); ++i) {
-            if (i > 0) oss << ',';
+            if (i > 0) out += ',';
             nl(depth + 1);
-            dump_impl(oss, arr[i], indent, depth + 1);
+            dump_impl(out, arr[i], indent, depth + 1);
         }
         nl(depth);
-        oss << ']';
+        out += ']';
     } else if (v.is_object()) {
         const auto& obj = std::get<JsonObject>(v.data);
-        if (obj.empty()) { oss << "{}"; return; }
-        oss << '{';
+        if (obj.empty()) { out += "{}"; return; }
+        out += '{';
         size_t i = 0;
         for (const auto& [k, val] : obj) {
-            if (i++ > 0) oss << ',';
+            if (i++ > 0) out += ',';
             nl(depth + 1);
-            escape_json_string(oss, k);
-            oss << (indent >= 0 ? ": " : ":");
-            dump_impl(oss, val, indent, depth + 1);
+            escape_json_string(out, k);
+            out += indent >= 0 ? ": " : ":";
+            dump_impl(out, val, indent, depth + 1);
         }
         nl(depth);
-        oss << '}';
+        out += '}';
     }
 }
 
@@ -397,9 +408,9 @@ private:
 } // namespace
 
 std::string JsonValue::dump(int indent) const {
-    std::ostringstream oss;
-    dump_impl(oss, *this, indent, 0);
-    return oss.str();
+    std::string out;
+    dump_impl(out, *this, indent, 0);
+    return out;
 }
 
 std::optional<JsonValue> JsonValue::parse(std::string_view input, std::string& out_error) {

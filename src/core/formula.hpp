@@ -248,5 +248,8 @@ using RefRewriter = std::function<std::optional<ParsedRef>(const ParsedRef& ref)
 
 // Applies an Excel number/date format pattern ("#,##0", "0.0%", "yyyy-mm-dd") like TEXT()
 [[nodiscard]] std::string format_with_pattern(const CellValue& v, std::string_view pattern);
+// Byte offset in format_with_pattern()'s text where the pattern's "*x" fill goes (accounting
+// formats such as _("$"* #,##0.00_) keep "$" flush left and the number flush right), if any.
+[[nodiscard]] std::optional<size_t> format_fill_position(const CellValue& v, std::string_view pattern);
 
 } // namespace aegis

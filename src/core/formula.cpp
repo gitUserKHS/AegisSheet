@@ -11,6 +11,8 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <array>
+#include <sstream>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -811,7 +813,7 @@ enum class Fn : uint32_t {
     SumIf, CountIf, AverageIf, SumIfs, CountIfs, AverageIfs, MaxIfs, MinIfs,
     VLookup, HLookup, XLookup, Match, Index, Row, Column, Rows, Columns,
     Today, Date, Year, Month, Day, Weekday, EDate, EoMonth, DateDif, Days,
-    Now, Time, Hour, Minute, Second, TimeValue, NetworkDays, WorkDay,
+    Now, Time, Hour, Minute, Second, TimeValue, DateValue, NetworkDays, WorkDay,
     Subtotal, Aggregate, ModeSngl, PercentileInc, PercentileExc, QuartileInc, QuartileExc,
     Pmt, Pv, Fv, Nper, Rate, Npv, Irr, Xnpv, Xirr, Ipmt, Ppmt,
     Sequence, Sort, SortBy, Filter, Unique, Transpose,
@@ -947,6 +949,7 @@ const FnSpec kFunctions[] = {
     {"MINUTE", Fn::Minute, 1, 1, RangeMode::None, true},
     {"SECOND", Fn::Second, 1, 1, RangeMode::None, true},
     {"TIMEVALUE", Fn::TimeValue, 1, 1, RangeMode::None, true},
+    {"DATEVALUE", Fn::DateValue, 1, 1, RangeMode::None, true},
     {"NETWORKDAYS", Fn::NetworkDays, 2, 3, RangeMode::FromThird, true},
     {"WORKDAY", Fn::WorkDay, 2, 3, RangeMode::FromThird, true},
 
@@ -1860,6 +1863,70 @@ std::optional<double> parse_number_text(std::string_view raw) {
     return percent ? d / 100.0 : d;
 }
 
+// Date text the way Excel's DATEVALUE reads it inside formulas: ISO dates plus "November 2026",
+// "Nov 5, 2026", "Thursday, November 5, 2026", "5-Nov-26", "2026/11/5", "2026.11.5", "2026년 11월 5일".
+// Formulas only: stored text stays text (cells are never coerced), but YEAR("November 2026")
+// is 2026 in Excel, and real workbooks (e.g. EIA's STEO tables) depend on it.
+std::optional<IsoDate> parse_date_text(std::string_view raw) {
+    if (auto d = IsoDate::parse(raw)) return d;
+    std::string s = ascii_lower(trim_sv(raw));
+    if (s.empty() || s.size() > 64) return std::nullopt;
+    bool separated = false;
+    for (const char* kr : {"\xEB\x85\x84", "\xEC\x9B\x94", "\xEC\x9D\xBC"}) { // 년 월 일
+        for (size_t p; (p = s.find(kr)) != std::string::npos;) {
+            s.replace(p, 3, " ");
+            separated = true;
+        }
+    }
+    for (char& c : s) {
+        if (c == ',' || c == '-' || c == '/' || c == '.') {
+            c = ' ';
+            separated = true;
+        }
+    }
+    static constexpr std::array<std::string_view, 12> kMonths{"january", "february", "march", "april", "may", "june",
+                                                              "july", "august", "september", "october", "november", "december"};
+    static constexpr std::array<std::string_view, 7> kDays{"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
+    struct Tok { int month = 0; int num = -1; size_t digits = 0; };
+    std::vector<Tok> toks;
+    std::istringstream in(s);
+    for (std::string w; in >> w;) {
+        if (std::all_of(w.begin(), w.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            if (w.size() > 4) return std::nullopt;
+            toks.push_back({0, std::stoi(w), w.size()});
+            continue;
+        }
+        bool weekday = false;
+        for (auto d : kDays)
+            if (w.size() >= 3 && d.starts_with(w)) weekday = true;
+        if (weekday) continue;
+        int month = 0;
+        for (size_t i = 0; i < kMonths.size(); ++i)
+            if (w.size() >= 3 && kMonths[i].starts_with(w)) month = static_cast<int>(i + 1);
+        if (!month) return std::nullopt;
+        toks.push_back({month, -1, 0});
+    }
+    auto year_of = [](const Tok& t) { return t.digits <= 2 ? (t.num < 30 ? 2000 + t.num : 1900 + t.num) : t.num; };
+    int y = 0, m = 0, d = 1;
+    const size_t n = toks.size();
+    auto num = [&](size_t i) { return toks[i].month == 0; };
+    if (n == 2 && !num(0) && num(1) && toks[1].digits == 4) {                 // November 2026
+        m = toks[0].month, y = year_of(toks[1]);
+    } else if (n == 3 && !num(0) && num(1) && num(2) && toks[1].digits <= 2) { // Nov 5, 2026
+        m = toks[0].month, d = toks[1].num, y = year_of(toks[2]);
+    } else if (n == 3 && num(0) && !num(1) && num(2) && toks[0].digits <= 2) { // 5-Nov-26
+        d = toks[0].num, m = toks[1].month, y = year_of(toks[2]);
+    } else if (separated && n >= 2 && n <= 3 && num(0) && num(1) && (n == 2 || num(2)) && toks[0].digits == 4) {
+        y = toks[0].num, m = toks[1].num, d = n == 3 ? toks[2].num : 1;     // 2026/11/5, 2026년 11월
+    } else {
+        return std::nullopt;
+    }
+    char iso[16];
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31) return std::nullopt;
+    std::snprintf(iso, sizeof(iso), "%04d-%02d-%02d", y, m, d);
+    return IsoDate::parse(iso); // validates the day of the month
+}
+
 // Excel-style numeric coercion of a scalar value
 std::optional<double> to_num(const CellValue& v) {
     if (v.is_empty()) return 0.0;
@@ -1868,7 +1935,7 @@ std::optional<double> to_num(const CellValue& v) {
     if (v.is_date()) return std::get<IsoDate>(v.data).to_excel_serial();
     if (v.is_string()) {
         if (auto d = parse_number_text(std::get<std::string>(v.data))) return d;
-        if (auto dt = IsoDate::parse(std::get<std::string>(v.data))) return dt->to_excel_serial();
+        if (auto dt = parse_date_text(std::get<std::string>(v.data))) return dt->to_excel_serial();
     }
     return std::nullopt;
 }
@@ -1876,7 +1943,7 @@ std::optional<double> to_num(const CellValue& v) {
 std::optional<IsoDate> to_date(const CellValue& v) {
     if (v.is_date()) return std::get<IsoDate>(v.data);
     if (v.is_string()) {
-        if (auto d = IsoDate::parse(std::get<std::string>(v.data))) return d;
+        if (auto d = parse_date_text(std::get<std::string>(v.data))) return d;
         if (auto n = parse_number_text(std::get<std::string>(v.data))) return IsoDate::from_excel_serial(*n);
         return std::nullopt;
     }
@@ -2305,7 +2372,9 @@ std::string format_date_pattern(const IsoDate& d, std::string_view fmt, int64_t 
     return out;
 }
 
-std::string format_number_pattern(double v, std::string_view full_fmt) {
+// fill_pos (optional) receives the byte offset where a "*x" fill sits in the result, so a
+// renderer can pad there the way Excel does for accounting formats ("$" flush left).
+std::string format_number_pattern(double v, std::string_view full_fmt, size_t* fill_pos = nullptr) {
     // Choose section: positive;negative;zero
     std::vector<std::string_view> sections;
     {
@@ -2332,6 +2401,7 @@ std::string format_number_pattern(double v, std::string_view full_fmt) {
     std::string prefix, suffix, pattern;
     bool percent = false;
     bool seen_digits = false;
+    std::optional<size_t> fill_prefix_at, fill_suffix_at; // where the fill sits within prefix/suffix
     bool after_digits = false;
     for (size_t i = 0; i < fmt.size(); ++i) {
         char c = fmt[i];
@@ -2357,6 +2427,8 @@ std::string format_number_pattern(double v, std::string_view full_fmt) {
             lit = " ";
         } else if (c == '*' && i + 1 < fmt.size()) {
             ++i;
+            if (seen_digits) fill_suffix_at = suffix.size();
+            else fill_prefix_at = prefix.size();
             continue;
         } else {
             lit = std::string(1, c);
@@ -2370,6 +2442,8 @@ std::string format_number_pattern(double v, std::string_view full_fmt) {
     }
     if (!seen_digits) {
         // Pure literal section (e.g. "-" for zero)
+        if (fill_pos && fill_prefix_at) *fill_pos = *fill_prefix_at;
+        else if (fill_pos && fill_suffix_at) *fill_pos = prefix.size() + *fill_suffix_at;
         return prefix + suffix;
     }
 
@@ -2399,10 +2473,22 @@ std::string format_number_pattern(double v, std::string_view full_fmt) {
     if (ip == "0" && min_int == 0) ip.clear();
     while (static_cast<int>(ip.size()) < min_int) ip.insert(ip.begin(), '0');
     if (thousands) ip = group_thousands(ip);
+    {
+        // "?" holds a digit's place with a space when there is no digit (Excel: TEXT(0,"??") = "  ")
+        size_t width = 0;
+        for (char c : int_pat) if (c == '0' || c == '?') ++width;
+        if (ip.size() < width) ip.insert(0, width - ip.size(), ' ');
+    }
     std::string out = prefix + ip;
     if (!fp.empty() || min_frac > 0) out += "." + fp;
+    const size_t suffix_at = out.size();
     out += suffix;
-    if (v < 0 && !explicit_neg && x != 0.0) out = "-" + out;
+    const bool sign = v < 0 && !explicit_neg && x != 0.0;
+    if (sign) out = "-" + out;
+    if (fill_pos) {
+        if (fill_prefix_at) *fill_pos = *fill_prefix_at + (sign ? 1 : 0);
+        else if (fill_suffix_at) *fill_pos = suffix_at + *fill_suffix_at + (sign ? 1 : 0);
+    }
     return out;
 }
 
@@ -3813,6 +3899,13 @@ CellValue invoke_builtin(Fn id, Args& a, const EvalContext& ctx) {
             auto t = to_time_secs(v);
             if (!t) return err(ErrorCode::ValueError);
             return CellValue::from_double(static_cast<double>(*t) / 86400.0);
+        }
+        case Fn::DateValue: { // the serial number of a date written as text (the time part is dropped)
+            const CellValue v = a.v(0);
+            if (!v.is_string()) return err(ErrorCode::ValueError);
+            auto d = parse_date_text(std::get<std::string>(v.data));
+            if (!d) return err(ErrorCode::ValueError);
+            return CellValue::from_int(static_cast<int64_t>(std::floor(d->to_excel_serial())));
         }
         case Fn::NetworkDays:
         case Fn::WorkDay: {
@@ -5313,6 +5406,17 @@ bool criteria_text_matches(std::string_view criterion, const CellValue& v) {
         if (bar == std::string_view::npos) return false;
         start = bar + 1;
     }
+}
+
+std::optional<size_t> format_fill_position(const CellValue& v, std::string_view pattern) {
+    if (pattern.find('*') == std::string_view::npos || !v.is_numeric() || looks_like_date_format(std::string(pattern)))
+        return std::nullopt;
+    const auto n = v.as_double();
+    if (!n) return std::nullopt;
+    size_t pos = std::string::npos;
+    (void)format_number_pattern(*n, pattern, &pos);
+    if (pos == std::string::npos) return std::nullopt;
+    return pos;
 }
 
 std::string format_with_pattern(const CellValue& v, std::string_view pattern) {

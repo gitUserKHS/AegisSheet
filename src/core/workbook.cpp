@@ -3572,6 +3572,8 @@ bool Workbook::remove_chart(const std::string& sheet_name, size_t idx, std::stri
 
 ChartData Workbook::chart_data(std::string_view sheet_name, const ChartSpec& ch) const {
     ChartData out;
+    const Sheet* sh = get_sheet(sheet_name);
+    if (!sh) return out;
     const uint64_t r0 = ch.data_start.row;
     const uint64_t r1 = std::min<uint64_t>(ch.data_end.row, r0 + 5000);
     const uint32_t c0 = ch.data_start.col;
@@ -3579,8 +3581,79 @@ ChartData Workbook::chart_data(std::string_view sheet_name, const ChartSpec& ch)
     auto val = [&](uint64_t r, uint32_t c) { return get_cell_value(sheet_name, CellCoord{r, c}, false); };
     auto is_text = [](const CellValue& v) { return v.is_string(); };
 
+    // Excel plotVisOnly: skip manually hidden rows and AutoFilter-hidden rows
+    const bool filt_active = sh->filter.active && !sh->filter.criteria.empty();
+    std::vector<uint64_t> vis_set;
+    if (filt_active) vis_set = visible_rows(sheet_name);
+    auto row_visible = [&](uint64_t r) -> bool {
+        if (sh->hidden_rows.count(r)) return false;
+        if (filt_active && r > sh->filter.header_row && r < sh->max_row) {
+            return std::binary_search(vis_set.begin(), vis_set.end(), r);
+        }
+        return true;
+    };
+    auto col_visible = [&](uint32_t c) -> bool { return !sh->hidden_cols.count(c); };
+    auto capture_fmt = [&](uint64_t r, uint32_t c, const CellValue& v) {
+        if (out.value_format.empty()) {
+            if (const CellStyle* st = cell_style(sheet_name, {r, c}); st && !st->num_format.empty()) {
+                out.value_format = st->num_format;
+            }
+        }
+        if (out.value_unit.empty()) {
+            std::string u = v.unit.to_string();
+            if (u.empty() && c < sh->columns.size()) u = sh->columns[c].schema.unit.to_string();
+            if (!u.empty()) out.value_unit = std::move(u);
+        }
+    };
+
+    if (ch.switch_row_col) {
+        // Row-oriented mode: columns are categories, each data row is a series
+        if (r1 > r0) {
+            for (uint32_t c = c0 + 1; c <= c1 && !out.header_row; ++c) {
+                if (!col_visible(c)) continue;
+                CellValue v = val(r0, c);
+                if (is_text(v) || v.is_date()) out.header_row = true;
+            }
+        }
+        const uint64_t first_series_r = out.header_row ? r0 + 1 : r0;
+        for (uint64_t r = first_series_r; r <= r1 && !out.category_col; ++r) {
+            if (!row_visible(r)) continue;
+            if (is_text(val(r, c0))) out.category_col = true;
+        }
+        const uint32_t first_cat_c = out.category_col ? c0 + 1 : c0;
+        std::vector<uint32_t> cat_cols;
+        for (uint32_t c = first_cat_c; c <= c1; ++c) {
+            if (!col_visible(c)) continue;
+            cat_cols.push_back(c);
+            out.categories.push_back(out.header_row ? val(r0, c).to_display_string(false)
+                                                    : std::to_string(cat_cols.size()));
+        }
+        size_t sidx = 0;
+        for (uint64_t r = first_series_r; r <= r1; ++r) {
+            if (!row_visible(r)) continue;
+            ++sidx;
+            ChartSeries s;
+            s.col = first_cat_c;
+            s.row = r;
+            s.name = out.category_col ? val(r, c0).to_display_string(false) : ("계열" + std::to_string(sidx));
+            for (uint32_t c : cat_cols) {
+                if (c < sh->columns.size() && sh->columns[c].schema.encrypted) out.has_encrypted = true;
+                CellValue v = val(r, c);
+                if (v.is_numeric()) {
+                    capture_fmt(r, c, v);
+                    s.values.push_back(*v.as_double());
+                } else {
+                    s.values.push_back(std::nullopt);
+                }
+            }
+            out.series.push_back(std::move(s));
+        }
+        return out;
+    }
+
     if (c1 > c0) {
         for (uint64_t r = r0 + 1; r <= r1 && !out.category_col; ++r) {
+            if (!row_visible(r)) continue;
             CellValue v = val(r, c0);
             if (is_text(v) || v.is_date()) out.category_col = true;
         }
@@ -3588,21 +3661,44 @@ ChartData Workbook::chart_data(std::string_view sheet_name, const ChartSpec& ch)
     }
     const uint32_t first_series = out.category_col ? c0 + 1 : c0;
     for (uint32_t c = first_series; c <= c1 && !out.header_row; ++c) {
+        if (!col_visible(c)) continue;
         if (is_text(val(r0, c))) out.header_row = true;
     }
     const uint64_t first_data = out.header_row ? r0 + 1 : r0;
-    if (out.category_col) {
-        for (uint64_t r = first_data; r <= r1; ++r) out.categories.push_back(val(r, c0).to_display_string(false));
-    } else {
-        for (uint64_t r = first_data; r <= r1; ++r) out.categories.push_back(std::to_string(r - first_data + 1));
+    std::vector<uint64_t> data_rows;
+    data_rows.reserve(static_cast<size_t>(r1 - first_data + 1));
+    for (uint64_t r = first_data; r <= r1; ++r) {
+        if (row_visible(r)) data_rows.push_back(r);
     }
+    if (out.category_col) {
+        for (uint64_t r : data_rows) out.categories.push_back(val(r, c0).to_display_string(false));
+    } else {
+        for (size_t i = 0; i < data_rows.size(); ++i) out.categories.push_back(std::to_string(i + 1));
+    }
+    size_t sidx = 0;
     for (uint32_t c = first_series; c <= c1; ++c) {
+        if (!col_visible(c)) continue;
+        ++sidx;
+        if (c < sh->columns.size() && sh->columns[c].schema.encrypted) out.has_encrypted = true;
         ChartSeries s;
         s.col = c;
-        s.name = out.header_row ? val(r0, c).to_display_string(false) : ("계열" + std::to_string(c - first_series + 1));
-        for (uint64_t r = first_data; r <= r1; ++r) {
+        if (out.header_row) {
+            s.name = val(r0, c).to_display_string(false);
+        } else if (c < sh->columns.size() && !sh->columns[c].schema.name.empty() &&
+                   sh->columns[c].schema.name != default_column_label(c)) {
+            s.name = sh->columns[c].schema.name;
+        } else {
+            s.name = "계열" + std::to_string(sidx);
+        }
+        s.values.reserve(data_rows.size());
+        for (uint64_t r : data_rows) {
             CellValue v = val(r, c);
-            s.values.push_back(v.is_numeric() ? std::optional<double>(*v.as_double()) : std::nullopt);
+            if (v.is_numeric()) {
+                capture_fmt(r, c, v);
+                s.values.push_back(*v.as_double());
+            } else {
+                s.values.push_back(std::nullopt);
+            }
         }
         out.series.push_back(std::move(s));
     }
@@ -3778,18 +3874,34 @@ Workbook create_demo_workbook() {
     put("대시보드", {1, 9}, "=SORTBY(C2:C13,E2:E13,-1)");
     {
         std::string ignored;
-        auto header = [](CellStyle& s) { s.bold = true; s.fill_color = 0x1F4E79; s.font_color = 0xFFFFFF; s.align = HAlign::Center; };
+        auto header = [](CellStyle& s) {
+            s.bold = true;
+            s.fill_color = 0x0F766E;
+            s.font_color = 0xFFFFFF;
+            s.align = HAlign::Center;
+            s.borders = 15;
+            for (auto& p : s.pens) { p.pattern = 1; p.rgb = 0x0D5E58; }
+        };
+        auto cell_grid = [](CellStyle& s) {
+            s.borders = 15;
+            for (auto& p : s.pens) { p.pattern = 1; p.rgb = 0xCBD5E1; }
+        };
         wb.apply_style("대시보드", {0, 0}, {0, 4}, header, "", ignored);
         wb.apply_style("대시보드", {0, 6}, {0, 7}, header, "", ignored);
         wb.apply_style("대시보드", {0, 9}, {0, 9}, header, "", ignored);
+        wb.apply_style("대시보드", {1, 0}, {12, 4}, cell_grid, "", ignored);
+        wb.apply_style("대시보드", {1, 6}, {3, 7}, cell_grid, "", ignored);
+        wb.apply_style("대시보드", {1, 9}, {12, 9}, cell_grid, "", ignored);
         wb.apply_style("대시보드", {1, 4}, {12, 4}, [](CellStyle& s) { s.num_format = "#,##0"; }, "", ignored);
         wb.apply_style("대시보드", {1, 7}, {3, 7}, [](CellStyle& s) { s.num_format = "₩#,##0"; s.bold = true; }, "", ignored);
         CondRule hi{{1, 4}, {12, 4}, ">=2500000", {}};
-        hi.style.fill_color = 0x2E7D32;
+        hi.style.fill_color = 0xDCFCE7;
+        hi.style.font_color = 0x166534;
         hi.style.bold = true;
         wb.add_cond_rule("대시보드", hi, ignored);
         CondRule lo{{1, 4}, {12, 4}, "<200000", {}};
-        lo.style.font_color = 0xFF8A80;
+        lo.style.fill_color = 0xFEE2E2;
+        lo.style.font_color = 0xB91C1C;
         wb.add_cond_rule("대시보드", lo, ignored);
         wb.set_filter("대시보드", 0, 0, 4, ignored);
         ChartSpec chart;
@@ -3799,7 +3911,9 @@ Workbook create_demo_workbook() {
         chart.data_end = {3, 7};
         chart.anchor = {14, 0};
         chart.width_px = 520;
-        chart.height_px = 260;
+        chart.height_px = 280;
+        chart.show_data_labels = true;
+        chart.show_legend = false;
         wb.add_chart("대시보드", chart, ignored);
         wb.clear_undo_history();
     }

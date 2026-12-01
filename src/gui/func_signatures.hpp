@@ -132,6 +132,7 @@ inline const std::unordered_map<std::string, std::wstring>& function_signatures(
         {"MINUTE", L"시간"},
         {"SECOND", L"시간"},
         {"TIMEVALUE", L"시간_텍스트"},
+        {"DATEVALUE", L"날짜_텍스트"},
         {"NETWORKDAYS", L"시작_날짜, 끝_날짜, [휴일]"},
         {"WORKDAY", L"시작_날짜, 일수, [휴일]"},
         {"SUBTOTAL", L"함수_번호(1-11, 101-111), 참조1, ..."},
