@@ -2180,6 +2180,18 @@ void Workbook::resize_column(const std::string& sheet, uint32_t col, uint32_t wi
     ++revision_;
 }
 
+bool Workbook::merge_last_undo_steps() {
+    if (undo_stack_.size() < 2) return false;
+    UndoEntry& later = undo_stack_.back();
+    UndoEntry& earlier = undo_stack_[undo_stack_.size() - 2];
+    auto plain = [](const UndoEntry& e) { return !e.snapshot && e.changes.empty() && !e.width && !e.panes; };
+    if (!plain(earlier) || !plain(later) || earlier.sheet != later.sheet) return false;
+    earlier.styles.insert(earlier.styles.end(), later.styles.begin(), later.styles.end());
+    earlier.heights.insert(earlier.heights.end(), later.heights.begin(), later.heights.end());
+    undo_stack_.pop_back();
+    return true;
+}
+
 void Workbook::resize_rows(const std::string& sheet, const std::vector<std::pair<uint64_t, uint32_t>>& heights) {
     auto* sh = get_sheet(sheet);
     if (!sh) return;

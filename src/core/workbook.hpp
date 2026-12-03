@@ -363,6 +363,9 @@ public:
     void resize_column(const std::string& sheet, uint32_t col, uint32_t width);
     // Sets row heights in px (0 = back to default) as one undo step
     void resize_rows(const std::string& sheet, const std::vector<std::pair<uint64_t, uint32_t>>& heights);
+    // Joins the newest undo step into the one before it (e.g. a font size and the row heights it
+    // grew), so one Ctrl+Z reverts both. Only formatting/row-height steps of one sheet are joined.
+    bool merge_last_undo_steps();
 
     // ---- Data validation ----
     bool add_validation(const std::string& sheet_name, DataValidation rule, std::string& out_error);

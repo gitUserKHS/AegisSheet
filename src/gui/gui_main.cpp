@@ -246,6 +246,11 @@ enum MenuCmd {
     CMD_CHART_TOGGLE_LEGEND,
     CMD_CHART_TOGGLE_GRID,
     CMD_CHART_SWITCH_RC,
+    CMD_FONT_GROW,        // Ctrl+Shift+> : next font size up
+    CMD_FONT_SHRINK,      // Ctrl+Shift+< : next font size down
+    CMD_FONT_SIZE_CUSTOM, // type a size
+    CMD_FONT_FACE_BASE = 3500, // + index into font_menu_items_ (font box list)
+    CMD_FONT_SIZE_BASE = 3600, // + index into kFontSizes (size box list)
     CMD_FORMAT_FONT = 2900,
     CMD_RECENT_BASE = 3000, // + index into the recent-files list
     CMD_TB_BASE = 3100      // + hit id: toolbar buttons that did not fit (the » menu)
@@ -329,6 +334,10 @@ enum HitId {
     HIT_ZOOM_RESET,
     HIT_ZOOM_IN,
     HIT_THEME_TOGGLE,
+    HIT_FONT_NAME,   // font box on the formatting row
+    HIT_FONT_SIZE,   // font size box
+    HIT_FONT_GROW,   // 가+
+    HIT_FONT_SHRINK, // 가-
 
     HIT_SHEET_BASE = 200,
     HIT_FILTER_BASE = 5000, // + column index: AutoFilter dropdown buttons
@@ -2907,6 +2916,27 @@ public:
             }
             fx += 7.0f;
         };
+        // Font box and size box, like Excel's Home tab: they show the active cell's font and size and
+        // open a list on click (the font list draws each name in its own face)
+        auto add_box = [&](int id, float bw, const std::wstring& lbl) {
+            if (fx + bw >= W - 40.0f) {
+                tb_overflow_.push_back({id, lbl});
+                return;
+            }
+            const bool hovered = (id == hover_hit_);
+            const D2D1_RECT_F rc = D2D1::RectF(fx, 45.0f, fx + bw, 68.0f);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), hovered ? br_btn_hover_ : br_input_);
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 4.0f, 4.0f), hovered ? br_sel_border_ : br_grid_strong_, 1.0f);
+            draw_txt(lbl, D2D1::RectF(rc.left + 6.0f, rc.top, rc.right - 16.0f, rc.bottom), br_text_, txt_small_);
+            draw_txt(L"▾", D2D1::RectF(rc.right - 15.0f, rc.top, rc.right - 2.0f, rc.bottom), br_muted_, txt_btn_);
+            hits_.push_back({rc, id});
+            fx += bw + 3.0f;
+        };
+        add_box(HIT_FONT_NAME, 118, font_display_name(act_style ? act_style->font_name : std::string()));
+        add_box(HIT_FONT_SIZE, 46, font_size_label(act_style ? act_style->font_tenths : 0));
+        add_fmt(HIT_FONT_GROW, 30, L"가+", false);
+        add_fmt(HIT_FONT_SHRINK, 30, L"가-", false);
+        sep();
         add_fmt(HIT_FMT_BOLD, 28, L"B", act_style && act_style->bold, txt_hdr_);
         add_fmt(HIT_FMT_ITALIC, 28, L"I", act_style && act_style->italic, txt_fx_ ? txt_fx_ : txt_btn_);
         {
@@ -4994,6 +5024,10 @@ public:
             case HIT_TB_MORE: return L"창에 다 표시되지 않은 단추";
             case HIT_NAME_BOX: return L"셀·범위·이름으로 이동 (Ctrl+G)";
             case HIT_FX_BTN: return L"사용 가능한 함수 목록 보기";
+            case HIT_FONT_NAME: return L"글꼴 (목록에서 바로 바꾸기)";
+            case HIT_FONT_SIZE: return L"글꼴 크기 (목록 또는 직접 입력)";
+            case HIT_FONT_GROW: return L"글꼴 크기 크게 (Ctrl+Shift+>)";
+            case HIT_FONT_SHRINK: return L"글꼴 크기 작게 (Ctrl+Shift+<)";
             case HIT_ZOOM_OUT: return L"축소 (Ctrl+휠 아래로)";
             case HIT_ZOOM_RESET: return L"확대/축소 100%로 초기화";
             case HIT_ZOOM_IN: return L"확대 (Ctrl+휠 위로)";
@@ -5937,6 +5971,8 @@ public:
             if (vk == 'I') { on_command(CMD_FMT_ITALIC); return; }
             if (vk == 'U') { on_command(CMD_FMT_UNDERLINE); return; }
             if (vk == 'L' && shift) { on_command(CMD_FILTER_TOGGLE); return; }
+            if (shift && vk == VK_OEM_PERIOD) { on_command(CMD_FONT_GROW); return; }  // Ctrl+Shift+>
+            if (shift && vk == VK_OEM_COMMA) { on_command(CMD_FONT_SHRINK); return; } // Ctrl+Shift+<
             if (vk==VK_UP || vk==VK_DOWN || vk==VK_LEFT || vk==VK_RIGHT) {
                 jump((vk==VK_DOWN)-(vk==VK_UP),(vk==VK_RIGHT)-(vk==VK_LEFT),shift); return;
             }
@@ -6145,6 +6181,15 @@ public:
             dispatch_hit(id - CMD_TB_BASE);
             return;
         }
+        if (id >= CMD_FONT_FACE_BASE && id < CMD_FONT_FACE_BASE + 100) {
+            const size_t i = static_cast<size_t>(id - CMD_FONT_FACE_BASE);
+            if (i < font_menu_items_.size()) apply_font_face(font_menu_items_[i].face);
+            return;
+        }
+        if (id >= CMD_FONT_SIZE_BASE && id < CMD_FONT_SIZE_BASE + static_cast<int>(std::size(kFontSizes))) {
+            apply_font_size(kFontSizes[id - CMD_FONT_SIZE_BASE] * 10);
+            return;
+        }
         if (id == CMD_THEME_TOGGLE) {
             toggle_theme();
             return;
@@ -6239,13 +6284,30 @@ public:
                 cf.nSizeMin = 1;
                 cf.nSizeMax = 409;
                 if (ChooseFontW(&cf)) {
-                    format_selection([&](aegis::CellStyle& cell) {
+                    apply_font([&](aegis::CellStyle& cell) {
                         cell.bold = lf.lfWeight >= FW_BOLD;
                         cell.italic = lf.lfItalic != 0;
                         cell.font_name = wide_to_utf8(lf.lfFaceName);
                         cell.font_tenths = cf.iPointSize;
                     }, "글꼴 및 크기 적용");
                 }
+                break;
+            }
+            case CMD_FONT_GROW: step_font_size(1); break;
+            case CMD_FONT_SHRINK: step_font_size(-1); break;
+            case CMD_FONT_SIZE_CUSTOM: {
+                const aegis::CellStyle* st = wb_.cell_style(active_sheet_, active_);
+                auto t = aegis::gui::prompt_text_dialog(hwnd_, L"글꼴 크기", L"글꼴 크기 (pt, 1~409):",
+                                                        wide_to_utf8(font_size_label(st ? st->font_tenths : 0)), false);
+                if (!t) break;
+                char* end = nullptr;
+                const std::string txt = std::string(aegis::trim_sv(*t));
+                const double pt = std::strtod(txt.c_str(), &end);
+                if (txt.empty() || end != txt.c_str() + txt.size() || !(pt >= 1.0 && pt <= 409.0)) {
+                    status_msg_ = "글꼴 크기는 1에서 409 사이 숫자로 입력하세요";
+                    break;
+                }
+                apply_font_size(static_cast<int>(std::lround(pt * 2.0)) * 5); // to the nearest half point
                 break;
             }
             case CMD_FMT_BOLD: toggle_font_flag(0); break;
@@ -6584,6 +6646,214 @@ public:
         update_title();
         auto [s, e] = ranges.front();
         status_msg_ = label + " (" + s.to_a1() + ":" + e.to_a1() + (ranges.size() > 1 ? " 외 " + std::to_string(ranges.size() - 1) + "개 영역" : "") + ")";
+    }
+
+    // ---- Font box / size box ------------------------------------------------------------------
+    // Excel's size list. A cell without its own size uses the grid default, shown as 9.
+    static constexpr int kFontSizes[] = {8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72};
+    static constexpr int kDefaultFontTenths = 90;
+
+    struct FontChoice {
+        std::wstring face;  // stored in the cell (DirectWrite / GDI family name)
+        std::wstring label; // shown in the list (Korean name for Korean fonts)
+    };
+    // Fonts offered in the font box, in this order, when they are installed
+    static const std::vector<FontChoice>& common_fonts() {
+        static const std::vector<FontChoice> kFonts = {
+            {L"Malgun Gothic", L"맑은 고딕"}, {L"Gulim", L"굴림"}, {L"Dotum", L"돋움"}, {L"Batang", L"바탕"},
+            {L"Gungsuh", L"궁서"}, {L"NanumGothic", L"나눔고딕"}, {L"NanumMyeongjo", L"나눔명조"},
+            {L"NanumSquare", L"나눔스퀘어"}, {L"Pretendard", L"Pretendard"}, {L"Calibri", L"Calibri"},
+            {L"Arial", L"Arial"}, {L"Segoe UI", L"Segoe UI"}, {L"Times New Roman", L"Times New Roman"},
+            {L"Cambria", L"Cambria"}, {L"Verdana", L"Verdana"}, {L"Tahoma", L"Tahoma"},
+            {L"Consolas", L"Consolas"}, {L"Courier New", L"Courier New"}};
+        return kFonts;
+    }
+    static std::wstring font_display_name(const std::string& face_utf8) {
+        if (face_utf8.empty()) return L"맑은 고딕";
+        const std::wstring face = utf8_to_wide(face_utf8);
+        for (const auto& f : common_fonts())
+            if (_wcsicmp(f.face.c_str(), face.c_str()) == 0) return f.label;
+        return face;
+    }
+    static std::wstring font_size_label(int tenths) {
+        const int t = tenths ? tenths : kDefaultFontTenths;
+        wchar_t b[16];
+        if (t % 10 == 0) swprintf(b, 16, L"%d", t / 10);
+        else swprintf(b, 16, L"%.1f", t / 10.0);
+        return b;
+    }
+    static bool font_installed(const std::wstring& face) {
+        static std::map<std::wstring, bool> cache;
+        if (auto it = cache.find(face); it != cache.end()) return it->second;
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcsncpy_s(lf.lfFaceName, face.c_str(), _TRUNCATE);
+        bool found = false;
+        HDC dc = GetDC(nullptr);
+        EnumFontFamiliesExW(dc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM p) -> int {
+            *reinterpret_cast<bool*>(p) = true;
+            return 0;
+        }, reinterpret_cast<LPARAM>(&found), 0);
+        ReleaseDC(nullptr, dc);
+        return cache[face] = found;
+    }
+
+    // Applies a font change to the selection and keeps the rows tall enough for the new size, as
+    // Excel does: a row still at its automatic height follows the largest font in it. One Ctrl+Z
+    // reverts both the font and the row heights.
+    void apply_font(const std::function<void(aegis::CellStyle&)>& mutate, const std::string& label) {
+        const auto ranges = all_selections();
+        std::map<uint64_t, uint32_t> auto_before; // row -> automatic height before the change
+        constexpr uint64_t kMaxFitRows = 20'000;  // a whole-column selection does not re-fit a million rows
+        uint64_t rows = 0;
+        for (const auto& [s, e] : ranges) rows += e.row - s.row + 1;
+        const bool fit = rows <= kMaxFitRows;
+        if (fit)
+            for (const auto& [s, e] : ranges)
+                for (uint64_t r = s.row; r <= e.row; ++r) auto_before.emplace(r, auto_row_height(r));
+        format_selection(mutate, label);
+        if (!fit) return;
+        std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        if (!sh) return;
+        std::vector<std::pair<uint64_t, uint32_t>> heights;
+        for (const auto& [r, before] : auto_before) {
+            const uint32_t now = sh->row_height(r);
+            const uint32_t want = auto_row_height(r);
+            // Rows the user sized by hand keep their height unless the text no longer fits
+            if (now == before || now < want) heights.emplace_back(r, want);
+        }
+        if (heights.empty()) return;
+        wb_.resize_rows(active_sheet_, heights);
+        wb_.merge_last_undo_steps();
+    }
+    // Height a row needs for the largest font in it (the default row height at least)
+    uint32_t auto_row_height(uint64_t row) const {
+        const aegis::Sheet* sh = wb_.get_sheet(active_sheet_);
+        uint32_t h = aegis::Sheet::kDefaultRowHeight;
+        if (!sh) return h;
+        for (uint32_t c = 0; c < sh->columns.size(); ++c) {
+            const aegis::CellStyle* st = sh->styles.get({row, c});
+            if (!st || !st->font_tenths || st->wrap) continue;
+            // tenths of a point -> px at 96 DPI (x 4/3), plus line spacing and padding
+            const float px = st->font_tenths / 7.5f;
+            h = std::max(h, static_cast<uint32_t>(std::ceil(px * 1.36f + 8.0f)));
+        }
+        return h;
+    }
+    void apply_font_size(int tenths) {
+        tenths = std::clamp(tenths, 10, 4090);
+        apply_font([tenths](aegis::CellStyle& st) { st.font_tenths = tenths == kDefaultFontTenths && st.font_name.empty() ? 0 : tenths; },
+                   "글꼴 크기 " + wide_to_utf8(font_size_label(tenths)));
+    }
+    void apply_font_face(const std::wstring& face) {
+        const std::string name = _wcsicmp(face.c_str(), L"Malgun Gothic") == 0 ? std::string() : wide_to_utf8(face);
+        apply_font([name](aegis::CellStyle& st) { st.font_name = name; }, "글꼴 " + wide_to_utf8(font_display_name(name)));
+        // The font box lists the latest choices first
+        std::erase(recent_fonts_, face);
+        recent_fonts_.insert(recent_fonts_.begin(), face);
+        if (recent_fonts_.size() > 4) recent_fonts_.pop_back();
+    }
+    // Ctrl+Shift+> / Ctrl+Shift+< and the 가+ / 가- buttons: the next size in Excel's list
+    void step_font_size(int dir) {
+        const aegis::CellStyle* st = wb_.cell_style(active_sheet_, active_);
+        const int cur = st && st->font_tenths ? st->font_tenths : kDefaultFontTenths;
+        int next = cur;
+        if (dir > 0) {
+            next = cur + 10;
+            for (int pt : kFontSizes)
+                if (pt * 10 > cur) { next = pt * 10; break; }
+        } else {
+            next = std::max(10, cur - 10);
+            for (auto it = std::rbegin(kFontSizes); it != std::rend(kFontSizes); ++it)
+                if (*it * 10 < cur) { next = *it * 10; break; }
+        }
+        apply_font_size(next);
+    }
+    void show_font_size_menu() {
+        const aegis::CellStyle* st = wb_.cell_style(active_sheet_, active_);
+        const int cur = st && st->font_tenths ? st->font_tenths : kDefaultFontTenths;
+        HMENU m = CreatePopupMenu();
+        for (size_t i = 0; i < std::size(kFontSizes); ++i)
+            AppendMenuW(m, MF_STRING | (kFontSizes[i] * 10 == cur ? MF_CHECKED : 0), CMD_FONT_SIZE_BASE + static_cast<UINT>(i),
+                        std::to_wstring(kFontSizes[i]).c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, CMD_FONT_SIZE_CUSTOM, L"직접 입력...");
+        popup_under_hit(m, HIT_FONT_SIZE);
+        DestroyMenu(m);
+    }
+    void show_font_menu() {
+        const aegis::CellStyle* st = wb_.cell_style(active_sheet_, active_);
+        const std::wstring cur = st && !st->font_name.empty() ? utf8_to_wide(st->font_name) : L"Malgun Gothic";
+        font_menu_items_.clear();
+        auto label_of = [](const std::wstring& face) {
+            for (const auto& f : common_fonts())
+                if (_wcsicmp(f.face.c_str(), face.c_str()) == 0) return f.label;
+            return face;
+        };
+        for (const auto& face : recent_fonts_) font_menu_items_.push_back({face, label_of(face)});
+        const size_t recent_count = font_menu_items_.size();
+        for (const auto& f : common_fonts())
+            if (font_installed(f.face)) font_menu_items_.push_back(f);
+        // The current font is always listed, even an uncommon one from an opened file
+        if (std::none_of(font_menu_items_.begin(), font_menu_items_.end(),
+                         [&](const FontChoice& f) { return _wcsicmp(f.face.c_str(), cur.c_str()) == 0; }))
+            font_menu_items_.insert(font_menu_items_.begin(), {cur, label_of(cur)});
+        font_menu_current_ = cur;
+        HMENU m = CreatePopupMenu();
+        for (size_t i = 0; i < font_menu_items_.size(); ++i) {
+            if (i == recent_count && recent_count > 0) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_OWNERDRAW, CMD_FONT_FACE_BASE + static_cast<UINT>(i), reinterpret_cast<LPCWSTR>(i + 1));
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, CMD_FORMAT_FONT, L"모든 글꼴...");
+        popup_under_hit(m, HIT_FONT_NAME);
+        DestroyMenu(m);
+    }
+    // Opens a popup menu right below a toolbar control
+    void popup_under_hit(HMENU m, int hit) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        for (const auto& h : hits_)
+            if (h.id == hit) {
+                const float scale = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
+                pt = {static_cast<LONG>(h.rect.left * scale), static_cast<LONG>(h.rect.bottom * scale)};
+                ClientToScreen(hwnd_, &pt);
+                break;
+            }
+        TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    }
+    // Owner-drawn font list: each name in its own face, a check on the current one
+    bool measure_font_item(MEASUREITEMSTRUCT* mi) {
+        if (mi->CtlType != ODT_MENU || mi->itemData == 0 || mi->itemData > font_menu_items_.size()) return false;
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        mi->itemWidth = static_cast<UINT>(MulDiv(190, static_cast<int>(dpi), 96));
+        mi->itemHeight = static_cast<UINT>(MulDiv(26, static_cast<int>(dpi), 96));
+        return true;
+    }
+    bool draw_font_item(const DRAWITEMSTRUCT* di) {
+        if (di->CtlType != ODT_MENU || di->itemData == 0 || di->itemData > font_menu_items_.size()) return false;
+        const FontChoice& f = font_menu_items_[di->itemData - 1];
+        const bool selected = (di->itemState & ODS_SELECTED) != 0;
+        HDC dc = di->hDC;
+        FillRect(dc, &di->rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_MENU));
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        HFONT font = CreateFontW(-MulDiv(11, static_cast<int>(dpi), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, f.face.c_str());
+        HGDIOBJ old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT));
+        RECT text = di->rcItem;
+        text.left += MulDiv(26, static_cast<int>(dpi), 96);
+        DrawTextW(dc, f.label.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        if (_wcsicmp(f.face.c_str(), font_menu_current_.c_str()) == 0) {
+            RECT mark = di->rcItem;
+            mark.right = mark.left + MulDiv(24, static_cast<int>(dpi), 96);
+            DrawTextW(dc, L"\u2713", -1, &mark, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+        return true;
     }
 
     // Decimal places of the number format: +1 / -1 (keeps prefixes like ₩ and suffixes like %)
@@ -8664,6 +8934,9 @@ private:
     D2D1_RECT_F hscroll_track_{};
     D2D1_RECT_F hscroll_thumb_{};
     std::vector<HitZone> hits_;
+    std::vector<std::wstring> recent_fonts_;  // latest fonts picked in the font box (this session)
+    std::vector<FontChoice> font_menu_items_; // items of the open font list (owner-drawn)
+    std::wstring font_menu_current_;          // checked item of that list
     std::vector<std::pair<uint32_t, float>> col_borders_;
     std::vector<std::pair<uint32_t, D2D1_RECT_F>> col_headers_;
 
@@ -9190,6 +9463,10 @@ private:
             }
             case HIT_NAME_BOX: goto_dialog(); break;
             case HIT_FX_BTN: show_function_list(); break;
+            case HIT_FONT_NAME: show_font_menu(); break;
+            case HIT_FONT_SIZE: show_font_size_menu(); break;
+            case HIT_FONT_GROW: step_font_size(1); break;
+            case HIT_FONT_SHRINK: step_font_size(-1); break;
             case HIT_ZOOM_OUT: set_zoom(zoom_ - 0.1f); break;
             case HIT_ZOOM_RESET: set_zoom(1.0f); break;
             case HIT_ZOOM_IN: set_zoom(zoom_ + 0.1f); break;
@@ -9777,6 +10054,9 @@ HMENU build_main_menu() {
 
     HMENU fmt_m = CreatePopupMenu();
     AppendMenuW(fmt_m, MF_STRING, CMD_FORMAT_FONT, L"글꼴 및 크기…");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FONT_GROW, L"글꼴 크기 크게\tCtrl+Shift+>");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FONT_SHRINK, L"글꼴 크기 작게\tCtrl+Shift+<");
+    AppendMenuW(fmt_m, MF_STRING, CMD_FONT_SIZE_CUSTOM, L"글꼴 크기 입력...");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_BOLD, L"굵게(&B)\tCtrl+B");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_ITALIC, L"기울임꼴(&I)\tCtrl+I");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_UNDERLINE, L"밑줄(&U)\tCtrl+U");
@@ -9896,6 +10176,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_MEASUREITEM:
+            if (app && app->measure_font_item(reinterpret_cast<MEASUREITEMSTRUCT*>(lParam))) return TRUE;
+            break;
+        case WM_DRAWITEM:
+            if (app && app->draw_font_item(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+            break;
         case WM_COMMAND:
             if (app && lParam && app->editor_command((HWND)lParam,HIWORD(wParam))) return 0;
             if (app && HIWORD(wParam) == 0 && lParam == 0) {

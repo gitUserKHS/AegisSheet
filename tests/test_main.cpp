@@ -5852,6 +5852,31 @@ bool test_compact_storage() {
     return true;
 }
 
+// Font size changes from the font box: the size and the row height it grew are one undo step
+bool test_font_size_undo_merge() {
+    aegis::Workbook wb;
+    wb.create_sheet("F", {aegis::ColumnSchema{"A", aegis::StrongType::Any, aegis::Unit{}, false, "", 100}});
+    wb.set_cell("F", {0, 0}, "big text", "t", "t");
+    std::string err;
+    EXPECT_TRUE(wb.apply_style("F", {0, 0}, {0, 0}, [](aegis::CellStyle& s) { s.font_name = "Gungsuh"; }, "font", err));
+    EXPECT_TRUE(wb.apply_style("F", {0, 0}, {0, 0}, [](aegis::CellStyle& s) { s.font_tenths = 200; }, "size", err));
+    wb.resize_rows("F", {{0, 36}});
+    EXPECT_TRUE(wb.merge_last_undo_steps());
+    const aegis::Sheet* sh = wb.get_sheet("F");
+    EXPECT_TRUE(sh->row_height(0) == 36 && wb.cell_style("F", {0, 0})->font_tenths == 200);
+    EXPECT_TRUE(wb.undo()); // size and row height together
+    EXPECT_TRUE(sh->row_height(0) == aegis::Sheet::kDefaultRowHeight);
+    EXPECT_TRUE(wb.cell_style("F", {0, 0}) && wb.cell_style("F", {0, 0})->font_tenths == 0 &&
+                wb.cell_style("F", {0, 0})->font_name == "Gungsuh"); // the font is the step before
+    EXPECT_TRUE(wb.redo());
+    EXPECT_TRUE(sh->row_height(0) == 36 && wb.cell_style("F", {0, 0})->font_tenths == 200);
+    // A cell edit is never folded into a formatting step
+    wb.set_cell("F", {1, 0}, "x", "t", "t");
+    wb.resize_rows("F", {{1, 40}});
+    EXPECT_TRUE(!wb.merge_last_undo_steps());
+    return true;
+}
+
 bool test_chart_enhancements() {
     aegis::Workbook wb;
     wb.create_sheet("Sales", {
@@ -6049,6 +6074,7 @@ int main() {
     run_test("65. XLSX Tables & Accounting Format Fill", test_xlsx_tables_and_accounting_format);
     run_test("66. Real-World Workbooks: Date Text in Formulas, Style Runs", test_real_world_workbook_fixes);
     run_test("67. Compact Storage: Style Runs & Any-Typed Cell Slots", test_compact_storage);
+    run_test("68. Font Box: Size Change and Row Height Undo Together", test_font_size_undo_merge);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed"
               << (g_skipped ? ", " + std::to_string(g_skipped) + " skipped (platform crypto)" : std::string()) << ".\n";
     return (g_failed == 0) ? 0 : 1;
