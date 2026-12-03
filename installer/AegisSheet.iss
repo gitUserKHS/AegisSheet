@@ -4,7 +4,7 @@
 ; Optional: pass /DHAVE_KOREAN when Inno Setup's Languages\Korean.isl is installed.
 
 #ifndef AppVersion
-  #define AppVersion "1.3.1"
+  #define AppVersion "1.3.2"
 #endif
 #ifndef AppLabel
   #define AppLabel "v" + AppVersion
