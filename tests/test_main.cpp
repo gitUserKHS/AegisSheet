@@ -3802,6 +3802,36 @@ bool test_phase4_review_fixes() {
         EXPECT_EQ(wb.get_display_value("J", {1, static_cast<uint32_t>(b)}), std::string(""));
     }
 
+    // Rejected fields must neither widen earlier columns nor take a later field's slot.
+    {
+        std::istringstream input("{\"id\":1}\r\n"
+                                 "{\"id\":\"bad\",\"ghost\":null,\"overflow\":2,\n"
+                                 "{\"id\":2,\"price\":9}\n");
+        Workbook wb;
+        io::JsonlImportOptions opts;
+        opts.max_columns = 2;
+        auto rep = io::import_jsonl_stream(wb, "Rows", input, opts);
+        EXPECT_TRUE(rep.ok && rep.rows_loaded == 2 && rep.malformed_lines_skipped == 1);
+        EXPECT_EQ(rep.warnings.size(), size_t{1});
+        const Sheet* sh = wb.get_sheet("Rows");
+        EXPECT_EQ(sh->columns[0].schema.type, StrongType::Int64);
+        EXPECT_EQ(sh->find_column_index("price"), 1);
+        EXPECT_EQ(wb.get_display_value("Rows", {1, 1}), std::string("9"));
+    }
+
+    // Count oversized whitespace prefixes and preserve embedded CR for JSON validation.
+    {
+        std::istringstream input("        {}\n{\"a\":1}\r\n{\"a\":1\r2}\n");
+        Workbook wb;
+        io::JsonlImportOptions opts;
+        opts.max_line_bytes = 7;
+        auto rep = io::import_jsonl_stream(wb, "Limits", input, opts);
+        EXPECT_TRUE(rep.ok && rep.rows_loaded == 1 && rep.malformed_lines_skipped == 2);
+        std::istringstream invalid("{\"a\":1\r2}\n");
+        rep = io::import_jsonl_stream(wb, "Limits", invalid);
+        EXPECT_TRUE(rep.ok && rep.rows_loaded == 0 && rep.malformed_lines_skipped == 1);
+    }
+
     // --- JSON numbers keep their exact value ---
     {
         std::istringstream iss(

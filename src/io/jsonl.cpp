@@ -51,15 +51,16 @@ bool read_bounded_line(std::istream& in, std::string& out, size_t max_bytes, boo
     while (in.get(ch)) {
         got_any = true;
         if (ch == '\n') break;
-        if (ch == '\r') continue;
+        if (ch == '\r' && in.peek() == '\n') {
+            in.get();
+            break;
+        }
         if (out.size() < max_bytes) {
             out.push_back(ch);
         } else {
             oversized = true;
             // Drain rest of oversized line without buffering
-            while (in.get(ch)) {
-                if (ch == '\n') break;
-            }
+            in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
             break;
         }
     }
@@ -581,16 +582,27 @@ JsonlImportReport import_jsonl_stream(
     std::string line;
     line.reserve(4096);
     uint64_t row_idx = opts.replace_sheet ? 0 : sh->max_row;
-    bool first_line = true;
 
     while (true) {
         bool oversized = false;
         if (!read_bounded_line(in, line, opts.max_line_bytes, oversized)) break;
         ++rep.lines_read;
 
+        if (oversized) {
+            ++rep.malformed_lines_skipped;
+            if (!opts.skip_malformed_lines) {
+                rep.ok = false;
+                rep.error = "JSONL line " + std::to_string(rep.lines_read) + " exceeded max_line_bytes";
+                break;
+            }
+            if (rep.warnings.size() < 20) {
+                rep.warnings.push_back("Skipped oversized JSONL line " + std::to_string(rep.lines_read));
+            }
+            continue;
+        }
+
         std::string_view sv(line);
-        if (first_line) {
-            first_line = false;
+        if (rep.lines_read == 1) {
             // Strip UTF-8 BOM if present
             if (sv.size() >= 3 &&
                 static_cast<unsigned char>(sv[0]) == 0xEF &&
@@ -609,19 +621,6 @@ JsonlImportReport import_jsonl_stream(
                 break;
             }
             if (rep.warnings.size() < 20) rep.warnings.push_back("Skipped non-UTF-8 JSONL line " + std::to_string(rep.lines_read));
-            continue;
-        }
-
-        if (oversized) {
-            ++rep.malformed_lines_skipped;
-            if (!opts.skip_malformed_lines) {
-                rep.ok = false;
-                rep.error = "JSONL line " + std::to_string(rep.lines_read) + " exceeded max_line_bytes";
-                break;
-            }
-            if (rep.warnings.size() < 20) {
-                rep.warnings.push_back("Skipped oversized JSONL line " + std::to_string(rep.lines_read));
-            }
             continue;
         }
 
