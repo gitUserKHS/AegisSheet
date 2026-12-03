@@ -177,7 +177,8 @@ void print_usage(std::ostream& out = std::cout) {
                  "  aegis_cli --bench                       2,000,000-row SIMD benchmark & showcase\n"
                  "  aegis_cli --xlsx-info <file.xlsx>       import an Excel file and print a summary\n"
                  "  aegis_cli --to-xlsx <in.aegis|--demo> <out.xlsx>   export to Excel\n"
-                 "  aegis_cli --from-xlsx <in.xlsx> <out.aegis>        convert Excel to .aegis\n"
+                 "  aegis_cli --from-xlsx <in.xlsx> <out.aegis> [--fail-on-formula-loss]\n"
+                 "                                          convert Excel to .aegis (strict exit 2 on formula loss)\n"
                  "  aegis_cli --validate-schema <schema.json> <data.csv|.xlsx|.xlsm|.aegis>\n"
                  "            [--sheet NAME] [--output out.aegis|out.xlsx] [--report report.json]\n"
                  "                                          check a column contract; rows that break it are\n"
@@ -406,12 +407,18 @@ int cmd_to_xlsx(const std::string& in, const std::string& out) {
     return 0;
 }
 
-int cmd_from_xlsx(const std::string& in, const std::string& out) {
+int cmd_from_xlsx(const std::string& in, const std::string& out, bool fail_on_formula_loss) {
     aegis::Workbook wb;
     auto rep = aegis::io::import_xlsx_file(wb, in);
     if (!rep.ok) {
         std::cerr << "Import failed: " << rep.error << "\n";
         return 1;
+    }
+    for (const auto& warning : rep.warnings) std::cerr << "  warning: " << warning << "\n";
+    if (rep.formulas_as_values && fail_on_formula_loss) {
+        std::cerr << "Conversion stopped: " << rep.formulas_as_values
+                  << " formula(s) would be replaced by cached values. Output was not written.\n";
+        return 2;
     }
     aegis::security::CryptoKeyStore ks;
     ks.attach_to_workbook(wb);
@@ -420,7 +427,8 @@ int cmd_from_xlsx(const std::string& in, const std::string& out) {
         std::cerr << "Save failed: " << err << "\n";
         return 1;
     }
-    std::cout << "Converted " << rep.cells << " cells into " << out << "\n";
+    std::cout << "Converted " << rep.cells << " cells into " << out
+              << " (" << rep.formulas_as_values << " formulas kept as values)\n";
     return 0;
 }
 
@@ -819,7 +827,13 @@ int main(int argc, char** argv) {
     if (a == "--bench" || a == "--demo") return run_benchmark_and_showcase();
     if (a == "--xlsx-info") return need(1) ? cmd_xlsx_info(args[2]) : 1;
     if (a == "--to-xlsx") return need(2) ? cmd_to_xlsx(args[2], args[3]) : 1;
-    if (a == "--from-xlsx") return need(2) ? cmd_from_xlsx(args[2], args[3]) : 1;
+    if (a == "--from-xlsx") {
+        if (!need(2)) return 1;
+        if (args.size() == 4) return cmd_from_xlsx(args[2], args[3], false);
+        if (args.size() == 5 && args[4] == "--fail-on-formula-loss") return cmd_from_xlsx(args[2], args[3], true);
+        std::cerr << "--from-xlsx: expected optional --fail-on-formula-loss after the output path\n";
+        return 1;
+    }
     if (a == "--validate-schema") return cmd_validate_schema(args, 2);
     if (a == "export-audit" || a == "--export-audit") return cmd_export_audit(args, 2);
     if (a == "optimize" || a == "--optimize") return cmd_optimize(args, 2);

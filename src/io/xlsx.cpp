@@ -2533,7 +2533,8 @@ struct PivotPackage {
     std::string types, caches, workbook_rels;
     unsigned count = 0;
 
-    std::string add(ZipWriter& zip, const Sheet& src, const PivotTable& p, uint64_t src_shift, uint64_t dst_shift) {
+    std::string add(ZipWriter& zip, const Sheet& src, const std::string& excel_name,
+                    const PivotTable& p, uint64_t src_shift, uint64_t dst_shift) {
         const std::string n = std::to_string(++count);
         const std::string ns = " xmlns=\"" + std::string(main_ns) + "\"";
         const auto a = p.source.start, b = p.source.end;
@@ -2606,7 +2607,7 @@ struct PivotPackage {
             part("pivotCache", "pivotCacheDefinition",
                  "<pivotCacheDefinition" + ns + " xmlns:r=\"" + std::string(office_rels) +
                      "\" r:id=\"records\" minRefreshableVersion=\"3\" createdVersion=\"3\" refreshedVersion=\"6\" recordCount=\"" + rows +
-                     "\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"" + ref + "\" sheet=\"" + xml_escape(src.name, true) +
+                     "\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"" + ref + "\" sheet=\"" + xml_escape(excel_name, true) +
                      "\"/></cacheSource><cacheFields count=\"" + cols + "\">" + cache_fields + "</cacheFields></pivotCacheDefinition>");
         auto table =
             part("pivotTables", "pivotTable",
@@ -2729,8 +2730,7 @@ std::string filter_column_xml(uint32_t col_id, const std::string& criterion, con
     return x + "</filterColumn>";
 }
 
-std::string chart_xml(const Workbook& wb, const std::string& sheet, const ChartSpec& ch, uint64_t shift) {
-    const ChartData cd = wb.chart_data(sheet, ch);
+std::string chart_xml(const ChartData& cd, const std::string& sheet, const ChartSpec& ch, uint64_t shift) {
     const uint64_t r0 = ch.data_start.row + shift;
     const uint64_t first = r0 + (cd.header_row ? 1 : 0);
     const uint64_t last = ch.data_end.row + shift;
@@ -2850,6 +2850,20 @@ std::string drawing_xml(const Sheet& sh, uint64_t shift) {
     return x + "</xdr:wsDr>";
 }
 
+std::u32string excel_sheet_prefix(std::u32string_view name, size_t max_units) {
+    size_t length = 0;
+    size_t units = 0;
+    for (char32_t ch : name) {
+        units += ch > 0xFFFF ? 2 : 1;
+        if (units > max_units) break;
+        ++length;
+    }
+    auto prefix = std::u32string(name.substr(0, length));
+    if (!prefix.empty() && prefix.front() == U'\'') prefix.front() = U'_';
+    if (!prefix.empty() && prefix.back() == U'\'') prefix.back() = U'_';
+    return prefix;
+}
+
 } // namespace
 
 XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, const XlsxExportOptions& opts) {
@@ -2867,6 +2881,34 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         return rep;
     }
     StyleBook styles;
+
+    // Assign names once so formulas, charts, filters and pivot sources all use the same names.
+    std::map<std::string, std::string> excel_names;
+    std::set<std::string> used_names{"history"}; // reserved by Excel
+    bool renamed_sheets = false;
+    for (const auto& name : names) {
+        if (!is_valid_utf8(name)) {
+            rep.ok = false;
+            rep.error = "Cannot export a worksheet name that is not valid UTF-8";
+            return rep;
+        }
+        auto clean = utf8_to_u32(name);
+        for (auto& ch : clean) {
+            if (ch < U' ' || ch == 0xFFFE || ch == 0xFFFF ||
+                std::u32string_view(U"[]:*?/\\").find(ch) != std::u32string_view::npos) ch = U'_';
+        }
+        if (clean.empty()) clean = U"Sheet";
+        std::string excel_name = u32_to_utf8(excel_sheet_prefix(clean, 31));
+        for (size_t suffix_id = 2; !used_names.insert(ascii_lower(excel_name)).second; ++suffix_id) {
+            const auto suffix = "_" + std::to_string(suffix_id);
+            excel_name = u32_to_utf8(excel_sheet_prefix(clean, 31 - suffix.size())) + suffix;
+        }
+        if (name != excel_name) {
+            renamed_sheets = true;
+            rep.warnings.push_back("Sheet '" + name + "' exported as '" + excel_name + "' for Excel compatibility");
+        }
+        excel_names.emplace(name, std::move(excel_name));
+    }
 
     // Sheets whose columns carry custom names get a header row; references shift accordingly
     std::vector<std::string> header_sheets;
@@ -2887,6 +2929,15 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
         // [@Column] the cell of the formula's own row
         if (text.find('[') != std::string::npos) text = expand_structured_refs(text, wb.name_scope(host), row);
         for (const auto& hs : header_sheets) text = formula_after_row_insert(text, host, hs, 0, 1);
+        if (renamed_sheets) {
+            text = rewrite_formula_refs(text, [&](const ParsedRef& ref) {
+                ParsedRef mapped = ref;
+                if (ref.sheet) {
+                    if (const auto* target = wb.get_sheet(*ref.sheet)) mapped.sheet = excel_names.at(target->name);
+                }
+                return mapped;
+            });
+        }
         std::string body = text.size() > 1 && text[0] == '=' ? text.substr(1) : text;
         return formula_to_ooxml(body);
     };
@@ -2905,6 +2956,7 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
 
     for (size_t si = 0; si < names.size(); ++si) {
         const Sheet* sh = wb.get_sheet(names[si]);
+        const auto& excel_name = excel_names.at(sh->name);
         const uint64_t shift = has_header(sh->name) ? 1 : 0;
         // Cells are produced column by column but written row by row. One vector per row (instead of
         // a map node per cell) keeps a 4-million-cell sheet from costing seconds and gigabytes here.
@@ -3188,14 +3240,14 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             }
             x += "</autoFilter>";
             defined_names.push_back("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"" + std::to_string(si) +
-                                    "\" hidden=\"1\">" + xml_escape(sheet_ref(sh->name.substr(0, 31), {hr, sh->filter.c0}, {lr, sh->filter.c1})) +
+                                    "\" hidden=\"1\">" + xml_escape(sheet_ref(excel_name, {hr, sh->filter.c0}, {lr, sh->filter.c1})) +
                                     "</definedName>");
         }
         if (shift) {
             const uint32_t last_col = sh->columns.empty() ? 0 : static_cast<uint32_t>(sh->columns.size() - 1);
             defined_names.push_back(std::string("<definedName name=\"") + kSchemaHeaderName + "\" localSheetId=\"" +
                                     std::to_string(si) + "\" hidden=\"1\">" +
-                                    xml_escape(sheet_ref(sh->name.substr(0, 31), {0, 0}, {0, last_col})) + "</definedName>");
+                                    xml_escape(sheet_ref(excel_name, {0, 0}, {0, last_col})) + "</definedName>");
         }
         if (!sh->merges.empty()) {
             x += "<mergeCells count=\"" + std::to_string(sh->merges.size()) + "\">";
@@ -3269,7 +3321,9 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             x += "</hyperlinks>";
         }
         for (const auto& p : sh->pivots) {
-            sheet_rels += pivot_package.add(zip, *wb.get_sheet(p.source_sheet), p, has_header(p.source_sheet), shift);
+            if (const auto* source = wb.get_sheet(p.source_sheet)) {
+                sheet_rels += pivot_package.add(zip, *source, excel_names.at(source->name), p, has_header(source->name), shift);
+            }
         }
         if (!sh->charts.empty()) {
             const int d = ++drawing_count;
@@ -3283,7 +3337,8 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
             for (size_t k = 0; k < sh->charts.size(); ++k) {
                 const int cn = ++chart_count;
                 const std::string cpath = "xl/charts/chart" + std::to_string(cn) + ".xml";
-                extra_parts.emplace_back(cpath, chart_xml(wb, sh->name.substr(0, 31), sh->charts[k], shift));
+                const auto& chart = sh->charts[k];
+                extra_parts.emplace_back(cpath, chart_xml(wb.chart_data(sh->name, chart), excel_name, chart, shift));
                 chart_paths.push_back("/" + cpath);
                 drels += "<Relationship Id=\"rId" + std::to_string(k + 1) +
                          "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart" +
@@ -3352,13 +3407,12 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     std::string wbrels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
                          "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
     for (size_t i = 0; i < names.size(); ++i) {
-        std::string excel_name = names[i].substr(0, 31);
+        const auto& excel_name = excel_names.at(names[i]);
         wbx += "<sheet name=\"" + xml_escape(excel_name, true) + "\" sheetId=\"" + std::to_string(i + 1) +
                "\" r:id=\"rId" + std::to_string(i + 1) + "\"/>";
         wbrels += "<Relationship Id=\"rId" + std::to_string(i + 1) +
                   "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet" +
                   std::to_string(i + 1) + ".xml\"/>";
-        if (names[i].size() > 31) rep.warnings.push_back("Sheet name '" + names[i] + "' truncated to 31 characters for Excel");
     }
     wbx += "</sheets>";
     for (const auto& d : wb.defined_names()) {
@@ -3375,6 +3429,11 @@ XlsxExportReport export_xlsx(const Workbook& wb, std::vector<uint8_t>& out, cons
     wbx += "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>";
     if (!pivot_package.caches.empty()) wbx += "<pivotCaches>" + pivot_package.caches + "</pivotCaches>";
     wbx += "</workbook>";
+    if (!is_valid_utf8(wbx)) {
+        rep.ok = false;
+        rep.error = "Cannot export xl/workbook.xml: invalid UTF-8";
+        return rep;
+    }
     wbrels += pivot_package.workbook_rels;
     if (!wb.vba_project.empty())
         wbrels +=

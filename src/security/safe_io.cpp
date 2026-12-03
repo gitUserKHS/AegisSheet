@@ -71,16 +71,15 @@ std::string neutralize_csv_field(std::string_view field) {
     return std::string(field);
 }
 
-CsvImportReport import_csv_safe(
-    Workbook& wb,
-    const std::string& sheet_name,
-    std::span<const char> bytes,
-    const CsvImportOptions& opts) {
-    CsvImportReport rep;
+namespace {
+
+bool read_csv_records(std::span<const char> bytes, const CsvImportOptions& opts, CsvImportReport& rep,
+                      std::vector<std::vector<std::string>>& rows, size_t preview_rows = 0,
+                      bool partial_file = false) {
     if (bytes.size() > opts.max_file_bytes) {
         rep.ok = false;
         rep.error = "CSV exceeds maximum file size limit";
-        return rep;
+        return false;
     }
     // Excel's "CSV UTF-8" starts with a BOM; it is not part of the first header name
     if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
@@ -95,7 +94,7 @@ CsvImportReport import_csv_safe(
         if (!utf8 || !is_valid_utf8(*utf8)) {
             rep.ok = false;
             rep.error = "CSV is neither UTF-8 nor text in the system code page";
-            return rep;
+            return false;
         }
         converted = std::move(*utf8);
         bytes = std::span<const char>(converted.data(), converted.size());
@@ -104,7 +103,6 @@ CsvImportReport import_csv_safe(
     }
 
     // Parse RFC-4180 CSV with strict bounds via std::span<const char>
-    std::vector<std::vector<std::string>> rows;
     std::vector<std::string> current_row;
     std::string field;
     bool in_quotes = false;
@@ -131,7 +129,7 @@ CsvImportReport import_csv_safe(
                 if (current_row.size() > opts.max_columns) {
                     rep.ok = false;
                     rep.error = "CSV column count exceeds max_columns limit";
-                    return rep;
+                    return false;
                 }
             } else if (c == '\r' || c == '\n') {
                 if (c == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n') {
@@ -141,6 +139,7 @@ CsvImportReport import_csv_safe(
                 field.clear();
                 if (!(current_row.size() == 1 && current_row[0].empty())) {
                     rows.push_back(std::move(current_row));
+                    if (preview_rows && rows.size() == preview_rows) return true;
                 }
                 current_row.clear();
             } else {
@@ -150,20 +149,79 @@ CsvImportReport import_csv_safe(
         if (field.size() > opts.max_field_bytes) {
             rep.ok = false;
             rep.error = "CSV field exceeds max_field_bytes limit (possible DoS)";
-            return rep;
+            return false;
         }
     }
+    if (partial_file) return true; // the last record may be cut off by the preview byte limit
     if (in_quotes) {
         rep.ok = false;
         rep.error = "Malformed CSV: unterminated quoted field";
-        return rep;
+        return false;
     }
     if (!field.empty() || !current_row.empty()) {
         current_row.push_back(std::move(field));
         rows.push_back(std::move(current_row));
     }
+    return true;
+}
 
-    if (rows.empty()) {
+bool has_excess_fraction(std::string_view value) {
+    const size_t dot = value.find('.');
+    if (dot == std::string_view::npos) return false;
+    auto fraction = value.substr(dot + 1);
+    fraction = fraction.substr(0, fraction.find_first_not_of("0123456789"));
+    while (!fraction.empty() && fraction.back() == '0') fraction.remove_suffix(1);
+    return fraction.size() > 9;
+}
+
+ParseResult parse_csv_value(std::string_view raw, StrongType type, const Unit& unit) {
+    if (type == StrongType::Decimal128 && has_excess_fraction(raw)) {
+        return {false, CellValue::from_error(ErrorCode::TypeError), "Decimal128 stores up to 9 fractional digits"};
+    }
+    if (type == StrongType::Any) {
+        auto parsed = parse_strict_value(raw, type, unit);
+        if (!parsed.value.is_double()) return parsed;
+        auto decimal = parse_csv_value(raw, StrongType::Decimal128, unit);
+        if (decimal.ok) return decimal;
+        return {true, CellValue::from_string(std::string(raw)), ""};
+    }
+    return parse_strict_value(raw, type, unit);
+}
+
+} // namespace
+
+std::vector<std::vector<std::string>> preview_csv_file(const std::string& file_path) {
+    std::ifstream input(utf8_to_fs_path(file_path), std::ios::binary);
+    if (!input) return {};
+    std::vector<char> bytes(256 * 1024);
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<size_t>(input.gcount()));
+    const bool partial = input.peek() != std::char_traits<char>::eof();
+    if (partial && !is_valid_utf8({bytes.data(), bytes.size()})) {
+        // A UTF-8 code point crossing the byte limit must not trigger ANSI detection.
+        for (size_t trim = 1; trim <= 3 && trim < bytes.size(); ++trim) {
+            if (is_valid_utf8({bytes.data(), bytes.size() - trim})) {
+                bytes.resize(bytes.size() - trim);
+                break;
+            }
+        }
+    }
+    CsvImportReport rep;
+    std::vector<std::vector<std::string>> rows;
+    read_csv_records(bytes, {}, rep, rows, 3, partial);
+    return rows;
+}
+
+CsvImportReport import_csv_safe(
+    Workbook& wb,
+    const std::string& sheet_name,
+    std::span<const char> bytes,
+    const CsvImportOptions& opts) {
+    CsvImportReport rep;
+    std::vector<std::vector<std::string>> rows;
+    if (!read_csv_records(bytes, opts, rep, rows)) return rep;
+
+    if (rows.empty() && opts.column_types.empty()) {
         wb.create_or_replace_sheet(sheet_name, {});
         return rep;
     }
@@ -172,6 +230,11 @@ CsvImportReport import_csv_safe(
     uint32_t ncols = 0;
     for (const auto& r : rows) {
         ncols = std::max(ncols, static_cast<uint32_t>(r.size()));
+    }
+    if (!opts.column_types.empty() && opts.column_types.rbegin()->first >= ncols) {
+        rep.ok = false;
+        rep.error = "A column type was specified for a column outside the CSV";
+        return rep;
     }
 
     std::vector<std::string> headers(ncols);
@@ -269,9 +332,29 @@ CsvImportReport import_csv_safe(
         ColumnSchema cs;
         cs.name = headers[c];
         cs.type = StrongType::Any;
+        const auto override_type = opts.column_types.find(c);
+        if (override_type != opts.column_types.end() && contract_of[c] >= 0 &&
+            override_type->second != contract[static_cast<size_t>(contract_of[c])].type) {
+            rep.ok = false;
+            rep.error = "The selected type differs from the data contract for column '" + cs.name + "'";
+            return rep;
+        }
         if (contract_of[c] >= 0) {
             cs = contract[static_cast<size_t>(contract_of[c])];
             cs.name = headers[c];
+            schemas.push_back(std::move(cs));
+            continue;
+        }
+        if (override_type != opts.column_types.end()) {
+            cs.type = override_type->second;
+            for (size_t r = start_row; r < rows.size(); ++r) {
+                if (keep[r] && c < rows[r].size() && !parse_csv_value(rows[r][c], cs.type, {}).ok) {
+                    rep.ok = false;
+                    rep.error = "Value in CSV record " + std::to_string(r + 1) + ", column '" + cs.name +
+                                "' does not fit " + std::string(to_string(cs.type));
+                    return rep;
+                }
+            }
             schemas.push_back(std::move(cs));
             continue;
         }
@@ -279,10 +362,10 @@ CsvImportReport import_csv_safe(
         if (opts.infer_schema && start_row < rows.size()) {
             bool all_empty = true;
             bool all_int = true;
-            bool all_double = true;
+            bool all_decimal = true;
             bool all_date = true;
             bool any_leading_zero_code = false;
-            bool any_unit = false; // "-50 kg": an Int64/Double column would keep -50 and drop the unit
+            bool any_unit = false; // typed numeric storage would drop inline units
 
             for (size_t r = start_row; r < rows.size(); ++r) {
                 if (!keep[r] || c >= rows[r].size()) continue;
@@ -296,9 +379,9 @@ CsvImportReport import_csv_safe(
                 if (!IsoDate::parse(v).has_value()) all_date = false;
                 auto pr_int = parse_strict_value(v, StrongType::Int64);
                 if (!pr_int.ok) all_int = false;
-                if (pr_int.ok && !pr_int.value.unit.is_empty()) any_unit = true;
-                auto pr_dbl = parse_strict_value(v, StrongType::Double);
-                if (!pr_dbl.ok) all_double = false;
+                auto pr_decimal = parse_csv_value(v, StrongType::Decimal128, {});
+                if (!pr_decimal.ok) all_decimal = false;
+                if (pr_decimal.ok && !pr_decimal.value.unit.is_empty()) any_unit = true;
             }
 
             if (!all_empty) {
@@ -306,7 +389,7 @@ CsvImportReport import_csv_safe(
                 else if (any_unit) cs.type = StrongType::Any; // keeps each value with its own unit
                 else if (all_date) cs.type = StrongType::IsoDate;
                 else if (all_int) cs.type = StrongType::Int64;
-                else if (all_double) cs.type = StrongType::Double;
+                else if (all_decimal) cs.type = StrongType::Decimal128;
                 else cs.type = StrongType::String;
             }
         }
@@ -327,7 +410,10 @@ CsvImportReport import_csv_safe(
         for (uint32_t c = 0; c < rows[r].size(); ++c) {
             const std::string& cell_str = rows[r][c];
             if (cell_str.empty()) continue;
-            auto pr = parse_strict_value(cell_str, sh->columns[c].schema.type, sh->columns[c].schema.unit);
+            const auto& schema = sh->columns[c].schema;
+            auto pr = contract_of[c] >= 0 && schema.type != StrongType::Any
+                ? parse_strict_value(cell_str, schema.type, schema.unit)
+                : parse_csv_value(cell_str, schema.type, schema.unit);
             if (pr.ok) {
                 sh->columns[c].set_value(out_r, pr.value);
             } else {

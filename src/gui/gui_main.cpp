@@ -1078,6 +1078,11 @@ public:
         status_msg_ = "Excel 파일로 저장했습니다: " + path +
                       (has_enc && !opts.include_decrypted ? " (암호화 열은 [ENCRYPTED]로 기록)" : "") +
                       " - 형식/단위/암호화/기록 등 AegisSheet 전용 정보는 .aegis에만 보존됩니다";
+        if (!rep.warnings.empty() && !smoke_test_) {
+            std::string details;
+            for (const auto& warning : rep.warnings) details += "• " + warning + "\n";
+            MessageBoxW(hwnd_, utf8_to_wide(details).c_str(), L"Excel 내보내기 참고", MB_ICONINFORMATION);
+        }
         return true;
     }
 
@@ -1151,15 +1156,63 @@ public:
         std::filesystem::path fp(utf8_to_wide(path));
         std::string sheet = wide_to_utf8(fp.stem().wstring());
         if (sheet.empty()) sheet = "Imported";
+        aegis::security::CsvImportOptions opts;
         if (!smoke_test_) {
-            auto chosen = aegis::gui::prompt_text_dialog(
-                hwnd_, L"CSV 가져오기", L"가져올 시트 이름:", sheet, false);
-            if (!chosen || aegis::trim_sv(*chosen).empty()) return;
-            sheet = std::string(aegis::trim_sv(*chosen));
+            using Field = aegis::gui::FormField;
+            std::vector<Field> fields = {
+                {Field::Kind::Text, L"가져올 시트 이름", sheet},
+                {Field::Kind::Check, L"첫 행을 머리글로 사용", {}, {}, 0, true},
+                {Field::Kind::Text, L"열 형식 지정 (선택)"},
+                {Field::Kind::Info, L"열 번호로 지정합니다. 예: 1=Text, 3=Decimal128\n빈 칸이면 형식을 자동으로 감지합니다."}
+            };
+            const auto rows = aegis::security::preview_csv_file(path);
+            for (size_t row = 0; row < rows.size(); ++row) {
+                std::wstring sample = std::to_wstring(row + 1) + L"행: ";
+                for (size_t col = 0; col < std::min<size_t>(rows[row].size(), 5); ++col) {
+                    if (col > 0) sample += L" | ";
+                    auto value = aegis::utf8_to_u32(rows[row][col]);
+                    const bool clipped = value.size() > 12;
+                    value.resize(std::min<size_t>(value.size(), 12));
+                    for (auto& ch : value) {
+                        if (ch < U' ') ch = U' ';
+                    }
+                    sample += utf8_to_wide(aegis::u32_to_utf8(value));
+                    if (clipped) sample += L"…";
+                }
+                if (rows[row].size() > 5) sample += L" | …";
+                fields.push_back({Field::Kind::Info, std::move(sample)});
+            }
+            for (;;) {
+                if (aegis::gui::form_dialog(hwnd_, L"CSV 가져오기", fields) < 0) return;
+                sheet = std::string(aegis::trim_sv(fields[0].text));
+                opts.has_header = fields[1].checked;
+                opts.column_types.clear();
+                auto types = aegis::trim_sv(fields[2].text);
+                bool valid = !sheet.empty();
+                while (valid && !types.empty()) {
+                    const size_t comma = types.find(',');
+                    const auto entry = types.substr(0, comma);
+                    const size_t equal = entry.find('=');
+                    if (equal == std::string_view::npos) { valid = false; break; }
+                    const auto index = aegis::trim_sv(entry.substr(0, equal));
+                    unsigned col = 0;
+                    const auto [end, ec] = std::from_chars(index.data(), index.data() + index.size(), col);
+                    const auto type = aegis::parse_strong_type(entry.substr(equal + 1));
+                    valid = ec == std::errc{} && end == index.data() + index.size() &&
+                            col > 0 && col <= opts.max_columns && type.has_value() &&
+                            opts.column_types.emplace(col - 1, *type).second;
+                    if (comma == std::string_view::npos) break;
+                    types = aegis::trim_sv(types.substr(comma + 1));
+                    if (types.empty()) valid = false;
+                }
+                if (valid) break;
+                MessageBoxW(hwnd_, L"시트 이름과 열 형식을 확인하세요. 예: 1=Text, 3=Decimal128",
+                            L"CSV 가져오기", MB_ICONWARNING);
+            }
         }
         std::lock_guard<std::recursive_mutex> lk(gk_.mutex());
         auto snap = wb_.capture_snapshot();
-        auto rep = aegis::security::import_csv_file_safe(wb_, sheet, path);
+        auto rep = aegis::security::import_csv_file_safe(wb_, sheet, path, opts);
         if (!rep.ok) {
             status_msg_ = "CSV 가져오기 오류: " + rep.error;
             if (!smoke_test_) MessageBoxW(hwnd_, utf8_to_wide(rep.error).c_str(), L"CSV 오류", MB_ICONERROR);
@@ -1235,11 +1288,17 @@ public:
             scroll_col_ = 0;
             dirty_ = true;
             status_msg_ = "JSONL 스트리밍 로드 완료: " + std::to_string(rep.rows_loaded) + "행, " +
-                          std::to_string(rep.cols_created) + "열 (" +
+                          std::to_string(rep.cols_created) + "열, 건너뜀 " +
+                          std::to_string(rep.malformed_lines_skipped) + "행 (" +
                           std::to_string(static_cast<int>(rep.elapsed_ms)) + "ms)";
         }
         sync_formula_bar();
         update_title();
+        if (!rep.warnings.empty() && !smoke_test_) {
+            std::string details = status_msg_ + "\n\n";
+            for (const auto& warning : rep.warnings) details += "• " + warning + "\n";
+            MessageBoxW(hwnd_, utf8_to_wide(details).c_str(), L"JSONL 가져오기 참고", MB_ICONINFORMATION);
+        }
         scan_pii_for_sheet(active_sheet_);
     }
 
@@ -2694,9 +2753,11 @@ public:
     }
 
     void set_inspector(bool open, InspectorTab t) {
+        const bool changed = inspector_open_ != open;
         inspector_open_ = open;
         tab_ = t;
         layout_child_controls();
+        if (changed) save_settings();
     }
 
     // ------------------------------------------------------------------------
@@ -4838,6 +4899,7 @@ public:
         if (on_splitter(mx, my)) {
             inspector_ratio_ = 0.62f;
             layout_child_controls();
+            save_settings();
             return;
         }
         if (mx < 64.0f && my > body_top()) {
@@ -5158,6 +5220,7 @@ public:
         if (dragging_split_) {
             dragging_split_ = false;
             ReleaseCapture();
+            save_settings();
             return;
         }
         if (dragging_rows_ || dragging_cols_) {
@@ -5506,13 +5569,25 @@ public:
             else if (l == "theme=dark") light_theme_ = false;
             else if (l == "auto_update=off") auto_update_ = false;
             else if (l == "auto_update=on") auto_update_ = true;
+            else if (l == "inspector=open") inspector_open_ = true;
+            else if (l == "inspector=closed") inspector_open_ = false;
+            else if (l.starts_with("inspector_ratio=")) {
+                const auto ratio = std::string_view(l).substr(std::string_view("inspector_ratio=").size());
+                float value = 0;
+                const auto [end, ec] = std::from_chars(ratio.data(), ratio.data() + ratio.size(), value);
+                if (ec == std::errc{} && end == ratio.data() + ratio.size() && std::isfinite(value)) {
+                    inspector_ratio_ = std::clamp(value, 0.30f, 0.88f);
+                }
+            }
         }
     }
     void save_settings() {
         if (smoke_test_) return;
         write_lines(settings_dir() / L"settings.txt", {
             light_theme_ ? "theme=light" : "theme=dark",
-            auto_update_ ? "auto_update=on" : "auto_update=off"
+            auto_update_ ? "auto_update=on" : "auto_update=off",
+            inspector_open_ ? "inspector=open" : "inspector=closed",
+            "inspector_ratio=" + std::to_string(inspector_ratio_)
         });
     }
     void stop_background_tasks() {
@@ -8541,7 +8616,7 @@ private:
     uint32_t scroll_col_ = 0;
     uint64_t last_vis_rows_ = 20;
     uint32_t last_vis_cols_ = 6;
-    bool inspector_open_ = true;
+    bool inspector_open_ = false;
     InspectorTab tab_ = InspectorTab::DagAndDebug;
     size_t hist_cursor_ = 0;
     std::string sql_query_ = "SELECT * FROM Sheet1 LIMIT 25";

@@ -30,6 +30,8 @@ struct CsvImportOptions {
     // contract are not loaded; they go to `_Quarantine_<Sheet>` with their record number and reason.
     std::vector<ColumnSchema> contract;
     bool reuse_sheet_contract = true;
+    // Zero-based column indexes. Explicit types are checked before replacing the target sheet.
+    std::map<uint32_t, StrongType> column_types;
 };
 
 struct CsvImportReport {
@@ -50,6 +52,9 @@ struct CsvImportReport {
 
 [[nodiscard]] bool is_formula_injection_payload(std::string_view field) noexcept;
 [[nodiscard]] std::string neutralize_csv_field(std::string_view field);
+
+// Preview complete records from a bounded file prefix, including the possible header.
+[[nodiscard]] std::vector<std::vector<std::string>> preview_csv_file(const std::string& file_path);
 
 CsvImportReport import_csv_safe(
     Workbook& wb,

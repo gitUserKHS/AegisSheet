@@ -120,26 +120,23 @@ public:
         s_ = line;
         pos_ = 0;
         row_idx_ = row_idx;
-        wrote_any_ = false;
         prefix_buf_.clear();
-        row_cols_.clear();
+        row_.clear();
+        staged_name_bytes_ = 0;
+        expanded_too_far_ = false;
         skip_ws();
         bool ok = pos_ < s_.size() && s_[pos_] == '{' && parse_object(0);
         if (ok) {
             skip_ws();
-            ok = (pos_ == s_.size());
+            ok = pos_ == s_.size() && !expanded_too_far_;
         }
-        if (!ok) {
-            // Cells are written while parsing; a line that turns out malformed must not leave
-            // half a record behind for the next line (which reuses this row) to merge into.
-            for (uint32_t ci : row_cols_) sheet_.columns[ci].set_value(row_idx_, CellValue::empty());
-            row_cols_.clear();
-            wrote_any_ = false;
+        if (ok) {
+            for (const auto& field : row_) {
+                commit_cell(field.name, field.value, field.type_bit);
+            }
         }
         return ok;
     }
-
-    [[nodiscard]] bool wrote_any() const noexcept { return wrote_any_; }
 
 private:
     static constexpr uint32_t kMaxRawSkipDepth = 64;
@@ -358,10 +355,20 @@ private:
         }
     }
 
-    void write_cell(const std::string& col_name, const CellValue& val, uint8_t type_bit) {
+    void stage_cell(const std::string& name, CellValue value, uint8_t type_bit) {
+        // Repeating a long object prefix must not inflate a bounded input line without limit.
+        if (name.size() > opts_.max_line_bytes - staged_name_bytes_) {
+            expanded_too_far_ = true;
+            return;
+        }
+        staged_name_bytes_ += name.size();
+        row_.push_back({name, std::move(value), type_bit});
+    }
+
+    void commit_cell(const std::string& col_name, const CellValue& val, uint8_t type_bit) {
         const StrongType incoming = type_for_bit(type_bit);
         int32_t ci = get_or_create_column(col_name, incoming);
-        if (ci < 0) return;
+        if (ci < 0 || type_bit == 0) return; // null creates the column and leaves the cell empty
         Column& col = sheet_.columns[static_cast<size_t>(ci)];
         uint8_t& seen = col_types_[static_cast<size_t>(ci)];
 
@@ -376,8 +383,6 @@ private:
         col.set_value(row_idx_, val);
         seen |= type_bit;
         if (val.is_int() && !fits_double_exactly(std::get<int64_t>(val.data))) seen |= kSeenBigInt;
-        row_cols_.push_back(static_cast<uint32_t>(ci));
-        wrote_any_ = true;
     }
 
     bool parse_number_value(const std::string& col_name) {
@@ -391,12 +396,12 @@ private:
             int64_t iv = 0;
             auto [p, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), iv);
             if (ec == std::errc{} && p == tok.data() + tok.size()) {
-                write_cell(col_name, CellValue::from_int(iv), kTypeInt);
+                stage_cell(col_name, CellValue::from_int(iv), kTypeInt);
                 return true;
             }
         }
         if (is_exact_decimal_token(tok)) {
-            write_cell(col_name, CellValue::from_decimal(Decimal128::from_string(tok)), kTypeDecimal);
+            stage_cell(col_name, CellValue::from_decimal(Decimal128::from_string(tok)), kTypeDecimal);
             return true;
         }
         double dv = 0.0;
@@ -404,7 +409,7 @@ private:
         if (ec != std::errc{} || p != tok.data() + tok.size() || !std::isfinite(dv)) {
             return false;
         }
-        write_cell(col_name, CellValue::from_double(dv), kTypeDouble);
+        stage_cell(col_name, CellValue::from_double(dv), kTypeDouble);
         return true;
     }
 
@@ -436,8 +441,17 @@ private:
                 return false;
             }
 
-            if (saved_prefix_len > 0) prefix_buf_.push_back('.');
-            prefix_buf_.append(key_buf_);
+            if (depth > 0) prefix_buf_.push_back('.');
+            if (opts_.flatten_nested) {
+                // Unescaped dots delimit segments. Escape literal dots and backslashes in keys.
+                if (key_buf_.empty()) prefix_buf_ += "\\0";
+                for (char ch : key_buf_) {
+                    if (ch == '.' || ch == '\\') prefix_buf_.push_back('\\');
+                    prefix_buf_.push_back(ch);
+                }
+            } else {
+                prefix_buf_.append(key_buf_);
+            }
 
             char c = s_[pos_];
             bool ok = true;
@@ -449,7 +463,7 @@ private:
                     ok = skip_value_raw(0);
                     if (ok) {
                         val_buf_.assign(s_.data() + raw_start, pos_ - raw_start);
-                        write_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
+                        stage_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
                     }
                 }
             } else if (c == '[') {
@@ -457,33 +471,32 @@ private:
                 ok = skip_value_raw(0);
                 if (ok) {
                     val_buf_.assign(s_.data() + raw_start, pos_ - raw_start);
-                    write_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
+                    stage_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
                 }
             } else if (c == '"') {
                 ok = parse_json_string(val_buf_);
                 if (ok) {
                     // Preserve exact string without anti-mangling coercion ("00123", "1-2", etc.)
-                    write_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
+                    stage_cell(prefix_buf_, CellValue::from_string(val_buf_), kTypeString);
                 }
             } else if (c == 't') {
                 if (s_.substr(pos_, 4) == "true") {
                     pos_ += 4;
-                    write_cell(prefix_buf_, CellValue::from_bool(true), kTypeBool);
+                    stage_cell(prefix_buf_, CellValue::from_bool(true), kTypeBool);
                 } else {
                     ok = false;
                 }
             } else if (c == 'f') {
                 if (s_.substr(pos_, 5) == "false") {
                     pos_ += 5;
-                    write_cell(prefix_buf_, CellValue::from_bool(false), kTypeBool);
+                    stage_cell(prefix_buf_, CellValue::from_bool(false), kTypeBool);
                 } else {
                     ok = false;
                 }
             } else if (c == 'n') {
                 if (s_.substr(pos_, 4) == "null") {
                     pos_ += 4;
-                    // Ensure column exists even if first value is null, leave cell sparse (empty)
-                    (void)get_or_create_column(prefix_buf_);
+                    stage_cell(prefix_buf_, CellValue::empty(), 0);
                 } else {
                     ok = false;
                 }
@@ -517,11 +530,17 @@ private:
     std::string_view s_;
     size_t pos_ = 0;
     uint64_t row_idx_ = 0;
-    bool wrote_any_ = false;
     std::string prefix_buf_;
     std::string key_buf_;
     std::string val_buf_;
-    std::vector<uint32_t> row_cols_; // columns written for the current line (rolled back if it is malformed)
+    struct Field {
+        std::string name;
+        CellValue value;
+        uint8_t type_bit;
+    };
+    std::vector<Field> row_;
+    size_t staged_name_bytes_ = 0;
+    bool expanded_too_far_ = false;
 };
 
 } // namespace

@@ -1054,6 +1054,38 @@ bool test_deflate_decoder() {
 }
 
 // 24. .xlsx export -> import round trip (values, types, formulas, units, headers, encryption)
+bool test_xlsx_unicode_sheet_names() {
+    using namespace aegis;
+    Workbook wb;
+    const std::string korean = "가나다라마바사아자차카타";
+    const std::string base(31, 'x');
+    const std::string long_name = base + "A";
+    wb.create_sheet(korean, {{"A", StrongType::Any, {}, false, ""}});
+    wb.create_sheet(long_name, {{"A", StrongType::Any, {}, false, ""}});
+    wb.create_sheet(base + "B", {{"A", StrongType::Any, {}, false, ""}});
+    wb.create_sheet("Summary", {{"A", StrongType::Any, {}, false, ""}});
+    EXPECT_TRUE(wb.set_cell(korean, {0, 0}, "17").ok);
+    EXPECT_TRUE(wb.set_cell(long_name, {0, 0}, "6").ok);
+    EXPECT_TRUE(wb.set_cell(base + "B", {0, 0}, "4").ok);
+    EXPECT_TRUE(wb.set_cell("Summary", {0, 0}, "=" + quote_sheet_name_if_needed(korean) + "!A1+" +
+                            quote_sheet_name_if_needed(long_name) + "!A1+" +
+                            quote_sheet_name_if_needed(base + "B") + "!A1").ok);
+    std::vector<uint8_t> bytes;
+    const auto ex = io::export_xlsx(wb, bytes);
+    EXPECT_TRUE(ex.ok);
+    EXPECT_EQ(ex.warnings.size(), size_t(2));
+    Workbook back;
+    const auto im = io::import_xlsx(back, bytes);
+    EXPECT_TRUE(im.ok);
+    EXPECT_EQ(im.sheets.size(), size_t(4));
+    EXPECT_EQ(im.formulas_as_values, 0ULL);
+    EXPECT_TRUE(back.get_sheet(korean) != nullptr);
+    EXPECT_TRUE(back.get_sheet(base) != nullptr);
+    EXPECT_TRUE(back.get_sheet(base.substr(0, 29) + "_2") != nullptr);
+    EXPECT_EQ(disp(back, "Summary", 0, 0), "27");
+    return true;
+}
+
 bool test_xlsx_roundtrip() {
     aegis::Workbook wb = aegis::create_demo_workbook();
     aegis::security::CryptoKeyStore ks;
@@ -3226,6 +3258,61 @@ bool test_smart_outline_kpi_and_mcp_briefing() {
 }
 
 // 44. Phase 4.1: 500k-Row Streaming JSONL Import (Flatten / Raw JSON) & Dynamic SQL View Binding
+bool test_csv_header_and_exact_decimals() {
+    using namespace aegis;
+    const std::string csv =
+        "00123,123456789.123456789,0.0000000001\n"
+        "00124,9007199254740993.01,0.0000000002\n";
+    security::CsvImportOptions opts;
+    opts.has_header = false;
+    Workbook wb;
+    auto rep = security::import_csv_safe(wb, "CSV", {csv.data(), csv.size()}, opts);
+    EXPECT_TRUE(rep.ok);
+    EXPECT_EQ(rep.rows_loaded, 2ULL);
+    const auto* sh = wb.get_sheet("CSV");
+    EXPECT_EQ(sh->columns[1].schema.type, StrongType::Decimal128);
+    EXPECT_EQ(wb.capture_raw_state("CSV", {0, 0}).raw_input, "00123");
+    EXPECT_EQ(wb.capture_raw_state("CSV", {0, 1}).raw_input, "123456789.123456789");
+    EXPECT_EQ(wb.capture_raw_state("CSV", {1, 1}).raw_input, "9007199254740993.01");
+    EXPECT_EQ(std::get<std::string>(sh->columns[2].get_raw_non_formula_value(0).data), "0.0000000001");
+    EXPECT_EQ(sh->columns[2].schema.type, StrongType::String);
+    opts.column_types.emplace(1, StrongType::String);
+    rep = security::import_csv_safe(wb, "CSV", {csv.data(), csv.size()}, opts);
+    EXPECT_TRUE(rep.ok);
+    EXPECT_EQ(wb.get_sheet("CSV")->columns[1].schema.type, StrongType::String);
+    opts.column_types.emplace(2, StrongType::Decimal128);
+    rep = security::import_csv_safe(wb, "CSV", {csv.data(), csv.size()}, opts);
+    EXPECT_TRUE(!rep.ok);
+    EXPECT_EQ(std::get<std::string>(wb.get_sheet("CSV")->columns[2].get_raw_non_formula_value(0).data),
+              "0.0000000001");
+    return true;
+}
+
+bool test_jsonl_distinct_paths_and_invalid_rows() {
+    using namespace aegis;
+    std::istringstream input(
+        "{\"customer.id\":\"flat-01\",\"customer\":{\"id\":\"nested-01\"},\"qty\":10}\n"
+        "{\"qty\":\"bad\",\"phantom\":99,\n"
+        "{\"customer\":{\"id\":\"nested-02\"},\"customer.id\":\"flat-02\",\"qty\":20}\n");
+    Workbook wb;
+    const auto rep = io::import_jsonl_stream(wb, "JSON", input);
+    EXPECT_TRUE(rep.ok);
+    EXPECT_EQ(rep.rows_loaded, 2ULL);
+    EXPECT_EQ(rep.malformed_lines_skipped, 1ULL);
+    EXPECT_EQ(rep.cols_created, 3U);
+    EXPECT_TRUE(!rep.warnings.empty() && rep.warnings.front().find("line 2") != std::string::npos);
+    const auto* sh = wb.get_sheet("JSON");
+    EXPECT_EQ(sh->find_column_index("phantom"), -1);
+    EXPECT_EQ(sh->columns[2].schema.type, StrongType::Int64);
+    EXPECT_EQ(sh->columns[0].schema.name, "customer\\.id");
+    EXPECT_EQ(sh->columns[1].schema.name, "customer.id");
+    EXPECT_EQ(disp(wb, "JSON", 0, 0), "flat-01");
+    EXPECT_EQ(disp(wb, "JSON", 0, 1), "nested-01");
+    EXPECT_EQ(disp(wb, "JSON", 1, 0), "flat-02");
+    EXPECT_EQ(disp(wb, "JSON", 1, 1), "nested-02");
+    return true;
+}
+
 bool test_jsonl_streaming_and_sql_binding() {
     namespace fs = std::filesystem;
     const fs::path jsonl_path = fs::temp_directory_path() / "aegis_test_500k.jsonl";
@@ -5885,6 +5972,7 @@ int main() {
     run_test("22. Lossless Numbers (Save/Undo/Schema)", test_lossless_numbers);
     run_test("23. DEFLATE Decoder & Bomb Guard", test_deflate_decoder);
     run_test("24. XLSX Export/Import Round-Trip", test_xlsx_roundtrip);
+    run_test("XLSX Unicode sheet names and cross-sheet formulas", test_xlsx_unicode_sheet_names);
     run_test("25. Formatting / Cond. Format / Filter / Charts", test_presentation_layer);
     run_test("26. Dynamic Arrays & Column Insert/Delete", test_dynamic_arrays_and_columns);
     run_test("27. XLSX Rich Round-Trip & Compression", test_xlsx_rich_roundtrip);
@@ -5906,6 +5994,8 @@ int main() {
     run_test("42. AVX2 Scientific Profiler: 1M Rows, Outliers, Duplicates, Correlation & Crypto", test_avx2_scientific_profiler_and_security);
     run_test("43. Smart Explorer: Outline Folding, 500k KPI Bar & MCP Scientific Briefing", test_smart_outline_kpi_and_mcp_briefing);
     run_test("44. Streaming JSONL (500k Rows), SQL GROUP BY & Dynamic View Binding", test_jsonl_streaming_and_sql_binding);
+    run_test("CSV header selection and lossless decimal inference", test_csv_header_and_exact_decimals);
+    run_test("JSONL distinct field paths and malformed records", test_jsonl_distinct_paths_and_invalid_rows);
     run_test("45. WASM UDF (=WASM.FUNC), Decimal128 ABI, #WASM_LIMIT! & SHA-256 Integrity", test_wasm_udf_workflow_and_sha256);
     run_test("46. Review fixes: no plaintext digests in history, CSV formula-injection guard", test_phase2_review_fixes);
     run_test("47. Review fixes: optimizer verify-then-apply, Tidy fill-down & per-column totals, Pearson", test_phase3_review_fixes);
