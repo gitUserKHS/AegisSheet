@@ -3630,7 +3630,8 @@ ChartData Workbook::chart_data(std::string_view sheet_name, const ChartSpec& ch)
             ChartSeries s;
             s.col = first_cat_c;
             s.row = r;
-            s.name = out.category_col ? val(r, c0).to_display_string(false) : ("계열" + std::to_string(sidx));
+            const auto index = r - first_series_r;
+            s.name = index < ch.series_names.size() && !ch.series_names[index].empty() ? ch.series_names[index] : out.category_col ? val(r, c0).to_display_string(false) : ("계열" + std::to_string(sidx));
             for (uint32_t c : cat_cols) {
                 if (c < sh->columns.size() && sh->columns[c].schema.encrypted) out.has_encrypted = true;
                 CellValue v = val(r, c);
@@ -3677,7 +3678,12 @@ ChartData Workbook::chart_data(std::string_view sheet_name, const ChartSpec& ch)
         if (c < sh->columns.size() && sh->columns[c].schema.encrypted) out.has_encrypted = true;
         ChartSeries s;
         s.col = c;
-        if (out.header_row) {
+        const auto index = c - first_series;
+        if (index < ch.series_names.size() && !ch.series_names[index].empty()) {
+            s.name = ch.series_names[index];
+        } else if (!out.header_row && r0 && val(r0 - 1, c).is_string() && !val(r0 - 1, c).to_display_string(false).empty()) {
+            s.name = val(r0 - 1, c).to_display_string(false);
+        } else if (out.header_row) {
             s.name = val(r0, c).to_display_string(false);
         } else if (c < sh->columns.size() && !sh->columns[c].schema.name.empty() &&
                    sh->columns[c].schema.name != default_column_label(c)) {

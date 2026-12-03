@@ -246,6 +246,7 @@ enum MenuCmd {
     CMD_CHART_TOGGLE_LEGEND,
     CMD_CHART_TOGGLE_GRID,
     CMD_CHART_SWITCH_RC,
+    CMD_FORMAT_FONT = 2900,
     CMD_RECENT_BASE = 3000, // + index into the recent-files list
     CMD_TB_BASE = 3100      // + hit id: toolbar buttons that did not fit (the » menu)
 };
@@ -629,13 +630,13 @@ public:
     static constexpr float kToolbarH = 76.0f; // two rows: file/edit tools + formatting tools
 
     // ---- Cell-text formats keyed by (bold, italic, alignment) ----
-    IDWriteTextFormat* cell_format(bool bold, bool italic, int align /*0 left,1 center,2 right*/, bool wrap = false) {
-        const int key = (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2) | (wrap ? 16 : 0);
+    IDWriteTextFormat* cell_format(bool bold, bool italic, int align, bool wrap = false, const std::string& family = {}, int tenths = 0) {
+        const auto key = std::make_tuple(family, tenths, (bold ? 1 : 0) | (italic ? 2 : 0) | (align << 2) | (wrap ? 16 : 0));
         if (auto it = fmt_cache_.find(key); it != fmt_cache_.end()) return it->second;
         IDWriteTextFormat* f = nullptr;
-        if (FAILED(dw_factory_->CreateTextFormat(L"Malgun Gothic", nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+        if (FAILED(dw_factory_->CreateTextFormat(family.empty() ? L"Malgun Gothic" : utf8_to_wide(family).c_str(), nullptr, bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
                                                  italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
-                                                 DWRITE_FONT_STRETCH_NORMAL, 11.5f * zoom_, L"ko-kr", &f)) || !f) {
+                                                 DWRITE_FONT_STRETCH_NORMAL, (tenths ? tenths / 7.5f : 11.5f) * zoom_, L"ko-kr", &f)) || !f) {
             return txt_small_;
         }
         f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -3415,7 +3416,7 @@ public:
                 if (st.align == aegis::HAlign::Center) align = 1;
                 else if (st.align == aegis::HAlign::Right) align = 2;
                 else if (st.align == aegis::HAlign::General && (cv.is_numeric() || cv.is_date())) align = 2;
-                IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align, st.wrap);
+                IDWriteTextFormat* fmt = cell_format(st.bold, st.italic, align, st.wrap, st.font_name, st.font_tenths);
                 const std::wstring wtxt = utf8_to_wide(disp);
                 // Crisp vertical centering for single-line cells at every zoom level. Wrapped text that
                 // fits the row is centred the same way (a one-line label in a short row was cut off at
@@ -3481,9 +3482,9 @@ public:
                         auto pad = [](std::wstring w) { std::replace(w.begin(), w.end(), L' ', L'\u2007'); return w; };
                         const std::wstring lw = utf8_to_wide(disp.substr(0, *fill_at));
                         const std::wstring rw = pad(utf8_to_wide(disp.substr(*fill_at)));
-                        rt_->DrawText(lw.c_str(), static_cast<UINT32>(lw.size()), cell_format(st.bold, st.italic, 0, false), trc, tbr,
+                        rt_->DrawText(lw.c_str(), static_cast<UINT32>(lw.size()), cell_format(st.bold, st.italic, 0, false, st.font_name, st.font_tenths), trc, tbr,
                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        rt_->DrawText(rw.c_str(), static_cast<UINT32>(rw.size()), cell_format(st.bold, st.italic, 2, false), trc, tbr,
+                        rt_->DrawText(rw.c_str(), static_cast<UINT32>(rw.size()), cell_format(st.bold, st.italic, 2, false, st.font_name, st.font_tenths), trc, tbr,
                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         continue;
                     }
@@ -3536,7 +3537,7 @@ public:
                     if (style.align == aegis::HAlign::Center) malign = 1;
                     else if (style.align == aegis::HAlign::Right) malign = 2;
                     else if (style.align == aegis::HAlign::General && (value.is_numeric() || value.is_date())) malign = 2;
-                    IDWriteTextFormat* mfmt = cell_format(style.bold, style.italic, malign, style.wrap);
+                    IDWriteTextFormat* mfmt = cell_format(style.bold, style.italic, malign, style.wrap, style.font_name, style.font_tenths);
                     const std::wstring mw = utf8_to_wide(text);
                     rt_->DrawText(mw.c_str(), static_cast<UINT32>(mw.size()), mfmt, tr, mtbr, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 });
@@ -4195,6 +4196,11 @@ public:
     }
     void draw_fill() {
         auto [s, e] = selection_bounds();
+        if (s == e) {
+            if (auto sh = wb_.get_sheet(active_sheet_)) {
+                if (auto merge = sh->merge_at(s)) { s = merge->start; e = merge->end; }
+            }
+        }
         handle_ = {};
         tag_ = {};
         // The outline is drawn pane by pane, so a selection crossing the freeze line stays continuous and the
@@ -4284,7 +4290,7 @@ public:
             auto st = wb_.effective_style(active_sheet_, {r, col}, value);
             measure(st.num_format.empty() ? value.to_display_string(true)
                                           : aegis::format_with_pattern(value, st.num_format),
-                    cell_format(st.bold, st.italic, 0));
+                    cell_format(st.bold, st.italic, 0, false, st.font_name, st.font_tenths));
         }
         wb_.resize_column(active_sheet_, col, uint32_t(std::min(1790.f, std::ceil(width))));
         dirty_ = true;
@@ -6216,6 +6222,32 @@ public:
             case CMD_EDIT_REPLACE: find_dialog(true); break;
             case CMD_EDIT_FIND: find_dialog(); break;
             case CMD_EDIT_GOTO: goto_dialog(); break;
+            case CMD_FORMAT_FONT: {
+                const auto* st = wb_.cell_style(active_sheet_, active_);
+                LOGFONTW lf{};
+                const auto family = st && !st->font_name.empty() ? utf8_to_wide(st->font_name) : L"Malgun Gothic";
+                wcsncpy_s(lf.lfFaceName, family.c_str(), _TRUNCATE);
+                lf.lfWeight = st && st->bold ? FW_BOLD : FW_NORMAL;
+                lf.lfItalic = st && st->italic;
+                lf.lfCharSet = DEFAULT_CHARSET;
+                lf.lfHeight = -MulDiv(st && st->font_tenths ? st->font_tenths : 90, GetDpiForWindow(hwnd_), 720);
+                CHOOSEFONTW cf{};
+                cf.lStructSize = sizeof(cf);
+                cf.hwndOwner = hwnd_;
+                cf.lpLogFont = &lf;
+                cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_FORCEFONTEXIST | CF_LIMITSIZE;
+                cf.nSizeMin = 1;
+                cf.nSizeMax = 409;
+                if (ChooseFontW(&cf)) {
+                    format_selection([&](aegis::CellStyle& cell) {
+                        cell.bold = lf.lfWeight >= FW_BOLD;
+                        cell.italic = lf.lfItalic != 0;
+                        cell.font_name = wide_to_utf8(lf.lfFaceName);
+                        cell.font_tenths = cf.iPointSize;
+                    }, "글꼴 및 크기 적용");
+                }
+                break;
+            }
             case CMD_FMT_BOLD: toggle_font_flag(0); break;
             case CMD_FMT_ITALIC: toggle_font_flag(1); break;
             case CMD_FMT_UNDERLINE: toggle_font_flag(2); break;
@@ -7202,6 +7234,7 @@ public:
             status_msg_ = "셀 주소를 해석할 수 없습니다: " + s;
             return;
         }
+        ch.series_names.clear();
         ch.data_start = {std::min(a->row, b->row), std::min(a->col, b->col)};
         ch.data_end = {std::max(a->row, b->row), std::max(a->col, b->col)};
         std::string err;
@@ -7231,6 +7264,7 @@ public:
             ch.show_gridlines = !ch.show_gridlines;
             status_msg_ = ch.show_gridlines ? "차트 눈금선을 표시합니다" : "차트 눈금선을 숨겼습니다";
         } else if (which == 3) {
+            ch.series_names.clear();
             ch.switch_row_col = !ch.switch_row_col;
             status_msg_ = ch.switch_row_col ? "차트 행/열을 전환했습니다 (행 기준 계열)" : "차트 행/열을 기본(열 기준 계열)으로 돌렸습니다";
         }
@@ -8304,7 +8338,7 @@ public:
         const auto w = utf8_to_wide(text);
         IDWriteTextLayout* layout = nullptr;
         float h = 25.0f;
-        if (SUCCEEDED(dw_factory_->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), cell_format(st.bold, st.italic, 0, st.wrap),
+        if (SUCCEEDED(dw_factory_->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), cell_format(st.bold, st.italic, 0, st.wrap, st.font_name, st.font_tenths),
                                                      std::max(10.0f, width - 12.0f), 10000.0f, &layout)) && layout) {
             DWRITE_TEXT_METRICS m{};
             layout->GetMetrics(&m);
@@ -8549,7 +8583,7 @@ private:
     IDWriteTextFormat* txt_chart_axis_r_ = nullptr;
     IDWriteTextFormat* txt_chart_axis_l_ = nullptr;
     IDWriteTextFormat* txt_chart_val_ = nullptr;
-    std::map<int, IDWriteTextFormat*> fmt_cache_;
+    std::map<std::tuple<std::string, int, int>, IDWriteTextFormat*> fmt_cache_;
     ID2D1SolidColorBrush* br_dyn_ = nullptr;
     ID2D1StrokeStyle* dash_stroke_ = nullptr;
     uint32_t last_font_color_ = 0xC00000;
@@ -9742,6 +9776,7 @@ HMENU build_main_menu() {
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(samp_m), L"예제(&M)");
 
     HMENU fmt_m = CreatePopupMenu();
+    AppendMenuW(fmt_m, MF_STRING, CMD_FORMAT_FONT, L"글꼴 및 크기…");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_BOLD, L"굵게(&B)\tCtrl+B");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_ITALIC, L"기울임꼴(&I)\tCtrl+I");
     AppendMenuW(fmt_m, MF_STRING, CMD_FMT_UNDERLINE, L"밑줄(&U)\tCtrl+U");

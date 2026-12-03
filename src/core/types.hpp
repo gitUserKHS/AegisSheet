@@ -405,11 +405,13 @@ struct CellStyle : BorderFormat {
     std::optional<uint32_t> fill_color; // 0xRRGGBB, nullopt = no fill
     HAlign align = HAlign::General;
     std::string num_format;             // Excel-style pattern ("#,##0", "0.0%", "yyyy-mm-dd"), empty = General
+    std::string font_name;
+    int font_tenths = 0; // Point size in tenths, zero uses the grid default.
     bool wrap = false;                  // wrap text inside the cell (Excel "Wrap Text")
 
     [[nodiscard]] bool is_default() const noexcept {
         return !borders && !bold && !italic && !underline && !font_color && !fill_color && align == HAlign::General &&
-               num_format.empty() && !wrap;
+               num_format.empty() && font_name.empty() && !font_tenths && !wrap;
     }
     bool operator==(const CellStyle&) const = default;
 };

@@ -76,6 +76,7 @@ struct ChartSpec {
     bool show_legend = true;
     bool show_gridlines = true;
     bool switch_row_col = false;
+    std::vector<std::string> series_names;
 };
 
 // How a chart's data block is read: optional header row (series names) and optional

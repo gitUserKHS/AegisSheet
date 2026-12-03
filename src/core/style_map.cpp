@@ -24,6 +24,9 @@ std::string style_key(const CellStyle& st) {
     k.push_back(st.fill_color ? 1 : 0);
     put32(st.fill_color.value_or(0));
     k.push_back(static_cast<char>(st.align));
+    put32(static_cast<uint32_t>(st.font_name.size()));
+    k += st.font_name;
+    put32(st.font_tenths);
     k += st.num_format;
     return k;
 }

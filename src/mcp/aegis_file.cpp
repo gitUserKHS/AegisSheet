@@ -25,6 +25,8 @@ JsonValue style_to_json(const CellStyle& st) {
             pens.emplace_back(JsonArray{int64_t(p.pattern), p.rgb ? JsonValue(int64_t(*p.rgb)) : JsonValue{}});
         o["border_pens"] = std::move(pens);
     }
+    if (!st.font_name.empty()) o["font_name"] = st.font_name;
+    if (st.font_tenths) o["font_tenths"] = int64_t(st.font_tenths);
     if (st.bold) o["b"] = true;
     if (st.italic) o["i"] = true;
     if (st.underline) o["u"] = true;
@@ -54,12 +56,17 @@ std::string style_key(const CellStyle& st) {
     put32(st.font_color ? *st.font_color : 0xFF000000u);
     put32(st.fill_color ? *st.fill_color : 0xFF000000u);
     k.push_back(static_cast<char>(st.align));
+    put32(static_cast<uint32_t>(st.font_name.size()));
+    k += st.font_name;
+    put32(st.font_tenths);
     k += st.num_format;
     return k;
 }
 
 CellStyle style_from_json(const JsonValue& o) {
     CellStyle st;
+    if (auto v = o.get("font_name"); v && v->as_string()) st.font_name = *v->as_string();
+    if (auto v = o.get("font_tenths"); v && v->as_int()) st.font_tenths = int(std::clamp<int64_t>(*v->as_int(), 0, 4090));
     if (const auto* v = o.get("borders"); v && v->as_int()) st.borders = uint8_t(*v->as_int() & 15);
     if (auto v = o.get("border_pens"); v && v->as_array() && v->as_array()->size() == 4) {
         for (size_t i = 0; i < 4; ++i) {
@@ -584,6 +591,11 @@ bool save_aegis_file(
             if (ch.show_data_labels) o["labels"] = true;
             if (!ch.show_legend) o["legend"] = false;
             if (!ch.show_gridlines) o["grid"] = false;
+            if (!ch.series_names.empty()) {
+                JsonArray names;
+                for (const auto& name : ch.series_names) names.emplace_back(name);
+                o["series_names"] = std::move(names);
+            }
             if (ch.switch_row_col) o["switch_rc"] = true;
             charts_arr.push_back(std::move(o));
         }
@@ -1195,6 +1207,8 @@ bool load_aegis_file(
                 if (const auto* v = o.get("labels"); v && v->as_bool()) ch.show_data_labels = *v->as_bool();
                 if (const auto* v = o.get("legend"); v && v->as_bool()) ch.show_legend = *v->as_bool();
                 if (const auto* v = o.get("grid"); v && v->as_bool()) ch.show_gridlines = *v->as_bool();
+                if (auto v = o.get("series_names"); v && v->as_array())
+                    for (const auto& name : *v->as_array()) ch.series_names.push_back(name.as_string() ? *name.as_string() : "");
                 if (const auto* v = o.get("switch_rc"); v && v->as_bool()) ch.switch_row_col = *v->as_bool();
                 sh->charts.push_back(std::move(ch));
             }

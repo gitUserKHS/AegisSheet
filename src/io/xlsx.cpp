@@ -1275,7 +1275,7 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
     if (!styles_path.empty()) {
         if (auto xml = read_part(styles_path)) {
             std::map<int, std::string> custom;
-            struct FontInfo { bool b = false, i = false, u = false; std::optional<uint32_t> color; };
+            struct FontInfo { std::string family; int tenths = 0; bool b = false, i = false, u = false; std::optional<uint32_t> color; };
             std::vector<FontInfo> fonts;
             std::vector<std::optional<uint32_t>> fills;
             bool in_cell_xfs = false, in_fonts = false, in_fills = false, in_dxfs = false, in_font = false, in_fill = false;
@@ -1345,6 +1345,13 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         cur_font.i = on;
                     else
                         cur_font.u = on;
+                } else if (in_font && name == "name") {
+                    if (auto v = attr(a, "val")) cur_font.family = *v;
+                } else if (in_font && name == "sz") {
+                    if (auto v = attr(a, "val")) {
+                        double pt = std::atof(v->c_str());
+                        if (pt >= 1 && pt <= 409) cur_font.tenths = int(std::round(pt * 10));
+                    }
                 } else if (in_font && name == "color") {
                     cur_font.color = rgb_of(a);
                 } else if (name == "fill" && (in_fills || in_dxfs)) {
@@ -1405,6 +1412,8 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         st.bold = f.b;
                         st.italic = f.i;
                         st.underline = f.u;
+                        st.font_name = f.family;
+                        st.font_tenths = f.tenths;
                         if (f.color && *f.color != 0) st.font_color = f.color; // black = automatic
                     }
                     if (fill_id >= 2 && static_cast<size_t>(fill_id) < fills.size()) st.fill_color = fills[static_cast<size_t>(fill_id)];
@@ -2148,10 +2157,16 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                         if (an.width && an.height) { ch.width_px=an.width; ch.height_px=an.height; }
                         bool found_type = false, in_dlbls = false, saw_legend = false;
                         std::string cur_f, title, cur_ref_kind;
+                        bool in_series = false, literal = false, in_tx = false, referenced = false;
+                        std::string series_name;
                         bool in_title = false, in_f_el = false;
                         std::vector<std::pair<std::string, std::string>> refs; // (kind tx/cat/val, ref)
                         SaxHandler chh;
                         chh.on_start = [&](std::string_view nm, const XmlAttrs& a, bool) {
+                            if (nm == "ser") { in_series = true; referenced = false; series_name.clear(); }
+                            if (nm == "tx" && in_series) in_tx = true;
+                            if (in_tx && nm == "strRef") referenced = true;
+                            if (in_tx && nm == "v" && !referenced) literal = true;
                             if (!found_type) {
                                 if (nm == "barChart" || nm == "bar3DChart") { ch.type = ChartType::Column; found_type = true; }
                                 else if (nm == "lineChart" || nm == "line3DChart") { ch.type = ChartType::Line; found_type = true; }
@@ -2174,10 +2189,14 @@ XlsxImportReport import_xlsx(Workbook& wb, std::span<const uint8_t> bytes, const
                             else if (nm == "f") { in_f_el = true; cur_f.clear(); }
                         };
                         chh.on_text = [&](std::string_view t) {
+                            if (literal) series_name += xml_unescape(t);
                             if (in_f_el) cur_f.append(t);
                             else if (in_title) title += xml_unescape(t);
                         };
                         chh.on_end = [&](std::string_view nm) {
+                            if (nm == "ser") { in_series = false; ch.series_names.push_back(series_name); }
+                            if (nm == "tx") in_tx = false;
+                            if (nm == "v") literal = false;
                             if (nm == "title") in_title = false;
                             else if (nm == "dLbls") in_dlbls = false;
                             else if (nm == "f") {
@@ -2347,8 +2366,8 @@ public:
         return id;
     }
 
-    int font(bool b, bool i, bool u, std::optional<uint32_t> color) {
-        Font f{b, i, u, color};
+    int font(bool b, bool i, bool u, std::optional<uint32_t> color, std::string family = {}, int tenths = 0) {
+        Font f{b, i, u, color, std::move(family), tenths};
         for (size_t k = 0; k < fonts_.size(); ++k) if (fonts_[k] == f) return static_cast<int>(k);
         fonts_.push_back(f);
         return static_cast<int>(fonts_.size() - 1);
@@ -2383,7 +2402,7 @@ public:
         int fo = 0, fi = 0;
         HAlign al = HAlign::General;
         if (st) {
-            fo = font(st->bold || header, st->italic, st->underline, st->font_color);
+            fo = font(st->bold || header, st->italic, st->underline, st->font_color, st->font_name, st->font_tenths);
             fi = fill(st->fill_color);
             al = st->align;
         } else if (header) {
@@ -2425,9 +2444,9 @@ public:
             if (f.b) x += "<b/>";
             if (f.i) x += "<i/>";
             if (f.u) x += "<u/>";
-            if (with_name) x += "<sz val=\"11\"/>";
+            if (with_name) x += "<sz val=\"" + std::to_string(f.tenths ? f.tenths / 10.0 : 11.0) + "\"/>";
             if (f.color) x += "<color rgb=\"" + hex(*f.color) + "\"/>";
-            if (with_name) x += "<name val=\"Malgun Gothic\"/><family val=\"2\"/>";
+            if (with_name) x += "<name val=\"" + xml_escape(f.family.empty() ? "Malgun Gothic" : f.family) + "\"/><family val=\"2\"/>";
             return x + "</font>";
         };
         s += "<fonts count=\"" + std::to_string(fonts_.size()) + "\">";
@@ -2491,6 +2510,8 @@ private:
     struct Font {
         bool b = false, i = false, u = false;
         std::optional<uint32_t> color;
+        std::string family;
+        int tenths = 0;
         bool operator==(const Font&) const = default;
     };
     struct Xf {
@@ -2746,7 +2767,8 @@ std::string chart_xml(const ChartData& cd, const std::string& sheet, const Chart
         const uint64_t sr = s.row + shift;
         std::string ser = "<c:ser><c:idx val=\"" + std::to_string(i) + "\"/><c:order val=\"" + std::to_string(i) + "\"/>";
         const bool named_by_cell = by_row ? cd.category_col : cd.header_row;
-        if (named_by_cell) {
+        const auto source_index = by_row ? s.row - ch.data_start.row - cd.header_row : s.col - first_c;
+        if (named_by_cell && (source_index >= ch.series_names.size() || ch.series_names[source_index].empty())) {
             const CellCoord name_at = by_row ? CellCoord{sr, c0} : CellCoord{r0, s.col};
             ser += "<c:tx><c:strRef><c:f>" + xml_escape(sheet_ref(sheet, name_at, name_at)) + "</c:f></c:strRef></c:tx>";
         } else {
