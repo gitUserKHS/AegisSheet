@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/aegis-stem", "crates/aegis-core", "crates/aegis-security", "crates/aegis-io", "crates/aegis-cli"]
+members = ["crates/aegis-stem", "crates/aegis-core", "crates/aegis-security", "crates/aegis-io", "crates/aegis-mcp", "crates/aegis-cli", "crates/aegis-gui"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"

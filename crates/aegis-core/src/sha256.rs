@@ -64,7 +64,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    crate::to_hex(&sha256(data))
+    sha256(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

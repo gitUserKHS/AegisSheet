@@ -27,6 +27,11 @@ pub trait Host {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         IsoDate::from_days_secs(secs.div_euclid(86_400), secs.rem_euclid(86_400))
     }
+    /// A sandboxed WASM call: `module` is empty for a registered UDF (`=WASM.NAME(...)`).
+    /// Hosts without a sandbox refuse it.
+    fn wasm_call(&self, _module: &str, _func: &str, _args: &[Value]) -> Value {
+        Value::err(ErrorCode::Security)
+    }
 }
 
 pub type R = Result<Value, ErrorCode>;
@@ -117,6 +122,7 @@ impl<'h> Evaluator<'h> {
                 let data = rows.iter().flatten().map(|x| self.eval(x).scalar()).collect();
                 Value::array(Array::new(r, c, data))
             }
+            Expr::Call(name, args) if name == "WASM" || name.starts_with("WASM.") => self.eval_wasm(name, args),
             Expr::Call(name, args) => {
                 if let Some(v) = functions::call(self, name, args) {
                     return v;
@@ -127,6 +133,33 @@ impl<'h> Evaluator<'h> {
                 Value::err(ErrorCode::Name)
             }
         }
+    }
+
+    /// `=WASM("module", "func", args...)`, `=WASM.NAME(args...)` or `=WASM.MOD.FUNC(args...)`.
+    fn eval_wasm(&mut self, name: &str, args: &[Expr]) -> Value {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.scalar(a);
+            if v.error().is_some() {
+                return v;
+            }
+            vals.push(v);
+        }
+        let (module, func, rest) = if name == "WASM" {
+            if vals.len() < 2 {
+                return Value::err(ErrorCode::Value);
+            }
+            let (Value::Text(m), Value::Text(f)) = (&vals[0], &vals[1]) else { return Value::err(ErrorCode::Type) };
+            (m.to_string(), f.to_string(), &vals[2..])
+        } else {
+            let rest = &name[5..];
+            let (m, f) = rest.split_once('.').unwrap_or(("", rest));
+            if f.is_empty() {
+                return Value::err(ErrorCode::Name);
+            }
+            (m.to_string(), f.to_string(), &vals[..])
+        };
+        self.host.wasm_call(&module, &func, rest)
     }
 
     fn eval_name(&mut self, n: &str) -> Value {

@@ -41,6 +41,25 @@ FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
   aegis audit <file.aegis> [--format json|csv] [--actor User|AI|System] [--output F]
                                              export the edit history (encrypted values redacted)
 
+VERSIONS AND ANALYSIS:
+  aegis branch <file.aegis> [list | create <name> [desc] | checkout <name> | delete <name>]
+                                             scenario branches stored inside the workbook
+  aegis diff <left.aegis> <right.aegis>      cell-by-cell diff (values, formulas, styles)
+  aegis merge <base.aegis> <ours.aegis> <theirs.aegis> [--output F] [--strategy ours|theirs]
+                                             3-way merge (exit 2 on unresolved conflicts)
+  aegis sql <file> \"SELECT ...\" [--csv] [--bind SHEET [--output F]]
+                                             query sheets as tables; --bind writes the result to a
+                                             sheet that refreshes on recalculation
+  aegis tidy <file> --sheet S [--dry-run] [--recipe F.json] [--output F]
+                                             turn a report (titles, merged headers, subtotals, wide
+                                             months) into a tidy table and check the totals
+  aegis brief <file> [--sheet S]             data profile: types, missing values, quartiles,
+                                             outliers, duplicates, correlations
+  aegis xray <file> --sheet S --cell A1 [--depth N]
+                                             formula lineage, cycles and an evaluation trace
+  aegis wasm <file.aegis> [list | add <name> <f.wasm> | udf <NAME> <module> <func> [--abi f64|decimal]
+             | remove <name>]                sandboxed WebAssembly functions (=WASM.NAME(...))
+
   Passphrases are read from the environment variable AEGIS_PASSPHRASE (or --pass-env NAME),
   never from the command line.
 
@@ -53,17 +72,54 @@ SCRIPT FORMAT (aegis book):
   # comment
 ";
 
+mod more;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    match dispatch(&args) {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(2)
+        Err(f) => {
+            print!("{}", f.out);
+            eprintln!("error: {}", f.msg);
+            ExitCode::from(f.code)
         }
+    }
+}
+
+/// A failed command: the exit code, what it printed before failing and the error message.
+struct Fail {
+    code: u8,
+    out: String,
+    msg: String,
+}
+
+impl From<String> for Fail {
+    fn from(msg: String) -> Fail {
+        Fail { code: 2, out: String::new(), msg }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(msg: &str) -> Fail {
+        Fail::from(msg.to_string())
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<String, Fail> {
+    let o = parse_opts(args)?;
+    match o.positional.first().map(String::as_str) {
+        Some("branch") => more::branch(&o),
+        Some("diff") => more::diff(&o),
+        Some("merge") => more::merge(&o),
+        Some("sql") => more::sql(&o),
+        Some("tidy") => more::tidy(&o),
+        Some("brief") => more::brief(&o),
+        Some("xray") => more::xray(&o),
+        Some("wasm") => more::wasm(&o),
+        _ => Ok(run(args)?),
     }
 }
 
@@ -86,7 +142,7 @@ impl Opts {
     }
 }
 
-const SWITCHES: &[&str] = &["v2", "include-decrypted"];
+const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run"];
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new() };

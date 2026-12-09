@@ -1,0 +1,1324 @@
+//! A small SQL dialect over sheets (ported from the C++ engine, same results and messages):
+//!
+//! `SELECT cols | * | SUM/AVG/MIN/MAX/COUNT(col) | COUNT(*) [AS alias]
+//!  FROM Sheet [alias] [[INNER|LEFT [OUTER]] JOIN Sheet [alias] ON a.x = b.y]...
+//!  [WHERE cond] [GROUP BY cols] [ORDER BY col [ASC|DESC], ...] [LIMIT n] [OFFSET n]`
+//!
+//! Conditions: comparisons (`= != <> < <= > >=`) against literals or columns, `LIKE` (`%`, `_`,
+//! case-insensitive), `IS [NOT] NULL`, `ISNUMERIC(col)`, `TRY_CAST(col AS NUMBER)` /
+//! `TO_NUMBER(col)` on the left side, `AND`, `OR`, `NOT` and parentheses.
+//!
+//! A sheet is a table whose column names are the column schema names; every row with a value is
+//! a record. Sums of integers and decimals are exact (Decimal128). Encrypted columns: values can
+//! be masked, and predicates, joins, grouping, sorting and aggregates on them are refused.
+
+use crate::history::AuditMeta;
+use crate::value::{CellCoord, StrongType, Value};
+use crate::workbook::{ColumnSchema, Sheet, Workbook};
+use crate::{Decimal128, Unit};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Value shown for an encrypted cell when masking is on.
+pub const REDACTED: &str = "<REDACTED:ENCRYPTED>";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SqlColumn {
+    pub name: String,
+    pub ty: StrongType,
+    pub unit: Option<Unit>,
+    pub encrypted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SqlOptions {
+    /// encrypted cells read as `<REDACTED:ENCRYPTED>`
+    pub mask_encrypted: bool,
+    /// refuse WHERE / JOIN / GROUP BY / ORDER BY / aggregates on encrypted columns
+    pub forbid_encrypted_predicates: bool,
+    /// empty = every sheet
+    pub allowed_sheets: Vec<String>,
+    pub max_scan_rows: u64,
+}
+
+impl Default for SqlOptions {
+    fn default() -> Self {
+        SqlOptions { mask_encrypted: false, forbid_encrypted_predicates: true, allowed_sheets: Vec::new(), max_scan_rows: 2_000_000 }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SqlResult {
+    pub columns: Vec<SqlColumn>,
+    pub rows: Vec<Vec<Value>>,
+    pub rows_scanned: u64,
+    pub elapsed_ms: f64,
+}
+
+// ---- tokens -----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tk {
+    End,
+    Ident,
+    Str,
+    Num,
+    Star,
+    Comma,
+    Dot,
+    LParen,
+    RParen,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Semi,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: Tk,
+    text: String,
+    upper: String,
+}
+
+fn tok(kind: Tk, text: impl Into<String>) -> Tok {
+    let text = text.into();
+    Tok { kind, upper: text.to_ascii_uppercase(), text }
+}
+
+fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            i += 1;
+            let mut s = Vec::new();
+            let mut closed = false;
+            while i < b.len() {
+                if b[i] == c && i + 1 < b.len() && b[i + 1] == c {
+                    s.push(c);
+                    i += 2;
+                } else if b[i] == c {
+                    closed = true;
+                    i += 1;
+                    break;
+                } else {
+                    s.push(b[i]);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("Unterminated SQL string literal".into());
+            }
+            out.push(tok(if c == b'\'' { Tk::Str } else { Tk::Ident }, String::from_utf8_lossy(&s).into_owned()));
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'-' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            i += 1;
+            let mut dot = false;
+            while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && !dot)) {
+                dot |= b[i] == b'.';
+                i += 1;
+            }
+            out.push(tok(Tk::Num, &src[start..i]));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push(tok(Tk::Ident, &src[start..i]));
+            continue;
+        }
+        let next = b.get(i + 1).copied();
+        let (kind, len) = match (c, next) {
+            (b'<', Some(b'=')) => (Tk::Le, 2),
+            (b'<', Some(b'>')) => (Tk::Ne, 2),
+            (b'<', _) => (Tk::Lt, 1),
+            (b'>', Some(b'=')) => (Tk::Ge, 2),
+            (b'>', _) => (Tk::Gt, 1),
+            (b'!', Some(b'=')) => (Tk::Ne, 2),
+            (b'=', _) => (Tk::Eq, 1),
+            (b'*', _) => (Tk::Star, 1),
+            (b',', _) => (Tk::Comma, 1),
+            (b'.', _) => (Tk::Dot, 1),
+            (b'(', _) => (Tk::LParen, 1),
+            (b')', _) => (Tk::RParen, 1),
+            (b';', _) => (Tk::Semi, 1),
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('?');
+                return Err(format!("Unexpected SQL token: {ch}"));
+            }
+        };
+        out.push(tok(kind, &src[i..i + len]));
+        i += len;
+    }
+    out.push(tok(Tk::End, ""));
+    Ok(out)
+}
+
+// ---- syntax tree ------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct ColRef {
+    table: String,
+    col: String,
+}
+
+impl ColRef {
+    fn full_name(&self) -> String {
+        if self.table.is_empty() {
+            self.col.clone()
+        } else {
+            format!("{}.{}", self.table, self.col)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SelectItem {
+    star: bool,
+    agg: String,
+    count_star: bool,
+    col: ColRef,
+    alias: String,
+}
+
+#[derive(Clone, Debug)]
+struct Join {
+    left: bool,
+    sheet: String,
+    alias: String,
+    lkey: ColRef,
+    rkey: ColRef,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug)]
+enum Rhs {
+    Lit(Value),
+    Col(ColRef),
+}
+
+#[derive(Debug)]
+enum Cond {
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+    Not(Box<Cond>),
+    Cmp { lhs: ColRef, try_num: bool, op: CmpOp, rhs: Rhs },
+    Like { lhs: ColRef, pattern: String },
+    IsNull { lhs: ColRef, try_num: bool, not: bool },
+    IsNumeric(ColRef),
+}
+
+#[derive(Debug, Default)]
+struct Query {
+    items: Vec<SelectItem>,
+    from: String,
+    from_alias: String,
+    joins: Vec<Join>,
+    filter: Option<Cond>,
+    group_by: Vec<ColRef>,
+    order_by: Vec<(ColRef, bool)>,
+    limit: Option<u64>,
+    offset: u64,
+}
+
+const MAX_NESTING: usize = 64;
+const MAX_TERMS: usize = 1000;
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+    nesting: usize,
+    terms: usize,
+}
+
+fn is_clause_kw(up: &str) -> bool {
+    matches!(up, "FROM" | "WHERE" | "JOIN" | "INNER" | "LEFT" | "GROUP" | "ORDER" | "LIMIT" | "OFFSET")
+}
+
+type PResult<T> = Result<T, String>;
+
+impl Parser {
+    fn peek(&self, off: usize) -> &Tok {
+        self.toks.get(self.pos + off).unwrap_or_else(|| self.toks.last().expect("End token"))
+    }
+
+    fn advance(&mut self) -> Tok {
+        let t = self.peek(0).clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn kind(&self) -> Tk {
+        self.peek(0).kind
+    }
+
+    fn kw(&mut self, kw: &str) -> bool {
+        if self.kind() == Tk::Ident && self.peek(0).upper == kw {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ident_after(&mut self, what: &str) -> PResult<String> {
+        if self.kind() != Tk::Ident {
+            return Err(what.to_string());
+        }
+        Ok(self.advance().text)
+    }
+
+    fn col_ref(&mut self) -> PResult<ColRef> {
+        if self.kind() != Tk::Ident {
+            return Err(format!("Expected column identifier, got '{}'", self.peek(0).text));
+        }
+        let first = self.advance().text;
+        if self.kind() != Tk::Dot {
+            return Ok(ColRef { table: String::new(), col: first });
+        }
+        let mut rest = String::new();
+        while self.kind() == Tk::Dot {
+            self.advance();
+            if self.kind() != Tk::Ident {
+                return Err("Expected column name after '.'".into());
+            }
+            if !rest.is_empty() {
+                rest.push('.');
+            }
+            rest += &self.advance().text;
+        }
+        Ok(ColRef { table: first, col: rest })
+    }
+
+    fn count(&mut self, clause: &str) -> PResult<u64> {
+        if self.kind() != Tk::Num {
+            return Err(format!("Expected integer after {clause}"));
+        }
+        self.advance().text.parse::<u64>().map_err(|_| format!("{clause} must be a whole number below 2^64"))
+    }
+
+    fn optional_alias(&mut self, extra_stop: &str) -> PResult<String> {
+        if self.kw("AS") {
+            return self.ident_after("Expected alias after AS");
+        }
+        if self.kind() == Tk::Ident && !is_clause_kw(&self.peek(0).upper) && self.peek(0).upper != extra_stop {
+            return Ok(self.advance().text);
+        }
+        Ok(String::new())
+    }
+
+    fn parse(mut self) -> PResult<Query> {
+        if !self.kw("SELECT") {
+            return Err("SQL query must start with SELECT".into());
+        }
+        let mut q = Query::default();
+        loop {
+            let mut item = SelectItem::default();
+            if self.kind() == Tk::Star {
+                self.advance();
+                item.star = true;
+            } else if self.kind() == Tk::Ident && self.peek(1).kind == Tk::LParen {
+                let f = self.advance().upper;
+                if !matches!(f.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
+                    return Err(format!("Unsupported SQL aggregate function: {f}"));
+                }
+                self.advance();
+                if f == "COUNT" && self.kind() == Tk::Star {
+                    self.advance();
+                    item.count_star = true;
+                } else {
+                    item.col = self.col_ref()?;
+                }
+                if self.kind() != Tk::RParen {
+                    return Err("Expected ')' after aggregate argument".into());
+                }
+                self.advance();
+                item.agg = f;
+            } else {
+                item.col = self.col_ref()?;
+            }
+            if self.kw("AS") {
+                item.alias = self.ident_after("Expected alias after AS")?;
+            } else if !item.star && self.kind() == Tk::Ident && !is_clause_kw(&self.peek(0).upper) {
+                item.alias = self.advance().text;
+            }
+            q.items.push(item);
+            if self.kind() == Tk::Comma {
+                self.advance();
+                continue;
+            }
+            break;
+        }
+        if !self.kw("FROM") {
+            return Err("Expected FROM clause".into());
+        }
+        q.from = self.ident_after("Expected sheet name after FROM")?;
+        q.from_alias = self.optional_alias("")?;
+        while matches!(self.peek(0).upper.as_str(), "INNER" | "LEFT" | "JOIN") {
+            let left = if self.kw("LEFT") {
+                self.kw("OUTER");
+                true
+            } else {
+                self.kw("INNER");
+                false
+            };
+            if !self.kw("JOIN") {
+                return Err("Expected JOIN".into());
+            }
+            let sheet = self.ident_after("Expected sheet name after JOIN")?;
+            let alias = if self.kw("AS") { self.ident_after("Expected alias")? } else { self.optional_alias("ON")? };
+            if !self.kw("ON") {
+                return Err("Expected ON in JOIN clause".into());
+            }
+            let lkey = self.col_ref()?;
+            if self.kind() != Tk::Eq {
+                return Err("JOIN ON supports '=' equality join".into());
+            }
+            self.advance();
+            let rkey = self.col_ref()?;
+            q.joins.push(Join { left, sheet, alias, lkey, rkey });
+        }
+        if self.kw("WHERE") {
+            q.filter = Some(self.or()?);
+        }
+        if self.kw("GROUP") {
+            if !self.kw("BY") {
+                return Err("Expected BY after GROUP".into());
+            }
+            loop {
+                q.group_by.push(self.col_ref()?);
+                if self.kind() != Tk::Comma {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        if self.kw("ORDER") {
+            if !self.kw("BY") {
+                return Err("Expected BY after ORDER".into());
+            }
+            loop {
+                let c = self.col_ref()?;
+                let desc = if self.kw("DESC") {
+                    true
+                } else {
+                    self.kw("ASC");
+                    false
+                };
+                q.order_by.push((c, desc));
+                if self.kind() != Tk::Comma {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        if self.kw("LIMIT") {
+            q.limit = Some(self.count("LIMIT")?);
+        }
+        if self.kw("OFFSET") {
+            q.offset = self.count("OFFSET")?;
+        }
+        if self.kind() == Tk::Semi {
+            self.advance();
+        }
+        if self.kind() != Tk::End {
+            return Err(format!("Unexpected SQL token: '{}'", self.peek(0).text));
+        }
+        Ok(q)
+    }
+
+    fn term(&mut self) -> PResult<()> {
+        self.terms += 1;
+        if self.terms > MAX_TERMS {
+            return Err("WHERE clause has more than 1000 AND/OR conditions".into());
+        }
+        Ok(())
+    }
+
+    fn nest(&mut self) -> PResult<()> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err("WHERE clause nesting exceeds security limit (64)".into());
+        }
+        Ok(())
+    }
+
+    fn or(&mut self) -> PResult<Cond> {
+        let mut lhs = self.and()?;
+        while self.kw("OR") {
+            self.term()?;
+            lhs = Cond::Or(Box::new(lhs), Box::new(self.and()?));
+        }
+        Ok(lhs)
+    }
+
+    fn and(&mut self) -> PResult<Cond> {
+        let mut lhs = self.not()?;
+        while self.kw("AND") {
+            self.term()?;
+            lhs = Cond::And(Box::new(lhs), Box::new(self.not()?));
+        }
+        Ok(lhs)
+    }
+
+    fn not(&mut self) -> PResult<Cond> {
+        if self.kw("NOT") {
+            self.nest()?;
+            let inner = self.not()?;
+            self.nesting -= 1;
+            return Ok(Cond::Not(Box::new(inner)));
+        }
+        self.predicate()
+    }
+
+    fn predicate(&mut self) -> PResult<Cond> {
+        if self.kind() == Tk::LParen {
+            self.advance();
+            self.nest()?;
+            let e = self.or()?;
+            self.nesting -= 1;
+            if self.kind() != Tk::RParen {
+                return Err("Expected ')' in WHERE clause".into());
+            }
+            self.advance();
+            return Ok(e);
+        }
+        let up = self.peek(0).upper.clone();
+        if self.kind() == Tk::Ident && (up == "ISNUMERIC" || up == "IS_NUMERIC") && self.peek(1).kind == Tk::LParen {
+            self.advance();
+            self.advance();
+            let c = self.col_ref()?;
+            if self.kind() != Tk::RParen {
+                return Err("Expected ')' after ISNUMERIC column".into());
+            }
+            self.advance();
+            return Ok(Cond::IsNumeric(c));
+        }
+        let mut try_num = false;
+        let col = if self.kind() == Tk::Ident && (up == "TRY_CAST" || up == "TO_NUMBER") && self.peek(1).kind == Tk::LParen {
+            self.advance();
+            self.advance();
+            let c = self.col_ref()?;
+            if up == "TRY_CAST" {
+                if !self.kw("AS") {
+                    return Err("Expected AS inside TRY_CAST(col AS NUMBER)".into());
+                }
+                let ty = self.ident_after("Expected target type after AS in TRY_CAST")?.to_ascii_uppercase();
+                if !matches!(ty.as_str(), "NUMBER" | "NUMERIC" | "DECIMAL" | "DOUBLE" | "FLOAT" | "REAL" | "INT" | "INTEGER") {
+                    return Err(format!("Unsupported TRY_CAST target type (use NUMBER/DECIMAL/DOUBLE/INT): {ty}"));
+                }
+            }
+            if self.kind() != Tk::RParen {
+                return Err(format!("Expected ')' after {up}"));
+            }
+            self.advance();
+            try_num = true;
+            c
+        } else {
+            self.col_ref()?
+        };
+        if self.kw("IS") {
+            let not = self.kw("NOT");
+            if !self.kw("NULL") {
+                return Err("Expected NULL after IS [NOT]".into());
+            }
+            return Ok(Cond::IsNull { lhs: col, try_num, not });
+        }
+        if self.kw("LIKE") {
+            if self.kind() != Tk::Str {
+                return Err("Expected string pattern after LIKE".into());
+            }
+            return Ok(Cond::Like { lhs: col, pattern: self.advance().text });
+        }
+        let op = match self.kind() {
+            Tk::Eq => CmpOp::Eq,
+            Tk::Ne => CmpOp::Ne,
+            Tk::Lt => CmpOp::Lt,
+            Tk::Le => CmpOp::Le,
+            Tk::Gt => CmpOp::Gt,
+            Tk::Ge => CmpOp::Ge,
+            _ => return Err(format!("Expected comparison operator after '{}'", col.full_name())),
+        };
+        self.advance();
+        let rhs = match self.kind() {
+            Tk::Str => Rhs::Lit(Value::text(self.advance().text)),
+            Tk::Num => {
+                let n = self.advance().text;
+                if let (false, Ok(v)) = (n.contains('.'), n.parse::<i64>()) {
+                    Rhs::Lit(Value::int(v))
+                } else {
+                    match n.parse::<f64>() {
+                        Ok(v) if v.is_finite() => Rhs::Lit(Value::num(v)),
+                        _ => return Err(format!("Invalid number in WHERE clause: {n}")),
+                    }
+                }
+            }
+            Tk::Ident if matches!(self.peek(0).upper.as_str(), "TRUE" | "FALSE") => Rhs::Lit(Value::Bool(self.advance().upper == "TRUE")),
+            Tk::Ident => Rhs::Col(self.col_ref()?),
+            _ => return Err("Expected literal or column in WHERE comparison".into()),
+        };
+        Ok(Cond::Cmp { lhs: col, try_num, op, rhs })
+    }
+}
+
+// ---- evaluation -------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Field {
+    alias: String,
+    sheet: String,
+    meta: SqlColumn,
+}
+
+fn resolve(schema: &[Field], r: &ColRef) -> Result<usize, String> {
+    let (col, tbl) = (r.col.to_ascii_uppercase(), r.table.to_ascii_uppercase());
+    let mut found = None;
+    for (i, f) in schema.iter().enumerate() {
+        if f.meta.name.to_ascii_uppercase() != col {
+            continue;
+        }
+        if !tbl.is_empty() && f.alias.to_ascii_uppercase() != tbl && f.sheet.to_ascii_uppercase() != tbl {
+            continue;
+        }
+        if found.is_some() {
+            return Err(format!("Ambiguous SQL column reference: {}", r.full_name()));
+        }
+        found = Some(i);
+    }
+    // flattened dot names (JSONL `user.id`)
+    if found.is_none() && !tbl.is_empty() {
+        let full = r.full_name().to_ascii_uppercase();
+        for (i, f) in schema.iter().enumerate() {
+            if f.meta.name.to_ascii_uppercase() == full {
+                if found.is_some() {
+                    return Err(format!("Ambiguous SQL column reference: {}", r.full_name()));
+                }
+                found = Some(i);
+            }
+        }
+    }
+    found.ok_or_else(|| format!("Unknown SQL column reference: {}", r.full_name()))
+}
+
+/// `%` and `_` wildcards, ASCII case-insensitive (bytes, as the C++ matcher).
+pub fn like(text: &str, pat: &str) -> bool {
+    let (t, p) = (text.as_bytes(), pat.as_bytes());
+    let (mut ti, mut pi) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'_' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'%' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Text form used for grouping, join keys and text comparison (the C++ `to_raw_string`).
+pub fn raw_text(v: &Value) -> String {
+    match v {
+        Value::Double(d, _) if d.floor() == *d && d.abs() < 1e15 => (*d as i64).to_string(),
+        other => other.raw_string(),
+    }
+}
+
+fn rank(v: &Value) -> u8 {
+    match v {
+        Value::Empty => 0,
+        Value::Error(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Date(_) => 4,
+        Value::Int(..) | Value::Double(..) | Value::Decimal(..) => 5,
+        _ => 3,
+    }
+}
+
+/// Total order across mixed columns: empty < error < bool < text < date < number.
+pub fn compare(a: &Value, b: &Value) -> Ordering {
+    let (ra, rb) = (rank(a), rank(b));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (Value::Empty, _) => Ordering::Equal,
+        (Value::Int(..) | Value::Decimal(..), Value::Int(..) | Value::Decimal(..)) => a.as_decimal().cmp(&b.as_decimal()),
+        _ if ra == 5 => {
+            let (x, y) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+            if (x - y).abs() < 1e-12 {
+                Ordering::Equal
+            } else if x < y {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => raw_text(a).cmp(&raw_text(b)),
+    }
+}
+
+fn try_number(v: &Value) -> Value {
+    if v.is_numeric() {
+        return v.clone();
+    }
+    let Value::Text(t) = v else { return Value::Empty };
+    let cleaned: String = t.trim().chars().filter(|c| *c != ',').collect();
+    if cleaned.is_empty() {
+        return Value::Empty;
+    }
+    if !cleaned.contains(['.', 'e', 'E']) {
+        if let Ok(i) = cleaned.parse::<i64>() {
+            return Value::int(i);
+        }
+    }
+    if let Some(d) = Decimal128::parse(&cleaned) {
+        return Value::dec(d);
+    }
+    match cleaned.parse::<f64>() {
+        Ok(f) if f.is_finite() && !cleaned.chars().any(|c| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E')) => Value::num(f),
+        _ => Value::Empty,
+    }
+}
+
+struct Ctx<'a> {
+    schema: &'a [Field],
+    opts: &'a SqlOptions,
+}
+
+impl Ctx<'_> {
+    fn col(&self, r: &ColRef) -> Result<usize, String> {
+        let i = resolve(self.schema, r)?;
+        if self.opts.forbid_encrypted_predicates && self.schema[i].meta.encrypted {
+            return Err(format!("Security policy forbids predicates on encrypted column: {}", self.schema[i].meta.name));
+        }
+        Ok(i)
+    }
+
+    fn eval(&self, c: &Cond, row: &[Value]) -> Result<bool, String> {
+        Ok(match c {
+            Cond::And(a, b) => self.eval(a, row)? && self.eval(b, row)?,
+            Cond::Or(a, b) => self.eval(a, row)? || self.eval(b, row)?,
+            Cond::Not(a) => !self.eval(a, row)?,
+            Cond::IsNull { lhs, try_num, not } => {
+                let v = &row[self.col(lhs)?];
+                let empty = if *try_num { try_number(v).is_empty() } else { v.is_empty() };
+                empty != *not
+            }
+            Cond::IsNumeric(lhs) => row[self.col(lhs)?].is_numeric(),
+            Cond::Like { lhs, pattern } => {
+                let v = &row[self.col(lhs)?];
+                !v.is_empty() && like(&raw_text(v), pattern)
+            }
+            Cond::Cmp { lhs, try_num, op, rhs } => {
+                let raw = &row[self.col(lhs)?];
+                let lv = if *try_num { try_number(raw) } else { raw.clone() };
+                let rv = match rhs {
+                    Rhs::Lit(v) => v.clone(),
+                    Rhs::Col(r) => row[self.col(r)?].clone(),
+                };
+                if lv.is_empty() || rv.is_empty() || lv.is_error() || rv.is_error() {
+                    return Ok(false);
+                }
+                // never compare text footnotes against numbers (or dates against non-dates)
+                if lv.is_numeric() != rv.is_numeric() || matches!(lv, Value::Date(_)) != matches!(rv, Value::Date(_)) {
+                    return Ok(false);
+                }
+                let o = compare(&lv, &rv);
+                match op {
+                    CmpOp::Eq => o == Ordering::Equal,
+                    CmpOp::Ne => o != Ordering::Equal,
+                    CmpOp::Lt => o == Ordering::Less,
+                    CmpOp::Le => o != Ordering::Greater,
+                    CmpOp::Gt => o == Ordering::Greater,
+                    CmpOp::Ge => o != Ordering::Less,
+                }
+            }
+        })
+    }
+}
+
+/// SUM / MIN / MAX / AVG: integers and decimals stay exact (Decimal128); the first double makes
+/// the group floating point.
+#[derive(Default)]
+struct NumAgg {
+    sum: f64,
+    count: u64,
+    inexact: bool,
+    dec_sum: Decimal128,
+    min: Option<(f64, Value)>,
+    max: Option<(f64, Value)>,
+}
+
+impl NumAgg {
+    fn add(&mut self, v: &Value) {
+        let Some(d) = v.as_f64().filter(|_| v.is_numeric()) else { return };
+        let exact_val = matches!(v, Value::Int(..) | Value::Decimal(..));
+        if !exact_val {
+            self.inexact = true;
+        }
+        self.sum += d;
+        let better = |cur: &Option<(f64, Value)>, less: bool, inexact: bool| match cur {
+            None => true,
+            Some((cd, cv)) => {
+                if !inexact && exact_val {
+                    let (x, y) = (v.as_decimal(), cv.as_decimal());
+                    if less {
+                        x < y
+                    } else {
+                        x > y
+                    }
+                } else if less {
+                    d < *cd
+                } else {
+                    d > *cd
+                }
+            }
+        };
+        if better(&self.min, true, self.inexact) {
+            self.min = Some((d, v.clone()));
+        }
+        if better(&self.max, false, self.inexact) {
+            self.max = Some((d, v.clone()));
+        }
+        if exact_val {
+            match v.as_decimal().and_then(|x| self.dec_sum.checked_add(&x)) {
+                Some(s) => self.dec_sum = s,
+                None => self.inexact = true,
+            }
+        }
+        self.count += 1;
+    }
+
+    fn result(&self, f: &str, ty: StrongType, unit: &Option<Unit>) -> Value {
+        let u = unit.clone().map(Arc::new);
+        let dec = !self.inexact && ty != StrongType::Double;
+        if f == "SUM" {
+            return if dec { Value::Decimal(self.dec_sum, None).with_unit(u) } else { Value::num(self.sum).with_unit(u) };
+        }
+        if self.count == 0 {
+            return Value::Empty;
+        }
+        if f == "AVG" {
+            return Value::num(self.sum / self.count as f64).with_unit(u);
+        }
+        let (d, v) = if f == "MIN" { self.min.clone() } else { self.max.clone() }.expect("count > 0");
+        if dec {
+            match v {
+                Value::Decimal(x, _) => Value::Decimal(x, None).with_unit(u),
+                other => other,
+            }
+        } else {
+            Value::num(d).with_unit(u)
+        }
+    }
+}
+
+fn aggregate_type(f: &str, src: StrongType) -> StrongType {
+    match f {
+        "COUNT" => StrongType::Int64,
+        "AVG" => StrongType::Double,
+        "SUM" if src == StrongType::Int64 => StrongType::Decimal128,
+        _ => src,
+    }
+}
+
+fn sheet_allowed(sheet: &str, opts: &SqlOptions) -> bool {
+    opts.allowed_sheets.is_empty() || opts.allowed_sheets.iter().any(|s| s.eq_ignore_ascii_case(sheet))
+}
+
+/// Column schemas of a sheet as a table (columns past the declared schema get letter names).
+fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
+    let used = sh.cells.keys().map(|a| a.col + 1).chain(sh.ghosts.keys().map(|a| a.col + 1)).chain(sh.blobs.keys().map(|a| a.col + 1)).max().unwrap_or(0);
+    let n = (sh.columns.len() as u32).max(used);
+    (0..n).map(|c| sh.column(c).cloned().unwrap_or_else(|| ColumnSchema::new(c))).collect()
+}
+
+struct Table {
+    schema: Vec<Field>,
+    rows: Vec<Vec<Value>>,
+}
+
+fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, scanned: &mut u64) -> Result<Table, String> {
+    if !sheet_allowed(name, opts) {
+        return Err(format!("Access denied to sheet: {name}"));
+    }
+    let sh = wb.sheet(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
+    let cols = table_columns(sh);
+    let alias = if alias.is_empty() { sh.name.clone() } else { alias.to_string() };
+    let schema = cols
+        .iter()
+        .map(|c| Field {
+            alias: alias.clone(),
+            sheet: sh.name.clone(),
+            meta: SqlColumn { name: c.name.clone(), ty: c.ty, unit: c.unit.clone(), encrypted: c.encrypted },
+        })
+        .collect();
+    let mut row_ids: Vec<u64> = sh.cells.keys().map(|a| a.row).chain(sh.ghosts.keys().map(|a| a.row)).chain(sh.blobs.keys().map(|a| a.row)).collect();
+    row_ids.sort_unstable();
+    row_ids.dedup();
+    let mut rows = Vec::new();
+    for r in row_ids.into_iter().take_while(|r| *r < opts.max_scan_rows) {
+        let mut any = false;
+        let row: Vec<Value> = cols
+            .iter()
+            .enumerate()
+            .map(|(c, cs)| {
+                let at = CellCoord::new(r, c as u32);
+                let v = if cs.encrypted && opts.mask_encrypted {
+                    if sh.blob(at).is_some() || !sh.value(at).is_empty() {
+                        Value::text(REDACTED)
+                    } else {
+                        Value::Empty
+                    }
+                } else {
+                    sh.value(at)
+                };
+                any |= !v.is_empty();
+                v
+            })
+            .collect();
+        if any {
+            rows.push(row);
+            *scanned += 1;
+        }
+    }
+    Ok(Table { schema, rows })
+}
+
+fn output_meta(item: &SelectItem, idx: Option<usize>, schema: &[Field]) -> SqlColumn {
+    let name = if !item.alias.is_empty() {
+        item.alias.clone()
+    } else if item.count_star {
+        "COUNT(*)".into()
+    } else if !item.agg.is_empty() {
+        format!("{}({})", item.agg, item.col.col)
+    } else {
+        item.col.col.clone()
+    };
+    let mut m = SqlColumn { name, ..Default::default() };
+    if item.agg == "COUNT" {
+        m.ty = StrongType::Int64;
+    } else if let Some(i) = idx {
+        let src = &schema[i].meta;
+        m.unit = src.unit.clone();
+        if item.agg.is_empty() {
+            m.ty = src.ty;
+            m.encrypted = src.encrypted;
+        } else {
+            m.ty = aggregate_type(&item.agg, src.ty);
+        }
+    }
+    m
+}
+
+fn sort_rows(rows: &mut [Vec<Value>], keys: &[(usize, bool)]) {
+    rows.sort_by(|a, b| {
+        for &(i, desc) in keys {
+            let o = compare(&a[i], &b[i]);
+            if o != Ordering::Equal {
+                return if desc { o.reverse() } else { o };
+            }
+        }
+        Ordering::Equal
+    });
+}
+
+/// Runs a query.
+pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult, String> {
+    let t0 = Instant::now();
+    let q = Parser { toks: tokenize(sql)?, pos: 0, nesting: 0, terms: 0 }.parse()?;
+    let mut res = SqlResult::default();
+    let has_agg = !q.group_by.is_empty() || q.items.iter().any(|i| !i.agg.is_empty());
+    if has_agg && q.items.iter().any(|i| i.star) {
+        return Err("SELECT * cannot be combined with aggregates/GROUP BY".into());
+    }
+
+    let mut table = load_table(wb, &q.from, &q.from_alias, opts, &mut res.rows_scanned)?;
+    for j in &q.joins {
+        let rhs = load_table(wb, &j.sheet, &j.alias, opts, &mut res.rows_scanned)?;
+        let (lk, rk) = match resolve(&table.schema, &j.lkey) {
+            Ok(l) => (l, resolve(&rhs.schema, &j.rkey)?),
+            Err(_) => (resolve(&table.schema, &j.rkey)?, resolve(&rhs.schema, &j.lkey)?),
+        };
+        if opts.forbid_encrypted_predicates && (table.schema[lk].meta.encrypted || rhs.schema[rk].meta.encrypted) {
+            return Err("Security policy forbids JOIN on encrypted column".into());
+        }
+        let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, r) in rhs.rows.iter().enumerate() {
+            if !r[rk].is_empty() {
+                index.entry(raw_text(&r[rk])).or_default().push(i);
+            }
+        }
+        let width = rhs.schema.len();
+        let mut joined = Vec::new();
+        for l in &table.rows {
+            let hits = if l[lk].is_empty() { None } else { index.get(&raw_text(&l[lk])) };
+            match hits {
+                Some(ids) => {
+                    for &i in ids {
+                        joined.push(l.iter().chain(&rhs.rows[i]).cloned().collect());
+                    }
+                }
+                None if j.left => {
+                    let mut row = l.clone();
+                    row.resize(l.len() + width, Value::Empty);
+                    joined.push(row);
+                }
+                None => {}
+            }
+        }
+        table.schema.extend(rhs.schema);
+        table.rows = joined;
+    }
+
+    let ctx = Ctx { schema: &table.schema, opts };
+    if let Some(cond) = &q.filter {
+        let mut kept = Vec::with_capacity(table.rows.len());
+        for row in std::mem::take(&mut table.rows) {
+            if ctx.eval(cond, &row)? {
+                kept.push(row);
+            }
+        }
+        table.rows = kept;
+    }
+
+    if has_agg {
+        let mut gb = Vec::new();
+        for g in &q.group_by {
+            let i = resolve(&table.schema, g)?;
+            if opts.forbid_encrypted_predicates && table.schema[i].meta.encrypted {
+                return Err("Security policy forbids GROUP BY on encrypted column".into());
+            }
+            gb.push(i);
+        }
+        let mut idx = Vec::new();
+        for it in &q.items {
+            if it.count_star {
+                idx.push(None);
+                continue;
+            }
+            let i = resolve(&table.schema, &it.col)?;
+            if !it.agg.is_empty() && table.schema[i].meta.encrypted && (opts.mask_encrypted || opts.forbid_encrypted_predicates) {
+                return Err("Security policy forbids aggregate functions on encrypted column".into());
+            }
+            idx.push(Some(i));
+        }
+        res.columns = q.items.iter().zip(&idx).map(|(it, i)| output_meta(it, *i, &table.schema)).collect();
+        // groups in order of first appearance (a join groups by sorted key, as the C++ engine)
+        let mut order: Vec<Vec<String>> = Vec::new();
+        let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        for (r, row) in table.rows.iter().enumerate() {
+            let key: Vec<String> = gb.iter().map(|&g| raw_text(&row[g])).collect();
+            let slot = groups.entry(key.clone()).or_default();
+            if slot.is_empty() {
+                order.push(key);
+            }
+            slot.push(r);
+        }
+        if !q.joins.is_empty() {
+            order.sort();
+        }
+        if order.is_empty() && gb.is_empty() {
+            order.push(Vec::new());
+        }
+        for key in order {
+            let ids = groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            let out: Vec<Value> = q
+                .items
+                .iter()
+                .zip(&idx)
+                .map(|(it, i)| {
+                    if it.agg.is_empty() {
+                        return ids.first().map_or(Value::Empty, |&r| table.rows[r][i.expect("plain column")].clone());
+                    }
+                    if it.count_star {
+                        return Value::int(ids.len() as i64);
+                    }
+                    let c = i.expect("aggregate column");
+                    if it.agg == "COUNT" {
+                        return Value::int(ids.iter().filter(|&&r| !table.rows[r][c].is_empty()).count() as i64);
+                    }
+                    let mut agg = NumAgg::default();
+                    for &r in ids {
+                        agg.add(&table.rows[r][c]);
+                    }
+                    agg.result(&it.agg, table.schema[c].meta.ty, &table.schema[c].meta.unit)
+                })
+                .collect();
+            res.rows.push(out);
+        }
+        if !q.order_by.is_empty() {
+            let mut keys = Vec::new();
+            for (c, desc) in &q.order_by {
+                let i = res
+                    .columns
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case(&c.col) || m.name.eq_ignore_ascii_case(&c.full_name()))
+                    .ok_or_else(|| format!("ORDER BY column must appear in aggregated SELECT list: {}", c.full_name()))?;
+                keys.push((i, *desc));
+            }
+            sort_rows(&mut res.rows, &keys);
+        }
+    } else {
+        let mut items = Vec::new();
+        for it in &q.items {
+            if it.star {
+                items.extend(table.schema.iter().map(|f| SelectItem {
+                    col: ColRef { table: f.alias.clone(), col: f.meta.name.clone() },
+                    alias: f.meta.name.clone(),
+                    ..Default::default()
+                }));
+            } else {
+                items.push(it.clone());
+            }
+        }
+        let mut idx = Vec::new();
+        for it in &items {
+            let i = resolve(&table.schema, &it.col)?;
+            let mut m = table.schema[i].meta.clone();
+            if !it.alias.is_empty() {
+                m.name = it.alias.clone();
+            }
+            res.columns.push(m);
+            idx.push(i);
+        }
+        if !q.order_by.is_empty() {
+            let mut keys = Vec::new();
+            for (c, desc) in &q.order_by {
+                let i = resolve(&table.schema, c)?;
+                if opts.forbid_encrypted_predicates && table.schema[i].meta.encrypted {
+                    return Err("Security policy forbids ORDER BY on encrypted column".into());
+                }
+                keys.push((i, *desc));
+            }
+            sort_rows(&mut table.rows, &keys);
+        }
+        res.rows = table.rows.iter().map(|r| idx.iter().map(|&i| r[i].clone()).collect()).collect();
+    }
+
+    let off = q.offset.min(res.rows.len() as u64) as usize;
+    res.rows.drain(..off);
+    if let Some(l) = q.limit {
+        res.rows.truncate(l.min(usize::MAX as u64) as usize);
+    }
+    res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(res)
+}
+
+impl Workbook {
+    /// Writes a query result into a sheet (created or replaced; its formatting stays, merges and
+    /// the filter go) and records a commit.
+    pub fn materialize_query(&mut self, target: &str, sql: &str, opts: &SqlOptions, author: &str) -> Result<SqlResult, String> {
+        let res = execute(self, sql, opts)?;
+        let si = match self.sheet_index(target) {
+            Some(i) => i,
+            None => self.add_sheet(target)?,
+        };
+        let sh = &mut self.sheets[si];
+        sh.cells.clear();
+        sh.ghosts.clear();
+        sh.blobs.clear();
+        sh.extras.retain(|(k, _)| !matches!(k.as_str(), "merges" | "filter" | "sql_binding"));
+        sh.columns = res
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ColumnSchema { name: c.name.clone(), ty: c.ty, unit: c.unit.clone(), ..ColumnSchema::new(i as u32) })
+            .collect();
+        for (r, row) in res.rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                if !v.is_empty() {
+                    sh.put_value(CellCoord::new(r as u64, c as u32), crate::value::input_text(v), v.clone());
+                }
+            }
+        }
+        self.dirty = true;
+        let msg = format!("Materialized SQL query into sheet '{target}' ({} rows)", res.rows.len());
+        self.history.record_commit("main", author, "sql_materialize", msg, Vec::new(), AuditMeta::default());
+        self.recalc();
+        Ok(res)
+    }
+
+    /// Materializes a query and binds it to the sheet so it can be refreshed later.
+    pub fn bind_query(&mut self, target: &str, sql: &str, opts: &SqlOptions, author: &str) -> Result<SqlResult, String> {
+        let res = self.materialize_query(target, sql, opts, author)?;
+        if let Some(sh) = self.sheet_mut(target) {
+            let mut b = crate::json::Json::obj();
+            b.set("active", crate::json::Json::Bool(true));
+            b.set("sql", crate::json::Json::str(sql));
+            b.set("last_rows", crate::json::Json::Int(res.rows.len() as i64));
+            sh.extras.push(("sql_binding".into(), b.dump()));
+        }
+        Ok(res)
+    }
+
+    /// The SQL bound to a sheet, if any.
+    pub fn bound_query(&self, sheet: &str) -> Option<String> {
+        let sh = self.sheet(sheet)?;
+        let (_, raw) = sh.extras.iter().find(|(k, _)| k == "sql_binding")?;
+        let j = crate::json::Json::parse(raw).ok()?;
+        if j.get("active").and_then(crate::json::Json::as_bool) != Some(true) {
+            return None;
+        }
+        j.str_of("sql").filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    pub fn refresh_query(&mut self, sheet: &str, opts: &SqlOptions, author: &str) -> Result<SqlResult, String> {
+        if self.sheet(sheet).is_none() {
+            return Err(format!("Bound view sheet not found: {sheet}"));
+        }
+        let sql = self.bound_query(sheet).ok_or_else(|| format!("Sheet '{sheet}' is not dynamically bound to a SQL query"))?;
+        self.bind_query(sheet, &sql, opts, author)
+    }
+
+    /// Refreshes every bound sheet; returns (refreshed, errors).
+    pub fn refresh_all_queries(&mut self, opts: &SqlOptions, author: &str) -> (usize, Vec<String>) {
+        let targets: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).filter(|n| self.bound_query(n).is_some()).collect();
+        let mut ok = 0;
+        let mut errors = Vec::new();
+        for t in targets {
+            match self.refresh_query(&t, opts, author) {
+                Ok(_) => ok += 1,
+                Err(e) => errors.push(format!("{t}: {e}")),
+            }
+        }
+        (ok, errors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wb() -> Workbook {
+        let mut wb = Workbook::new();
+        let names = ["Region", "Product", "Qty", "Price"];
+        for (i, n) in names.iter().enumerate() {
+            wb.sheet_mut("Sheet1").unwrap().column_mut(i as u32).name = n.to_string();
+        }
+        let rows = [("East", "A", "3", "1.10"), ("West", "B", "5", "2.25"), ("East", "B", "2", "2.25"), ("North", "A", "x", "")];
+        for (r, (a, b, c, d)) in rows.iter().enumerate() {
+            for (col, t) in [a, b, c, d].iter().enumerate() {
+                if !t.is_empty() {
+                    wb.set("Sheet1", CellCoord::new(r as u64, col as u32), t).unwrap();
+                }
+            }
+        }
+        wb.add_sheet("Regions").unwrap();
+        wb.sheet_mut("Regions").unwrap().column_mut(0).name = "Region".into();
+        wb.sheet_mut("Regions").unwrap().column_mut(1).name = "Manager".into();
+        for (r, (a, b)) in [("East", "Kim"), ("West", "Lee")].iter().enumerate() {
+            wb.set("Regions", CellCoord::new(r as u64, 0), a).unwrap();
+            wb.set("Regions", CellCoord::new(r as u64, 1), b).unwrap();
+        }
+        wb.recalc();
+        wb
+    }
+
+    fn cells(r: &SqlResult) -> Vec<Vec<String>> {
+        r.rows.iter().map(|row| row.iter().map(Value::display).collect()).collect()
+    }
+
+    #[test]
+    fn select_filter_order() {
+        let wb = wb();
+        let o = SqlOptions::default();
+        let r = execute(&wb, "SELECT Region, Qty FROM Sheet1 WHERE Qty >= 3 ORDER BY Qty DESC", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["West", "5"], vec!["East", "3"]]);
+        let r = execute(&wb, "select * from Sheet1 where Product like 'b' and not Region = 'West'", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["East", "B", "2", "2.25"]]);
+        let r = execute(&wb, "SELECT Region FROM Sheet1 WHERE TRY_CAST(Qty AS NUMBER) IS NULL", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["North"]]);
+        let r = execute(&wb, "SELECT Region FROM Sheet1 LIMIT 2 OFFSET 1", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["West"], vec!["East"]]);
+    }
+
+    #[test]
+    fn aggregates_are_exact() {
+        let wb = wb();
+        let o = SqlOptions::default();
+        let r = execute(&wb, "SELECT Region, SUM(Price) AS total, COUNT(*) FROM Sheet1 GROUP BY Region ORDER BY total DESC", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["East", "3.35", "2"], vec!["West", "2.25", "1"], vec!["North", "0", "1"]]);
+        assert_eq!(r.columns[1].name, "total");
+        let r = execute(&wb, "SELECT COUNT(Qty), MAX(Price), AVG(Qty) FROM Sheet1", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["4", "2.25", "3.333333333"]]);
+        let r = execute(&wb, "SELECT s.Region, r.Manager, SUM(s.Qty) FROM Sheet1 s LEFT JOIN Regions r ON s.Region = r.Region GROUP BY s.Region", &o).unwrap();
+        assert_eq!(cells(&r), vec![vec!["East", "Kim", "5"], vec!["North", "", "0"], vec!["West", "Lee", "5"]]);
+    }
+
+    #[test]
+    fn errors_and_policy() {
+        let mut wb = wb();
+        let o = SqlOptions::default();
+        assert_eq!(execute(&wb, "DELETE FROM Sheet1", &o).unwrap_err(), "SQL query must start with SELECT");
+        assert_eq!(execute(&wb, "SELECT Nope FROM Sheet1", &o).unwrap_err(), "Unknown SQL column reference: Nope");
+        assert_eq!(execute(&wb, "SELECT * FROM Missing", &o).unwrap_err(), "Sheet not found: Missing");
+        let deep = format!("SELECT Qty FROM Sheet1 WHERE {}Qty = 1{}", "(".repeat(70), ")".repeat(70));
+        assert!(execute(&wb, &deep, &o).unwrap_err().contains("nesting"));
+        let denied = SqlOptions { allowed_sheets: vec!["Regions".into()], ..Default::default() };
+        assert_eq!(execute(&wb, "SELECT * FROM Sheet1", &denied).unwrap_err(), "Access denied to sheet: Sheet1");
+        wb.sheet_mut("Sheet1").unwrap().column_mut(3).encrypted = true;
+        assert!(execute(&wb, "SELECT Region FROM Sheet1 WHERE Price > 1", &o).unwrap_err().contains("encrypted column: Price"));
+        let masked = SqlOptions { mask_encrypted: true, ..Default::default() };
+        let r = execute(&wb, "SELECT Price FROM Sheet1", &masked).unwrap();
+        assert_eq!(r.rows[0][0].display(), REDACTED);
+        assert_eq!(r.rows[3][0], Value::Empty);
+    }
+
+    #[test]
+    fn bound_views_refresh() {
+        let mut wb = wb();
+        let o = SqlOptions::default();
+        wb.bind_query("East", "SELECT Product, Qty FROM Sheet1 WHERE Region = 'East'", &o, "alice").unwrap();
+        assert_eq!(wb.value_a1("East", "B2").display(), "2");
+        wb.set("Sheet1", CellCoord::new(4, 0), "East").unwrap();
+        wb.set("Sheet1", CellCoord::new(4, 2), "9").unwrap();
+        wb.recalc();
+        let (n, errs) = wb.refresh_all_queries(&o, "alice");
+        assert_eq!((n, errs.len()), (1, 0));
+        assert_eq!(wb.value_a1("East", "B3").display(), "9");
+        assert_eq!(wb.sheet("East").unwrap().column(1).unwrap().name, "Qty");
+        assert!(wb.history.commits().last().unwrap().message.starts_with("Materialized SQL query into sheet 'East'"));
+    }
+}

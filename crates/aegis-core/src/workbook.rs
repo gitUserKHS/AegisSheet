@@ -82,9 +82,9 @@ pub struct DefinedName {
 #[derive(Clone, Debug, Default)]
 pub struct Sheet {
     pub name: String,
-    cells: BTreeMap<CellCoord, Cell>,
+    pub(crate) cells: BTreeMap<CellCoord, Cell>,
     /// Cells covered by a spill -> anchor
-    ghosts: HashMap<CellCoord, CellCoord>,
+    pub(crate) ghosts: HashMap<CellCoord, CellCoord>,
     /// Column schemas (columns past the end use `ColumnSchema::new`)
     pub columns: Vec<ColumnSchema>,
     pub frozen_rows: u64,
@@ -92,7 +92,7 @@ pub struct Sheet {
     /// Sheet data this engine does not model yet (styles, charts ...) as raw JSON, kept for round-trips
     pub extras: Vec<(String, String)>,
     /// Ciphertexts of encrypted cells
-    blobs: BTreeMap<CellCoord, EncryptedBlob>,
+    pub(crate) blobs: BTreeMap<CellCoord, EncryptedBlob>,
 }
 
 impl Sheet {
@@ -207,14 +207,20 @@ impl Sheet {
 
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
-    sheets: Vec<Sheet>,
+    pub(crate) sheets: Vec<Sheet>,
     /// UPPERCASE name -> definition
-    names: BTreeMap<String, DefinedName>,
-    dirty: bool,
+    pub(crate) names: BTreeMap<String, DefinedName>,
+    pub(crate) dirty: bool,
     /// Key ids whose encrypted columns are open for editing
-    unlocked: HashSet<String>,
-    /// Workbook data this engine does not model yet (history, VBA, branches ...) as raw JSON
+    pub(crate) unlocked: HashSet<String>,
+    /// Workbook data this engine does not model yet (VBA, WASM modules ...) as raw JSON
     pub extras: Vec<(String, String)>,
+    /// Edit history, AI drafts awaiting review and scenario branches
+    pub history: crate::history::History,
+    /// Sandboxed WASM modules and the UDFs formulas call
+    pub wasm: crate::wasm::WasmSandbox,
+    /// Microseconds each formula took in the last recalculation (Formula X-Ray bottlenecks)
+    pub(crate) eval_us: HashMap<(usize, CellCoord), f64>,
 }
 
 /// Formula node identity in the dependency graph.
@@ -283,6 +289,35 @@ impl Workbook {
             }
             None => self.add_sheet(name),
         }
+    }
+
+    /// Adds a sheet built elsewhere (an imported workbook): a sheet of the same name is
+    /// replaced when `replace` is set, else the new one is renamed `Name (2)`. Returns its name.
+    pub fn adopt_sheet(&mut self, mut sheet: Sheet, replace: bool) -> String {
+        if let Some(i) = self.sheet_index(&sheet.name) {
+            if replace {
+                sheet.name = self.sheets[i].name.clone();
+                let name = sheet.name.clone();
+                self.sheets[i] = sheet;
+                self.dirty = true;
+                return name;
+            }
+            let base: String = sheet.name.chars().take(26).collect();
+            let mut n = 2;
+            while self.sheet_index(&format!("{base} ({n})")).is_some() {
+                n += 1;
+            }
+            sheet.name = format!("{base} ({n})");
+        }
+        let name = sheet.name.clone();
+        self.sheets.push(sheet);
+        self.dirty = true;
+        name
+    }
+
+    /// Takes the sheets out of a workbook (to adopt them into another).
+    pub fn into_sheets(self) -> Vec<Sheet> {
+        self.sheets
     }
 
     pub fn add_sheet(&mut self, name: &str) -> Result<usize, String> {
@@ -406,6 +441,7 @@ impl Workbook {
         let nodes: Vec<Node> =
             self.sheets.iter().enumerate().flat_map(|(si, s)| s.cells.iter().filter(|(_, c)| c.formula.is_some()).map(move |(at, _)| (si, *at))).collect();
         let mut evaluations = 0;
+        self.eval_us.clear();
         let mut layout = self.spill_layout();
         for _ in 0..MAX_PASSES {
             let (order, cyclic) = self.order(&nodes);
@@ -424,10 +460,12 @@ impl Workbook {
             for &(si, at) in &order {
                 let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.clone()) else { continue };
                 let name = self.sheets[si].name.clone();
+                let started = std::time::Instant::now();
                 let v = {
                     let mut ev = Evaluator::new(&*self, &name, Some(at));
                     ev.eval(&expr)
                 };
+                self.eval_us.insert((si, at), started.elapsed().as_secs_f64() * 1e6);
                 evaluations += 1;
                 self.store(si, at, v);
             }
@@ -578,7 +616,20 @@ impl Workbook {
     }
 
     #[allow(clippy::type_complexity)]
-    fn collect_refs(
+    /// Areas a formula cell reads, as (sheet index, r0, c0, r1, c1); `A1#` covers its current spill.
+    pub(crate) fn formula_inputs(&self, si: usize, at: CellCoord) -> Vec<(usize, u64, u32, u64, u32)> {
+        let Some(expr) = self.sheets.get(si).and_then(|s| s.cells.get(&at)).and_then(|c| c.formula.clone()) else { return Vec::new() };
+        let mut rects = Vec::new();
+        let mut spills = Vec::new();
+        self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+        for (rs, a) in spills {
+            let (h, w) = self.sheets[rs].cells.get(&a).and_then(|c| c.spill.as_ref()).map_or((1, 1), |arr| (arr.rows as u64, arr.cols as u32));
+            rects.push((rs, a.row, a.col, a.row + h - 1, a.col + w - 1));
+        }
+        rects
+    }
+
+    pub(crate) fn collect_refs(
         &self,
         expr: &Expr,
         si: usize,
@@ -764,6 +815,10 @@ impl Host for Workbook {
 
     fn name_formula(&self, name: &str) -> Option<String> {
         self.names.get(&name.to_uppercase()).map(|d| d.formula.clone())
+    }
+
+    fn wasm_call(&self, module: &str, func: &str, args: &[Value]) -> Value {
+        self.wasm.formula_call(module, func, args)
     }
 }
 

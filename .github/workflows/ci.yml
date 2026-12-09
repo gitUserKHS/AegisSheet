@@ -86,7 +86,7 @@ jobs:
       - name: Test (unit suites + fuzz corpus)
         run: ctest --test-dir build --output-on-failure --timeout 1200
 
-  # Rust rewrite (R1): std-only core + STEM engine + CLI on Windows and Linux.
+  # Rust rewrite (R1-R3): std-only core, STEM engine, file IO, security, MCP server and CLI on Windows and Linux.
   rust:
     name: Rust workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -137,3 +137,27 @@ jobs:
           "$A" convert smoke/m.aegis smoke/plain.csv --include-decrypted
           grep -q 'kim@example.com' smoke/plain.csv
           "$A" audit smoke/m.aegis --format csv > /dev/null
+
+      - name: Versioning, SQL and MCP smoke test
+        shell: bash
+        run: |
+          A=target/release/aegis; M=target/release/aegis-mcp
+          [ -f "$A.exe" ] && A="$A.exe" && M="$M.exe"
+          mkdir -p smoke
+          printf '[D]\nA1: 1\nB1: 2\n' > smoke/base.txt
+          printf '[D]\nA1: 5\nB1: 2\n' > smoke/ours.txt
+          printf '[D]\nA1: 1\nB1: 7\n' > smoke/theirs.txt
+          for f in base ours theirs; do "$A" convert smoke/$f.txt smoke/$f.aegis; done
+          "$A" merge smoke/base.aegis smoke/ours.aegis smoke/theirs.aegis --output smoke/merged.aegis | grep -q 'auto-merged=1'
+          printf 'x,y\n1,2\n3,4\n' > smoke/t.csv
+          "$A" sql smoke/t.csv 'SELECT SUM(y) AS s FROM t' --csv | grep -q '^6$'
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | "$M" --demo | grep -q 'propose_batch_patch'
+
+      - name: GUI smoke test (Direct2D, hidden window)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p aegis-gui
+          $p = Start-Process -FilePath "./target/release/aegis-gui.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "GUI smoke test failed with code $($p.ExitCode)" }

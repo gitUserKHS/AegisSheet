@@ -11,8 +11,16 @@
 pub mod date;
 pub mod decimal;
 pub mod formula;
+pub mod history;
+pub mod json;
+pub mod lineage;
+pub mod profile;
+pub mod sha256;
+pub mod sql;
+pub mod tidy;
 pub mod unit;
 pub mod value;
+pub mod wasm;
 pub mod workbook;
 
 pub use date::IsoDate;

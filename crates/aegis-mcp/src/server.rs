@@ -1,0 +1,428 @@
+//! MCP server: JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`,
+//! `resources/list`, `resources/read`) over newline-delimited or Content-Length framed stdio,
+//! a Windows named pipe or a Unix socket. Tool names, arguments and result shapes match the
+//! C++ `aegis_mcp_server`.
+
+use crate::gatekeeper::{error_obj, obj, s, CapabilityToken, CellPatch, Gatekeeper};
+use aegis_core::json::Json;
+use aegis_core::CellCoord;
+use std::io::{BufRead, Write};
+use std::sync::Mutex;
+
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Largest single request accepted on any transport.
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+type Persist = Box<dyn Fn(&Gatekeeper) -> Result<(), String> + Send + Sync>;
+
+pub struct McpServer {
+    pub gatekeeper: Mutex<Gatekeeper>,
+    pub token: CapabilityToken,
+    /// saves the workbook after a change (applied edits and staged drafts alike)
+    persist: Option<Persist>,
+}
+
+fn rpc_result(id: &Json, result: Json) -> Json {
+    obj(vec![("jsonrpc", s("2.0")), ("id", id.clone()), ("result", result)])
+}
+
+fn rpc_error(id: &Json, code: i64, message: &str) -> Json {
+    obj(vec![("jsonrpc", s("2.0")), ("id", id.clone()), ("error", obj(vec![("code", Json::Int(code)), ("message", s(message))]))])
+}
+
+fn tool_response(payload: Json, is_error: bool) -> Json {
+    let text = obj(vec![("type", s("text")), ("text", s(&payload.dump_pretty(2)))]);
+    obj(vec![("content", Json::Arr(vec![text])), ("isError", Json::Bool(is_error)), ("structuredContent", payload)])
+}
+
+fn prop(ty: &str, desc: &str) -> Json {
+    obj(vec![("type", s(ty)), ("description", s(desc))])
+}
+
+fn tool(name: &str, desc: &str, props: Vec<(&str, Json)>, required: &[&str]) -> Json {
+    let schema = obj(vec![("type", s("object")), ("properties", obj(props)), ("required", Json::Arr(required.iter().map(|r| s(r)).collect()))]);
+    obj(vec![("name", s(name)), ("description", s(desc)), ("inputSchema", schema)])
+}
+
+/// Strict JSON-Schema clients reject an array property without `items`.
+fn patch_array(desc: &str) -> Json {
+    let value = obj(vec![
+        ("type", Json::Arr(vec![s("string"), s("number"), s("boolean")])),
+        ("description", s("New cell input: text, a number, a boolean or a formula starting with =")),
+    ]);
+    let item = obj(vec![
+        ("type", s("object")),
+        ("properties", obj(vec![("sheet", prop("string", "Sheet name")), ("cell", prop("string", "A1 address")), ("value", value)])),
+        ("required", Json::Arr(vec![s("sheet"), s("cell"), s("value")])),
+    ]);
+    let mut arr = prop("array", desc);
+    arr.set("items", item);
+    arr
+}
+
+pub fn tools_list() -> Json {
+    let sheet_cell = || vec![("sheet", prop("string", "Sheet name")), ("cell", prop("string", "A1 coordinate (e.g. E1)"))];
+    let mut lineage = sheet_cell();
+    lineage.push(("max_depth", prop("integer", "Levels to follow in each direction (1-16, default 6)")));
+    let mut wasm_args = prop("array", "Numeric arguments");
+    wasm_args.set("items", obj(vec![("type", s("number"))]));
+    let tools = vec![
+        tool(
+            "get_schema",
+            "Token-efficient semantic schema summary: column names, strong types, units, stats, and DAG topology.",
+            vec![("sheet", prop("string", "Optional sheet name filter"))],
+            &[],
+        ),
+        tool(
+            "read_range",
+            "Reads a bounded cell range with AEAD encrypted column redaction and prompt-injection scanning.",
+            vec![
+                ("sheet", prop("string", "Sheet name")),
+                ("start_row", prop("integer", "0-based start row")),
+                ("start_col", prop("integer", "0-based start column")),
+                ("end_row", prop("integer", "0-based end row")),
+                ("end_col", prop("integer", "0-based end column")),
+            ],
+            &["sheet"],
+        ),
+        tool(
+            "query_sql",
+            "Executes a read-only SQL query over sheets with encrypted column side-channel protection and type-safe mixed-column comparison/sorting.",
+            vec![(
+                "sql",
+                prop(
+                    "string",
+                    "SQL SELECT/JOIN/WHERE/GROUP BY/ORDER BY/LIMIT query over sheets (supports ISNUMERIC(col), TRY_CAST(col AS NUMBER), and type-safe mixed-column comparisons)",
+                ),
+            )],
+            &["sql"],
+        ),
+        tool("inspect_dag", "Inspects upstream precedents and downstream dependents in the formula DAG.", sheet_cell(), &["sheet", "cell"]),
+        tool(
+            "inspect_formula_lineage",
+            "Formula X-Ray: precedent and dependent trees (ranges expanded to the formulas inside them), the reference-cycle path through the cell, and per-cell last recalculation time in microseconds with the slowest 5% flagged as bottlenecks. Encrypted values are masked as ****.",
+            lineage,
+            &["sheet", "cell"],
+        ),
+        tool(
+            "debug_formula",
+            "Runs a step-by-step evaluation trace on a formula cell (every sub-expression with the value it produced).",
+            vec![("sheet", prop("string", "Sheet name")), ("cell", prop("string", "A1 formula cell coordinate"))],
+            &["sheet", "cell"],
+        ),
+        tool(
+            "simulate_proposal",
+            "Dry-run impact preview: simulates direct edits and all cascaded downstream formula recalculations (Before -> After + Delta) on an overlay without mutating the workbook or creating a staging branch.",
+            vec![
+                ("description", prop("string", "Optional label for the dry-run simulation")),
+                ("rationale", prop("string", "Optional rationale recorded in the audit log")),
+                ("patches", patch_array("Array of {sheet, cell, value} candidate patch items")),
+            ],
+            &["patches"],
+        ),
+        tool(
+            "propose_batch_patch",
+            "Validates a batch of edits. The host approval setting determines whether it is staged for review or applied immediately.",
+            vec![
+                ("branch_name", prop("string", "Draft branch name (prefixed with draft/)")),
+                ("description", prop("string", "Human-readable explanation of proposed edits")),
+                ("rationale", prop("string", "Optional business/audit rationale recorded on commit")),
+                ("patches", patch_array("Array of {sheet, cell, value} atomic patch items")),
+            ],
+            &["description", "patches"],
+        ),
+        tool(
+            "get_staging_diff",
+            "Computes Git-style cell and cascaded formula diff between main and a staging branch.",
+            vec![("branch_name", prop("string", "Staging branch name"))],
+            &["branch_name"],
+        ),
+        tool(
+            "list_audit_log",
+            "Returns the SHA-256 hash-chained immutable audit log and verification status.",
+            vec![("limit", prop("integer", "Max recent audit entries to return"))],
+            &[],
+        ),
+        tool(
+            "get_scientific_briefing",
+            "Token-efficient scientific data briefing: 3-Layer schema provenance, ColumnProfile (missing %, distinct, 5-number summary, IQR/MAD outliers, top-5), duplicate clusters, Pearson correlations, and bloat summary. Encrypted columns are always masked as ****.",
+            vec![("sheet", prop("string", "Sheet name to profile and brief"))],
+            &["sheet"],
+        ),
+        tool(
+            "tidy_sheet",
+            "Non-destructive 3-Layer Tidy Data normalization: skips title rows, flattens merged/multi-row headers, separates subtotals, unpivots wide period columns, marks source as read-only RawSnapshot, and builds _Tidy_<Sheet> + _Digest_<Sheet> with Decimal128 subtotal reconciliation.",
+            vec![
+                ("sheet", prop("string", "Source sheet name to analyze or normalize")),
+                ("dry_run", prop("boolean", "If true, only analyze layout and return suggested TidyRecipe without modifying the workbook (works in read-only mode)")),
+                ("recipe_json", prop("string", "Optional TidyRecipe JSON from a prior dry_run or template; omitted = auto-detect")),
+            ],
+            &["sheet"],
+        ),
+        tool(
+            "import_xlsx",
+            "Imports sheets from an Excel (.xlsx/.xlsm) file directly into the session with zero-trust ZIP bomb, zip-slip, and XXE guards.",
+            vec![
+                ("path", prop("string", "Absolute or relative path to a local .xlsx or .xlsm Excel workbook")),
+                ("replace_workbook", prop("boolean", "If true, replaces existing sheets instead of appending (default false)")),
+            ],
+            &["path"],
+        ),
+        tool(
+            "run_wasm_udf",
+            "Executes a sandboxed fuel-metered WebAssembly UDF if permitted by capability token.",
+            vec![("module", prop("string", "Registered WASM module name")), ("func", prop("string", "Exported function name")), ("args", wasm_args)],
+            &["module", "func"],
+        ),
+    ];
+    obj(vec![("tools", Json::Arr(tools))])
+}
+
+/// Patch items accept a string, number or boolean value; null clears the cell (when the token
+/// allows deletes). Numbers keep their exact text.
+fn parse_patches(arr: Option<&Json>) -> Result<Vec<CellPatch>, String> {
+    let items = arr.and_then(Json::as_arr).ok_or("Missing 'patches' array")?;
+    let mut out = Vec::with_capacity(items.len());
+    for p in items {
+        let (Some(sheet), Some(cell), Some(v)) = (p.str_of("sheet"), p.str_of("cell"), p.get("value")) else {
+            return Err("Each patch requires {sheet, cell, value}".into());
+        };
+        let text = match v {
+            Json::Str(t) => t.clone(),
+            Json::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+            Json::Int(i) => i.to_string(),
+            Json::Num(x) => format!("{x}"),
+            Json::Raw(r) => r.clone(),
+            Json::Null => String::new(),
+            _ => return Err("Patch value must be a string, number, boolean or null".into()),
+        };
+        let at = CellCoord::from_a1(cell).ok_or_else(|| format!("Invalid cell coordinate: {cell}"))?;
+        out.push(CellPatch { sheet: sheet.to_string(), at, text });
+    }
+    Ok(out)
+}
+
+fn sheet_and_cell(args: &Json) -> Result<(String, CellCoord), Json> {
+    let (Some(sheet), Some(cell)) = (args.str_of("sheet"), args.str_of("cell")) else { return Err(error_obj("Missing 'sheet' or 'cell'")) };
+    let at = CellCoord::from_a1(cell).ok_or_else(|| error_obj("Invalid A1 coordinate"))?;
+    Ok((sheet.to_string(), at))
+}
+
+impl McpServer {
+    pub fn new(gk: Gatekeeper, token: CapabilityToken) -> McpServer {
+        McpServer { gatekeeper: Mutex::new(gk), token, persist: None }
+    }
+
+    pub fn set_persist(&mut self, f: impl Fn(&Gatekeeper) -> Result<(), String> + Send + Sync + 'static) {
+        self.persist = Some(Box::new(f));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Gatekeeper> {
+        // a panic in one request must not take the session down: the data is still consistent
+        self.gatekeeper.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, gk: &Gatekeeper) -> Result<(), String> {
+        match &self.persist {
+            Some(f) => f(gk),
+            None => Ok(()),
+        }
+    }
+
+    pub fn call_tool(&self, name: &str, args: &Json) -> Json {
+        let tok = &self.token;
+        let mut gk = self.lock();
+        let (payload, err) = match name {
+            "get_schema" => gk.get_schema(tok, args.str_of("sheet")),
+            "read_range" => {
+                let Some(sheet) = args.str_of("sheet") else { return tool_response(error_obj("Missing required 'sheet' string"), true) };
+                let n = |k: &str, d: i64| args.get(k).and_then(Json::as_i64).unwrap_or(d).max(0);
+                gk.read_range(tok, sheet, n("start_row", 0) as u64, n("start_col", 0) as u32, n("end_row", 50) as u64, n("end_col", 16) as u32)
+            }
+            "query_sql" => match args.str_of("sql") {
+                Some(q) => gk.query_sql(tok, q),
+                None => (error_obj("Missing 'sql'"), true),
+            },
+            "inspect_dag" => match sheet_and_cell(args) {
+                Ok((sh, at)) => gk.inspect_dag(tok, &sh, at),
+                Err(e) => (e, true),
+            },
+            "inspect_formula_lineage" => match sheet_and_cell(args) {
+                Ok((sh, at)) => {
+                    let depth = args.get("max_depth").and_then(Json::as_i64).unwrap_or(6).clamp(1, 16) as usize;
+                    gk.inspect_formula_lineage(tok, &sh, at, depth)
+                }
+                Err(e) => (e, true),
+            },
+            "debug_formula" => match sheet_and_cell(args) {
+                Ok((sh, at)) => gk.debug_formula(tok, &sh, at),
+                Err(e) => (e, true),
+            },
+            "simulate_proposal" => match parse_patches(args.get("patches")) {
+                Ok(p) => gk.simulate_proposal(tok, args.str_of("description").unwrap_or("dry-run"), &p, args.str_of("rationale").unwrap_or("")),
+                Err(e) => (error_obj(&e), true),
+            },
+            "propose_batch_patch" => {
+                let patches = match parse_patches(args.get("patches")) {
+                    Ok(p) => p,
+                    Err(e) => return tool_response(error_obj(&e), true),
+                };
+                let desc = args.str_of("description").unwrap_or("AI proposed batch update");
+                let (mut out, err, _) =
+                    gk.propose_batch_patch(tok, args.str_of("branch_name").unwrap_or(""), desc, &patches, args.str_of("rationale").unwrap_or(""));
+                // a staged draft is saved too: it must outlive this process to be reviewed
+                if !err {
+                    if let Err(e) = self.save(&gk) {
+                        out.set("status", s("applied_in_memory_save_failed"));
+                        out.set("error", s(&e));
+                        return tool_response(out, true);
+                    }
+                }
+                (out, err)
+            }
+            "get_staging_diff" => match args.str_of("branch_name") {
+                Some(b) => gk.get_staging_diff(tok, b),
+                None => (error_obj("Missing 'branch_name'"), true),
+            },
+            "list_audit_log" => gk.audit_log(args.get("limit").and_then(Json::as_i64).map_or(50, |l| l.max(1) as usize)),
+            "get_scientific_briefing" => match args.str_of("sheet") {
+                Some(sh) => gk.scientific_briefing(tok, sh),
+                None => (error_obj("Missing required 'sheet' string"), true),
+            },
+            "tidy_sheet" => {
+                let Some(sheet) = args.str_of("sheet") else { return tool_response(error_obj("Missing required 'sheet' string"), true) };
+                let dry = args.get("dry_run").and_then(Json::as_bool).unwrap_or(false);
+                let (mut out, err, changed) = gk.tidy_sheet(tok, sheet, dry, args.str_of("recipe_json").unwrap_or(""));
+                if changed {
+                    if let Err(e) = self.save(&gk) {
+                        out.set("warning", s(&format!("Applied in memory, save failed: {e}")));
+                    }
+                }
+                (out, err)
+            }
+            "import_xlsx" => {
+                let Some(path) = args.str_of("path").filter(|p| !p.is_empty()) else { return tool_response(error_obj("Missing required 'path' string"), true) };
+                let replace = args.get("replace_workbook").and_then(Json::as_bool).unwrap_or(false);
+                let (mut out, err, changed) = gk.import_xlsx(tok, path, replace);
+                if changed {
+                    if let Err(e) = self.save(&gk) {
+                        out.set("warning", s(&format!("Imported in memory, save failed: {e}")));
+                    }
+                }
+                (out, err)
+            }
+            "run_wasm_udf" => {
+                let (Some(m), Some(f)) = (args.str_of("module"), args.str_of("func")) else {
+                    return tool_response(error_obj("Missing 'module' or 'func'"), true);
+                };
+                let nums: Vec<f64> = args.get("args").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_f64).collect();
+                gk.run_wasm_udf(tok, m, f, &nums)
+            }
+            _ => (error_obj(&format!("Unknown MCP tool: {name}")), true),
+        };
+        tool_response(payload, err)
+    }
+
+    /// One JSON-RPC request; `None` for a notification (no reply).
+    pub fn handle(&self, req: &Json) -> Option<Json> {
+        let id = req.get("id").cloned();
+        let Some(method) = req.str_of("method") else { return Some(rpc_error(&id.unwrap_or(Json::Null), -32600, "Invalid JSON-RPC request: missing method")) };
+        let id = id?;
+        Some(match method {
+            "initialize" => rpc_result(
+                &id,
+                obj(vec![
+                    ("protocolVersion", s(PROTOCOL_VERSION)),
+                    ("capabilities", obj(vec![("tools", Json::obj()), ("resources", Json::obj())])),
+                    ("serverInfo", obj(vec![("name", s("AegisSheet")), ("version", s(env!("CARGO_PKG_VERSION")))])),
+                ]),
+            ),
+            "ping" => rpc_result(&id, Json::obj()),
+            "tools/list" => rpc_result(&id, tools_list()),
+            "tools/call" => {
+                let params = req.get("params");
+                let Some(name) = params.and_then(|p| p.str_of("name")) else { return Some(rpc_error(&id, -32602, "tools/call requires params.name")) };
+                let empty = Json::obj();
+                let args = params.and_then(|p| p.get("arguments")).unwrap_or(&empty);
+                rpc_result(&id, self.call_tool(name, args))
+            }
+            "resources/list" => {
+                let r = |uri: &str, name: &str| obj(vec![("uri", s(uri)), ("name", s(name)), ("mimeType", s("application/json"))]);
+                rpc_result(
+                    &id,
+                    obj(vec![("resources", Json::Arr(vec![r("aegis://schema", "Workbook Semantic Schema"), r("aegis://audit", "SHA-256 Audit Log")]))]),
+                )
+            }
+            "resources/read" => {
+                let Some(uri) = req.get("params").and_then(|p| p.str_of("uri")) else {
+                    return Some(rpc_error(&id, -32602, "resources/read requires params.uri"));
+                };
+                let text = match uri {
+                    "aegis://schema" => self.lock().get_schema(&self.token, None).0.dump_pretty(2),
+                    "aegis://audit" => self.lock().audit_log(50).0.dump_pretty(2),
+                    _ => return Some(rpc_error(&id, -32002, &format!("Unknown resource URI: {uri}"))),
+                };
+                let item = obj(vec![("uri", s(uri)), ("mimeType", s("application/json")), ("text", s(&text))]);
+                rpc_result(&id, obj(vec![("contents", Json::Arr(vec![item]))]))
+            }
+            _ => rpc_error(&id, -32601, &format!("Method not found: {method}")),
+        })
+    }
+
+    /// One message as text in, the reply text out (empty for a notification).
+    pub fn process(&self, text: &str) -> String {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        match Json::parse(text) {
+            Ok(req) => self.handle(&req).map(|r| r.dump()).unwrap_or_default(),
+            Err(e) => rpc_error(&Json::Null, -32700, &format!("Parse error: {e}")).dump(),
+        }
+    }
+
+    pub fn run_stdio(&self, input: impl BufRead, output: impl Write) -> std::io::Result<()> {
+        serve_stdio(input, output, |m| self.process(m))
+    }
+}
+
+/// Newline-delimited JSON-RPC, or `Content-Length:` framed messages (replied in the same framing).
+pub fn serve_stdio(mut input: impl BufRead, mut out: impl Write, process: impl Fn(&str) -> String) -> std::io::Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let l = line.trim_end_matches(['\r', '\n']);
+        if l.is_empty() {
+            continue;
+        }
+        if l.len() > 15 && l[..15].eq_ignore_ascii_case("content-length:") {
+            let Ok(n) = l[15..].trim().parse::<usize>() else { return Ok(()) };
+            if n > MAX_REQUEST_BYTES {
+                return Ok(());
+            }
+            // remaining headers up to the blank line
+            loop {
+                let mut h = String::new();
+                if input.read_line(&mut h)? == 0 || h.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; n];
+            input.read_exact(&mut body)?;
+            let reply = process(&String::from_utf8_lossy(&body));
+            if !reply.is_empty() {
+                write!(out, "Content-Length: {}\r\n\r\n{reply}", reply.len())?;
+                out.flush()?;
+            }
+            continue;
+        }
+        if l.len() > MAX_REQUEST_BYTES {
+            continue;
+        }
+        let reply = process(l);
+        if !reply.is_empty() {
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+    }
+}

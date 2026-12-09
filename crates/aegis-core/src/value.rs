@@ -21,6 +21,10 @@ pub enum ErrorCode {
     Spill,
     Security,
     Calc,
+    /// a WASM UDF trapped (bad memory access, division by zero ...)
+    WasmTrap,
+    /// a WASM UDF hit a sandbox limit (fuel, memory, stack, call depth)
+    WasmLimit,
 }
 
 impl ErrorCode {
@@ -38,6 +42,8 @@ impl ErrorCode {
             ErrorCode::Spill => "#SPILL!",
             ErrorCode::Security => "#SEC!",
             ErrorCode::Calc => "#CALC!",
+            ErrorCode::WasmTrap => "#WASM!",
+            ErrorCode::WasmLimit => "#WASM_LIMIT!",
         }
     }
 
@@ -55,6 +61,8 @@ impl ErrorCode {
             "#SPILL!" => ErrorCode::Spill,
             "#SEC!" => ErrorCode::Security,
             "#CALC!" => ErrorCode::Calc,
+            "#WASM!" => ErrorCode::WasmTrap,
+            "#WASM_LIMIT!" => ErrorCode::WasmLimit,
             _ => return None,
         })
     }
@@ -74,6 +82,8 @@ impl ErrorCode {
             ErrorCode::Cycle => 21,
             ErrorCode::Type => 22,
             ErrorCode::Security => 23,
+            ErrorCode::WasmTrap => 24,
+            ErrorCode::WasmLimit => 25,
         }
     }
 }
@@ -378,7 +388,7 @@ pub fn format_roundtrip(v: f64) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// 0-based cell coordinate with 64-bit rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct CellCoord {
     pub row: u64,
     pub col: u32,

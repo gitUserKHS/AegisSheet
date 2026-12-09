@@ -1,0 +1,16 @@
+[package]
+name = "aegis-mcp"
+description = "AegisSheet MCP server: security gatekeeper, capability tokens, hash-chained audit log, AI draft review; stdio, Windows named pipe and Unix socket transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aegis-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-io = { path = "../aegis-io" }
+aegis-security = { path = "../aegis-security" }

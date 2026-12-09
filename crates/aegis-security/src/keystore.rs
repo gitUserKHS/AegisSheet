@@ -260,12 +260,20 @@ impl KeyStore {
             return Err("columns with formulas cannot be encrypted".into());
         }
         let uid = new_column_uid()?;
+        let name = sh.name.clone();
         let cs = sh.column_mut(col);
         cs.encrypted = true;
         cs.key_id = key_id.to_string();
         cs.enc_uid = uid;
+        let schema = cs.clone();
         wb.set_key_unlocked(key_id, true);
-        self.seal(wb)
+        let n = self.seal(wb)?;
+        // history and scenario snapshots must not keep the plaintext either
+        wb.history.redact_column(&name, col);
+        let key = self.key(key_id)?;
+        let aad = cell_aad(&schema.enc_uid, &schema.key_id, &name, &schema.name, 0);
+        wb.history.encrypt_scenario_column(&name, col, &schema, &mut |_, text| encrypt(key, text.as_bytes(), aad.as_bytes()).ok());
+        Ok(n)
     }
 
     /// Turns an encrypted column back into plaintext (the key must be unlocked).
@@ -273,6 +281,17 @@ impl KeyStore {
         let key_id = wb.sheet(sheet).and_then(|s| s.column(col)).filter(|c| c.encrypted).map(|c| c.key_id.clone()).ok_or("column is not encrypted")?;
         self.key(&key_id)?;
         self.reveal(wb)?;
+        let schema = wb.sheet(sheet).and_then(|s| s.column(col)).cloned().ok_or("column is not encrypted")?;
+        let name = wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
+        let key = self.key(&key_id)?;
+        wb.history.decrypt_scenario_column(&name, col, &schema, &mut |row, blob| {
+            let aad = cell_aad(&schema.enc_uid, &schema.key_id, &name, &schema.name, row);
+            decrypt(key, blob, aad.as_bytes()).map(|mut p| {
+                let t = String::from_utf8_lossy(&p).into_owned();
+                sys::secure_zero(&mut p);
+                t
+            })
+        });
         let sh = wb.sheet_mut(sheet).ok_or_else(|| format!("no sheet '{sheet}'"))?;
         let blobs: Vec<CellCoord> = sh.blobs().filter(|(at, _)| at.col == col).map(|(a, _)| *a).collect();
         for at in blobs {

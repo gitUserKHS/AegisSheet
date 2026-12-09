@@ -15,7 +15,7 @@ pub mod fs;
 pub mod guard;
 pub mod keystore;
 pub mod pii;
-pub mod sha256;
+pub use aegis_core::sha256;
 pub mod sys;
 
 pub use keystore::{KeyMetadata, KeyStore};

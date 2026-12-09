@@ -10,9 +10,10 @@
 //! kept as JSON and written back unchanged, so opening and saving a C++ file loses nothing.
 
 use crate::json::Json;
-use crate::zip;
+use crate::{history_json, zip};
 use aegis_core::value::{input_text, parse_typed};
-use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, StrongType, Unit, Value, Workbook, LOCKED_TEXT};
+use aegis_core::wasm::WasmAbi;
+use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, StrongType, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::ZipLimits;
 use aegis_security::keystore::{cell_aad, encrypt, KeyMetadata, MAX_KDF_ITERATIONS, MIN_KDF_ITERATIONS};
 use aegis_security::{from_hex, to_hex, KeyStore};
@@ -155,22 +156,7 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
         }
         for (ci, cv) in cols.iter().enumerate() {
             let ci = ci as u32;
-            let mut cs = ColumnSchema::new(ci);
-            if let Some(n) = cv.str_of("name") {
-                cs.name = n.to_string();
-            }
-            cs.ty = cv.str_of("type").and_then(StrongType::parse).unwrap_or_default();
-            cs.unit = cv.str_of("unit").filter(|u| !u.is_empty()).and_then(Unit::parse).filter(|u| !u.is_empty());
-            cs.encrypted = cv.get("encrypted").and_then(Json::as_bool).unwrap_or(false);
-            cs.key_id = cv.str_of("key_id").unwrap_or("").to_string();
-            cs.enc_uid = cv.str_of("enc_uid").unwrap_or("").to_string();
-            cs.width_px = cv.get("width_px").and_then(Json::as_i64).unwrap_or(110).clamp(40, 1790) as u32;
-            for (k, v) in cv.as_obj().unwrap_or(&[]) {
-                if !matches!(k.as_str(), "name" | "type" | "unit" | "encrypted" | "key_id" | "enc_uid" | "width_px" | "values" | "formulas" | "encrypted_blobs")
-                {
-                    cs.extra.push((k.clone(), v.dump()));
-                }
-            }
+            let cs = history_json::column_from_json(cv, ci);
             let (ty, unit) = (cs.ty, cs.unit.clone());
             *sh.column_mut(ci) = cs;
             let row_of = |e: &[Json]| e.first().and_then(Json::as_i64).filter(|r| (0..=LAST_ROW).contains(r)).map(|r| CellCoord::new(r as u64, ci));
@@ -216,13 +202,79 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
             rep.warnings.push(format!("defined name '{name}' skipped"));
         }
     }
+    read_wasm(root, &mut wb)?;
     for (k, v) in root.as_obj().unwrap_or(&[]) {
-        if !matches!(k.as_str(), "format" | "version" | "key_metadata" | "sheets" | "names") {
+        if !matches!(
+            k.as_str(),
+            "format"
+                | "version"
+                | "key_metadata"
+                | "sheets"
+                | "names"
+                | "commits"
+                | "staging_branches"
+                | "active_scenario_branch"
+                | "scenario_branches"
+                | "wasm_modules"
+                | "wasm_udfs"
+        ) {
             wb.extras.push((k.clone(), v.dump()));
         }
     }
     wb.recalc();
+    rep.warnings.extend(history_json::read_history(root, &mut wb));
     Ok((wb, rep))
+}
+
+/// WASM modules (verified against their stored SHA-256: a tampered module refuses the whole
+/// file, as in the C++ engine) and the UDFs bound to them.
+fn read_wasm(root: &Json, wb: &mut Workbook) -> Result<(), String> {
+    for mo in root.get("wasm_modules").and_then(Json::as_arr).unwrap_or(&[]) {
+        let (Some(name), Some(sha), Some(hex)) = (mo.str_of("name"), mo.str_of("sha256"), mo.str_of("binary_hex")) else {
+            return Err("Malformed WASM module entry in .aegis file".into());
+        };
+        let bytes = from_hex(hex).ok_or_else(|| format!("Corrupt WASM binary hex for module: {name}"))?;
+        if !aegis_core::sha256::sha256_hex(&bytes).eq_ignore_ascii_case(sha) {
+            return Err(format!("WASM SHA-256 integrity verification failed for module '{name}'"));
+        }
+        wb.wasm.register_module_verified(name, &bytes, sha).map_err(|e| format!("Failed to restore WASM module '{name}': {e}"))?;
+    }
+    for uo in root.get("wasm_udfs").and_then(Json::as_arr).unwrap_or(&[]) {
+        let (Some(udf), Some(module), Some(func)) = (uo.str_of("udf_name"), uo.str_of("module"), uo.str_of("func")) else { continue };
+        let abi = uo.str_of("abi").and_then(WasmAbi::parse).unwrap_or_default();
+        wb.wasm.register_udf(udf, module, func, abi, uo.str_of("description").unwrap_or("")).ok();
+    }
+    Ok(())
+}
+
+fn write_wasm(root: &mut Json, wb: &Workbook) {
+    let mods: Vec<Json> = wb
+        .wasm
+        .modules()
+        .map(|m| Json::Obj(vec![("name".into(), s(&m.name)), ("sha256".into(), s(&m.sha256)), ("binary_hex".into(), s(&to_hex(&m.binary)))]))
+        .collect();
+    if !mods.is_empty() {
+        root.set("wasm_modules", Json::Arr(mods));
+    }
+    let udfs: Vec<Json> = wb
+        .wasm
+        .udfs()
+        .map(|u| {
+            let mut o = Json::Obj(vec![
+                ("udf_name".into(), s(&u.name)),
+                ("module".into(), s(&u.module)),
+                ("func".into(), s(&u.func)),
+                ("abi".into(), s(u.abi.as_str())),
+            ]);
+            if !u.description.is_empty() {
+                o.set("description", s(&u.description));
+            }
+            o
+        })
+        .collect();
+    if !udfs.is_empty() {
+        root.set("wasm_udfs", Json::Arr(udfs));
+    }
 }
 
 // ---- save ----------------------------------------------------------------------------------
@@ -337,6 +389,8 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
     if !names.is_empty() {
         root.set("names", Json::Arr(names));
     }
+    history_json::write_history(&mut root, wb);
+    write_wasm(&mut root, wb);
     for (k, v) in &wb.extras {
         root.set(k, Json::Raw(v.clone()));
     }
@@ -407,7 +461,8 @@ mod tests {
         }
         wb.define_name_with_comment("rate", "=0.05", "tax").unwrap();
         wb.sheet_mut("Sheet1").unwrap().extras.push(("styles".into(), "[[0,0,{\"bold\":true}]]".into()));
-        wb.extras.push(("commits".into(), "[{\"id\":1,\"author\":\"x\"}]".into()));
+        wb.extras.push(("fx".into(), "{\"rates\":[]}".into()));
+        wb.edit("Sheet1", CellCoord::new(5, 5), "7", "alice", "human", "", aegis_core::history::AuditMeta::default()).unwrap();
         wb.recalc();
         wb
     }
@@ -429,6 +484,7 @@ mod tests {
             assert_eq!(back.names().next().unwrap().comment, "tax");
             assert_eq!(back.sheet("Sheet1").unwrap().extras, wb.sheet("Sheet1").unwrap().extras);
             assert_eq!(back.extras, wb.extras);
+            assert_eq!(back.history.commits(), wb.history.commits());
             // saving again gives the same bytes
             assert_eq!(to_bytes(&back, &ks2, ver).unwrap(), bytes);
         }
@@ -457,6 +513,26 @@ mod tests {
         assert_eq!(open.reveal(&mut wb3).unwrap(), 2);
         wb3.recalc();
         assert_eq!(wb3.value_a1("Sheet1", "A1").display(), "00101");
+    }
+
+    #[test]
+    fn wasm_modules_round_trip_and_verify() {
+        use aegis_core::wasm::samples;
+        let mut wb = Workbook::new();
+        wb.wasm.register_module("tax", &samples::tax_calculator()).unwrap();
+        wb.wasm.register_udf("TAX", "tax", "calc_tax", WasmAbi::Float64, "sales tax").unwrap();
+        wb.set_a1("Sheet1", "A1", "=WASM.TAX(200,0.1)").unwrap();
+        wb.recalc();
+        let ks = KeyStore::new();
+        let bytes = to_bytes(&wb, &ks, Version::V2).unwrap();
+        let (back, _) = load_bytes(&bytes, &mut KeyStore::new()).unwrap();
+        assert_eq!(back.value_a1("Sheet1", "A1").display(), "20");
+        assert_eq!(back.wasm.udf("tax").unwrap().description, "sales tax");
+        assert!(back.extras.is_empty());
+        assert_eq!(to_bytes(&back, &ks, Version::V2).unwrap(), bytes);
+        // one flipped byte in the module (the f64.mul opcode a2 -> a0) refuses the file
+        let text = String::from_utf8(bytes).unwrap().replacen("2001a20b", "2001a00b", 1);
+        assert!(load_bytes(text.as_bytes(), &mut KeyStore::new()).unwrap_err().contains("integrity"));
     }
 
     #[test]
