@@ -5,6 +5,7 @@ pub mod eval;
 pub mod functions;
 pub mod ops;
 pub mod parser;
+pub mod rewrite;
 pub mod stem;
 
 pub use eval::{Evaluator, Host};

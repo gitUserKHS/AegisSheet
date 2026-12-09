@@ -1,6 +1,8 @@
 //! Direct2D / DirectWrite drawing in device-independent pixels.
 
-use windows::core::{w, Result};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -71,13 +73,46 @@ pub enum Font {
     UiBold,
 }
 
+/// family, size in tenths of a DIP, bold, italic, alignment, wrap
+type FormatKey = (String, u32, bool, bool, u8, bool);
+
 pub struct Gfx {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
-    rt: Option<ID2D1HwndRenderTarget>,
+    rt: Option<ID2D1RenderTarget>,
+    /// the window's target (absent while drawing into a bitmap)
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
+    /// `--snapshot`: frames go into this bitmap instead of the window
+    offscreen: Option<windows::Win32::Graphics::Imaging::IWICBitmap>,
     brush: Option<ID2D1SolidColorBrush>,
     formats: Vec<IDWriteTextFormat>,
     dpi: f32,
+    /// text formats of styled cells, by (family, size x 10, bold, italic, align, wrap)
+    styled: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    /// dashed and dotted pens
+    strokes: Vec<ID2D1StrokeStyle>,
+}
+
+/// Font and layout of a styled cell's text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSpec<'a> {
+    pub family: &'a str,
+    /// size in DIPs, zoom included
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// 0 left, 1 centre, 2 right
+    pub align: u8,
+    pub wrap: bool,
+}
+
+/// Line patterns of cell borders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dash {
+    Solid,
+    Dashed,
+    Dotted,
 }
 
 fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
@@ -93,7 +128,21 @@ impl Gfx {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let mut g = Gfx { d2d, dw, rt: None, brush: None, formats: Vec::new(), dpi };
+            let mut strokes = Vec::new();
+            for style in [D2D1_DASH_STYLE_DASH, D2D1_DASH_STYLE_DOT] {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_FLAT,
+                    endCap: D2D1_CAP_STYLE_FLAT,
+                    dashCap: D2D1_CAP_STYLE_FLAT,
+                    lineJoin: D2D1_LINE_JOIN_MITER,
+                    miterLimit: 10.0,
+                    dashStyle: style,
+                    dashOffset: 0.0,
+                };
+                strokes.push(d2d.CreateStrokeStyle(&props, None)?);
+            }
+            let mut g =
+                Gfx { d2d, dw, rt: None, hwnd_rt: None, offscreen: None, brush: None, formats: Vec::new(), dpi, styled: RefCell::new(HashMap::new()), strokes };
             g.make_formats(zoom)?;
             Ok(g)
         }
@@ -137,7 +186,7 @@ impl Gfx {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
-        if let Some(rt) = &self.rt {
+        if let Some(rt) = &self.hwnd_rt {
             unsafe {
                 let _ = rt.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) });
             }
@@ -147,7 +196,7 @@ impl Gfx {
     /// Starts a frame; creates the render target on first use or after a device loss.
     pub fn begin(&mut self, hwnd: HWND) -> Result<()> {
         unsafe {
-            if self.rt.is_none() {
+            if self.rt.is_none() && self.offscreen.is_none() {
                 let mut rc = RECT::default();
                 GetClientRect(hwnd, &mut rc)?;
                 let size = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
@@ -157,7 +206,8 @@ impl Gfx {
                 rt.SetDpi(self.dpi, self.dpi);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                 self.brush = Some(rt.CreateSolidColorBrush(&color(0, 1.0), None)?);
-                self.rt = Some(rt);
+                self.rt = Some(rt.cast()?);
+                self.hwnd_rt = Some(rt);
             }
             self.rt.as_ref().unwrap().BeginDraw();
         }
@@ -169,6 +219,7 @@ impl Gfx {
         match unsafe { rt.EndDraw(None, None) } {
             Err(e) if e.code().0 == D2DERR_RECREATE_TARGET => {
                 self.rt = None;
+                self.hwnd_rt = None;
                 self.brush = None;
                 Ok(())
             }
@@ -176,7 +227,7 @@ impl Gfx {
         }
     }
 
-    fn rt(&self) -> &ID2D1HwndRenderTarget {
+    fn rt(&self) -> &ID2D1RenderTarget {
         self.rt.as_ref().expect("begin() first")
     }
 
@@ -234,5 +285,209 @@ impl Gfx {
                 0.0
             }
         }
+    }
+    /// A line drawn dashed or dotted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn line_dashed(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32, dash: Dash) {
+        let stroke = match dash {
+            Dash::Solid => None,
+            Dash::Dashed => self.strokes.first(),
+            Dash::Dotted => self.strokes.get(1),
+        };
+        unsafe { self.rt().DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, self.brush(rgb, 1.0), width, stroke) };
+    }
+
+    /// Frame of a rectangle with a dashed pen.
+    pub fn frame_dashed(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32) {
+        unsafe { self.rt().DrawRectangle(&rect(x0, y0, x1, y1), self.brush(rgb, 1.0), width, self.strokes.first()) };
+    }
+
+    pub fn circle(&self, cx: f32, cy: f32, r: f32, rgb: u32) {
+        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
+        unsafe { self.rt().FillEllipse(&e, self.brush(rgb, 1.0)) };
+    }
+
+    /// Fills a closed polygon.
+    pub fn polygon(&self, pts: &[(f32, f32)], rgb: u32, a: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let _ = self.path(rgb, a, |sink| unsafe {
+            sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for p in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x: p.0, y: p.1 });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+    }
+
+    /// A pie slice (`inner` > 0: a doughnut segment) from angle `a0` to `a1`, clockwise from 12 o'clock, in radians.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice(&self, cx: f32, cy: f32, r: f32, inner: f32, a0: f32, a1: f32, rgb: u32) {
+        let at = |rad: f32, a: f32| D2D_POINT_2F { x: cx + rad * a.sin(), y: cy - rad * a.cos() };
+        let sweep = a1 - a0;
+        if sweep <= 0.0 {
+            return;
+        }
+        if sweep >= std::f32::consts::TAU - 1e-4 {
+            // a full circle cannot be one arc: two halves
+            let mid = a0 + sweep / 2.0;
+            self.slice(cx, cy, r, inner, a0, mid, rgb);
+            self.slice(cx, cy, r, inner, mid, a1, rgb);
+            return;
+        }
+        let big = if sweep > std::f32::consts::PI { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL };
+        let _ = self.path(rgb, 1.0, |sink| unsafe {
+            if inner > 0.0 {
+                sink.BeginFigure(at(inner, a0), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(at(r, a0));
+            } else {
+                sink.BeginFigure(D2D_POINT_2F { x: cx, y: cy }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(at(r, a0));
+            }
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(r, a1),
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: big,
+            });
+            if inner > 0.0 {
+                sink.AddLine(at(inner, a1));
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: at(inner, a0),
+                    size: D2D_SIZE_F { width: inner, height: inner },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: big,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+    }
+
+    fn path(&self, rgb: u32, a: f32, build: impl FnOnce(&ID2D1GeometrySink)) -> Result<()> {
+        unsafe {
+            let geo = self.d2d.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            build(&sink);
+            sink.Close()?;
+            self.rt().FillGeometry(&geo, self.brush(rgb, a), None);
+        }
+        Ok(())
+    }
+
+    fn styled_format(&self, t: &TextSpec) -> Option<IDWriteTextFormat> {
+        let key = (t.family.to_string(), (t.size * 10.0).round() as u32, t.bold, t.italic, t.align, t.wrap);
+        if let Some(f) = self.styled.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let family: Vec<u16> = if t.family.is_empty() { "Segoe UI" } else { t.family }.encode_utf16().chain([0]).collect();
+        let f = unsafe {
+            let f = self
+                .dw
+                .CreateTextFormat(
+                    windows::core::PCWSTR(family.as_ptr()),
+                    None,
+                    if t.bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                    if t.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    t.size.clamp(1.0, 400.0),
+                    w!(""),
+                )
+                .ok()?;
+            let _ = f.SetTextAlignment(match t.align {
+                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            });
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(if t.wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+            f
+        };
+        let mut cache = self.styled.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, f.clone());
+        Some(f)
+    }
+
+    /// Text of a formatted cell, clipped to its box.
+    #[allow(clippy::too_many_arguments)]
+    pub fn styled_text(&self, s: &str, t: &TextSpec, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32) {
+        if s.is_empty() || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let Some(format) = self.styled_format(t) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            if t.underline {
+                let Ok(layout) = self.dw.CreateTextLayout(&w, &format, x1 - x0, y1 - y0) else { return };
+                let _ = layout.SetUnderline(true, DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
+                self.push_clip(x0, y0, x1, y1);
+                self.rt().DrawTextLayout(D2D_POINT_2F { x: x0, y: y0 }, &layout, self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                self.pop_clip();
+            } else {
+                self.rt().DrawText(&w, &format, &rect(x0, y0, x1, y1), self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
+    }
+
+    /// Width of a line of text in a styled font.
+    pub fn measure_styled(&self, s: &str, t: &TextSpec) -> f32 {
+        let Some(format) = self.styled_format(t) else { return 0.0 };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&w, &format, 100_000.0, 1000.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                0.0
+            }
+        }
+    }
+
+    /// Draws the following frames into a `w` x `h` pixel bitmap instead of the window.
+    pub fn draw_to_bitmap(&mut self, w: u32, h: u32) -> Result<()> {
+        use windows::Win32::Graphics::Imaging::*;
+        unsafe {
+            let wic: IWICImagingFactory =
+                windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)?;
+            let bmp = wic.CreateBitmap(w.max(1), h.max(1), &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES::default();
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
+            rt.SetDpi(self.dpi, self.dpi);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.brush = Some(rt.CreateSolidColorBrush(&color(0, 1.0), None)?);
+            self.rt = Some(rt);
+            self.hwnd_rt = None;
+            self.offscreen = Some(bmp);
+        }
+        Ok(())
+    }
+
+    /// Writes the bitmap of `draw_to_bitmap` as a PNG file.
+    pub fn save_png(&self, path: &std::path::Path) -> Result<()> {
+        use windows::Win32::Graphics::Imaging::*;
+        let Some(bmp) = &self.offscreen else { return Ok(()) };
+        let name: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+        unsafe {
+            let wic: IWICImagingFactory =
+                windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromFilename(windows::core::PCWSTR(name.as_ptr()), 0x4000_0000)?;
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            frame.Initialize(None)?;
+            frame.WriteSource(bmp, std::ptr::null())?;
+            frame.Commit()?;
+            enc.Commit()?;
+        }
+        Ok(())
     }
 }

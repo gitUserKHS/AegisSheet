@@ -20,32 +20,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up the MSVC developer environment
-        shell: pwsh
+      - name: Rust toolchain
+        shell: bash
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw "Visual Studio with the x64 C++ tools was not found" }
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') {
-              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            }
-          }
-
-      - name: Configure (static /MT release)
-        shell: pwsh
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl
-
-      - name: Build
-        shell: pwsh
-        run: cmake --build build --parallel
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Test before packaging
         shell: pwsh
         run: |
-          ctest --test-dir build --output-on-failure --timeout 1200
-          $smoke = Start-Process -FilePath "./build/aegis_gui.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          cargo test --workspace --locked --release
+          cargo build --workspace --locked --release
+          $smoke = Start-Process -FilePath "./target/release/aegis-gui.exe" -ArgumentList "--smoke-test" -Wait -PassThru
           if ($smoke.ExitCode -ne 0) { throw "GUI smoke test failed with code $($smoke.ExitCode)" }
+
+      # Installed copies, shortcuts, file associations and the updater know the exes by their
+      # 1.x names, so the Rust binaries ship under those names.
+      - name: Stage the exes under their installed names
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item target/release/aegis-gui.exe stage/aegis_gui.exe
+          Copy-Item target/release/aegis.exe stage/aegis_cli.exe
+          Copy-Item target/release/aegis-mcp.exe stage/aegis_mcp_server.exe
+          # no Visual C++ runtime is needed on the user's PC (crt-static, see .cargo/config.toml)
+          $bytes = [System.IO.File]::ReadAllBytes("stage/aegis_gui.exe")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($text -match '(?i)vcruntime140\.dll') { throw "aegis_gui.exe needs the VC++ runtime" }
 
       - name: Package installer (Setup.exe) and portable ZIP
         shell: pwsh
@@ -60,7 +62,7 @@ jobs:
           # 1. Portable ZIP
           $portableDir = "AegisSheet-$label-win-x64-portable"
           New-Item -ItemType Directory -Path $portableDir | Out-Null
-          Copy-Item build/aegis_gui.exe, build/aegis_cli.exe, build/aegis_mcp_server.exe, AegisSheet.bat, README.md, LICENSE -Destination $portableDir
+          Copy-Item stage/aegis_gui.exe, stage/aegis_cli.exe, stage/aegis_mcp_server.exe, AegisSheet.bat, README.md, LICENSE -Destination $portableDir
           $portableZip = "$portableDir.zip"
           Compress-Archive -Path $portableDir -DestinationPath $portableZip -Force
 
@@ -87,7 +89,7 @@ jobs:
           $isccArgs = @(
             "/DAppVersion=$appVer",
             "/DAppLabel=$label",
-            "/DBuildDir=..\build",
+            "/DBuildDir=..\stage",
             "/DRepoDir=..",
             "/DOutDir=.."
           )

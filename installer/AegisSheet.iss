@@ -1,16 +1,18 @@
 ﻿; AegisSheet Windows Installer Script (Inno Setup 6)
 ; Compiles cleanly with:
-;   ISCC.exe /DAppVersion=1.0.0 /DBuildDir=..\build /DOutDir=..\dist installer\AegisSheet.iss
+;   ISCC.exe /DAppVersion=2.0.0 /DBuildDir=..\stage /DOutDir=..\dist installer\AegisSheet.iss
+; BuildDir holds the Rust exes under their installed names (see the release workflow):
+;   aegis-gui.exe -> aegis_gui.exe, aegis.exe -> aegis_cli.exe, aegis-mcp.exe -> aegis_mcp_server.exe
 ; Optional: pass /DHAVE_KOREAN when Inno Setup's Languages\Korean.isl is installed.
 
 #ifndef AppVersion
-  #define AppVersion "1.3.4"
+  #define AppVersion "2.0.0"
 #endif
 #ifndef AppLabel
   #define AppLabel "v" + AppVersion
 #endif
 #ifndef BuildDir
-  #define BuildDir "..\build"
+  #define BuildDir "..\stage"
 #endif
 #ifndef RepoDir
   #define RepoDir ".."

@@ -96,11 +96,11 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
         hwnd,
         false,
         &[
-            ("Spreadsheets (*.aegis; *.xlsx; *.xlsm; *.csv; *.jsonl)", "*.aegis;*.xlsx;*.xlsm;*.csv;*.jsonl;*.ndjson"),
+            ("스프레드시트 (*.aegis; *.xlsx; *.xlsm; *.csv; *.jsonl)", "*.aegis;*.xlsx;*.xlsm;*.csv;*.jsonl;*.ndjson"),
             ("AegisSheet (*.aegis)", "*.aegis"),
             ("Excel (*.xlsx; *.xlsm)", "*.xlsx;*.xlsm"),
             ("CSV (*.csv)", "*.csv"),
-            ("All files", "*.*"),
+            ("모든 파일", "*.*"),
         ],
         "aegis",
         None,
@@ -108,7 +108,7 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
 }
 
 pub fn save_dialog(hwnd: HWND, initial: Option<&str>) -> Option<PathBuf> {
-    file_dialog(hwnd, true, &[("AegisSheet (*.aegis)", "*.aegis"), ("Excel (*.xlsx)", "*.xlsx"), ("CSV, active sheet (*.csv)", "*.csv")], "aegis", initial)
+    file_dialog(hwnd, true, &[("AegisSheet (*.aegis)", "*.aegis"), ("Excel (*.xlsx)", "*.xlsx"), ("CSV, 현재 시트 (*.csv)", "*.csv")], "aegis", initial)
 }
 
 // ---- a small modal text prompt ------------------------------------------------------------------
@@ -125,11 +125,19 @@ thread_local! {
 
 const ID_OK: usize = 1;
 const ID_CANCEL: usize = 2;
+const ID_COPY: usize = 3;
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
+            if id == ID_COPY {
+                let text = PROMPT.with(|p| p.borrow().as_ref().map(|p| window_text(p.edit)));
+                if let Some(t) = text {
+                    let _ = clipboard_set(hwnd, &t);
+                }
+                return LRESULT(0);
+            }
             if id == ID_OK || id == ID_CANCEL {
                 PROMPT.with(|p| {
                     if let Some(p) = p.borrow_mut().as_mut() {
@@ -187,8 +195,8 @@ pub fn prompt(owner: HWND, title: &str, label: &str, initial: &str, password: bo
         child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, 12.0, 380.0, 20.0, 0);
         let es = WINDOW_STYLE((ES_AUTOHSCROLL | if password { ES_PASSWORD } else { 0 }) as u32) | WS_TABSTOP;
         let edit = child(w!("EDIT"), initial, es, WS_EX_CLIENTEDGE, 14.0, 36.0, 376.0, 26.0, 100);
-        child(w!("BUTTON"), "OK", WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 214.0, 74.0, 84.0, 28.0, ID_OK);
-        child(w!("BUTTON"), "Cancel", WS_TABSTOP, WINDOW_EX_STYLE(0), 306.0, 74.0, 84.0, 28.0, ID_CANCEL);
+        child(w!("BUTTON"), "확인", WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 214.0, 74.0, 84.0, 28.0, ID_OK);
+        child(w!("BUTTON"), "취소", WS_TABSTOP, WINDOW_EX_STYLE(0), 306.0, 74.0, 84.0, 28.0, ID_CANCEL);
         PROMPT.with(|p| *p.borrow_mut() = Some(Prompt { edit, result: None, done: false }));
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
@@ -210,6 +218,151 @@ pub fn prompt(owner: HWND, title: &str, label: &str, initial: &str, password: bo
         let _ = DestroyWindow(dlg);
         let _ = SetForegroundWindow(owner);
         PROMPT.with(|p| p.borrow_mut().take()).and_then(|p| p.result)
+    }
+}
+
+// ---- report window ------------------------------------------------------------------------------
+
+/// Shows a long text (a report) in a modal window with a read-only, scrollable box and buttons
+/// to copy it or close.
+pub fn show_text(owner: HWND, title: &str, text: &str, font: windows::Win32::Graphics::Gdi::HFONT, scale: f32) {
+    unsafe {
+        let Ok(inst) = GetModuleHandleW(None) else { return };
+        let class = w!("AegisPrompt");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(prompt_proc),
+            hInstance: inst.into(),
+            lpszClassName: class,
+            hbrBackground: windows::Win32::Graphics::Gdi::GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_BTNFACE),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let px = |v: f32| (v * scale).round() as i32;
+        let (w, h) = (px(760.0), px(560.0));
+        let mut r = windows::Win32::Foundation::RECT::default();
+        let _ = GetWindowRect(owner, &mut r);
+        let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
+        let t = wide(title);
+        let Ok(dlg) = CreateWindowExW(WS_EX_DLGMODALFRAME, class, pcwstr(&t), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, None, inst, None) else {
+            return;
+        };
+        let child = |cls: PCWSTR, text: &str, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, x: f32, y: f32, cw: f32, ch: f32, id: usize| {
+            let t = wide(text);
+            let hwnd = CreateWindowExW(ex, cls, pcwstr(&t), WS_CHILD | WS_VISIBLE | style, px(x), px(y), px(cw), px(ch), dlg, HMENU(id as _), inst, None)
+                .unwrap_or_default();
+            SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            hwnd
+        };
+        let es = WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL) as u32) | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP;
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let edit = child(w!("EDIT"), &text, es, WS_EX_CLIENTEDGE, 12.0, 12.0, 720.0, 460.0, 100);
+        child(w!("BUTTON"), "복사", WS_TABSTOP, WINDOW_EX_STYLE(0), 540.0, 482.0, 90.0, 28.0, ID_COPY);
+        child(w!("BUTTON"), "닫기", WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 642.0, 482.0, 90.0, 28.0, ID_CANCEL);
+        PROMPT.with(|p| *p.borrow_mut() = Some(Prompt { edit, result: None, done: false }));
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
+        let mut msg = MSG::default();
+        while !PROMPT.with(|p| p.borrow().as_ref().map_or(true, |p| p.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize) {
+                SendMessageW(dlg, WM_COMMAND, WPARAM(ID_CANCEL), LPARAM(0));
+                continue;
+            }
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = EnableWindow(owner, true);
+        let _ = DestroyWindow(dlg);
+        let _ = SetForegroundWindow(owner);
+        PROMPT.with(|p| p.borrow_mut().take());
+    }
+}
+
+// ---- colours and fonts --------------------------------------------------------------------------
+
+thread_local! {
+    static CUSTOM_COLORS: std::cell::RefCell<[windows::Win32::Foundation::COLORREF; 16]> =
+        const { std::cell::RefCell::new([windows::Win32::Foundation::COLORREF(0x00FF_FFFF); 16]) };
+}
+
+/// The Windows colour dialog. Colours are 0xRRGGBB.
+pub fn choose_color(owner: HWND, initial: u32) -> Option<u32> {
+    use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+    let bgr = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    CUSTOM_COLORS.with(|cc| {
+        let mut custom = cc.borrow_mut();
+        let mut d = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: owner,
+            rgbResult: windows::Win32::Foundation::COLORREF(bgr(initial)),
+            lpCustColors: custom.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..Default::default()
+        };
+        unsafe { ChooseColorW(&mut d).as_bool().then(|| bgr(d.rgbResult.0)) }
+    })
+}
+
+unsafe extern "system" fn font_proc(
+    lf: *const windows::Win32::Graphics::Gdi::LOGFONTW,
+    _tm: *const windows::Win32::Graphics::Gdi::TEXTMETRICW,
+    _ty: u32,
+    lp: LPARAM,
+) -> i32 {
+    let names = &mut *(lp.0 as *mut Vec<String>);
+    let face = &(*lf).lfFaceName;
+    let n = face.iter().position(|c| *c == 0).unwrap_or(face.len());
+    let name = String::from_utf16_lossy(&face[..n]);
+    if !name.starts_with('@') && !name.is_empty() {
+        names.push(name);
+    }
+    1
+}
+
+/// Font families installed on this PC, sorted, without vertical (@) variants.
+pub fn font_families() -> Vec<String> {
+    use windows::Win32::Graphics::Gdi::{EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW};
+    let mut names: Vec<String> = Vec::new();
+    unsafe {
+        let dc = GetDC(None);
+        let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        EnumFontFamiliesExW(dc, &lf, Some(font_proc), LPARAM(&mut names as *mut Vec<String> as isize), 0);
+        ReleaseDC(None, dc);
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+}
+
+pub const CB_ADDSTRING: u32 = 0x0143;
+pub const CB_GETCURSEL: u32 = 0x0147;
+pub const CB_GETLBTEXT: u32 = 0x0148;
+pub const CB_GETLBTEXTLEN: u32 = 0x0149;
+pub const CBN_SELCHANGE: u32 = 1;
+
+pub fn combo_add(combo: HWND, item: &str) {
+    let w = wide(item);
+    unsafe {
+        SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+    }
+}
+
+/// The text of the list item picked in a combo box.
+pub fn combo_selected(combo: HWND) -> Option<String> {
+    unsafe {
+        let i = SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+        if i < 0 {
+            return None;
+        }
+        let n = SendMessageW(combo, CB_GETLBTEXTLEN, WPARAM(i as usize), LPARAM(0)).0.max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        SendMessageW(combo, CB_GETLBTEXT, WPARAM(i as usize), LPARAM(buf.as_mut_ptr() as isize));
+        Some(String::from_utf16_lossy(&buf[..n]))
     }
 }
 

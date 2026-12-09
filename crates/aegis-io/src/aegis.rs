@@ -154,6 +154,7 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
                 sh.extras.push((k.clone(), v.dump()));
             }
         }
+        sh.look = aegis_core::present::Look::take_from(&mut sh.extras);
         for (ci, cv) in cols.iter().enumerate() {
             let ci = ci as u32;
             let cs = history_json::column_from_json(cv, ci);
@@ -370,6 +371,9 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
             cols.push(c);
         }
         o.set("columns", Json::Arr(cols));
+        for (k, v) in sh.look.to_json_keys() {
+            o.set(k, v);
+        }
         for (k, v) in &sh.extras {
             o.set(k, Json::Raw(v.clone()));
         }
@@ -460,7 +464,10 @@ mod tests {
             wb.set_a1("Sheet1", a, t).unwrap();
         }
         wb.define_name_with_comment("rate", "=0.05", "tax").unwrap();
-        wb.sheet_mut("Sheet1").unwrap().extras.push(("styles".into(), "[[0,0,{\"bold\":true}]]".into()));
+        wb.sheet_mut("Sheet1").unwrap().extras.push(("cell_macros".into(), "[]".into()));
+        let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
+        look.styles.set(CellCoord::new(0, 0), aegis_core::present::CellStyle { bold: true, num_format: "0.0".into(), ..Default::default() });
+        look.notes.insert(CellCoord::new(1, 1), "note".into());
         wb.extras.push(("fx".into(), "{\"rates\":[]}".into()));
         wb.edit("Sheet1", CellCoord::new(5, 5), "7", "alice", "human", "", aegis_core::history::AuditMeta::default()).unwrap();
         wb.recalc();
@@ -483,6 +490,8 @@ mod tests {
             assert_eq!(back.value_a1("Sheet1", "C2").display(), "120.5 kg");
             assert_eq!(back.names().next().unwrap().comment, "tax");
             assert_eq!(back.sheet("Sheet1").unwrap().extras, wb.sheet("Sheet1").unwrap().extras);
+            assert!(back.sheet("Sheet1").unwrap().look.style(CellCoord::new(0, 0)).is_some_and(|st| st.bold && st.num_format == "0.0"));
+            assert_eq!(back.sheet("Sheet1").unwrap().look.notes.len(), 1);
             assert_eq!(back.extras, wb.extras);
             assert_eq!(back.history.commits(), wb.history.commits());
             // saving again gives the same bytes

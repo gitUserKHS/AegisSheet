@@ -86,7 +86,7 @@ jobs:
       - name: Test (unit suites + fuzz corpus)
         run: ctest --test-dir build --output-on-failure --timeout 1200
 
-  # Rust rewrite (R1-R3): std-only core, STEM engine, file IO, security, MCP server and CLI on Windows and Linux.
+  # Rust rewrite (R1-R4): std-only core, STEM engine, file IO, security, MCP server, CLI and the desktop app on Windows and Linux.
   rust:
     name: Rust workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -6,6 +6,8 @@
 
 mod files;
 mod model;
+mod reports;
+mod settings;
 mod updater;
 
 #[cfg(windows)]

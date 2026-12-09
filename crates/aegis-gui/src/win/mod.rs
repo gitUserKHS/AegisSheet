@@ -1,6 +1,6 @@
-//! The Win32 window: layout, Direct2D painting, mouse and keyboard, the in-cell editor and the
-//! formula bar (native EDIT controls, so IME composition such as Korean works as in any text box),
-//! menus, files and the update check.
+//! The Win32 window: layout, the toolbar, mouse and keyboard, the in-cell editor and the formula
+//! bar (native EDIT controls, so IME composition such as Korean works as in any text box), menus,
+//! dialogs, files, autosave and the update check. Painting is in `paint`, menus in `menus`.
 //!
 //! The app lives in a thread-local `RefCell`. Win32 calls back into the window procedure while a
 //! handler is running (SetWindowText, SetFocus, modal dialogs); those nested calls find the app
@@ -8,15 +8,21 @@
 //! go of the app (see `command`).
 
 mod gfx;
+mod menus;
+mod paint;
 mod sys;
 
 use crate::files;
-use crate::model::{Align, View, MAX_COLS, MAX_ROWS};
-use crate::updater;
+use crate::model::{PivotOp, Rect, View, MAX_COLS, MAX_ROWS};
+use crate::settings::{self, Settings};
+use crate::{reports, updater};
+use aegis_core::present::{CellStyle, ChartKind, CondKind, CondRule, HAlign};
 use aegis_core::{CellCoord, Workbook, LOCKED_TEXT};
 use aegis_security::KeyStore;
 use gfx::{Font, Gfx, Palette};
+use menus::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sys::{pcwstr, wide, window_text, EM_SETSEL, WM_SETFONT};
@@ -32,7 +38,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 // ---- layout (device-independent pixels) ----------------------------------------------------------
 
+const TOOL_H: f32 = 34.0;
 const BAR_H: f32 = 36.0;
+/// Top of the grid: below the toolbar and the formula bar
+const TOP: f32 = TOOL_H + BAR_H;
 const COL_HDR_H: f32 = 24.0;
 const ROW_HDR_W: f32 = 56.0;
 const TAB_H: f32 = 30.0;
@@ -40,42 +49,22 @@ const STATUS_H: f32 = 24.0;
 const SB: f32 = 17.0;
 const NAME_W: f32 = 96.0;
 
-// ---- menu commands -------------------------------------------------------------------------------
-
-const ID_NEW: usize = 100;
-const ID_OPEN: usize = 101;
-const ID_SAVE: usize = 102;
-const ID_SAVE_AS: usize = 103;
-const ID_EXIT: usize = 104;
-const ID_UNDO: usize = 110;
-const ID_REDO: usize = 111;
-const ID_CUT: usize = 112;
-const ID_COPY: usize = 113;
-const ID_PASTE: usize = 114;
-const ID_DELETE: usize = 115;
-const ID_SELECT_ALL: usize = 116;
-const ID_GOTO: usize = 117;
-const ID_ZOOM_IN: usize = 120;
-const ID_ZOOM_OUT: usize = 121;
-const ID_ZOOM_100: usize = 122;
-const ID_FREEZE: usize = 123;
-const ID_DARK: usize = 124;
-const ID_NEW_SHEET: usize = 130;
-const ID_STEM: usize = 131;
-const ID_RECALC: usize = 132;
-const ID_UNLOCK: usize = 133;
-const ID_CHECK_UPDATE: usize = 140;
-const ID_ABOUT: usize = 141;
-
 const ID_EDITOR: usize = 900;
 const ID_BAR: usize = 901;
 const ID_NAMEBOX: usize = 902;
 const ID_VSCROLL: usize = 903;
 const ID_HSCROLL: usize = 904;
+const ID_FONTBOX: usize = 905;
+const ID_SIZEBOX: usize = 906;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
+/// wparam: the column whose filter button was clicked
+const WM_APP_FILTER: u32 = WM_APP + 2;
 const EN_CHANGE: u32 = 0x0300;
 const EN_SETFOCUS: u32 = 0x0100;
+const TIMER_AUTOSAVE: usize = 73;
+/// The command that shows the list of a list-validated cell
+const ID_LIST_PICK: usize = ID_DYNAMIC_BASE - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -93,6 +82,18 @@ enum Drag {
     Rows,
     Cols,
     ColWidth { col: u32, x0: f32, w0: f32 },
+    RowHeight { row: u64, y0: f32, h0: f32 },
+    Fill { src: Rect },
+    Chart { i: usize, resize: bool, x0: f32, y0: f32 },
+}
+
+/// What a right-click landed on.
+enum Ctx {
+    Cell { note: bool, link: bool, list: bool },
+    Rows,
+    Cols,
+    Tab { can_delete: bool },
+    Chart { legend: bool, grid: bool, labels: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -108,7 +109,7 @@ struct Lay {
 }
 
 enum UpdateMsg {
-    Checked(Result<updater::Outcome, String>),
+    Checked(Result<updater::Outcome, String>, bool),
     Downloaded(Result<updater::Outcome, String>),
 }
 
@@ -119,6 +120,9 @@ struct App {
     namebox: HWND,
     vscroll: HWND,
     hscroll: HWND,
+    fontbox: HWND,
+    sizebox: HWND,
+    recent_menu: HMENU,
     gfx: Gfx,
     view: View,
     ks: KeyStore,
@@ -129,10 +133,21 @@ struct App {
     dpi: u32,
     font: HFONT,
     drag: Drag,
+    /// pointer movement of the chart being dragged
+    drag_delta: (f32, f32),
     pal: Palette,
-    dark: bool,
+    settings: Settings,
+    smoke: bool,
     tabs: Vec<(usize, f32, f32)>,
     plus_tab: (f32, f32),
+    hover_tool: Option<usize>,
+    chart_sel: Option<usize>,
+    fill_to: Option<Rect>,
+    find_text: String,
+    last_fill: u32,
+    last_font: u32,
+    /// this window's autosave copy and its side file
+    recovery: Option<(PathBuf, PathBuf)>,
     update: Arc<Mutex<Option<UpdateMsg>>>,
 }
 
@@ -173,6 +188,10 @@ fn key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
+fn col_of(letters: &str) -> Option<u32> {
+    CellCoord::from_a1(&format!("{}1", letters.trim().to_ascii_uppercase())).map(|c| c.col)
+}
+
 impl App {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
@@ -185,8 +204,8 @@ impl App {
         }
         let s = self.scale();
         let (w, h) = ((rc.right - rc.left) as f32 / s, (rc.bottom - rc.top) as f32 / s);
-        let grid_bottom = (h - STATUS_H - TAB_H).max(BAR_H + COL_HDR_H + 20.0);
-        let cells_y = BAR_H + COL_HDR_H;
+        let grid_bottom = (h - STATUS_H - TAB_H).max(TOP + COL_HDR_H + 20.0);
+        let cells_y = TOP + COL_HDR_H;
         Lay {
             w,
             h,
@@ -206,7 +225,7 @@ impl App {
             }
             let h = -((14.0 * self.view.zoom.min(1.5) * self.scale()).round() as i32);
             self.font = CreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
-            for c in [self.editor, self.bar, self.namebox] {
+            for c in [self.editor, self.bar, self.namebox, self.fontbox, self.sizebox] {
                 SendMessageW(c, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
             }
         }
@@ -218,10 +237,12 @@ impl App {
         let s = self.scale();
         let p = |v: f32| (v * s).round() as i32;
         unsafe {
-            let _ = MoveWindow(self.namebox, p(6.0), p(6.0), p(NAME_W), p(24.0), true);
+            let _ = MoveWindow(self.fontbox, p(6.0), p(5.0), p(paint::FONT_BOX_W), p(360.0), true);
+            let _ = MoveWindow(self.sizebox, p(12.0 + paint::FONT_BOX_W), p(5.0), p(paint::SIZE_BOX_W), p(360.0), true);
+            let _ = MoveWindow(self.namebox, p(6.0), p(TOOL_H + 6.0), p(NAME_W), p(24.0), true);
             let fx = 6.0 + NAME_W + 34.0;
-            let _ = MoveWindow(self.bar, p(fx), p(6.0), p((l.w - fx - 6.0).max(40.0)), p(24.0), true);
-            let _ = MoveWindow(self.vscroll, p(l.w - SB), p(BAR_H), p(SB), p(l.grid_bottom - BAR_H), true);
+            let _ = MoveWindow(self.bar, p(fx), p(TOOL_H + 6.0), p((l.w - fx - 6.0).max(40.0)), p(24.0), true);
+            let _ = MoveWindow(self.vscroll, p(l.w - SB), p(TOP), p(SB), p(l.grid_bottom - TOP), true);
             let hy = l.grid_bottom + (TAB_H - SB) / 2.0;
             let _ = MoveWindow(self.hscroll, p(l.tabs_w), p(hy), p((l.w - l.tabs_w - SB).max(20.0)), p(SB), true);
         }
@@ -229,12 +250,17 @@ impl App {
         self.update_scrollbars();
     }
 
-    /// Rectangle of a visible cell in the cell area, in DIPs relative to the window.
+    /// Rectangle of a visible cell (a merged block: the whole block) in DIPs relative to the window.
     fn cell_rect(&self, at: CellCoord) -> Option<(f32, f32, f32, f32)> {
         let l = self.lay();
         let (_, x, w) = self.view.visible_cols(l.cells_w).into_iter().find(|c| c.0 == at.col)?;
-        let (_, y) = self.view.visible_rows(l.cells_h).into_iter().find(|r| r.0 == at.row)?;
-        Some((l.cells_x + x, l.cells_y + y, w, self.view.row_h()))
+        let (_, y, h) = self.view.visible_rows(l.cells_h).into_iter().find(|r| r.0 == at.row)?;
+        if let Some(m) = self.view.merge_at(at) {
+            let w2: f32 = (m.c0..=m.c1).map(|c| self.view.col_w(c)).sum();
+            let h2: f32 = (m.r0..=m.r1.min(m.r0 + 500)).map(|r| self.view.row_h(r)).sum();
+            return Some((l.cells_x + x, l.cells_y + y, w2.max(w), h2.max(h)));
+        }
+        Some((l.cells_x + x, l.cells_y + y, w, h))
     }
 
     /// The in-cell editor sits on the active cell while editing; otherwise it is an empty
@@ -267,7 +293,7 @@ impl App {
         let l = self.lay();
         let v = &self.view;
         let (rows, cols) = v.sheet().used_size();
-        let page_r = (l.cells_h / v.row_h()).max(1.0) as i32;
+        let page_r = (l.cells_h / v.default_row_h()).max(1.0) as i32;
         let page_c = v.visible_cols(l.cells_w).len().max(1) as i32;
         let set = |h: HWND, pos: i32, max: i32, page: i32| {
             let si = SCROLLINFO {
@@ -290,7 +316,7 @@ impl App {
     }
 
     fn update_title(&self) {
-        let name = self.view.path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
+        let name = self.view.path.as_ref().and_then(|p| p.file_name()).map_or("제목 없음".into(), |n| n.to_string_lossy().into_owned());
         let t = format!("{}{name} - AegisSheet", if self.view.modified { "* " } else { "" });
         sys::set_window_text(self.hwnd, &t);
     }
@@ -301,6 +327,20 @@ impl App {
         }
     }
 
+    /// Font name and size of the active cell in the toolbar boxes (unless one is being typed in).
+    fn update_font_boxes(&self) {
+        let focus = unsafe { GetFocus() };
+        let inside = |h: HWND| focus == h || unsafe { IsChild(h, focus).as_bool() };
+        let st = self.view.style(self.view.cursor);
+        if !inside(self.fontbox) {
+            sys::set_window_text(self.fontbox, if st.font_name.is_empty() { "Segoe UI" } else { &st.font_name });
+        }
+        if !inside(self.sizebox) {
+            let pt = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 } else { 10.0 };
+            sys::set_window_text(self.sizebox, &format!("{pt}"));
+        }
+    }
+
     /// After the selection or the data changed: scroll, the name box, the formula bar, the
     /// editor, the scrollbars and the title follow.
     fn refresh(&mut self, follow: bool) {
@@ -308,10 +348,14 @@ impl App {
             let l = self.lay();
             self.view.ensure_visible(l.cells_w, l.cells_h);
         }
+        if self.chart_sel.is_some_and(|i| i >= self.view.look().charts.len()) {
+            self.chart_sel = None;
+        }
         sys::set_window_text(self.namebox, &self.view.selection_label());
         if !self.bar_editing && self.mode == Mode::Ready {
             sys::set_window_text(self.bar, &self.view.input(self.view.cursor));
         }
+        self.update_font_boxes();
         self.place_editor();
         self.update_scrollbars();
         self.update_title();
@@ -324,6 +368,15 @@ impl App {
         self.invalidate();
     }
 
+    /// Shows the outcome of an edit in the status bar and repaints.
+    fn done<T>(&mut self, r: Result<T, String>, ok: &str) {
+        match r {
+            Ok(_) => self.say(ok, false),
+            Err(e) => self.say(e, true),
+        }
+        self.refresh(false);
+    }
+
     // ---- editing -------------------------------------------------------------------------------
 
     /// Starts editing the active cell. `keep`: start from its content (F2) instead of empty.
@@ -331,9 +384,10 @@ impl App {
         let at = self.view.cursor;
         let input = self.view.input(at);
         if input == LOCKED_TEXT {
-            self.say(format!("{} is in a locked encrypted column: Data > Unlock encrypted columns", at.to_a1()), true);
+            self.say(format!("{}은(는) 잠긴 암호화 열에 있습니다: 데이터 > 암호화된 열 잠금 해제", at.to_a1()), true);
             return false;
         }
+        self.chart_sel = None;
         self.mode = mode;
         self.bar_editing = false;
         let text = if keep { input } else { String::new() };
@@ -389,8 +443,52 @@ impl App {
 
     /// Navigation and shortcuts while no cell is being edited. Returns true when handled.
     fn grid_key(&mut self, vk: VIRTUAL_KEY) -> bool {
-        let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+        let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
         let l = self.lay();
+        if self.chart_sel.is_some() && matches!(vk, VK_DELETE | VK_BACK) {
+            post_command(self.hwnd, ID_CHART_DELETE);
+            return true;
+        }
+        if vk == VK_ESCAPE && self.chart_sel.is_some() {
+            self.chart_sel = None;
+            self.invalidate();
+            return true;
+        }
+        let id = match vk {
+            VK_DOWN if alt => Some(ID_LIST_PICK),
+            VK_F3 => Some(if shift { ID_FIND_PREV } else { ID_FIND_NEXT }),
+            VK_F2 if shift => Some(ID_NOTE),
+            VK_F11 if shift => Some(ID_NEW_SHEET),
+            VK_F9 => Some(ID_RECALC),
+            _ if ctrl => match vk.0 as u8 {
+                b'A' => Some(ID_SELECT_ALL),
+                b'C' => Some(ID_COPY),
+                b'X' => Some(ID_CUT),
+                b'V' => Some(ID_PASTE),
+                b'Z' => Some(ID_UNDO),
+                b'Y' => Some(ID_REDO),
+                b'S' if shift => Some(ID_SAVE_AS),
+                b'S' => Some(ID_SAVE),
+                b'O' => Some(ID_OPEN),
+                b'N' => Some(ID_NEW),
+                b'G' => Some(ID_GOTO),
+                b'B' | b'2' => Some(ID_BOLD),
+                b'I' | b'3' => Some(ID_ITALIC),
+                b'U' | b'4' => Some(ID_UNDERLINE),
+                b'F' => Some(ID_FIND),
+                b'H' => Some(ID_REPLACE),
+                b'D' => Some(ID_FILL_DOWN),
+                b'R' => Some(ID_FILL_RIGHT),
+                b'K' => Some(ID_LINK),
+                b'L' if shift => Some(ID_FILTER),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(id) = id {
+            post_command(self.hwnd, id);
+            return true;
+        }
         let v = &mut self.view;
         match vk {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
@@ -412,6 +510,7 @@ impl App {
                 let n = v.wb.sheets().len();
                 let i = if vk == VK_PRIOR { (v.sheet + n - 1) % n } else { (v.sheet + 1) % n };
                 v.select_sheet(i);
+                self.chart_sel = None;
                 self.refresh(false);
                 return true;
             }
@@ -432,7 +531,7 @@ impl App {
             }
             VK_DELETE => {
                 let r = v.clear_selection();
-                self.after_change(r);
+                self.done(r, "");
                 return true;
             }
             VK_BACK => {
@@ -445,30 +544,9 @@ impl App {
                 self.begin_edit(Mode::Edit, true);
                 return true;
             }
-            VK_F9 => {
-                self.command_inline(ID_RECALC);
-                return true;
-            }
-            _ if ctrl => {
-                let id = match vk.0 as u8 {
-                    b'A' => ID_SELECT_ALL,
-                    b'C' => ID_COPY,
-                    b'X' => ID_CUT,
-                    b'V' => ID_PASTE,
-                    b'Z' => ID_UNDO,
-                    b'Y' => ID_REDO,
-                    b'S' if shift => ID_SAVE_AS,
-                    b'S' => ID_SAVE,
-                    b'O' => ID_OPEN,
-                    b'N' => ID_NEW,
-                    b'G' => ID_GOTO,
-                    _ => return false,
-                };
-                post_command(self.hwnd, id);
-                return true;
-            }
             _ => return false,
         }
+        self.chart_sel = None;
         self.refresh(true);
         true
     }
@@ -510,15 +588,40 @@ impl App {
         }
     }
 
-    fn after_change(&mut self, r: Result<usize, String>) {
-        match r {
-            Ok(_) => self.say("", false),
-            Err(e) => self.say(e, true),
+    // ---- mouse ---------------------------------------------------------------------------------
+
+    fn tool_at(&self, x: f32, y: f32) -> Option<(usize, &'static str)> {
+        if y >= TOOL_H {
+            return None;
         }
-        self.refresh(false);
+        paint::tool_layout().into_iter().find(|t| x >= t.3 && x < t.4).map(|t| (t.0, t.2))
     }
 
-    // ---- mouse ---------------------------------------------------------------------------------
+    /// The bottom-right corner of the selection (the fill handle) is under the point.
+    fn on_fill_handle(&self, x: f32, y: f32) -> bool {
+        if self.mode != Mode::Ready || self.chart_sel.is_some() {
+            return false;
+        }
+        let l = self.lay();
+        let sel = self.view.selection();
+        let cols = self.view.visible_cols(l.cells_w);
+        let rows = self.view.visible_rows(l.cells_h);
+        let (Some(c), Some(r)) = (cols.iter().find(|c| c.0 == sel.c1), rows.iter().find(|r| r.0 == sel.r1)) else { return false };
+        let (hx, hy) = (l.cells_x + c.1 + c.2, l.cells_y + r.1 + r.2);
+        (x - hx).abs() <= 5.0 && (y - hy).abs() <= 5.0
+    }
+
+    /// The row whose bottom edge is under `y` in the row headers (for resizing).
+    fn row_border(&self, y: f32) -> Option<(u64, f32)> {
+        let l = self.lay();
+        self.view.visible_rows(l.cells_h).into_iter().find(|&(_, ry, h)| (l.cells_y + ry + h - y).abs() <= 3.0).map(|(r, _, h)| (r, h))
+    }
+
+    /// The column whose right edge is under `x` in the header (for resizing).
+    fn col_border(&self, x: f32) -> Option<(u32, f32)> {
+        let l = self.lay();
+        self.view.visible_cols(l.cells_w).into_iter().find(|&(_, cx, w)| (l.cells_x + cx + w - x).abs() <= 4.0).map(|(c, _, w)| (c, w))
+    }
 
     fn on_down(&mut self, x: f32, y: f32, double: bool) {
         let l = self.lay();
@@ -529,22 +632,48 @@ impl App {
             let _ = SetFocus(self.editor);
         }
         let shift = key_down(VK_SHIFT);
+        if let Some((id, _)) = self.tool_at(x, y) {
+            post_command(self.hwnd, id);
+            return;
+        }
         // sheet tabs
         if y >= l.grid_bottom && y < l.grid_bottom + TAB_H && x < l.tabs_w {
             if x >= self.plus_tab.0 && x < self.plus_tab.1 {
                 let r = self.view.add_sheet();
-                self.after_change(r.map(|_| 0));
+                self.done(r, "");
             } else if let Some(&(i, _, _)) = self.tabs.iter().find(|t| x >= t.1 && x < t.2) {
                 self.view.select_sheet(i);
+                self.chart_sel = None;
                 self.refresh(false);
+                if double {
+                    post_command(self.hwnd, ID_RENAME_SHEET);
+                }
             }
             return;
         }
-        if y < BAR_H || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
+        if y < TOP || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
             return;
         }
         let in_col_hdr = y < l.cells_y;
         let in_row_hdr = x < l.cells_x;
+        // charts float over the cells
+        if !in_col_hdr && !in_row_hdr {
+            if let Some((i, resize)) = self.chart_at(x, y) {
+                self.chart_sel = Some(i);
+                if double {
+                    post_command(self.hwnd, ID_CHART_TITLE);
+                    return;
+                }
+                self.drag = Drag::Chart { i, resize, x0: x, y0: y };
+                self.drag_delta = (0.0, 0.0);
+                unsafe { SetCapture(self.hwnd) };
+                self.invalidate();
+                return;
+            }
+        }
+        if self.chart_sel.take().is_some() {
+            self.invalidate();
+        }
         if in_col_hdr && in_row_hdr {
             self.view.select_all();
             self.refresh(false);
@@ -575,6 +704,17 @@ impl App {
             return;
         }
         if in_row_hdr {
+            if let Some((row, h)) = self.row_border(y) {
+                if double {
+                    let d = self.view.default_row_h();
+                    self.view.set_row_h(row, d);
+                    self.refresh(false);
+                } else {
+                    self.drag = Drag::RowHeight { row, y0: y, h0: h };
+                    unsafe { SetCapture(self.hwnd) };
+                }
+                return;
+            }
             if let Some(at) = self.view.hit(0.0, y - l.cells_y, l.cells_w, l.cells_h) {
                 let left = self.view.left;
                 if shift {
@@ -589,33 +729,111 @@ impl App {
             }
             return;
         }
+        if self.on_fill_handle(x, y) {
+            self.drag = Drag::Fill { src: self.view.selection() };
+            self.fill_to = None;
+            unsafe { SetCapture(self.hwnd) };
+            return;
+        }
+        // the list button beside the active cell
+        if let Some((ax, ay, aw, ah)) = self.cell_rect(self.view.cursor) {
+            if self.view.list_choices(self.view.cursor).is_some()
+                && x >= ax + aw
+                && x < ax + aw + paint::CELL_BUTTON_W + 1.0
+                && y >= ay
+                && y < ay + ah.min(22.0)
+            {
+                post_command(self.hwnd, ID_LIST_PICK);
+                return;
+            }
+        }
         if let Some(at) = self.view.hit(x - l.cells_x, y - l.cells_y, l.cells_w, l.cells_h) {
-            if double && at == self.view.cursor {
+            // a filter button on the title row
+            if self.filter_button(at) {
+                if let Some((cx, _, cw, _)) = self.cell_rect(at) {
+                    if x >= cx + cw - paint::CELL_BUTTON_W - 3.0 {
+                        unsafe {
+                            let _ = PostMessageW(self.hwnd, WM_APP_FILTER, WPARAM(at.col as usize), LPARAM(0));
+                        }
+                        return;
+                    }
+                }
+            }
+            if double && (at == self.view.cursor || self.view.merge_at(at).is_some_and(|m| m.contains(self.view.cursor))) {
                 self.begin_edit(Mode::Edit, true);
                 return;
             }
             self.view.set_cursor(at, shift);
+            if key_down(VK_CONTROL) && self.view.look().links.contains_key(&self.view.cursor) {
+                post_command(self.hwnd, ID_OPEN_LINK);
+            }
             self.drag = Drag::Cells;
             unsafe { SetCapture(self.hwnd) };
             self.refresh(true);
+            self.show_cell_info();
         }
     }
 
-    /// The column whose right edge is under `x` in the header (for resizing).
-    fn col_border(&self, x: f32) -> Option<(u32, f32)> {
-        let l = self.lay();
-        self.view.visible_cols(l.cells_w).into_iter().find(|&(_, cx, w)| (l.cells_x + cx + w - x).abs() <= 4.0).map(|(c, _, w)| (c, w))
+    /// A note or link of the active cell in the status bar.
+    fn show_cell_info(&mut self) {
+        let at = self.view.cursor;
+        let look = self.view.look();
+        let msg = if let Some(n) = look.notes.get(&at) {
+            Some(format!("메모: {n}"))
+        } else {
+            look.links.get(&at).map(|u| format!("링크: {u}  (Ctrl+클릭으로 열기)"))
+        };
+        if let Some(m) = msg {
+            self.say(m, false);
+        }
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
         let l = self.lay();
         match self.drag {
-            Drag::None => {}
+            Drag::None => {
+                let hover = self.tool_at(x, y);
+                if hover.map(|h| h.0) != self.hover_tool {
+                    self.hover_tool = hover.map(|h| h.0);
+                    if let Some((_, tip)) = hover {
+                        self.say(tip, false);
+                    }
+                    self.invalidate();
+                }
+            }
             Drag::ColWidth { col, x0, w0 } => {
                 self.view.set_col_w(col, (w0 + x - x0).max(8.0));
                 self.update_title();
                 self.place_editor();
                 self.invalidate();
+            }
+            Drag::RowHeight { row, y0, h0 } => {
+                self.view.set_row_h(row, (h0 + y - y0).max(4.0));
+                self.update_title();
+                self.place_editor();
+                self.invalidate();
+            }
+            Drag::Chart { x0, y0, .. } => {
+                self.drag_delta = (x - x0, y - y0);
+                self.invalidate();
+            }
+            Drag::Fill { src } => {
+                let cx = (x - l.cells_x).clamp(0.0, l.cells_w - 1.0);
+                let cy = (y - l.cells_y).clamp(0.0, l.cells_h - 1.0);
+                if let Some(at) = self.view.hit(cx, cy, l.cells_w, l.cells_h) {
+                    let down = at.row.saturating_sub(src.r1) as i64 - src.r0.saturating_sub(at.row) as i64;
+                    let right = at.col.saturating_sub(src.c1) as i64 - src.c0.saturating_sub(at.col) as i64;
+                    let t = if down.abs() >= right.abs() {
+                        Rect { r0: src.r0.min(at.row), r1: src.r1.max(at.row), ..src }
+                    } else {
+                        Rect { c0: src.c0.min(at.col), c1: src.c1.max(at.col), ..src }
+                    };
+                    let t = (t != src).then_some(t);
+                    if t != self.fill_to {
+                        self.fill_to = t;
+                        self.invalidate();
+                    }
+                }
             }
             Drag::Cells | Drag::Rows | Drag::Cols => {
                 // scroll when the pointer leaves the cell area
@@ -657,12 +875,48 @@ impl App {
         }
     }
 
-    fn on_up(&mut self) {
-        if self.drag != Drag::None {
-            self.drag = Drag::None;
-            unsafe {
-                let _ = ReleaseCapture();
+    fn on_up(&mut self, x: f32, y: f32) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if drag == Drag::None {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        match drag {
+            Drag::Fill { src } => {
+                if let Some(dst) = self.fill_to.take() {
+                    let r = self.view.fill(src, dst);
+                    self.done(r, "");
+                } else {
+                    self.invalidate();
+                }
             }
+            Drag::Chart { i, resize, x0, y0 } => {
+                let (dx, dy) = (x - x0, y - y0);
+                self.drag_delta = (0.0, 0.0);
+                if dx.abs() < 2.0 && dy.abs() < 2.0 {
+                    self.invalidate();
+                    return;
+                }
+                let z = self.view.zoom;
+                let r = if resize {
+                    let Some(ch) = self.view.look().charts.get(i) else { return };
+                    let (w, h) = (((ch.width as f32 * z + dx) / z).max(120.0) as u32, ((ch.height as f32 * z + dy) / z).max(90.0) as u32);
+                    self.view.update_chart(i, "Resize chart", |c| (c.width, c.height) = (w, h))
+                } else {
+                    let l = self.lay();
+                    let Some((cx, cy, _, _)) = self.chart_rect(i) else { return };
+                    let (nx, ny) = (cx + dx - l.cells_x, cy + dy - l.cells_y);
+                    match self.view.hit(nx.clamp(0.0, l.cells_w - 1.0), ny.clamp(0.0, l.cells_h - 1.0), l.cells_w, l.cells_h) {
+                        Some(at) => self.view.update_chart(i, "Move chart", |c| c.anchor = at),
+                        None => Ok(()),
+                    }
+                };
+                self.done(r, "");
+            }
+            Drag::RowHeight { .. } | Drag::ColWidth { .. } => self.refresh(false),
+            _ => {}
         }
     }
 
@@ -712,12 +966,68 @@ impl App {
         self.invalidate();
     }
 
+    /// Right-click: selects what is under the pointer and says which menu to show.
+    fn on_right(&mut self, x: f32, y: f32) -> Option<Ctx> {
+        let l = self.lay();
+        if self.mode != Mode::Ready && !self.commit() {
+            return None;
+        }
+        if y >= l.grid_bottom && y < l.grid_bottom + TAB_H && x < l.tabs_w {
+            let &(i, _, _) = self.tabs.iter().find(|t| x >= t.1 && x < t.2)?;
+            self.view.select_sheet(i);
+            self.refresh(false);
+            return Some(Ctx::Tab { can_delete: self.view.wb.sheets().len() > 1 });
+        }
+        if y < TOP || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
+            return None;
+        }
+        let (in_col_hdr, in_row_hdr) = (y < l.cells_y, x < l.cells_x);
+        if !in_col_hdr && !in_row_hdr {
+            if let Some((i, _)) = self.chart_at(x, y) {
+                self.chart_sel = Some(i);
+                self.invalidate();
+                let ch = &self.view.look().charts[i];
+                return Some(Ctx::Chart { legend: ch.legend, grid: ch.grid, labels: ch.labels });
+            }
+        }
+        self.chart_sel = None;
+        let sel = self.view.selection();
+        if in_col_hdr && !in_row_hdr {
+            let at = self.view.hit(x - l.cells_x, 0.0, l.cells_w, l.cells_h)?;
+            if !(sel.c0..=sel.c1).contains(&at.col) || sel.rows() < MAX_ROWS {
+                let top = self.view.top;
+                self.view.select(CellCoord::new(0, at.col), CellCoord::new(MAX_ROWS - 1, at.col));
+                self.view.top = top;
+            }
+            self.refresh(false);
+            return Some(Ctx::Cols);
+        }
+        if in_row_hdr && !in_col_hdr {
+            let at = self.view.hit(0.0, y - l.cells_y, l.cells_w, l.cells_h)?;
+            if !(sel.r0..=sel.r1).contains(&at.row) || sel.cols() < MAX_COLS {
+                let left = self.view.left;
+                self.view.select(CellCoord::new(at.row, 0), CellCoord::new(at.row, MAX_COLS - 1));
+                self.view.left = left;
+            }
+            self.refresh(false);
+            return Some(Ctx::Rows);
+        }
+        let at = self.view.hit(x - l.cells_x, y - l.cells_y, l.cells_w, l.cells_h)?;
+        if !sel.contains(at) {
+            self.view.set_cursor(at, false);
+            self.refresh(false);
+        }
+        let c = self.view.cursor;
+        let look = self.view.look();
+        Some(Ctx::Cell { note: look.notes.contains_key(&c), link: look.links.contains_key(&c), list: self.view.list_choices(c).is_some() })
+    }
+
     fn set_zoom(&mut self, z: f32) {
         self.view.zoom = (z * 10.0).round().clamp(5.0, 30.0) / 10.0;
         let _ = self.gfx.make_formats(self.view.zoom);
         self.make_font();
         self.refresh(true);
-        self.say(format!("Zoom {}%", (self.view.zoom * 100.0).round()), false);
+        self.say(format!("확대/축소 {}%", (self.view.zoom * 100.0).round()), false);
     }
 
     /// Fits a column to the widest value among its first 5,000 used rows.
@@ -725,245 +1035,105 @@ impl App {
         let (rows, _) = self.view.sheet().used_size();
         let mut w: f32 = 40.0;
         for r in 0..rows.min(5000) {
-            let (text, _) = self.view.shown(CellCoord::new(r, col));
+            let at = CellCoord::new(r, col);
+            let (text, _) = self.view.shown(at);
             if !text.is_empty() {
-                w = w.max(self.gfx.measure(&text, Font::CellLeft) + 14.0);
+                let st = self.view.style(at);
+                let wd = if st.font_name.is_empty() && st.font_tenths == 0 && !st.bold && !st.italic {
+                    self.gfx.measure(&text, Font::CellLeft)
+                } else {
+                    let size = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 * 4.0 / 3.0 } else { 13.0 } * self.view.zoom;
+                    let spec = gfx::TextSpec { family: &st.font_name, size, bold: st.bold, italic: st.italic, underline: false, align: 0, wrap: false };
+                    self.gfx.measure_styled(&text, &spec)
+                };
+                w = w.max(wd + 14.0);
             }
         }
         self.view.set_col_w(col, w.min(800.0 * self.view.zoom));
         self.refresh(false);
     }
 
-    // ---- painting ------------------------------------------------------------------------------
-
-    fn paint(&mut self) -> windows::core::Result<()> {
-        self.gfx.begin(self.hwnd)?;
-        let l = self.lay();
-        let p = self.pal;
-        let g = &self.gfx;
-        let v = &self.view;
-        g.clear(p.bg);
-
-        // formula bar strip
-        g.fill(0.0, 0.0, l.w, BAR_H, p.panel, 1.0);
-        let fx = 6.0 + NAME_W;
-        g.text("fx", Font::UiCenter, fx + 4.0, 6.0, fx + 30.0, 30.0, if self.mode == Mode::Ready { p.muted } else { p.accent });
-        g.line(0.0, BAR_H - 0.5, l.w, BAR_H - 0.5, p.strong, 1.0);
-
-        let cols = v.visible_cols(l.cells_w);
-        let rows = v.visible_rows(l.cells_h);
-        let rh = v.row_h();
-        let sel = v.selection();
-        let (fr, fc) = v.frozen();
-
-        // column headers
-        g.fill(0.0, BAR_H, l.w - SB, l.cells_y, p.header, 1.0);
-        for &(c, x, w) in &cols {
-            let x0 = l.cells_x + x;
-            let on = c >= sel.c0 && c <= sel.c1;
-            if on {
-                g.fill(x0, BAR_H, x0 + w, l.cells_y, p.header_sel, 1.0);
-                g.line(x0, l.cells_y - 1.0, x0 + w, l.cells_y - 1.0, p.sel_border, 2.0);
-            }
-            let sch = v.sheet().column(c);
-            let mut label = aegis_core::value::col_name(c);
-            if let Some(cs) = sch {
-                if cs.name != label && !cs.name.is_empty() {
-                    label = format!("{label} · {}", cs.name);
-                }
-                if cs.encrypted {
-                    label.push_str(" 🔒");
-                }
-            }
-            g.text(&label, Font::Header, x0 + 2.0, BAR_H, x0 + w - 2.0, l.cells_y, if on { p.text } else { p.muted });
-            g.line(x0 + w - 0.5, BAR_H + 4.0, x0 + w - 0.5, l.cells_y, p.strong, 1.0);
-        }
-        // row headers
-        g.fill(0.0, l.cells_y, l.cells_x, l.grid_bottom, p.header, 1.0);
-        for &(r, y) in &rows {
-            let y0 = l.cells_y + y;
-            let on = r >= sel.r0 && r <= sel.r1;
-            if on {
-                g.fill(0.0, y0, l.cells_x, y0 + rh, p.header_sel, 1.0);
-                g.line(l.cells_x - 1.0, y0, l.cells_x - 1.0, y0 + rh, p.sel_border, 2.0);
-            }
-            g.text(&(r + 1).to_string(), Font::Header, 2.0, y0, l.cells_x - 6.0, y0 + rh, if on { p.text } else { p.muted });
-            g.line(4.0, y0 + rh - 0.5, l.cells_x, y0 + rh - 0.5, p.strong, 1.0);
-        }
-        g.line(l.cells_x - 0.5, BAR_H, l.cells_x - 0.5, l.grid_bottom, p.strong, 1.0);
-        g.line(0.0, l.cells_y - 0.5, l.w - SB, l.cells_y - 0.5, p.strong, 1.0);
-
-        // cells
-        let (cx1, cy1) = (l.cells_x + l.cells_w, l.cells_y + l.cells_h);
-        g.push_clip(l.cells_x, l.cells_y, cx1, cy1);
-        for &(_, x, w) in &cols {
-            let x0 = l.cells_x + x;
-            g.line(x0 + w - 0.5, l.cells_y, x0 + w - 0.5, cy1, p.grid, 1.0);
-        }
-        for &(r, y) in &rows {
-            let y0 = l.cells_y + y;
-            g.line(l.cells_x, y0 + rh - 0.5, cx1, y0 + rh - 0.5, p.grid, 1.0);
-            for &(c, x, w) in &cols {
-                let at = CellCoord::new(r, c);
-                let x0 = l.cells_x + x;
-                if sel.contains(at) && at != v.cursor {
-                    g.fill(x0, y0, x0 + w, y0 + rh, p.sel, p.sel_alpha);
-                }
-                if self.mode != Mode::Ready && at == v.cursor {
-                    continue;
-                }
-                let (text, align) = v.shown(at);
-                if text.is_empty() {
-                    continue;
-                }
-                let (font, color) = match align {
-                    Align::Left => (Font::CellLeft, p.text),
-                    Align::Center => (Font::CellCenter, if v.is_error(at) { p.red } else { p.text }),
-                    Align::Right => (Font::CellRight, p.text),
-                };
-                let color = if text == LOCKED_TEXT { p.muted } else { color };
-                g.text(&text, font, x0 + 4.0, y0, x0 + w - 4.0, y0 + rh, color);
-            }
-        }
-        // frozen pane dividers
-        if fc > 0 {
-            if let Some(&(_, x, w)) = cols.iter().find(|c| c.0 == fc - 1) {
-                g.line(l.cells_x + x + w, l.cells_y, l.cells_x + x + w, cy1, p.strong, 2.0);
-            }
-        }
-        if fr > 0 {
-            if let Some(&(_, y)) = rows.iter().find(|r| r.0 == fr - 1) {
-                g.line(l.cells_x, l.cells_y + y + rh, cx1, l.cells_y + y + rh, p.strong, 2.0);
-            }
-        }
-        // selection outline (clipped to what is on screen)
-        let in_c: Vec<_> = cols.iter().filter(|c| c.0 >= sel.c0 && c.0 <= sel.c1).collect();
-        let in_r: Vec<_> = rows.iter().filter(|r| r.0 >= sel.r0 && r.0 <= sel.r1).collect();
-        if let (Some(c0), Some(c1), Some(r0), Some(r1)) = (in_c.first(), in_c.last(), in_r.first(), in_r.last()) {
-            let (x0, x1) = (l.cells_x + c0.1, l.cells_x + c1.1 + c1.2);
-            let (y0, y1) = (l.cells_y + r0.1, l.cells_y + r1.1 + rh);
-            g.frame(x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, p.sel_border, 2.0);
-            if sel.cell_count() > 1 {
-                if let Some((ax, ay, aw, ah)) = self.cell_rect(v.cursor) {
-                    g.frame(ax + 1.5, ay + 1.5, ax + aw - 1.5, ay + ah - 1.5, p.sel_border, 1.0);
-                }
-            }
-            // fill handle
-            if self.mode == Mode::Ready {
-                g.fill(x1 - 4.0, y1 - 4.0, x1 + 2.0, y1 + 2.0, p.sel_border, 1.0);
-            }
-        }
-        g.pop_clip();
-        // corner box
-        g.fill(0.0, BAR_H, l.cells_x, l.cells_y, p.header, 1.0);
-        g.line(l.cells_x - 0.5, BAR_H, l.cells_x - 0.5, l.cells_y, p.strong, 1.0);
-
-        // sheet tabs
-        let ty = l.grid_bottom;
-        g.fill(0.0, ty, l.w, ty + TAB_H, p.panel, 1.0);
-        g.line(0.0, ty + 0.5, l.w, ty + 0.5, p.strong, 1.0);
-        let mut x = 8.0;
-        let mut tabs = Vec::new();
-        for (i, s) in v.wb.sheets().iter().enumerate() {
-            let w = (self.gfx.measure(&s.name, Font::UiBold) + 26.0).clamp(60.0, 220.0);
-            if x + w > l.tabs_w - 36.0 {
-                break;
-            }
-            let active = i == v.sheet;
-            if active {
-                g.fill(x, ty + 1.0, x + w, ty + TAB_H - 3.0, p.bg, 1.0);
-                g.fill(x, ty + TAB_H - 5.0, x + w, ty + TAB_H - 3.0, p.sel_border, 1.0);
-            }
-            g.text(
-                &s.name,
-                if active { Font::UiBold } else { Font::UiCenter },
-                x + 6.0,
-                ty + 1.0,
-                x + w - 6.0,
-                ty + TAB_H - 4.0,
-                if active { p.sel_border } else { p.text },
-            );
-            g.line(x + w + 0.5, ty + 7.0, x + w + 0.5, ty + TAB_H - 7.0, p.strong, 1.0);
-            tabs.push((i, x, x + w));
-            x += w + 2.0;
-        }
-        let plus = (x + 4.0, x + 30.0);
-        g.text("+", Font::UiBold, plus.0, ty + 1.0, plus.1, ty + TAB_H - 3.0, p.muted);
-
-        // status bar
-        let sy = l.h - STATUS_H;
-        g.fill(0.0, sy, l.w, l.h, p.panel, 1.0);
-        g.line(0.0, sy + 0.5, l.w, sy + 0.5, p.strong, 1.0);
-        let mode = match self.mode {
-            Mode::Ready => "Ready",
-            Mode::Enter => "Enter",
-            Mode::Edit => "Edit",
-        };
-        g.text(mode, Font::Ui, 10.0, sy, 70.0, l.h, p.muted);
-        let right = format!("{}    {}%", v.stats().unwrap_or_default(), (v.zoom * 100.0).round());
-        let rw = self.gfx.measure(&right, Font::UiRight) + 20.0;
-        g.text(&self.status, Font::Ui, 70.0, sy, (l.w - rw).max(80.0), l.h, if self.status_err { p.red } else { p.text });
-        g.text(&right, Font::UiRight, l.w - rw, sy, l.w - 10.0, l.h, p.text);
-        self.gfx.end()?;
-        self.tabs = tabs;
-        self.plus_tab = plus;
-        Ok(())
-    }
-
     // ---- commands that need no dialog ----------------------------------------------------------
+
+    fn set_theme(&mut self, dark: bool) {
+        self.settings.dark = dark;
+        self.pal = if dark { gfx::DARK } else { gfx::LIGHT };
+        if !self.smoke {
+            self.settings.save();
+        }
+        self.invalidate();
+    }
 
     /// Runs a command that shows no dialog. Returns false for the dialog commands.
     fn command_inline(&mut self, id: usize) -> bool {
-        match id {
+        let v = &mut self.view;
+        let r: Result<(), String> = match id {
             ID_UNDO | ID_REDO => {
                 if self.mode != Mode::Ready {
                     self.cancel_edit();
                 }
                 let r = if id == ID_UNDO { self.view.undo() } else { self.view.redo() };
                 match r {
-                    Ok(Some(label)) => self.say(format!("{} {label}", if id == ID_UNDO { "Undid" } else { "Redid" }), false),
-                    Ok(None) => self.say(if id == ID_UNDO { "Nothing to undo" } else { "Nothing to redo" }, false),
+                    Ok(Some(label)) => self.say(format!("{}: {label}", if id == ID_UNDO { "실행 취소" } else { "다시 실행" }), false),
+                    Ok(None) => self.say(if id == ID_UNDO { "실행 취소할 작업이 없습니다" } else { "다시 실행할 작업이 없습니다" }, false),
                     Err(e) => self.say(e, true),
                 }
                 self.refresh(true);
+                return true;
             }
             ID_COPY | ID_CUT => {
-                let text = self.view.copy();
+                let text = v.copy();
                 if let Err(e) = sys::clipboard_set(self.hwnd, &text) {
                     self.say(e, true);
                 } else if id == ID_CUT {
                     let r = self.view.clear_selection();
-                    self.after_change(r);
+                    self.done(r, "");
                 } else {
-                    self.say(format!("Copied {}", self.view.selection().label()), false);
+                    self.say(format!("{} 복사함", self.view.selection().label()), false);
                 }
+                return true;
             }
             ID_PASTE => {
                 if let Some(text) = sys::clipboard_get(self.hwnd) {
                     let r = self.view.paste(&text);
-                    self.after_change(r);
+                    self.done(r, "");
                     self.refresh(true);
                 }
+                return true;
             }
-            ID_DELETE => {
-                let r = self.view.clear_selection();
-                self.after_change(r);
+            ID_DELETE if self.chart_sel.is_some() => {
+                let i = self.chart_sel.take().unwrap_or(0);
+                v.remove_chart(i)
             }
+            ID_DELETE => v.clear_selection().map(|_| ()),
+            ID_CLEAR_ALL => v.clear_all().map(|_| ()),
             ID_SELECT_ALL => {
-                self.view.select_all();
-                self.refresh(false);
+                v.select_all();
+                Ok(())
             }
-            ID_GOTO => unsafe {
-                let _ = SetFocus(self.namebox);
-                SendMessageW(self.namebox, EM_SETSEL, WPARAM(0), LPARAM(-1));
-            },
-            ID_ZOOM_IN => self.set_zoom(self.view.zoom + 0.1),
-            ID_ZOOM_OUT => self.set_zoom(self.view.zoom - 0.1),
-            ID_ZOOM_100 => self.set_zoom(1.0),
+            ID_GOTO => {
+                unsafe {
+                    let _ = SetFocus(self.namebox);
+                    SendMessageW(self.namebox, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                }
+                return true;
+            }
+            ID_ZOOM_IN => {
+                self.set_zoom(self.view.zoom + 0.1);
+                return true;
+            }
+            ID_ZOOM_OUT => {
+                self.set_zoom(self.view.zoom - 0.1);
+                return true;
+            }
+            ID_ZOOM_100 => {
+                self.set_zoom(1.0);
+                return true;
+            }
             ID_FREEZE => {
-                let name = self.view.sheet_name();
-                let at = self.view.cursor;
-                if let Some(sh) = self.view.wb.sheet_mut(&name) {
+                let name = v.sheet_name();
+                let at = v.cursor;
+                if let Some(sh) = v.wb.sheet_mut(&name) {
                     if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
                         sh.frozen_rows = 0;
                         sh.frozen_cols = 0;
@@ -972,25 +1142,183 @@ impl App {
                         sh.frozen_cols = at.col.min(20);
                     }
                 }
-                self.view.modified = true;
+                v.modified = true;
                 self.refresh(true);
+                return true;
             }
             ID_DARK => {
-                self.dark = !self.dark;
-                self.pal = if self.dark { gfx::DARK } else { gfx::LIGHT };
-                self.invalidate();
+                self.set_theme(!self.settings.dark);
+                return true;
             }
-            ID_NEW_SHEET => {
-                let r = self.view.add_sheet();
-                self.after_change(r.map(|_| 0));
+            ID_AUTO_UPDATE => {
+                self.settings.auto_update = !self.settings.auto_update;
+                if !self.smoke {
+                    self.settings.save();
+                }
+                self.say(
+                    if self.settings.auto_update {
+                        "시작할 때 업데이트를 확인합니다"
+                    } else {
+                        "시작할 때 업데이트를 확인하지 않습니다"
+                    },
+                    false,
+                );
+                return true;
             }
+            ID_NEW_SHEET => v.add_sheet().map(|_| ()),
             ID_RECALC => {
-                let n = self.view.wb.recalc();
-                self.say(format!("Recalculated {n} formula(s)"), false);
+                let n = v.wb.recalc();
+                self.say(format!("수식 {n}개를 다시 계산했습니다"), false);
                 self.refresh(false);
+                return true;
             }
+            // formatting
+            ID_BOLD => v.toggle("Bold", |s| s.bold, |s, on| s.bold = on),
+            ID_ITALIC => v.toggle("Italic", |s| s.italic, |s, on| s.italic = on),
+            ID_UNDERLINE => v.toggle("Underline", |s| s.underline, |s, on| s.underline = on),
+            ID_WRAP => v.toggle("Wrap text", |s| s.wrap, |s, on| s.wrap = on),
+            ID_ALIGN_LEFT | ID_ALIGN_CENTER | ID_ALIGN_RIGHT | ID_ALIGN_GENERAL => {
+                let a = match id {
+                    ID_ALIGN_LEFT => HAlign::Left,
+                    ID_ALIGN_CENTER => HAlign::Center,
+                    ID_ALIGN_RIGHT => HAlign::Right,
+                    _ => HAlign::General,
+                };
+                // a second click on the same alignment goes back to general
+                let a = if a != HAlign::General && v.style(v.cursor).align == a { HAlign::General } else { a };
+                v.format("Align", |s| s.align = a)
+            }
+            ID_MERGE => {
+                if v.merge_at(v.cursor).is_some() {
+                    v.unmerge_selection().map(|_| ())
+                } else {
+                    v.merge_selection()
+                }
+            }
+            ID_UNMERGE => v.unmerge_selection().map(|_| ()),
+            ID_NO_FILL => v.format("No fill", |s| s.fill_color = None),
+            ID_AUTO_FONT_COLOR => v.format("Automatic font colour", |s| s.font_color = None),
+            _ if (ID_BORDER_BASE..ID_BORDER_BASE + BORDER_KINDS.len()).contains(&id) => v.set_borders(BORDER_KINDS[id - ID_BORDER_BASE].0),
+            _ if (ID_NUMFMT_BASE..ID_NUMFMT_BASE + NUMBER_FORMATS.len()).contains(&id) => {
+                let f = NUMBER_FORMATS[id - ID_NUMFMT_BASE].1;
+                v.format("Number format", |s| s.num_format = f.to_string())
+            }
+            ID_DEC_MORE | ID_DEC_LESS => v.step_decimals(id == ID_DEC_MORE),
+            ID_HIDE_ROWS | ID_UNHIDE_ROWS => v.set_rows_hidden(id == ID_HIDE_ROWS),
+            ID_HIDE_COLS | ID_UNHIDE_COLS => v.set_cols_hidden(id == ID_HIDE_COLS),
+            ID_AUTOFIT => {
+                let sel = v.selection();
+                for c in sel.c0..=sel.c1.min(sel.c0 + 200) {
+                    self.autofit(c);
+                }
+                return true;
+            }
+            ID_CLEAR_FORMATS => v.clear_formats(),
+            ID_COND_BAR => v.add_cond_rule(CondRule {
+                kind: CondKind::DataBar,
+                ..CondRule::highlight(v.selection().area(), "", CellStyle { fill_color: Some(0x638EC6), ..Default::default() })
+            }),
+            ID_COND_SCALE2 | ID_COND_SCALE3 => {
+                let three = id == ID_COND_SCALE3;
+                v.add_cond_rule(CondRule {
+                    kind: CondKind::ColorScale,
+                    low_color: if three { 0xF8696B } else { 0xFCFCFF },
+                    mid_color: three.then_some(0xFFEB84),
+                    ..CondRule::highlight(v.selection().area(), "", CellStyle { fill_color: Some(0x63BE7B), ..Default::default() })
+                })
+            }
+            ID_COND_CLEAR => v.clear_cond_rules().map(|n| self.status = format!("규칙 {n}개를 지웠습니다")),
+            // rows, columns, sheets
+            ID_INSERT_ROWS => v.insert_rows(),
+            ID_INSERT_COLS => v.insert_cols(),
+            ID_DELETE_ROWS => v.delete_rows(),
+            ID_DELETE_COLS => v.delete_cols(),
+            ID_DELETE_SHEET => {
+                let i = v.sheet;
+                v.delete_sheet(i)
+            }
+            ID_SHEET_LEFT | ID_SHEET_RIGHT => {
+                let i = v.sheet;
+                let to = if id == ID_SHEET_LEFT { i.checked_sub(1) } else { (i + 1 < v.wb.sheets().len()).then_some(i + 1) };
+                match to {
+                    Some(t) => v.move_sheet(i, t),
+                    None => Ok(()),
+                }
+            }
+            _ if (ID_CHART_BASE..ID_CHART_BASE + ChartKind::ALL.len()).contains(&id) => match v.add_chart(ChartKind::ALL[id - ID_CHART_BASE]) {
+                Ok(i) => {
+                    self.chart_sel = Some(i);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            // data
+            ID_SORT_ASC | ID_SORT_DESC => v.sort(id == ID_SORT_ASC).map(|_| ()),
+            ID_FILTER => v
+                .toggle_filter()
+                .map(|on| self.status = if on { "필터를 켰습니다: 제목 칸의 ▾를 누르세요".into() } else { "필터를 껐습니다".into() }),
+            ID_FILTER_CLEAR => {
+                let cols: Vec<u32> = v.look().filter.as_ref().map(|f| f.criteria.keys().chain(f.values.keys()).copied().collect()).unwrap_or_default();
+                let mut r = Ok(());
+                for c in cols.into_iter().collect::<BTreeSet<_>>() {
+                    r = r.and(v.filter_column(c, None, None));
+                }
+                r
+            }
+            ID_FILL_DOWN | ID_FILL_RIGHT => v.fill_down_right(id == ID_FILL_DOWN).map(|_| ()),
+            ID_FIND_NEXT | ID_FIND_PREV if !self.find_text.is_empty() => {
+                match v.find(&self.find_text, id == ID_FIND_PREV) {
+                    Some(at) => {
+                        v.set_cursor(at, false);
+                        self.status = String::new();
+                    }
+                    None => self.status = format!("'{}'을(를) 찾을 수 없습니다", self.find_text),
+                }
+                self.refresh(true);
+                return true;
+            }
+            ID_TIDY => v.tidy().map(|res| {
+                self.status = format!(
+                    "{} ({}행)과 {}을(를) 만들었습니다. 합계 {}{}",
+                    res.tidy_sheet,
+                    res.tidy_rows_written,
+                    res.digest_sheet,
+                    res.tidy_grand_total,
+                    if res.totals_match_exact { " (보고서 합계와 일치)" } else { "" }
+                )
+            }),
+            ID_OPEN_LINK => {
+                if let Some(url) = v.look().links.get(&v.cursor).cloned() {
+                    if aegis_core::present::link_allowed(&url) {
+                        if let Err(e) = sys::shell_open(self.hwnd, &url, "") {
+                            self.say(e, true);
+                        }
+                    }
+                }
+                return true;
+            }
+            // charts
+            ID_CHART_DELETE => match self.chart_sel.take() {
+                Some(i) => v.remove_chart(i),
+                None => Ok(()),
+            },
+            ID_CHART_LEGEND | ID_CHART_GRID | ID_CHART_LABELS | ID_CHART_SWITCH => match self.chart_sel {
+                Some(i) => v.update_chart(i, "Chart option", |c| match id {
+                    ID_CHART_LEGEND => c.legend = !c.legend,
+                    ID_CHART_GRID => c.grid = !c.grid,
+                    ID_CHART_LABELS => c.labels = !c.labels,
+                    _ => c.switch_rc = !c.switch_rc,
+                }),
+                None => Ok(()),
+            },
+            _ if (ID_CHART_KIND_BASE..ID_CHART_KIND_BASE + ChartKind::ALL.len()).contains(&id) => match self.chart_sel {
+                Some(i) => v.update_chart(i, "Chart type", |c| c.kind = ChartKind::ALL[id - ID_CHART_KIND_BASE]),
+                None => Ok(()),
+            },
             _ => return false,
-        }
+        };
+        let ok = std::mem::take(&mut self.status);
+        self.done(r, &ok);
         true
     }
 
@@ -1003,7 +1331,7 @@ impl App {
         if let Some(s) = sheet {
             match self.view.wb.sheet_index(s) {
                 Some(i) => self.view.select_sheet(i),
-                None => return self.say(format!("No sheet named '{s}'"), true),
+                None => return self.say(format!("'{s}' 시트가 없습니다"), true),
             }
         }
         let (a, b) = addr.split_once(':').unwrap_or((addr, addr));
@@ -1012,7 +1340,14 @@ impl App {
                 self.view.select(a, b);
                 self.say("", false);
             }
-            _ => self.say(format!("'{text}' is not a cell address"), true),
+            _ => {
+                // a defined name that is a reference
+                let target = self.view.wb.names().find(|n| n.name.eq_ignore_ascii_case(text)).map(|n| n.formula.clone());
+                match target {
+                    Some(f) if f != text => return self.goto(&f),
+                    _ => self.say(format!("'{text}'은(는) 셀 주소가 아닙니다"), true),
+                }
+            }
         }
         self.refresh(true);
     }
@@ -1024,17 +1359,45 @@ impl App {
         self.view.path = path;
         self.ks = ks;
         self.mode = Mode::Ready;
+        self.chart_sel = None;
+        self.fill_to = None;
+        self.drop_recovery();
         self.refresh(false);
+    }
+
+    // ---- autosave ------------------------------------------------------------------------------
+
+    /// Copies an unsaved workbook to the recovery folder (every few minutes).
+    fn autosave(&mut self) {
+        if self.smoke || !self.view.modified {
+            return;
+        }
+        let cells: usize = self.view.wb.sheets().iter().map(|s| s.cells().count()).sum();
+        if cells > settings::AUTOSAVE_MAX_CELLS {
+            return;
+        }
+        let (copy, side) = settings::recovery_paths(std::process::id());
+        let _ = std::fs::create_dir_all(settings::recovery_dir());
+        if files::save(&self.view.wb, &self.ks, &copy, &self.view.sheet_name()).is_ok() {
+            settings::write_recovery_note(&side, self.view.path.as_deref());
+            self.recovery = Some((copy, side));
+        }
+    }
+
+    fn drop_recovery(&mut self) {
+        if let Some((c, s)) = self.recovery.take() {
+            settings::remove_copy(&c, &s);
+        }
     }
 }
 
 impl View {
     fn selection_label(&self) -> String {
         let sel = self.selection();
-        if sel.cell_count() == 1 {
+        if sel.cell_count() == 1 || self.merge_at(self.cursor).is_some_and(|m| Rect::from_area(m) == sel) {
             self.cursor.to_a1()
         } else if sel.r0 == 0 && sel.r1 == MAX_ROWS - 1 && sel.c0 == 0 && sel.c1 == MAX_COLS - 1 {
-            "All".into()
+            "전체".into()
         } else {
             format!("{}R x {}C", sel.rows(), sel.cols())
         }
@@ -1049,27 +1412,50 @@ fn post_command(hwnd: HWND, id: usize) {
 
 // ---- commands with dialogs (run without holding the app) ------------------------------------------
 
+/// One line of text from the user.
+fn ask(hwnd: HWND, title: &str, label: &str, initial: &str) -> Option<String> {
+    let (font, scale) = with(|a| (a.font, a.scale()))?;
+    sys::prompt(hwnd, title, label, initial, false, font, scale)
+}
+
+fn report(hwnd: HWND, title: &str, text: &str) {
+    if let Some((font, scale)) = with(|a| (a.font, a.scale())) {
+        sys::show_text(hwnd, title, text, font, scale);
+    }
+}
+
+/// Runs `f` on the app and shows its result in the status bar.
+fn act(f: impl FnOnce(&mut App) -> Result<String, String>) {
+    with(|a| {
+        let r = f(a);
+        match r {
+            Ok(msg) => a.done(Ok(()), &msg),
+            Err(e) => a.done::<()>(Err(e), ""),
+        }
+    });
+}
+
 /// Offers to save unsaved changes. False: the user cancelled.
 fn confirm_discard(hwnd: HWND) -> bool {
     let Some((modified, name)) = with(|a| {
         if a.mode != Mode::Ready {
             a.commit();
         }
-        (a.view.modified, a.view.path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned()))
+        (a.view.modified, a.view.path.as_ref().and_then(|p| p.file_name()).map_or("제목 없음".into(), |n| n.to_string_lossy().into_owned()))
     }) else {
         return false;
     };
     if !modified {
         return true;
     }
-    match sys::message(hwnd, &format!("Save changes to {name}?"), "AegisSheet", MB_YESNOCANCEL | MB_ICONQUESTION) {
+    match sys::message(hwnd, &format!("{name}의 변경 내용을 저장할까요?"), "AegisSheet", MB_YESNOCANCEL | MB_ICONQUESTION) {
         IDYES => save(hwnd, false),
         IDNO => true,
         _ => false,
     }
 }
 
-fn save(hwnd: HWND, ask: bool) -> bool {
+fn save(hwnd: HWND, ask_path: bool) -> bool {
     let Some((path, sheet)) = with(|a| {
         if a.mode != Mode::Ready {
             a.commit();
@@ -1079,7 +1465,7 @@ fn save(hwnd: HWND, ask: bool) -> bool {
         return false;
     };
     let path = match path {
-        Some(p) if !ask => p,
+        Some(p) if !ask_path => p,
         p => {
             let initial = p.as_ref().map(|p| p.with_extension("aegis").to_string_lossy().into_owned());
             match sys::save_dialog(hwnd, initial.as_deref()) {
@@ -1089,8 +1475,12 @@ fn save(hwnd: HWND, ask: bool) -> bool {
         }
     };
     let r = with(|a| {
-        files::save(&a.view.wb, &a.ks, &path, &sheet).map(|note| (note, a)).map(|(note, a)| {
+        files::save(&a.view.wb, &a.ks, &path, &sheet).map(|note| {
             a.view.mark_saved(path.clone());
+            a.drop_recovery();
+            if !a.smoke {
+                settings::add_recent(&path);
+            }
             a.say(format!("{}: {note}", path.display()), false);
             a.update_title();
         })
@@ -1098,7 +1488,7 @@ fn save(hwnd: HWND, ask: bool) -> bool {
     match r {
         Some(Ok(())) => true,
         Some(Err(e)) => {
-            sys::error(hwnd, &format!("Could not save {}:\n{e}", path.display()));
+            sys::error(hwnd, &format!("{}을(를) 저장하지 못했습니다:\n{e}", path.display()));
             false
         }
         None => false,
@@ -1111,22 +1501,25 @@ fn open_path(hwnd: HWND, path: &Path) {
         Ok((wb, notes)) => {
             with(|a| {
                 a.open_workbook(wb, ks, Some(path.to_path_buf()));
-                let note = notes.first().cloned().unwrap_or_else(|| format!("Opened {}", path.display()));
+                if !a.smoke {
+                    settings::add_recent(path);
+                }
+                let note = notes.first().cloned().unwrap_or_else(|| format!("{}을(를) 열었습니다", path.display()));
                 a.say(note, false);
             });
         }
-        Err(e) => sys::error(hwnd, &format!("Could not open {}:\n{e}", path.display())),
+        Err(e) => sys::error(hwnd, &format!("{}을(를) 열지 못했습니다:\n{e}", path.display())),
     }
 }
 
 fn unlock(hwnd: HWND) {
     let Some((ids, font, scale)) = with(|a| (a.ks.metadata().keys().cloned().collect::<Vec<_>>(), a.font, a.scale())) else { return };
     if ids.is_empty() {
-        sys::message(hwnd, "This workbook has no encrypted columns.", "AegisSheet", MB_OK | MB_ICONINFORMATION);
+        sys::message(hwnd, "이 통합 문서에는 암호화된 열이 없습니다.", "AegisSheet", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    let label = format!("Passphrase for key(s): {}", ids.join(", "));
-    let Some(pass) = sys::prompt(hwnd, "Unlock encrypted columns", &label, "", true, font, scale) else { return };
+    let label = format!("키의 암호: {}", ids.join(", "));
+    let Some(pass) = sys::prompt(hwnd, "암호화된 열 잠금 해제", &label, "", true, font, scale) else { return };
     let r = with(|a| {
         let mut opened = Vec::new();
         let mut last_err = String::new();
@@ -1141,27 +1534,29 @@ fn unlock(hwnd: HWND) {
         }
         a.ks.reveal(&mut a.view.wb)?;
         a.view.wb.recalc();
-        a.say(format!("Unlocked key(s): {}", opened.join(", ")), false);
+        a.say(format!("잠금 해제한 키: {}", opened.join(", ")), false);
         a.refresh(false);
         Ok(())
     });
     if let Some(Err(e)) = r {
-        sys::error(hwnd, &format!("Could not unlock: {e}"));
+        sys::error(hwnd, &format!("잠금을 해제하지 못했습니다: {e}"));
     }
 }
 
-fn start_update_check(hwnd: HWND, download: bool) {
+fn start_update_check(hwnd: HWND, download: bool, quiet: bool) {
     let Some(slot) = with(|a| {
-        a.say(if download { "Downloading the update..." } else { "Checking for updates..." }, false);
+        if !quiet {
+            a.say(if download { "업데이트를 내려받는 중..." } else { "업데이트를 확인하는 중..." }, false);
+        }
         a.update.clone()
     }) else {
         return;
     };
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("AegisSheet").join("updates");
+        let dir = settings::dir().join("updates");
         let r = updater::check(env!("CARGO_PKG_VERSION"), &dir, download, sys::is_installed_copy(), &sys::https_get);
-        let msg = if download { UpdateMsg::Downloaded(r) } else { UpdateMsg::Checked(r) };
+        let msg = if download { UpdateMsg::Downloaded(r) } else { UpdateMsg::Checked(r, quiet) };
         if let Ok(mut s) = slot.lock() {
             *s = Some(msg);
         }
@@ -1174,23 +1569,26 @@ fn start_update_check(hwnd: HWND, download: bool) {
 fn on_update_result(hwnd: HWND) {
     let Some(msg) = with(|a| a.update.lock().ok().and_then(|mut s| s.take())).flatten() else { return };
     match msg {
-        UpdateMsg::Checked(Err(e)) | UpdateMsg::Downloaded(Err(e)) => {
-            with(|a| a.say(format!("Update check failed: {e}"), true));
+        UpdateMsg::Checked(Err(_), true) => {}
+        UpdateMsg::Checked(Err(e), false) | UpdateMsg::Downloaded(Err(e)) => {
+            with(|a| a.say(format!("업데이트 확인 실패: {e}"), true));
         }
-        UpdateMsg::Checked(Ok(o)) if !o.update_available => {
-            with(|a| a.say(format!("AegisSheet {} is up to date (latest release {})", env!("CARGO_PKG_VERSION"), o.latest), false));
+        UpdateMsg::Checked(Ok(o), quiet) if !o.update_available => {
+            if !quiet {
+                with(|a| a.say(format!("AegisSheet {}은(는) 최신 버전입니다 (최신 릴리스 {})", env!("CARGO_PKG_VERSION"), o.latest), false));
+            }
         }
-        UpdateMsg::Checked(Ok(o)) => {
-            with(|a| a.say(format!("Version {} is available: {}", o.latest, o.html_url), false));
+        UpdateMsg::Checked(Ok(o), _) => {
+            with(|a| a.say(format!("새 버전 {}이(가) 있습니다: {}", o.latest, o.html_url), false));
             let notes: String = o.notes.chars().take(600).collect();
             let q = format!(
-                "AegisSheet {} is available (you have {}).\n{}\n\n{notes}\n\nDownload and verify it now?",
+                "AegisSheet {}이(가) 나왔습니다 (현재 {}).\n{}\n\n{notes}\n\n지금 내려받아 확인할까요?",
                 o.latest,
                 env!("CARGO_PKG_VERSION"),
                 o.html_url
             );
-            if sys::message(hwnd, &q, "Update", MB_YESNO | MB_ICONINFORMATION) == IDYES {
-                start_update_check(hwnd, true);
+            if sys::message(hwnd, &q, "업데이트", MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                start_update_check(hwnd, true, false);
             }
         }
         UpdateMsg::Downloaded(Ok(o)) => {
@@ -1201,9 +1599,13 @@ fn on_update_result(hwnd: HWND) {
                     return;
                 }
             };
-            with(|a| a.say(format!("Verified {} (SHA-256 {}...)", path.display(), &o.sha256[..12]), false));
-            let what = if o.is_installer { "Run the installer now? AegisSheet closes while it installs." } else { "Show the downloaded ZIP in Explorer?" };
-            if sys::message(hwnd, &format!("Version {} was downloaded and its SHA-256 checked.\n\n{what}", o.latest), "Update", MB_YESNO | MB_ICONINFORMATION)
+            with(|a| a.say(format!("{} 확인 완료 (SHA-256 {}...)", path.display(), &o.sha256[..12]), false));
+            let what = if o.is_installer {
+                "지금 설치할까요? 설치하는 동안 AegisSheet가 닫힙니다."
+            } else {
+                "내려받은 ZIP을 탐색기에서 보여 줄까요?"
+            };
+            if sys::message(hwnd, &format!("버전 {}을(를) 내려받았고 SHA-256을 확인했습니다.\n\n{what}", o.latest), "업데이트", MB_YESNO | MB_ICONINFORMATION)
                 != IDYES
             {
                 return;
@@ -1228,6 +1630,133 @@ fn on_update_result(hwnd: HWND) {
     }
 }
 
+/// Copies an earlier window left in the recovery folder can be reopened.
+fn offer_recovery(hwnd: HWND) {
+    let alive = |pid: u32| unsafe {
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let mut code = 0u32;
+                let running = GetExitCodeProcess(h, &mut code).is_ok() && code == 259;
+                let _ = CloseHandle(h);
+                running
+            }
+            Err(_) => false,
+        }
+    };
+    for left in settings::leftovers_in(&settings::recovery_dir(), std::process::id(), &alive) {
+        let orig = left.original.as_ref().map_or("(저장하지 않은 새 문서)".to_string(), |p| p.display().to_string());
+        let q =
+            format!("정상적으로 종료되지 않은 문서의 자동 저장 사본이 있습니다.\n\n원래 파일: {orig}\n\n복구해서 열까요? (아니요를 누르면 사본을 삭제합니다)");
+        match sys::message(hwnd, &q, "문서 복구", MB_YESNOCANCEL | MB_ICONQUESTION) {
+            IDYES => {
+                let mut ks = KeyStore::new();
+                match files::load(&left.copy, &mut ks) {
+                    Ok((wb, _)) => {
+                        with(|a| {
+                            a.open_workbook(wb, ks, left.original.clone());
+                            a.view.modified = true;
+                            a.say("자동 저장 사본에서 복구했습니다. 저장하면 원래 파일에 씁니다.", false);
+                            a.update_title();
+                        });
+                        settings::remove_copy(&left.copy, &left.side);
+                        return;
+                    }
+                    Err(e) => sys::error(hwnd, &format!("복구하지 못했습니다: {e}")),
+                }
+            }
+            IDNO => settings::remove_copy(&left.copy, &left.side),
+            _ => {}
+        }
+    }
+}
+
+/// The filter menu of a title cell.
+fn filter_menu(hwnd: HWND, col: u32) {
+    let Some((values, kept, active, header)) = with(|a| {
+        let f = a.view.look().filter.clone();
+        let header = f.as_ref().map_or(0, |f| f.header_row);
+        let kept = f.as_ref().and_then(|f| f.values.get(&col).cloned());
+        let active = f.as_ref().is_some_and(|f| f.criteria.contains_key(&col) || f.values.contains_key(&col));
+        (a.view.filter_values(col), kept, active, header)
+    }) else {
+        return;
+    };
+    let mut items = vec![
+        cmd(ID_DYNAMIC_BASE, "오름차순 정렬"),
+        cmd(ID_DYNAMIC_BASE + 1, "내림차순 정렬"),
+        Item::Sep,
+        Item::Check(ID_DYNAMIC_BASE + 2, "(모두 표시)".into(), !active),
+        cmd(ID_DYNAMIC_BASE + 3, "사용자 지정 조건..."),
+        Item::Sep,
+    ];
+    for (i, v) in values.iter().take(40).enumerate() {
+        let on = kept.as_ref().is_some_and(|k| k.contains(v));
+        let label = if v.is_empty() { "(빈 셀)".to_string() } else { v.replace('&', "&&") };
+        items.push(Item::Check(ID_DYNAMIC_BASE + 10 + i, label, on));
+    }
+    if values.len() > 40 {
+        items.push(Item::Grey(format!("… 외 {}개 (사용자 지정 조건을 쓰세요)", values.len() - 40)));
+    }
+    let Some(id) = popup_here(hwnd, &items) else { return };
+    match id - ID_DYNAMIC_BASE {
+        0 | 1 => act(|a| {
+            a.view.set_cursor(CellCoord::new(header + 1, col), false);
+            a.view.sort(id == ID_DYNAMIC_BASE).map(|_| String::new())
+        }),
+        2 => act(|a| a.view.filter_column(col, None, None).map(|_| String::new())),
+        3 => {
+            let crit = ask(hwnd, "사용자 지정 필터", "조건 (예: >=100, <0, 서울, *역*)", "");
+            if let Some(c) = crit {
+                act(|a| a.view.filter_column(col, Some(&c), None).map(|_| String::new()));
+            }
+        }
+        k if k >= 10 => {
+            if let Some(v) = values.get(k - 10) {
+                let set: BTreeSet<String> = [v.clone()].into_iter().collect();
+                act(|a| a.view.filter_column(col, None, Some(set)).map(|_| String::new()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn context_menu(hwnd: HWND, ctx: Ctx) {
+    let items = match ctx {
+        Ctx::Cell { note, link, list } => cell_menu(note, link, list),
+        Ctx::Rows => header_menu(true),
+        Ctx::Cols => header_menu(false),
+        Ctx::Tab { can_delete } => tab_menu(can_delete),
+        Ctx::Chart { legend, grid, labels } => chart_menu(legend, grid, labels),
+    };
+    if let Some(id) = popup_here(hwnd, &items) {
+        command(hwnd, id);
+    }
+}
+
+/// Picks a scenario branch name from a menu.
+fn pick_scenario(hwnd: HWND, skip_active: bool) -> Option<String> {
+    let (names, active) =
+        with(|a| (a.view.wb.history.scenarios().map(|b| b.name.clone()).collect::<Vec<_>>(), a.view.wb.history.active_scenario().to_string()))?;
+    let names: Vec<String> = names.into_iter().filter(|n| !(skip_active && *n == active)).collect();
+    if names.is_empty() {
+        sys::message(hwnd, "다른 시나리오가 없습니다. 검토 > 새 시나리오로 만드세요.", "시나리오", MB_OK | MB_ICONINFORMATION);
+        return None;
+    }
+    let items: Vec<Item> = names.iter().enumerate().map(|(i, n)| Item::Check(ID_DYNAMIC_BASE + i, n.clone(), *n == active)).collect();
+    let id = popup_here(hwnd, &items)?;
+    names.get(id - ID_DYNAMIC_BASE).cloned()
+}
+
+fn conflict_choice(hwnd: HWND, n: usize) -> Option<aegis_core::history::MergeChoice> {
+    let q = format!("충돌하는 셀이 {n}개 있습니다.\n\n예: 지금 값을 유지\n아니요: 가져오는 값을 사용\n취소: 병합하지 않음");
+    match sys::message(hwnd, &q, "병합 충돌", MB_YESNOCANCEL | MB_ICONQUESTION) {
+        IDYES => Some(aegis_core::history::MergeChoice::Ours),
+        IDNO => Some(aegis_core::history::MergeChoice::Theirs),
+        _ => None,
+    }
+}
+
 fn command(hwnd: HWND, id: usize) {
     if with(|a| {
         if a.mode != Mode::Ready && !matches!(id, ID_UNDO | ID_REDO | ID_ZOOM_IN | ID_ZOOM_OUT | ID_ZOOM_100 | ID_DARK) && !a.commit() {
@@ -1238,12 +1767,14 @@ fn command(hwnd: HWND, id: usize) {
     {
         return;
     }
+    let cur = with(|a| (a.view.cursor, a.view.style(a.view.cursor), a.view.sheet_name())).map(|c| (c.0, c.1, c.2));
+    let Some((at, style, sheet)) = cur else { return };
     match id {
         ID_NEW => {
             if confirm_discard(hwnd) {
                 with(|a| {
                     a.open_workbook(Workbook::new(), KeyStore::new(), None);
-                    a.say("New workbook", false);
+                    a.say("새 통합 문서", false);
                 });
             }
         }
@@ -1251,7 +1782,7 @@ fn command(hwnd: HWND, id: usize) {
             if confirm_discard(hwnd) {
                 with(|a| {
                     a.open_workbook(Workbook::stem_template(), KeyStore::new(), None);
-                    a.say("STEM model: Lotka-Volterra predator-prey (Control, Formula, Buffer, Dashboard)", false);
+                    a.say("STEM 모델: 로트카-볼테라 포식자-피식자 (Control, Formula, Buffer, Dashboard)", false);
                 });
             }
         }
@@ -1262,11 +1793,21 @@ fn command(hwnd: HWND, id: usize) {
                 }
             }
         }
+        _ if (ID_RECENT_BASE..ID_RECENT_BASE + settings::MAX_RECENT).contains(&id) => {
+            let Some(p) = settings::recent().get(id - ID_RECENT_BASE).map(PathBuf::from) else { return };
+            if !p.exists() {
+                sys::message(hwnd, &format!("파일을 찾을 수 없습니다:\n{}", p.display()), "최근 문서", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            if confirm_discard(hwnd) {
+                open_path(hwnd, &p);
+            }
+        }
         ID_SAVE => {
             let native = with(|a| a.view.path.as_ref().is_some_and(|p| files::is_native(p))).unwrap_or(true);
             save(hwnd, false);
             if !native {
-                with(|a| a.say(format!("{} (only .aegis keeps history, branches and encryption)", a.status), false));
+                with(|a| a.say(format!("{} (기록, 분기, 암호화는 .aegis에만 남습니다)", a.status), false));
             }
         }
         ID_SAVE_AS => {
@@ -1276,15 +1817,396 @@ fn command(hwnd: HWND, id: usize) {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         },
         ID_UNLOCK => unlock(hwnd),
-        ID_CHECK_UPDATE => start_update_check(hwnd, false),
+        ID_CHECK_UPDATE => start_update_check(hwnd, false, false),
         ID_ABOUT => {
             let text = format!(
-                "AegisSheet {} (Rust)\n\nSpreadsheet with exact Decimal128 arithmetic, units, a STEM toolkit (ODE, Monte Carlo, optimisation, linear algebra), column encryption and an audited edit history.\n\nMIT License",
+                "AegisSheet {} (Rust)\n\n정확한 Decimal128 계산, 단위, STEM 도구(ODE, 몬테카를로, 최적화, 선형대수), 열 암호화와 감사 가능한 편집 기록을 갖춘 스프레드시트.\n\nMIT License",
                 env!("CARGO_PKG_VERSION")
             );
-            sys::message(hwnd, &text, "About AegisSheet", MB_OK | MB_ICONINFORMATION);
+            sys::message(hwnd, &text, "AegisSheet 정보", MB_OK | MB_ICONINFORMATION);
+        }
+        // toolbar drop-downs
+        ID_BORDERS_MENU | ID_NUMFMT_MENU | ID_CHART_MENU => {
+            let items = match id {
+                ID_BORDERS_MENU => borders_items(),
+                ID_NUMFMT_MENU => number_items(),
+                _ => chart_items(ID_CHART_BASE),
+            };
+            if let Some(x) = with(|a| paint::tool_layout().iter().find(|t| t.0 == id).map(|t| (t.3, a.scale()))).flatten() {
+                let mut pt = POINT { x: (x.0 * x.1) as i32, y: (TOOL_H * x.1) as i32 };
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                }
+                if let Some(c) = popup(hwnd, &items, pt.x, pt.y) {
+                    command(hwnd, c);
+                }
+            }
+        }
+        ID_FILL_COLOR | ID_FONT_COLOR => {
+            let fill = id == ID_FILL_COLOR;
+            let init = if fill { style.fill_color.unwrap_or(0xFFFF00) } else { style.font_color.unwrap_or(0) };
+            if let Some(c) = sys::choose_color(hwnd, init) {
+                act(|a| {
+                    if fill {
+                        a.last_fill = c;
+                        a.view.format("Fill colour", |s| s.fill_color = Some(c))
+                    } else {
+                        a.last_font = c;
+                        a.view.format("Font colour", |s| s.font_color = Some(c))
+                    }
+                    .map(|_| String::new())
+                });
+            }
+        }
+        ID_NUMFMT_CUSTOM => {
+            if let Some(f) = ask(hwnd, "사용자 지정 서식", "서식 (예: #,##0.00, 0.0%, yyyy-mm-dd, \"₩\"#,##0)", &style.num_format) {
+                act(|a| a.view.format("Number format", |s| s.num_format = f.trim().to_string()).map(|_| String::new()));
+            }
+        }
+        ID_FONT_NAME => {
+            if let Some(f) = ask(hwnd, "글꼴", "글꼴 이름 (예: 맑은 고딕, Consolas)", &style.font_name) {
+                act(|a| a.view.format("Font", |s| s.font_name = f.trim().to_string()).map(|_| String::new()));
+            }
+        }
+        ID_FONT_SIZE => {
+            let cur = if style.font_tenths > 0 { (style.font_tenths as f32 / 10.0).to_string() } else { "10".into() };
+            if let Some(s) = ask(hwnd, "글꼴 크기", "크기 (pt, 1~409)", &cur) {
+                act(|a| a.apply_font_size(&s));
+            }
+        }
+        ID_ROW_HEIGHT => {
+            let cur = with(|a| a.view.look().row_height(at.row)).unwrap_or(25);
+            if let Some(s) = ask(hwnd, "행 높이", "높이 (픽셀, 2~2000)", &cur.to_string()) {
+                act(|a| {
+                    let h: f32 = s.trim().parse().map_err(|_| format!("'{s}'은(는) 숫자가 아닙니다"))?;
+                    let sel = a.view.selection();
+                    let z = a.view.zoom;
+                    for r in sel.r0..=sel.r1.min(sel.r0 + 10_000) {
+                        a.view.set_row_h(r, h * z);
+                    }
+                    Ok(String::new())
+                });
+            }
+        }
+        ID_COL_WIDTH => {
+            let cur = with(|a| (a.view.col_w(at.col) / a.view.zoom).round()).unwrap_or(110.0);
+            if let Some(s) = ask(hwnd, "열 너비", "너비 (픽셀, 8~2000)", &cur.to_string()) {
+                act(|a| {
+                    let w: f32 = s.trim().parse().map_err(|_| format!("'{s}'은(는) 숫자가 아닙니다"))?;
+                    let sel = a.view.selection();
+                    let z = a.view.zoom;
+                    for c in sel.c0..=sel.c1.min(sel.c0 + 1000) {
+                        a.view.set_col_w(c, w * z);
+                    }
+                    Ok(String::new())
+                });
+            }
+        }
+        ID_COND_GREATER | ID_COND_LESS | ID_COND_EQUAL | ID_COND_TEXT | ID_COND_FORMULA => {
+            let (title, label) = match id {
+                ID_COND_GREATER => ("보다 큼", "이 값보다 큰 셀을 강조"),
+                ID_COND_LESS => ("보다 작음", "이 값보다 작은 셀을 강조"),
+                ID_COND_EQUAL => ("같음", "이 값과 같은 셀을 강조"),
+                ID_COND_TEXT => ("텍스트 포함", "이 텍스트를 포함한 셀을 강조"),
+                _ => ("수식", "첫 셀 기준 수식 (예: =A1>B1)"),
+            };
+            if let Some(x) = ask(hwnd, title, label, if id == ID_COND_FORMULA { "=" } else { "" }) {
+                let x = x.trim().to_string();
+                if x.is_empty() {
+                    return;
+                }
+                let crit = match id {
+                    ID_COND_GREATER => format!(">{x}"),
+                    ID_COND_LESS => format!("<{x}"),
+                    ID_COND_EQUAL => x.clone(),
+                    ID_COND_TEXT => format!("*{x}*"),
+                    _ => x.clone(),
+                };
+                let look = CellStyle { fill_color: Some(0xFFC7CE), font_color: Some(0x9C0006), ..Default::default() };
+                act(|a| {
+                    let mut rule = CondRule::highlight(a.view.selection().area(), &crit, look);
+                    if id == ID_COND_FORMULA {
+                        rule.kind = CondKind::Formula;
+                    }
+                    a.view.add_cond_rule(rule).map(|_| String::new())
+                });
+            }
+        }
+        ID_PIVOT => {
+            let label = "그룹 열, 값 열, 집계 (예: A B 합계 — 합계/개수/평균)";
+            if let Some(s) = ask(hwnd, "피벗 요약", label, "A B 합계") {
+                act(|a| {
+                    let parts: Vec<&str> = s.split([' ', ',', '\t']).filter(|p| !p.is_empty()).collect();
+                    let (g, v) = match parts.as_slice() {
+                        [g, v, ..] => (col_of(g).ok_or("그룹 열을 알 수 없습니다")?, col_of(v).ok_or("값 열을 알 수 없습니다")?),
+                        _ => return Err("그룹 열과 값 열을 적으세요 (예: A B 합계)".into()),
+                    };
+                    let op = match parts.get(2).map(|o| o.to_lowercase()).as_deref() {
+                        None | Some("합계") | Some("sum") => PivotOp::Sum,
+                        Some("개수") | Some("count") => PivotOp::Count,
+                        Some("평균") | Some("average") | Some("avg") => PivotOp::Average,
+                        Some(o) => return Err(format!("집계 '{o}'을(를) 알 수 없습니다 (합계, 개수, 평균)")),
+                    };
+                    a.view.pivot(g, v, op).map(|name| format!("{name}에 요약을 만들었습니다"))
+                });
+            }
+        }
+        ID_NOTE => {
+            let cur = with(|a| a.view.look().notes.get(&at).cloned().unwrap_or_default()).unwrap_or_default();
+            if let Some(t) = ask(hwnd, "메모", &format!("{}의 메모 (비우면 삭제)", at.to_a1()), &cur) {
+                act(|a| a.view.set_note(at, &t).map(|_| String::new()));
+            }
+        }
+        ID_LINK => {
+            let cur = with(|a| a.view.look().links.get(&at).cloned().unwrap_or_default()).unwrap_or_default();
+            if let Some(t) =
+                ask(hwnd, "링크", &format!("{}의 링크 (https://, mailto:; 비우면 삭제)", at.to_a1()), if cur.is_empty() { "https://" } else { &cur })
+            {
+                let t = if t.trim() == "https://" { String::new() } else { t };
+                act(|a| a.view.set_link(at, &t).map(|_| String::new()));
+            }
+        }
+        ID_RENAME_SHEET => {
+            if let Some(n) = ask(hwnd, "시트 이름 바꾸기", "새 이름 (31자 이하, [ ] : * ? / \\ 제외)", &sheet) {
+                act(|a| {
+                    let i = a.view.sheet;
+                    a.view.rename_sheet(i, &n).map(|_| String::new())
+                });
+            }
+        }
+        ID_VALIDATION => {
+            let cur = with(|a| a.view.look().validation_at(at).map(|v| v.spec()).unwrap_or_default()).unwrap_or_default();
+            if let Some(s) = ask(hwnd, "데이터 유효성 검사", "목록 a,b,c / 범위 1~100 / 정수 1~10 (비우면 해제)", &cur) {
+                act(|a| a.view.set_validation(&s).map(|_| if s.trim().is_empty() { "유효성 검사를 해제했습니다".into() } else { String::new() }));
+            }
+        }
+        ID_LIST_PICK => {
+            let Some(choices) = with(|a| a.view.list_choices(at)).flatten() else { return };
+            let items: Vec<Item> = choices.iter().enumerate().map(|(i, c)| cmd(ID_DYNAMIC_BASE + i, &c.replace('&', "&&"))).collect();
+            let pos = with(|a| a.cell_rect(at).map(|r| (r.0, r.1 + r.3, a.scale()))).flatten();
+            let pick = match pos {
+                Some((x, y, s)) => {
+                    let mut pt = POINT { x: (x * s) as i32, y: (y * s) as i32 };
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                    }
+                    popup(hwnd, &items, pt.x, pt.y)
+                }
+                None => popup_here(hwnd, &items),
+            };
+            if let Some(c) = pick.and_then(|p| choices.get(p - ID_DYNAMIC_BASE)) {
+                act(|a| a.view.set_input(at, c).map(|_| String::new()));
+            }
+        }
+        ID_FIND | ID_FIND_NEXT | ID_FIND_PREV => {
+            let cur = with(|a| a.find_text.clone()).unwrap_or_default();
+            if let Some(t) = ask(hwnd, "찾기", "찾을 내용 (값 또는 수식, 대소문자 무시)", &cur) {
+                with(|a| a.find_text = t);
+                if with(|a| a.command_inline(if id == ID_FIND_PREV { ID_FIND_PREV } else { ID_FIND_NEXT })) != Some(true) {
+                    with(|a| a.refresh(false));
+                }
+            }
+        }
+        ID_REPLACE => {
+            let cur = with(|a| a.find_text.clone()).unwrap_or_default();
+            let Some(find) = ask(hwnd, "바꾸기", "찾을 내용", &cur) else { return };
+            let Some(with_text) = ask(hwnd, "바꾸기", &format!("'{find}'을(를) 바꿀 내용"), "") else { return };
+            act(|a| {
+                a.find_text = find.clone();
+                a.view.replace_all(&find, &with_text).map(|n| format!("셀 {n}개를 바꿨습니다"))
+            });
+        }
+        ID_SQL => {
+            let Some(q) = ask(hwnd, "SQL 쿼리", "SELECT ... FROM 시트이름 (결과는 새 시트에)", "SELECT * FROM ") else { return };
+            let r = with(|a| {
+                let r = a.view.run_sql(&q);
+                a.refresh(false);
+                r
+            });
+            match r {
+                Some(Ok((target, res))) => report(hwnd, &format!("SQL 결과 → {target}"), &reports::sql_table(&res, 200)),
+                Some(Err(e)) => sys::error(hwnd, &format!("쿼리 실패:\n{e}")),
+                None => {}
+            }
+        }
+        ID_BRIEF => match with(|a| reports::brief(&a.view.wb, &a.view.sheet_name())) {
+            Some(Ok(t)) => report(hwnd, &format!("데이터 프로필 — {sheet}"), &t),
+            Some(Err(e)) => sys::error(hwnd, &e),
+            None => {}
+        },
+        ID_XRAY => match with(|a| reports::xray(&a.view.wb, &a.view.sheet_name(), a.view.cursor)) {
+            Some(Ok(t)) => report(hwnd, &format!("수식 X-Ray — {sheet}!{}", at.to_a1()), &t),
+            Some(Err(e)) => sys::error(hwnd, &e),
+            None => {}
+        },
+        ID_NAMES => {
+            if let Some(t) = with(|a| reports::names(&a.view.wb)) {
+                report(hwnd, "이름 관리자", &t);
+            }
+        }
+        ID_DEFINE_NAME => {
+            let sel = with(|a| a.view.selection().label()).unwrap_or_default();
+            let init = format!("이름={}!{}", sys_quote(&sheet), sel);
+            if let Some(s) = ask(hwnd, "이름 정의", "이름=수식 (예: rate=0.05; 수식을 비우면 삭제)", &init) {
+                let (n, f) = s.split_once('=').map(|(n, f)| (n.trim().to_string(), f.trim().to_string())).unwrap_or((s.trim().to_string(), String::new()));
+                act(|a| {
+                    a.view.define_name(&n, &f).map(|_| {
+                        if f.is_empty() {
+                            format!("이름 {n}을(를) 지웠습니다")
+                        } else {
+                            format!("이름 {n}을(를) 정의했습니다")
+                        }
+                    })
+                });
+            }
+        }
+        ID_SCENARIOS => {
+            if let Some(t) = with(|a| reports::scenarios(&a.view.wb)) {
+                report(hwnd, "시나리오", &t);
+            }
+        }
+        ID_SCENARIO_NEW => {
+            if let Some(n) = ask(hwnd, "새 시나리오", "이름 (영문, 숫자, _ - / .)", "") {
+                act(|a| {
+                    a.view.wb.create_scenario(n.trim(), "")?;
+                    a.view.forget_undo();
+                    Ok(format!("시나리오 {}을(를) 만들었습니다 (지금 값에서 갈라짐)", n.trim()))
+                });
+            }
+        }
+        ID_SCENARIO_SWITCH => {
+            if let Some(n) = pick_scenario(hwnd, false) {
+                act(|a| {
+                    a.view.wb.checkout_scenario(&n)?;
+                    a.view.wb.recalc();
+                    a.view.forget_undo();
+                    Ok(format!("시나리오 {n}(으)로 전환했습니다"))
+                });
+            }
+        }
+        ID_SCENARIO_MERGE => {
+            let Some(src) = pick_scenario(hwnd, true) else { return };
+            let author = with(|a| a.view.author.clone()).unwrap_or_default();
+            let mut choice = None;
+            loop {
+                let Some(res) = with(|a| a.view.wb.merge_scenario(&src, &Default::default(), &author, choice)) else { return };
+                if res.ok {
+                    act(|a| {
+                        a.view.wb.recalc();
+                        a.view.forget_undo();
+                        Ok(format!("{src}을(를) 병합했습니다: 자동 {}개, 충돌 해결 {}개", res.auto_merged, res.resolved_conflicts))
+                    });
+                    break;
+                }
+                if res.unresolved.is_empty() || choice.is_some() {
+                    sys::error(hwnd, &format!("병합하지 못했습니다: {}", res.error));
+                    break;
+                }
+                choice = conflict_choice(hwnd, res.unresolved.len());
+                if choice.is_none() {
+                    break;
+                }
+            }
+        }
+        ID_MERGE_FILES => {
+            sys::message(
+                hwnd,
+                "3방향 병합: 먼저 공통 원본(base) .aegis 파일을, 이어서 가져올(theirs) .aegis 파일을 고르세요.",
+                "통합 문서 병합",
+                MB_OK | MB_ICONINFORMATION,
+            );
+            let Some(base_p) = sys::open_dialog(hwnd) else { return };
+            let Some(theirs_p) = sys::open_dialog(hwnd) else { return };
+            let load = |p: &Path| files::load(p, &mut KeyStore::new()).map(|r| r.0);
+            let (base, theirs) = match (load(&base_p), load(&theirs_p)) {
+                (Ok(b), Ok(t)) => (b, t),
+                (Err(e), _) | (_, Err(e)) => return sys::error(hwnd, &e),
+            };
+            let author = with(|a| a.view.author.clone()).unwrap_or_default();
+            let mut choice = None;
+            loop {
+                let Some(res) = with(|a| a.view.wb.merge_workbooks(&base, &theirs, &Default::default(), &author, choice)) else { return };
+                if res.ok {
+                    act(|a| {
+                        a.view.wb.recalc();
+                        a.view.forget_undo();
+                        Ok(format!("병합했습니다: 자동 {}개, 충돌 해결 {}개", res.auto_merged, res.resolved_conflicts))
+                    });
+                    break;
+                }
+                if res.unresolved.is_empty() || choice.is_some() {
+                    sys::error(hwnd, &format!("병합하지 못했습니다: {}", res.error));
+                    break;
+                }
+                choice = conflict_choice(hwnd, res.unresolved.len());
+                if choice.is_none() {
+                    break;
+                }
+            }
+        }
+        ID_REVIEW => {
+            let names = with(|a| reports::pending_reviews(&a.view.wb)).unwrap_or_default();
+            if names.is_empty() {
+                sys::message(hwnd, "검토를 기다리는 AI 초안이 없습니다.", "AI 초안 검토", MB_OK | MB_ICONINFORMATION);
+                return;
+            }
+            let items: Vec<Item> = names.iter().enumerate().map(|(i, n)| cmd(ID_DYNAMIC_BASE + i, n)).collect();
+            let Some(name) = popup_here(hwnd, &items).and_then(|i| names.get(i - ID_DYNAMIC_BASE).cloned()) else { return };
+            match with(|a| reports::review(&a.view.wb, &name)) {
+                Some(Ok(t)) => report(hwnd, &format!("AI 초안 — {name}"), &t),
+                Some(Err(e)) => return sys::error(hwnd, &e),
+                None => return,
+            }
+            let q = format!("초안 '{name}'을(를) 어떻게 할까요?\n\n예: 승인하고 반영\n아니요: 거절\n취소: 나중에");
+            match sys::message(hwnd, &q, "AI 초안 검토", MB_YESNOCANCEL | MB_ICONQUESTION) {
+                IDYES => act(|a| {
+                    let reviewer = a.view.author.clone();
+                    let c = a.view.wb.approve_branch(&name, &reviewer, false)?;
+                    a.view.wb.recalc();
+                    a.view.forget_undo();
+                    Ok(format!("{name}을(를) 승인했습니다 (커밋 {c})"))
+                }),
+                IDNO => act(|a| {
+                    a.view.wb.history.reject_branch(&name, "데스크톱 앱에서 거절")?;
+                    a.view.modified = true;
+                    Ok(format!("{name}을(를) 거절했습니다"))
+                }),
+                _ => {}
+            }
+        }
+        ID_CHART_TITLE => {
+            let Some(i) = with(|a| a.chart_sel).flatten() else { return };
+            let cur = with(|a| a.view.look().charts.get(i).map(|c| c.title.clone()).unwrap_or_default()).unwrap_or_default();
+            if let Some(t) = ask(hwnd, "차트 제목", "제목 (비우면 계열 이름)", &cur) {
+                act(|a| a.view.update_chart(i, "Chart title", |c| c.title = t.trim().to_string()).map(|_| String::new()));
+            }
         }
         _ => {}
+    }
+}
+
+fn sys_quote(sheet: &str) -> String {
+    if sheet.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        sheet.to_string()
+    } else {
+        format!("'{}'", sheet.replace('\'', "''"))
+    }
+}
+
+impl App {
+    fn apply_font_size(&mut self, s: &str) -> Result<String, String> {
+        let pt: f32 = s.trim().parse().map_err(|_| format!("'{s}'은(는) 숫자가 아닙니다"))?;
+        if !(1.0..=409.0).contains(&pt) {
+            return Err("글꼴 크기는 1~409pt입니다".into());
+        }
+        let tenths = (pt * 10.0).round() as u16;
+        self.view.format("Font size", |st| st.font_tenths = tenths).map(|_| String::new())
+    }
+
+    fn apply_font_name(&mut self, name: &str) -> Result<String, String> {
+        let name = name.trim().to_string();
+        let name = if name.eq_ignore_ascii_case("Segoe UI") { String::new() } else { name };
+        self.view.format("Font", |st| st.font_name = name.clone()).map(|_| String::new())
     }
 }
 
@@ -1331,6 +2253,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
+        WM_RBUTTONUP => {
+            if let Some((x, y)) = dip(lp) {
+                if let Some(ctx) = with(|a| a.on_right(x, y)).flatten() {
+                    context_menu(hwnd, ctx);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             if let Some((x, y)) = dip(lp) {
                 with(|a| a.on_move(x, y));
@@ -1338,19 +2268,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            with(|a| a.on_up());
+            if let Some((x, y)) = dip(lp) {
+                with(|a| a.on_up(x, y));
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-            let resize = with(|a| {
+            let shape = with(|a| {
                 let (x, y) = (pt.x as f32 / a.scale(), pt.y as f32 / a.scale());
-                matches!(a.drag, Drag::ColWidth { .. }) || ((BAR_H..BAR_H + COL_HDR_H).contains(&y) && a.col_border(x).is_some())
-            });
-            if resize == Some(true) {
-                SetCursor(LoadCursorW(None, IDC_SIZEWE).unwrap_or_default());
+                let l = a.lay();
+                match a.drag {
+                    Drag::ColWidth { .. } => return Some(IDC_SIZEWE),
+                    Drag::RowHeight { .. } => return Some(IDC_SIZENS),
+                    Drag::Fill { .. } => return Some(IDC_CROSS),
+                    Drag::Chart { resize: true, .. } => return Some(IDC_SIZENWSE),
+                    Drag::Chart { .. } => return Some(IDC_SIZEALL),
+                    _ => {}
+                }
+                if (TOP..l.cells_y).contains(&y) && a.col_border(x).is_some() {
+                    Some(IDC_SIZEWE)
+                } else if x < l.cells_x && y > l.cells_y && a.row_border(y).is_some() {
+                    Some(IDC_SIZENS)
+                } else if a.on_fill_handle(x, y) {
+                    Some(IDC_CROSS)
+                } else if x > l.cells_x && y > l.cells_y {
+                    a.chart_at(x, y).map(|(_, r)| if r { IDC_SIZENWSE } else { IDC_SIZEALL })
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(c) = shape {
+                SetCursor(LoadCursorW(None, c).unwrap_or_default());
                 return LRESULT(1);
             }
         }
@@ -1362,11 +2314,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with(|a| a.on_scroll(HWND(lp.0 as _), (wp.0 & 0xFFFF) as u32));
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == TIMER_AUTOSAVE => {
+            with(|a| a.autosave());
+            return LRESULT(0);
+        }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
             if lp.0 != 0 {
-                // notifications from the child edit boxes
+                // notifications from the child controls
                 match (id, code) {
                     (ID_EDITOR, EN_CHANGE) => {
                         with(|a| {
@@ -1386,6 +2342,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             }
                         });
                     }
+                    (ID_FONTBOX | ID_SIZEBOX, sys::CBN_SELCHANGE) => {
+                        let combo = HWND(lp.0 as _);
+                        if let Some(t) = sys::combo_selected(combo) {
+                            with(|a| {
+                                let r = if id == ID_FONTBOX { a.apply_font_name(&t) } else { a.apply_font_size(&t) };
+                                a.done(r, "");
+                                let _ = SetFocus(a.editor);
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 return LRESULT(0);
@@ -1393,25 +2359,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             command(hwnd, id);
             return LRESULT(0);
         }
+        WM_APP_FILTER => {
+            filter_menu(hwnd, wp.0 as u32);
+            return LRESULT(0);
+        }
         WM_INITMENUPOPUP => {
             let menu = HMENU(wp.0 as _);
+            let recent = with(|a| a.recent_menu == menu).unwrap_or(false);
+            if recent {
+                fill_recent(menu, &settings::recent());
+                return LRESULT(0);
+            }
             with(|a| {
                 let en = |id: usize, on: bool| {
                     let _ = EnableMenuItem(menu, id as u32, if on { MF_ENABLED } else { MF_GRAYED });
                 };
                 en(ID_UNDO, a.view.can_undo());
                 en(ID_REDO, a.view.can_redo());
-                for (id, verb, label, key) in [(ID_UNDO, "&Undo", a.view.undo_label(), "Ctrl+Z"), (ID_REDO, "&Redo", a.view.redo_label(), "Ctrl+Y")] {
+                for (id, verb, label, key) in
+                    [(ID_UNDO, "실행 취소(&U)", a.view.undo_label(), "Ctrl+Z"), (ID_REDO, "다시 실행(&R)", a.view.redo_label(), "Ctrl+Y")]
+                {
                     let text = wide(&match label {
-                        Some(l) => format!("{verb} {l}\t{key}"),
+                        Some(l) => format!("{verb}: {l}\t{key}"),
                         None => format!("{verb}\t{key}"),
                     });
                     let _ = ModifyMenuW(menu, id as u32, MF_BYCOMMAND | MF_STRING | if label.is_some() { MF_ENABLED } else { MF_GRAYED }, id, pcwstr(&text));
                 }
-                let _ = CheckMenuItem(menu, ID_DARK as u32, if a.dark { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                let _ = CheckMenuItem(menu, ID_DARK as u32, if a.settings.dark { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                let _ = CheckMenuItem(menu, ID_AUTO_UPDATE as u32, if a.settings.auto_update { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                let _ = CheckMenuItem(menu, ID_FILTER as u32, if a.view.look().filter.is_some() { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
                 let frozen = a.view.frozen() != (0, 0);
-                let label = wide(if frozen { "Unfreeze Panes" } else { "&Freeze Panes at Active Cell" });
+                let label = wide(if frozen { "틀 고정 취소(&F)" } else { "현재 셀에서 틀 고정(&F)" });
                 let _ = ModifyMenuW(menu, ID_FREEZE as u32, MF_BYCOMMAND | MF_STRING, ID_FREEZE, pcwstr(&label));
+                en(ID_DELETE_SHEET, a.view.wb.sheets().len() > 1);
             });
             return LRESULT(0);
         }
@@ -1442,6 +2422,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_DESTROY => {
+            with(|a| {
+                // closed normally: the autosave copy is not needed
+                a.drop_recovery();
+                if !a.smoke {
+                    a.settings.zoom = a.view.zoom;
+                    a.settings.save();
+                }
+            });
+            let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -1481,7 +2470,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-/// Enter / Escape / Tab in the formula bar and the name box.
+/// Enter / Escape / Tab in the formula bar, the name box and the font boxes.
 unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _data: usize) -> LRESULT {
     match msg {
         WM_KEYDOWN => {
@@ -1494,6 +2483,15 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         }
                         let _ = SetFocus(a.editor);
                         a.refresh(false);
+                    } else if id == ID_FONTBOX || id == ID_SIZEBOX {
+                        let _ = SetFocus(a.editor);
+                        if vk != VK_ESCAPE {
+                            let text = window_text(hwnd);
+                            let r = if id == ID_FONTBOX { a.apply_font_name(&text) } else { a.apply_font_size(&text) };
+                            a.done(r, "");
+                        } else {
+                            a.refresh(false);
+                        }
                     } else if vk == VK_ESCAPE {
                         a.cancel_edit();
                     } else if a.mode != Mode::Ready && a.commit() {
@@ -1516,71 +2514,8 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-fn build_menu() -> windows::core::Result<HMENU> {
-    unsafe {
-        let bar = CreateMenu()?;
-        let add = |menu: HMENU, items: &[(usize, &str)]| -> windows::core::Result<()> {
-            for &(id, label) in items {
-                if id == 0 {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                } else {
-                    let w = wide(label);
-                    AppendMenuW(menu, MF_STRING, id, pcwstr(&w))?;
-                }
-            }
-            Ok(())
-        };
-        let sub = |title: &str, items: &[(usize, &str)]| -> windows::core::Result<()> {
-            let m = CreatePopupMenu()?;
-            add(m, items)?;
-            let w = wide(title);
-            AppendMenuW(bar, MF_POPUP, m.0 as usize, pcwstr(&w))
-        };
-        sub(
-            "&File",
-            &[
-                (ID_NEW, "&New\tCtrl+N"),
-                (ID_OPEN, "&Open...\tCtrl+O"),
-                (ID_SAVE, "&Save\tCtrl+S"),
-                (ID_SAVE_AS, "Save &As...\tCtrl+Shift+S"),
-                (0, ""),
-                (ID_EXIT, "E&xit"),
-            ],
-        )?;
-        sub(
-            "&Edit",
-            &[
-                (ID_UNDO, "&Undo\tCtrl+Z"),
-                (ID_REDO, "&Redo\tCtrl+Y"),
-                (0, ""),
-                (ID_CUT, "Cu&t\tCtrl+X"),
-                (ID_COPY, "&Copy\tCtrl+C"),
-                (ID_PASTE, "&Paste\tCtrl+V"),
-                (ID_DELETE, "&Delete\tDel"),
-                (0, ""),
-                (ID_SELECT_ALL, "Select &All\tCtrl+A"),
-                (ID_GOTO, "&Go To...\tCtrl+G"),
-            ],
-        )?;
-        sub(
-            "&View",
-            &[
-                (ID_ZOOM_IN, "Zoom &In\tCtrl+Wheel"),
-                (ID_ZOOM_OUT, "Zoom &Out"),
-                (ID_ZOOM_100, "&100%"),
-                (0, ""),
-                (ID_FREEZE, "&Freeze Panes at Active Cell"),
-                (ID_DARK, "&Dark Theme"),
-            ],
-        )?;
-        sub("&Insert", &[(ID_NEW_SHEET, "New &Sheet"), (ID_STEM, "STEM &Model Workbook")])?;
-        sub("&Data", &[(ID_RECALC, "&Recalculate\tF9"), (ID_UNLOCK, "&Unlock Encrypted Columns...")])?;
-        sub("&Help", &[(ID_CHECK_UPDATE, "Check for &Updates..."), (0, ""), (ID_ABOUT, "&About AegisSheet")])?;
-        Ok(bar)
-    }
-}
-
-/// Creates the window and runs the message loop. `--smoke-test` paints once and exits 0.
+/// Creates the window and runs the message loop. `--smoke-test` exercises the formats, a merge,
+/// a filter and a chart, paints them without showing the window and exits 0.
 pub fn run() -> i32 {
     let code = run_app();
     // release Direct2D, DirectWrite and the window state before the process exits
@@ -1588,26 +2523,112 @@ pub fn run() -> i32 {
     code
 }
 
+/// What `--smoke-test` draws: every kind of format, a merged block, a filter, notes, a link,
+/// a data bar and one chart of each kind.
+fn smoke_scene(a: &mut App) -> Result<(), String> {
+    a.view = View::new(Workbook::stem_template());
+    a.view.wb.recalc();
+    let at = |s: &str| CellCoord::from_a1(s).ok_or("bad address");
+    let i = a.view.wb.sheets().len();
+    a.view.add_sheet()?;
+    a.view.select_sheet(i);
+    let rows = [["지역", "매출", "비용"], ["서울", "120", "80"], ["부산", "90", "70"], ["대구", "60", "65"], ["광주", "75", "50"]];
+    let mut edits = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, x) in row.iter().enumerate() {
+            edits.push((CellCoord::new(r as u64, c as u32), x.to_string()));
+        }
+    }
+    edits.push((at("B7")?, "=SUM(B2:B5)".into()));
+    a.view.apply(edits, "smoke")?;
+    a.view.select(at("A1")?, at("C1")?);
+    a.view.format("smoke", |s| {
+        s.bold = true;
+        s.fill_color = Some(0xDDEBF7);
+        s.font_name = "Malgun Gothic".into();
+        s.font_tenths = 120;
+        s.underline = true;
+    })?;
+    a.view.set_borders("all")?;
+    a.view.select(at("B2")?, at("B5")?);
+    a.view.add_cond_rule(CondRule {
+        kind: CondKind::DataBar,
+        ..CondRule::highlight(a.view.selection().area(), "", CellStyle { fill_color: Some(0x638EC6), ..Default::default() })
+    })?;
+    a.view.select(at("C2")?, at("C5")?);
+    a.view.format("smoke", |s| {
+        s.num_format = "#,##0.00".into();
+        s.align = HAlign::Center;
+        s.wrap = true;
+        s.pens[3] = aegis_core::present::Pen { pattern: 3, rgb: Some(0xFF0000) };
+        s.borders = aegis_core::present::BORDER_BOTTOM;
+    })?;
+    a.view.set_note(at("A2")?, "수도")?;
+    a.view.set_link(at("A3")?, "https://example.com")?;
+    a.view.select(at("E1")?, at("F2")?);
+    a.view.merge_selection()?;
+    a.view.set_input(at("E1")?, "병합")?;
+    a.view.set_cursor(at("A1")?, false);
+    a.view.toggle_filter()?;
+    a.view.set_cursor(at("A1")?, false);
+    for (k, (r, c)) in ChartKind::ALL.into_iter().zip([(0, 4), (0, 7), (9, 0), (9, 4), (9, 7), (18, 0), (18, 4)]) {
+        let i = a.view.add_chart(k)?;
+        a.view.update_chart(i, "smoke", |ch| {
+            (ch.anchor, ch.width, ch.height, ch.labels) = (CellCoord::new(r, c), 320, 215, true);
+            ch.title = menus::chart_kind_label(k).to_string();
+        })?;
+    }
+    a.chart_sel = Some(0);
+    a.view.select(at("D3")?, at("D3")?);
+    a.view.set_validation("예,아니요")?;
+    a.refresh(false);
+    a.paint().map_err(|e| e.to_string())?;
+    a.set_theme(true);
+    a.paint().map_err(|e| e.to_string())
+}
+
 fn run_app() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let smoke = args.iter().any(|a| a == "--smoke-test");
-    let file = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    // --snapshot <file.png>: the smoke-test scene drawn into a picture, no window shown
+    let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let smoke = snapshot.is_some() || args.iter().any(|a| a == "--smoke-test");
+    let file = args.iter().find(|a| !a.starts_with("--") && Some(PathBuf::from(a.as_str())) != snapshot).map(PathBuf::from);
     match create(smoke) {
         Ok(hwnd) => {
-            if let Some(f) = file {
-                open_path(hwnd, &f);
-            }
             if smoke {
-                let ok = with(|a| {
-                    a.view.wb = Workbook::stem_template();
-                    a.view.wb.recalc();
-                    a.refresh(false);
-                    a.paint().is_ok() && a.paint().is_ok()
+                let r = with(|a| {
+                    if let Some(png) = &snapshot {
+                        let mut rc = RECT::default();
+                        unsafe {
+                            let _ = GetClientRect(a.hwnd, &mut rc);
+                        }
+                        a.gfx.draw_to_bitmap(rc.right as u32, rc.bottom as u32).map_err(|e| e.to_string())?;
+                        smoke_scene(a)?;
+                        // the dark frame was drawn last; draw the light one into the picture
+                        a.set_theme(false);
+                        a.paint().map_err(|e| e.to_string())?;
+                        return a.gfx.save_png(png).map_err(|e| e.to_string());
+                    }
+                    smoke_scene(a)
                 });
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
-                return if ok == Some(true) { 0 } else { 3 };
+                return match r {
+                    Some(Ok(())) => 0,
+                    Some(Err(e)) => {
+                        eprintln!("smoke test failed: {e}");
+                        3
+                    }
+                    None => 3,
+                };
+            }
+            match file {
+                Some(f) => open_path(hwnd, &f),
+                None => offer_recovery(hwnd),
+            }
+            if with(|a| a.settings.auto_update) == Some(true) {
+                start_update_check(hwnd, false, true);
             }
             let mut msg = MSG::default();
             unsafe {
@@ -1619,7 +2640,7 @@ fn run_app() -> i32 {
             0
         }
         Err(e) => {
-            sys::error(HWND::default(), &format!("AegisSheet could not start: {e}"));
+            sys::error(HWND::default(), &format!("AegisSheet을(를) 시작하지 못했습니다: {e}"));
             2
         }
     }
@@ -1642,7 +2663,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let menu = build_menu()?;
+        let (menu, recent_menu) = build_menu()?;
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class,
@@ -1672,12 +2693,28 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         let namebox = child(w!("EDIT"), WS_EX_CLIENTEDGE, es, ID_NAMEBOX)?;
         let vscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_VERT as u32), ID_VSCROLL)?;
         let hscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_HORZ as u32), ID_HSCROLL)?;
+        let cs = WINDOW_STYLE((CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32) | WS_VSCROLL;
+        let fontbox = child(w!("COMBOBOX"), WINDOW_EX_STYLE(0), cs, ID_FONTBOX)?;
+        let sizebox = child(w!("COMBOBOX"), WINDOW_EX_STYLE(0), cs, ID_SIZEBOX)?;
+        for f in sys::font_families() {
+            sys::combo_add(fontbox, &f);
+        }
+        for s in FONT_SIZES {
+            sys::combo_add(sizebox, s);
+        }
+        for (combo, id) in [(fontbox, ID_FONTBOX), (sizebox, ID_SIZEBOX)] {
+            if let Ok(edit) = GetWindow(combo, GW_CHILD) {
+                let _ = SetWindowSubclass(edit, Some(field_proc), id, 0);
+            }
+        }
         let _ = SetWindowSubclass(editor, Some(editor_proc), ID_EDITOR, 0);
         let _ = SetWindowSubclass(bar, Some(field_proc), ID_BAR, 0);
         let _ = SetWindowSubclass(namebox, Some(field_proc), ID_NAMEBOX, 0);
         DragAcceptFiles(hwnd, true);
 
-        let view = View::new(Workbook::new());
+        let settings = if smoke { Settings::default() } else { Settings::load() };
+        let mut view = View::new(Workbook::new());
+        view.zoom = settings.zoom;
         let gfx = Gfx::new(dpi as f32, view.zoom)?;
         let mut app = App {
             hwnd,
@@ -1686,6 +2723,9 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             namebox,
             vscroll,
             hscroll,
+            fontbox,
+            sizebox,
+            recent_menu,
             gfx,
             view,
             ks: KeyStore::new(),
@@ -1696,10 +2736,19 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             dpi,
             font: HFONT::default(),
             drag: Drag::None,
-            pal: gfx::LIGHT,
-            dark: false,
+            drag_delta: (0.0, 0.0),
+            pal: if settings.dark { gfx::DARK } else { gfx::LIGHT },
+            settings,
+            smoke,
             tabs: Vec::new(),
             plus_tab: (0.0, 0.0),
+            hover_tool: None,
+            chart_sel: None,
+            fill_to: None,
+            find_text: String::new(),
+            last_fill: 0xFFFF00,
+            last_font: 0xC00000,
+            recovery: None,
             update: Arc::new(Mutex::new(None)),
         };
         app.make_font();
@@ -1707,9 +2756,10 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         with(|a| {
             a.layout();
             a.refresh(false);
-            a.say("Ready. Type in any cell; formulas start with '='.", false);
+            a.say("준비. 셀에 바로 입력하세요. 수식은 '='로 시작합니다.", false);
         });
         if !smoke {
+            SetTimer(hwnd, TIMER_AUTOSAVE, settings::AUTOSAVE_MINUTES * 60 * 1000, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
         }

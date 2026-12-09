@@ -1,0 +1,1283 @@
+//! Presentation layer of a sheet: cell styles, merged cells, row heights, hidden rows and columns,
+//! notes, links, conditional formats, data validation, the AutoFilter and charts.
+//!
+//! None of it changes values. It is stored in .aegis files under the same JSON keys the C++ app
+//! uses (`styles` or `style_table` + `style_runs`, `merges`, `row_heights`, `hidden_rows`,
+//! `hidden_cols`, `notes`, `links`, `cond_rules`, `validations`, `filter`, `charts`).
+
+use crate::formula::functions::{format_pattern, Criterion};
+use crate::formula::rewrite::{shift_line, shift_span, Axis, LAST_COL, LAST_ROW};
+use crate::json::Json;
+use crate::value::{CellCoord, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+// ---- styles ------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HAlign {
+    #[default]
+    General = 0,
+    Left = 1,
+    Center = 2,
+    Right = 3,
+}
+
+impl HAlign {
+    pub fn from_i64(v: i64) -> HAlign {
+        match v {
+            1 => HAlign::Left,
+            2 => HAlign::Center,
+            3 => HAlign::Right,
+            _ => HAlign::General,
+        }
+    }
+}
+
+/// One border line: SpreadsheetML style (1 thin, 2 medium, 5 thick, 6 double, 3 dashed, 4 dotted ...)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Pen {
+    pub pattern: u8,
+    pub rgb: Option<u32>,
+}
+
+impl Default for Pen {
+    fn default() -> Pen {
+        Pen { pattern: 1, rgb: None }
+    }
+}
+
+pub const BORDER_LEFT: u8 = 1;
+pub const BORDER_RIGHT: u8 = 2;
+pub const BORDER_TOP: u8 = 4;
+pub const BORDER_BOTTOM: u8 = 8;
+
+/// Formatting of one cell. The default style is plain text in the grid font.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CellStyle {
+    /// BORDER_* bits
+    pub borders: u8,
+    /// left, right, top, bottom
+    pub pens: [Pen; 4],
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub font_color: Option<u32>,
+    pub fill_color: Option<u32>,
+    pub align: HAlign,
+    /// Excel number format (`#,##0`, `0.0%`, `yyyy-mm-dd`); empty = General
+    pub num_format: String,
+    pub font_name: String,
+    /// point size in tenths; 0 = grid default
+    pub font_tenths: u16,
+    pub wrap: bool,
+}
+
+impl CellStyle {
+    pub fn is_default(&self) -> bool {
+        *self == CellStyle::default() || (self.borders == 0 && CellStyle { pens: [Pen::default(); 4], ..self.clone() } == CellStyle::default())
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        if self.borders != 0 {
+            o.set("borders", Json::Int(self.borders as i64));
+            let pens = self.pens.iter().map(|p| Json::Arr(vec![Json::Int(p.pattern as i64), p.rgb.map_or(Json::Null, |c| Json::Int(c as i64))])).collect();
+            o.set("border_pens", Json::Arr(pens));
+        }
+        if !self.font_name.is_empty() {
+            o.set("font_name", Json::str(&self.font_name));
+        }
+        if self.font_tenths != 0 {
+            o.set("font_tenths", Json::Int(self.font_tenths as i64));
+        }
+        for (k, on) in [("b", self.bold), ("i", self.italic), ("u", self.underline)] {
+            if on {
+                o.set(k, Json::Bool(true));
+            }
+        }
+        if let Some(c) = self.font_color {
+            o.set("fc", Json::Int(c as i64));
+        }
+        if let Some(c) = self.fill_color {
+            o.set("bg", Json::Int(c as i64));
+        }
+        if self.align != HAlign::General {
+            o.set("al", Json::Int(self.align as i64));
+        }
+        if !self.num_format.is_empty() {
+            o.set("nf", Json::str(&self.num_format));
+        }
+        if self.wrap {
+            o.set("wrap", Json::Bool(true));
+        }
+        o
+    }
+
+    pub fn from_json(o: &Json) -> CellStyle {
+        let mut st = CellStyle::default();
+        let flag = |k: &str| o.get(k).and_then(Json::as_bool).unwrap_or(false);
+        let color = |k: &str| o.get(k).and_then(Json::as_i64).map(|c| (c as u32) & 0xFF_FFFF);
+        st.font_name = o.str_of("font_name").unwrap_or_default().to_string();
+        st.font_tenths = o.get("font_tenths").and_then(Json::as_i64).unwrap_or(0).clamp(0, 4090) as u16;
+        st.borders = (o.get("borders").and_then(Json::as_i64).unwrap_or(0) & 15) as u8;
+        if let Some(pens) = o.get("border_pens").and_then(Json::as_arr).filter(|a| a.len() == 4) {
+            for (i, p) in pens.iter().enumerate() {
+                let Some(p) = p.as_arr().filter(|p| p.len() == 2) else { continue };
+                let Some(pat) = p[0].as_i64().filter(|v| *v != 0) else { continue };
+                st.pens[i].pattern = pat.clamp(1, 13) as u8;
+                st.pens[i].rgb = p[1].as_i64().map(|c| (c as u32) & 0xFF_FFFF);
+            }
+        }
+        st.bold = flag("b");
+        st.italic = flag("i");
+        st.underline = flag("u");
+        st.font_color = color("fc");
+        st.fill_color = color("bg");
+        st.align = HAlign::from_i64(o.get("al").and_then(Json::as_i64).unwrap_or(0));
+        st.num_format = o.str_of("nf").unwrap_or_default().to_string();
+        st.wrap = flag("wrap");
+        st
+    }
+
+    /// Text shown for a value in this style (its number format applied).
+    pub fn display(&self, v: &Value) -> String {
+        if self.num_format.is_empty() || matches!(v, Value::Empty | Value::Error(_)) {
+            v.display()
+        } else {
+            format_pattern(v, &self.num_format)
+        }
+    }
+}
+
+/// Cell styles of a sheet, sharing one allocation per distinct style.
+#[derive(Clone, Debug, Default)]
+pub struct StyleMap {
+    cells: BTreeMap<CellCoord, Arc<CellStyle>>,
+    pool: HashMap<CellStyle, Arc<CellStyle>>,
+}
+
+impl StyleMap {
+    pub fn get(&self, at: CellCoord) -> Option<&CellStyle> {
+        self.cells.get(&at).map(|s| s.as_ref())
+    }
+
+    /// Sets a style; the default style removes the entry.
+    pub fn set(&mut self, at: CellCoord, st: CellStyle) {
+        if st.is_default() {
+            self.cells.remove(&at);
+            return;
+        }
+        let shared = match self.pool.get(&st) {
+            Some(a) => a.clone(),
+            None => {
+                if self.pool.len() > 50_000 {
+                    self.pool.clear();
+                }
+                let a = Arc::new(st.clone());
+                self.pool.insert(st, a.clone());
+                a
+            }
+        };
+        self.cells.insert(at, shared);
+    }
+
+    pub fn remove(&mut self, at: CellCoord) {
+        self.cells.remove(&at);
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&CellCoord, &CellStyle)> {
+        self.cells.iter().map(|(k, v)| (k, v.as_ref()))
+    }
+
+    /// Styles in a block (row-major).
+    pub fn in_area(&self, a: Area) -> impl Iterator<Item = (&CellCoord, &CellStyle)> {
+        self.cells
+            .range(CellCoord::new(a.r0, 0)..=CellCoord::new(a.r1, LAST_COL))
+            .filter(move |(k, _)| k.col >= a.c0 && k.col <= a.c1)
+            .map(|(k, v)| (k, v.as_ref()))
+    }
+
+    fn remap(&mut self, f: impl Fn(CellCoord) -> Option<CellCoord>) {
+        let old = std::mem::take(&mut self.cells);
+        for (k, v) in old {
+            if let Some(n) = f(k) {
+                self.cells.insert(n, v);
+            }
+        }
+    }
+}
+
+// ---- areas -------------------------------------------------------------------------------------
+
+/// A block of cells (inclusive bounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Area {
+    pub r0: u64,
+    pub c0: u32,
+    pub r1: u64,
+    pub c1: u32,
+}
+
+impl Area {
+    pub fn new(a: CellCoord, b: CellCoord) -> Area {
+        Area { r0: a.row.min(b.row), c0: a.col.min(b.col), r1: a.row.max(b.row), c1: a.col.max(b.col) }
+    }
+
+    pub fn cell(at: CellCoord) -> Area {
+        Area::new(at, at)
+    }
+
+    pub fn contains(&self, at: CellCoord) -> bool {
+        at.row >= self.r0 && at.row <= self.r1 && at.col >= self.c0 && at.col <= self.c1
+    }
+
+    pub fn overlaps(&self, o: &Area) -> bool {
+        self.r0 <= o.r1 && o.r0 <= self.r1 && self.c0 <= o.c1 && o.c0 <= self.c1
+    }
+
+    pub fn start(&self) -> CellCoord {
+        CellCoord::new(self.r0, self.c0)
+    }
+
+    pub fn end(&self) -> CellCoord {
+        CellCoord::new(self.r1, self.c1)
+    }
+
+    pub fn label(&self) -> String {
+        if self.r0 == self.r1 && self.c0 == self.c1 {
+            self.start().to_a1()
+        } else {
+            format!("{}:{}", self.start().to_a1(), self.end().to_a1())
+        }
+    }
+
+    pub fn cell_count(&self) -> u64 {
+        (self.r1 - self.r0 + 1) * (self.c1 - self.c0 + 1) as u64
+    }
+
+    /// The block after rows or columns were inserted or deleted (None when all of it was deleted).
+    pub fn shifted(&self, axis: Axis, at: u64, count: i64) -> Option<Area> {
+        let mut a = *self;
+        match axis {
+            Axis::Rows => {
+                let (x, y) = shift_span(self.r0, self.r1, at, count, LAST_ROW)?;
+                a.r0 = x;
+                a.r1 = y;
+            }
+            Axis::Cols => {
+                let (x, y) = shift_span(self.c0 as u64, self.c1 as u64, at, count, LAST_COL as u64)?;
+                a.c0 = x as u32;
+                a.c1 = y as u32;
+            }
+        }
+        Some(a)
+    }
+}
+
+/// A coordinate after rows or columns were inserted or deleted.
+pub fn shift_coord(at: CellCoord, axis: Axis, line: u64, count: i64) -> Option<CellCoord> {
+    match axis {
+        Axis::Rows => shift_line(at.row, line, count, LAST_ROW).map(|r| CellCoord::new(r, at.col)),
+        Axis::Cols => shift_line(at.col as u64, line, count, LAST_COL as u64).map(|c| CellCoord::new(at.row, c as u32)),
+    }
+}
+
+// ---- conditional formats, validation, filter, charts -------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CondKind {
+    /// cells whose value matches a COUNTIF criterion (`>=1000`, `<0`, `서울`, `*역*`, `a|b`)
+    #[default]
+    Highlight = 0,
+    /// cells where a formula (relative to the rule's first cell) is true
+    Formula = 1,
+    DataBar = 2,
+    ColorScale = 3,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CondRule {
+    pub area: Area,
+    pub kind: CondKind,
+    pub criterion: String,
+    /// bold / italic / underline / font colour / fill applied on a match (fill = bar or high colour)
+    pub style: CellStyle,
+    pub low_color: u32,
+    pub mid_color: Option<u32>,
+}
+
+impl CondRule {
+    pub fn highlight(area: Area, criterion: &str, style: CellStyle) -> CondRule {
+        CondRule { area, kind: CondKind::Highlight, criterion: criterion.to_string(), style, low_color: 0xFFFFFF, mid_color: None }
+    }
+}
+
+/// Bar drawn in a cell by a data-bar rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DataBar {
+    /// 0..1 of the cell width
+    pub fraction: f64,
+    pub color: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationKind {
+    List,
+    Whole,
+    Decimal,
+}
+
+/// Data validation: a dropdown list or a numeric range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Validation {
+    pub area: Area,
+    pub kind: ValidationKind,
+    pub items: Vec<String>,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Validation {
+    /// `서울,부산,인천` (list), `1~100` (decimal range) or `정수 1~100` / `int 1~100` (whole range).
+    pub fn parse(spec: &str, area: Area) -> Option<Validation> {
+        let mut text = spec.trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        let lower = text.to_lowercase();
+        let mut whole = false;
+        for p in ["정수", "int", "whole"] {
+            if lower.starts_with(p) {
+                whole = true;
+                text = text[p.len()..].trim().to_string();
+                break;
+            }
+        }
+        if let Some((a, b)) = text.split_once('~') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                if lo.is_finite() && hi.is_finite() {
+                    let kind = if whole { ValidationKind::Whole } else { ValidationKind::Decimal };
+                    return Some(Validation { area, kind, items: Vec::new(), min: lo.min(hi), max: lo.max(hi) });
+                }
+            }
+        }
+        if whole {
+            return None;
+        }
+        let mut items: Vec<String> = Vec::new();
+        for it in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !items.iter().any(|x| x == it) {
+                items.push(it.to_string());
+            }
+        }
+        (!items.is_empty() && items.len() <= 1000).then_some(Validation { area, kind: ValidationKind::List, items, min: 0.0, max: 0.0 })
+    }
+
+    pub fn spec(&self) -> String {
+        let num = |v: f64| crate::value::Value::num(v).display();
+        match self.kind {
+            ValidationKind::List => self.items.join(","),
+            ValidationKind::Whole => format!("정수 {}~{}", num(self.min), num(self.max)),
+            ValidationKind::Decimal => format!("{}~{}", num(self.min), num(self.max)),
+        }
+    }
+
+    /// Checks typed text; empty input is always allowed.
+    pub fn check(&self, input: &str) -> Result<(), String> {
+        let t = input.trim();
+        if t.is_empty() {
+            return Ok(());
+        }
+        match self.kind {
+            ValidationKind::List => {
+                if self.items.iter().any(|i| i.eq_ignore_ascii_case(t) || i == t) {
+                    Ok(())
+                } else {
+                    Err(format!("'{t}' is not in the list: {}", self.items.join(", ")))
+                }
+            }
+            ValidationKind::Whole | ValidationKind::Decimal => {
+                let v = t.parse::<f64>().map_err(|_| format!("'{t}' is not a number ({})", self.spec()))?;
+                if self.kind == ValidationKind::Whole && v.fract() != 0.0 {
+                    return Err(format!("'{t}' is not a whole number ({})", self.spec()));
+                }
+                if v < self.min || v > self.max {
+                    return Err(format!("{t} is outside {}", self.spec()));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterClause {
+    pub criterion: String,
+    /// true: both clauses must match (AND); false: either (OR)
+    pub and: bool,
+}
+
+/// AutoFilter over columns c0..=c1 with titles in `header_row`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AutoFilter {
+    pub header_row: u64,
+    pub c0: u32,
+    pub c1: u32,
+    /// column -> COUNTIF criterion
+    pub criteria: BTreeMap<u32, String>,
+    pub second: BTreeMap<u32, FilterClause>,
+    /// column -> displayed values to keep
+    pub values: BTreeMap<u32, BTreeSet<String>>,
+}
+
+impl AutoFilter {
+    fn keeps(&self, col: u32, v: &Value) -> bool {
+        if let Some(set) = self.values.get(&col) {
+            return set.contains(&v.display());
+        }
+        let Some(c) = self.criteria.get(&col) else { return true };
+        let first = Criterion::new(&Value::text(c)).matches(v);
+        match self.second.get(&col) {
+            Some(s) => {
+                let second = Criterion::new(&Value::text(&s.criterion)).matches(v);
+                if s.and {
+                    first && second
+                } else {
+                    first || second
+                }
+            }
+            None => first,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartKind {
+    #[default]
+    Column = 0,
+    Bar = 1,
+    Line = 2,
+    Pie = 3,
+    Area = 4,
+    StackedColumn = 5,
+    Doughnut = 6,
+}
+
+impl ChartKind {
+    pub const ALL: [ChartKind; 7] =
+        [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie, ChartKind::Area, ChartKind::StackedColumn, ChartKind::Doughnut];
+
+    pub fn from_i64(v: i64) -> ChartKind {
+        ChartKind::ALL.get(v.clamp(0, 6) as usize).copied().unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChartKind::Column => "Column",
+            ChartKind::Bar => "Bar",
+            ChartKind::Line => "Line",
+            ChartKind::Pie => "Pie",
+            ChartKind::Area => "Area",
+            ChartKind::StackedColumn => "Stacked column",
+            ChartKind::Doughnut => "Doughnut",
+        }
+    }
+}
+
+/// A chart drawn over the grid from a block of cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chart {
+    pub kind: ChartKind,
+    pub title: String,
+    pub data: Area,
+    /// cell under the chart's top-left corner
+    pub anchor: CellCoord,
+    pub width: u32,
+    pub height: u32,
+    pub labels: bool,
+    pub legend: bool,
+    pub grid: bool,
+    /// series in rows instead of columns
+    pub switch_rc: bool,
+    pub series_names: Vec<String>,
+}
+
+impl Chart {
+    pub fn new(kind: ChartKind, data: Area, anchor: CellCoord) -> Chart {
+        Chart {
+            kind,
+            title: String::new(),
+            data,
+            anchor,
+            width: 480,
+            height: 300,
+            labels: false,
+            legend: true,
+            grid: true,
+            switch_rc: false,
+            series_names: Vec::new(),
+        }
+    }
+}
+
+/// Values a chart plots.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChartData {
+    pub categories: Vec<String>,
+    /// (name, values)
+    pub series: Vec<(String, Vec<Option<f64>>)>,
+}
+
+// ---- the presentation of one sheet -------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub styles: StyleMap,
+    pub merges: Vec<Area>,
+    /// row -> height in px (absent = 25)
+    pub row_heights: BTreeMap<u64, u32>,
+    pub hidden_rows: BTreeSet<u64>,
+    pub hidden_cols: BTreeSet<u32>,
+    pub notes: BTreeMap<CellCoord, String>,
+    pub links: BTreeMap<CellCoord, String>,
+    pub cond_rules: Vec<CondRule>,
+    pub validations: Vec<Validation>,
+    pub filter: Option<AutoFilter>,
+    pub charts: Vec<Chart>,
+}
+
+/// Keys of a sheet's JSON object the presentation layer owns.
+pub const LOOK_KEYS: [&str; 13] = [
+    "styles",
+    "style_table",
+    "style_runs",
+    "merges",
+    "row_heights",
+    "hidden_rows",
+    "hidden_cols",
+    "notes",
+    "links",
+    "cond_rules",
+    "validations",
+    "filter",
+    "charts",
+];
+
+/// Sheets with more styled cells than this are written as a style table plus runs.
+const STYLE_LIST_LIMIT: usize = 50_000;
+
+fn a1(at: CellCoord) -> Json {
+    Json::str(at.to_a1())
+}
+
+fn coord(v: Option<&Json>) -> Option<CellCoord> {
+    CellCoord::from_a1(v?.as_str()?)
+}
+
+fn area_of(o: &Json) -> Option<Area> {
+    Some(Area::new(coord(o.get("from"))?, coord(o.get("to"))?))
+}
+
+/// True when a URL may be stored as a link (http, https or mailto; no control characters).
+pub fn link_allowed(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    if low.len() > 2048 || low.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    (low.starts_with("https://") && low.len() > 8) || (low.starts_with("http://") && low.len() > 7) || (low.starts_with("mailto:") && low.len() > 7)
+}
+
+impl Look {
+    pub fn is_empty(&self) -> bool {
+        self.styles.is_empty()
+            && self.merges.is_empty()
+            && self.row_heights.is_empty()
+            && self.hidden_rows.is_empty()
+            && self.hidden_cols.is_empty()
+            && self.notes.is_empty()
+            && self.links.is_empty()
+            && self.cond_rules.is_empty()
+            && self.validations.is_empty()
+            && self.filter.is_none()
+            && self.charts.is_empty()
+    }
+
+    pub fn style(&self, at: CellCoord) -> Option<&CellStyle> {
+        self.styles.get(at)
+    }
+
+    pub fn row_height(&self, row: u64) -> u32 {
+        self.row_heights.get(&row).copied().unwrap_or(25)
+    }
+
+    /// The merged block a cell belongs to.
+    pub fn merge_at(&self, at: CellCoord) -> Option<Area> {
+        self.merges.iter().copied().find(|m| m.contains(at))
+    }
+
+    pub fn validation_at(&self, at: CellCoord) -> Option<&Validation> {
+        self.validations.iter().rev().find(|v| v.area.contains(at))
+    }
+
+    /// Merges a block (refused when it overlaps another merge partly).
+    pub fn merge(&mut self, a: Area) -> Result<(), String> {
+        if a.cell_count() < 2 {
+            return Err("Select at least two cells to merge".into());
+        }
+        if a.cell_count() > 1_000_000 {
+            return Err("Merge at most 1,000,000 cells".into());
+        }
+        self.merges.retain(|m| !(a.contains(m.start()) && a.contains(m.end())));
+        if self.merges.iter().any(|m| m.overlaps(&a)) {
+            return Err("The block overlaps part of another merged block".into());
+        }
+        self.merges.push(a);
+        Ok(())
+    }
+
+    pub fn unmerge(&mut self, a: Area) -> bool {
+        let n = self.merges.len();
+        self.merges.retain(|m| !m.overlaps(&a));
+        n != self.merges.len()
+    }
+
+    /// Rows the AutoFilter hides, given a value lookup for the sheet.
+    pub fn filtered_rows(&self, last_row: u64, value: &dyn Fn(CellCoord) -> Value) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        let Some(f) = &self.filter else { return out };
+        if f.criteria.is_empty() && f.values.is_empty() {
+            return out;
+        }
+        let cols: BTreeSet<u32> = f.criteria.keys().chain(f.values.keys()).copied().collect();
+        for r in f.header_row + 1..=last_row {
+            if !cols.iter().all(|&c| f.keeps(c, &value(CellCoord::new(r, c)))) {
+                out.insert(r);
+            }
+        }
+        out
+    }
+
+    /// The style conditional formats add to a cell (and a data bar), given the sheet's values.
+    /// `formula(criterion, rule origin, cell)` evaluates a Formula rule's criterion moved to the cell.
+    pub fn cond_style(
+        &self,
+        at: CellCoord,
+        v: &Value,
+        value: &dyn Fn(CellCoord) -> Value,
+        formula: &dyn Fn(&str, CellCoord, CellCoord) -> bool,
+        extents: &mut HashMap<usize, (f64, f64, f64)>,
+    ) -> (Option<CellStyle>, Option<DataBar>) {
+        let mut out: Option<CellStyle> = None;
+        let mut bar = None;
+        for (i, r) in self.cond_rules.iter().enumerate() {
+            if !r.area.contains(at) {
+                continue;
+            }
+            match r.kind {
+                CondKind::Formula => {
+                    if !formula(&r.criterion, r.area.start(), at) {
+                        continue;
+                    }
+                }
+                CondKind::ColorScale | CondKind::DataBar => {
+                    let Some(x) = v.as_f64().filter(|_| v.is_numeric()) else { continue };
+                    let (lo0, hi0, median) = *extents.entry(i).or_insert_with(|| {
+                        let mut s: Vec<f64> = Vec::new();
+                        for row in r.area.r0..=r.area.r1.min(r.area.r0 + 1_000_000) {
+                            for c in r.area.c0..=r.area.c1 {
+                                let v = value(CellCoord::new(row, c));
+                                if v.is_numeric() {
+                                    if let Some(x) = v.as_f64() {
+                                        s.push(x);
+                                    }
+                                }
+                            }
+                        }
+                        if s.is_empty() {
+                            return (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+                        }
+                        s.sort_by(f64::total_cmp);
+                        let m = if s.len() % 2 == 1 { s[s.len() / 2] } else { (s[s.len() / 2 - 1] + s[s.len() / 2]) / 2.0 };
+                        (s[0], s[s.len() - 1], m)
+                    });
+                    if hi0 < lo0 {
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (lo0, hi0);
+                    let mut color = r.style.fill_color.unwrap_or(0x638EC6);
+                    let mut low = r.low_color;
+                    if let Some(mid) = r.mid_color {
+                        if x <= median {
+                            hi = median;
+                            color = mid;
+                        } else {
+                            lo = median;
+                            low = mid;
+                        }
+                    }
+                    let fraction = if hi == lo { 1.0 } else { ((x - lo) / (hi - lo)).clamp(0.0, 1.0) };
+                    if r.kind == CondKind::DataBar {
+                        bar = Some(DataBar { fraction, color });
+                    } else {
+                        let mut rgb = 0u32;
+                        for shift in [0, 8, 16] {
+                            let a = ((low >> shift) & 255) as f64;
+                            let b = ((color >> shift) & 255) as f64;
+                            rgb |= ((a + (b - a) * fraction).round() as u32) << shift;
+                        }
+                        out.get_or_insert_with(CellStyle::default).fill_color = Some(rgb);
+                    }
+                    continue;
+                }
+                CondKind::Highlight => {
+                    if !Criterion::new(&Value::text(&r.criterion)).matches(v) {
+                        continue;
+                    }
+                }
+            }
+            let o = out.get_or_insert_with(CellStyle::default);
+            o.bold |= r.style.bold;
+            o.italic |= r.style.italic;
+            o.underline |= r.style.underline;
+            if r.style.font_color.is_some() {
+                o.font_color = r.style.font_color;
+            }
+            if r.style.fill_color.is_some() {
+                o.fill_color = r.style.fill_color;
+            }
+        }
+        (out, bar)
+    }
+
+    /// Whether a chart's block has a header row (series names) and a first column of categories.
+    pub fn chart_shape(chart: &Chart, value: &dyn Fn(CellCoord) -> Value) -> (bool, bool) {
+        let a = chart.data;
+        let is_label = |v: &Value| matches!(v, Value::Text(_) | Value::Date(_));
+        let header = a.r1 > a.r0 && (a.c0..=a.c1).any(|c| is_label(&value(CellCoord::new(a.r0, c))));
+        let body0 = if header { a.r0 + 1 } else { a.r0 };
+        let cat_col = a.c1 > a.c0 && (body0..=a.r1).any(|r| is_label(&value(CellCoord::new(r, a.c0))));
+        (header, cat_col)
+    }
+
+    /// Values a chart plots: an optional header row (series names) and first column (categories);
+    /// every other column (or row, when switched) is one series.
+    pub fn chart_data(chart: &Chart, value: &dyn Fn(CellCoord) -> Value) -> ChartData {
+        let a = chart.data;
+        let (header, cat_col) = Look::chart_shape(chart, value);
+        let body0 = if header { a.r0 + 1 } else { a.r0 };
+        let v0 = if cat_col { a.c0 + 1 } else { a.c0 };
+        let rows: Vec<u64> = (body0..=a.r1.min(body0 + 10_000)).collect();
+        let cols: Vec<u32> = (v0..=a.c1.min(v0 + 200)).collect();
+        let num = |at: CellCoord| -> Option<f64> {
+            let v = value(at);
+            v.is_numeric().then(|| v.as_f64()).flatten()
+        };
+        let mut d = ChartData::default();
+        if !chart.switch_rc {
+            d.categories = rows.iter().map(|&r| if cat_col { value(CellCoord::new(r, a.c0)).display() } else { (r - body0 + 1).to_string() }).collect();
+            for (i, &c) in cols.iter().enumerate() {
+                let name = chart.series_names.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    if header {
+                        value(CellCoord::new(a.r0, c)).display()
+                    } else {
+                        format!("Series {}", i + 1)
+                    }
+                });
+                d.series.push((name, rows.iter().map(|&r| num(CellCoord::new(r, c))).collect()));
+            }
+        } else {
+            d.categories = cols.iter().map(|&c| if header { value(CellCoord::new(a.r0, c)).display() } else { (c - v0 + 1).to_string() }).collect();
+            for (i, &r) in rows.iter().enumerate() {
+                let name = chart.series_names.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    if cat_col {
+                        value(CellCoord::new(r, a.c0)).display()
+                    } else {
+                        format!("Series {}", i + 1)
+                    }
+                });
+                d.series.push((name, cols.iter().map(|&c| num(CellCoord::new(r, c))).collect()));
+            }
+        }
+        d
+    }
+
+    /// Moves everything after rows or columns were inserted (`count > 0`) or deleted at `at`.
+    pub fn shift(&mut self, axis: Axis, at: u64, count: i64) {
+        if count == 0 {
+            return;
+        }
+        let sc = |c: CellCoord| shift_coord(c, axis, at, count);
+        self.styles.remap(sc);
+        self.merges = self.merges.iter().filter_map(|m| m.shifted(axis, at, count)).filter(|m| m.cell_count() > 1).collect();
+        for map in [&mut self.notes, &mut self.links] {
+            *map = std::mem::take(map).into_iter().filter_map(|(k, v)| Some((sc(k)?, v))).collect();
+        }
+        match axis {
+            Axis::Rows => {
+                self.row_heights =
+                    std::mem::take(&mut self.row_heights).into_iter().filter_map(|(r, h)| Some((shift_line(r, at, count, LAST_ROW)?, h))).collect();
+                self.hidden_rows = std::mem::take(&mut self.hidden_rows).into_iter().filter_map(|r| shift_line(r, at, count, LAST_ROW)).collect();
+            }
+            Axis::Cols => {
+                self.hidden_cols = std::mem::take(&mut self.hidden_cols)
+                    .into_iter()
+                    .filter_map(|c| shift_line(c as u64, at, count, LAST_COL as u64).map(|c| c as u32))
+                    .collect();
+            }
+        }
+        self.cond_rules.retain_mut(|r| match r.area.shifted(axis, at, count) {
+            Some(a) => {
+                r.area = a;
+                true
+            }
+            None => false,
+        });
+        self.validations.retain_mut(|v| match v.area.shifted(axis, at, count) {
+            Some(a) => {
+                v.area = a;
+                true
+            }
+            None => false,
+        });
+        self.charts.retain_mut(|ch| match ch.data.shifted(axis, at, count) {
+            Some(a) => {
+                ch.data = a;
+                if let Some(p) = sc(ch.anchor) {
+                    ch.anchor = p;
+                }
+                true
+            }
+            None => false,
+        });
+        if let Some(f) = &mut self.filter {
+            let keep = match axis {
+                Axis::Rows => match shift_line(f.header_row, at, count, LAST_ROW) {
+                    Some(h) => {
+                        f.header_row = h;
+                        true
+                    }
+                    None => false,
+                },
+                Axis::Cols => match shift_span(f.c0 as u64, f.c1 as u64, at, count, LAST_COL as u64) {
+                    Some((a, b)) => {
+                        let mv = |c: u32| shift_line(c as u64, at, count, LAST_COL as u64).map(|c| c as u32);
+                        f.criteria = std::mem::take(&mut f.criteria).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
+                        f.second = std::mem::take(&mut f.second).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
+                        f.values = std::mem::take(&mut f.values).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
+                        f.c0 = a as u32;
+                        f.c1 = b as u32;
+                        true
+                    }
+                    None => false,
+                },
+            };
+            if !keep {
+                self.filter = None;
+            }
+        }
+    }
+
+    // ---- JSON (.aegis) ---------------------------------------------------------------------------
+
+    /// Takes the presentation keys out of a sheet's unmodelled JSON fields.
+    pub fn take_from(extras: &mut Vec<(String, String)>) -> Look {
+        let mut look = Look::default();
+        let mut table: Option<Json> = None;
+        let mut runs: Option<Json> = None;
+        extras.retain(|(k, raw)| {
+            if !LOOK_KEYS.contains(&k.as_str()) {
+                return true;
+            }
+            let Ok(v) = Json::parse(raw) else { return false };
+            match k.as_str() {
+                "style_table" => table = Some(v),
+                "style_runs" => runs = Some(v),
+                _ => look.read_key(k, &v),
+            }
+            false
+        });
+        if let (Some(t), Some(r)) = (table, runs) {
+            let table: Vec<CellStyle> = t.as_arr().unwrap_or(&[]).iter().map(CellStyle::from_json).collect();
+            for run in r.as_arr().unwrap_or(&[]) {
+                let n: Vec<i64> = run.as_arr().unwrap_or(&[]).iter().filter_map(Json::as_i64).collect();
+                if n.len() != 4 || n.iter().any(|v| *v < 0) || n[2] < n[1] || n[2] - n[1] > 2_000_000 {
+                    continue;
+                }
+                let Some(st) = table.get(n[3] as usize) else { continue };
+                for row in n[1]..=n[2] {
+                    look.styles.set(CellCoord::new(row as u64, n[0] as u32), st.clone());
+                }
+            }
+        }
+        look
+    }
+
+    fn read_key(&mut self, k: &str, v: &Json) {
+        let arr = v.as_arr().unwrap_or(&[]);
+        let pair = |e: &Json| -> Option<(i64, i64)> {
+            let a = e.as_arr()?;
+            Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?))
+        };
+        match k {
+            "styles" => {
+                for e in arr {
+                    let Some(a) = e.as_arr().filter(|a| a.len() == 3) else { continue };
+                    if let (Some(r), Some(c)) = (a[0].as_i64(), a[1].as_i64()) {
+                        if r >= 0 && (0..=LAST_COL as i64).contains(&c) {
+                            self.styles.set(CellCoord::new(r as u64, c as u32), CellStyle::from_json(&a[2]));
+                        }
+                    }
+                }
+            }
+            "merges" => {
+                for e in arr {
+                    let a = e.as_arr().unwrap_or(&[]);
+                    if let (Some(x), Some(y)) = (coord(a.first()), coord(a.get(1))) {
+                        let m = Area::new(x, y);
+                        if m.cell_count() > 1 && !self.merges.iter().any(|o| o.overlaps(&m)) {
+                            self.merges.push(m);
+                        }
+                    }
+                }
+            }
+            "row_heights" => {
+                for (r, h) in arr.iter().filter_map(pair) {
+                    if r >= 0 && h > 0 {
+                        self.row_heights.insert(r as u64, h.clamp(2, 2000) as u32);
+                    }
+                }
+            }
+            "hidden_rows" => self.hidden_rows.extend(arr.iter().filter_map(Json::as_i64).filter(|r| *r >= 0).map(|r| r as u64)),
+            "hidden_cols" => self.hidden_cols.extend(arr.iter().filter_map(Json::as_i64).filter(|c| (0..=LAST_COL as i64).contains(c)).map(|c| c as u32)),
+            "notes" | "links" => {
+                for e in arr {
+                    let a = e.as_arr().unwrap_or(&[]);
+                    let (Some(at), Some(t)) = (coord(a.first()), a.get(1).and_then(Json::as_str)) else { continue };
+                    if k == "notes" {
+                        self.notes.insert(at, t.to_string());
+                    } else if link_allowed(t) {
+                        self.links.insert(at, t.trim().to_string());
+                    }
+                }
+            }
+            "cond_rules" => {
+                for o in arr {
+                    let Some(area) = area_of(o) else { continue };
+                    self.cond_rules.push(CondRule {
+                        area,
+                        kind: match o.get("kind").and_then(Json::as_i64).unwrap_or(0) {
+                            1 => CondKind::Formula,
+                            2 => CondKind::DataBar,
+                            3 => CondKind::ColorScale,
+                            _ => CondKind::Highlight,
+                        },
+                        criterion: o.str_of("criterion").unwrap_or_default().to_string(),
+                        style: o.get("style").map(CellStyle::from_json).unwrap_or_default(),
+                        low_color: o.get("low_color").and_then(Json::as_i64).map_or(0xFFFFFF, |c| (c as u32) & 0xFF_FFFF),
+                        mid_color: o.get("mid_color").and_then(Json::as_i64).map(|c| (c as u32) & 0xFF_FFFF),
+                    });
+                }
+            }
+            "validations" => {
+                for o in arr {
+                    if let Some(v) = area_of(o).and_then(|a| Validation::parse(o.str_of("spec").unwrap_or_default(), a)) {
+                        self.validations.push(v);
+                    }
+                }
+            }
+            "filter" => {
+                let num = |k: &str| v.get(k).and_then(Json::as_i64).unwrap_or(0).max(0);
+                let mut f = AutoFilter {
+                    header_row: num("header_row") as u64,
+                    c0: num("c0").min(LAST_COL as i64) as u32,
+                    c1: num("c1").min(LAST_COL as i64) as u32,
+                    ..Default::default()
+                };
+                if f.c1 < f.c0 {
+                    std::mem::swap(&mut f.c0, &mut f.c1);
+                }
+                for e in v.get("criteria").and_then(Json::as_arr).unwrap_or(&[]) {
+                    let a = e.as_arr().unwrap_or(&[]);
+                    let (Some(c), Some(t)) = (a.first().and_then(Json::as_i64), a.get(1).and_then(Json::as_str)) else { continue };
+                    let c = c.clamp(0, LAST_COL as i64) as u32;
+                    if !t.is_empty() {
+                        f.criteria.insert(c, t.to_string());
+                    }
+                    if let (Some(s), Some(and)) = (a.get(2).and_then(Json::as_str), a.get(3).and_then(Json::as_bool)) {
+                        f.second.insert(c, FilterClause { criterion: s.to_string(), and });
+                    }
+                    if let Some(vals) = a.last().and_then(Json::as_arr).filter(|_| a.len() > 2) {
+                        f.values.insert(c, vals.iter().filter_map(Json::as_str).map(str::to_string).collect());
+                    }
+                }
+                self.filter = Some(f);
+            }
+            "charts" => {
+                for o in arr {
+                    let Some(data) = area_of(o) else { continue };
+                    let mut ch = Chart::new(
+                        ChartKind::from_i64(o.get("type").and_then(Json::as_i64).unwrap_or(0)),
+                        data,
+                        coord(o.get("anchor")).unwrap_or(data.start()),
+                    );
+                    ch.title = o.str_of("title").unwrap_or_default().to_string();
+                    ch.width = o.get("w").and_then(Json::as_i64).unwrap_or(480).clamp(120, 4000) as u32;
+                    ch.height = o.get("h").and_then(Json::as_i64).unwrap_or(300).clamp(80, 4000) as u32;
+                    ch.labels = o.get("labels").and_then(Json::as_bool).unwrap_or(false);
+                    ch.legend = o.get("legend").and_then(Json::as_bool).unwrap_or(true);
+                    ch.grid = o.get("grid").and_then(Json::as_bool).unwrap_or(true);
+                    ch.switch_rc = o.get("switch_rc").and_then(Json::as_bool).unwrap_or(false);
+                    ch.series_names = o.get("series_names").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
+                    self.charts.push(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The presentation keys of a sheet's JSON object (C++ always writes `merges` and friends,
+    /// so they are written even when empty).
+    pub fn to_json_keys(&self) -> Vec<(&'static str, Json)> {
+        let mut out = Vec::new();
+        if self.styles.len() <= STYLE_LIST_LIMIT {
+            let list = self.styles.iter().map(|(k, st)| Json::Arr(vec![Json::Int(k.row as i64), Json::Int(k.col as i64), st.to_json()])).collect();
+            out.push(("styles", Json::Arr(list)));
+        } else {
+            let mut ids: HashMap<&CellStyle, i64> = HashMap::new();
+            let mut table = Vec::new();
+            let mut cells: Vec<(u32, u64, i64)> = Vec::with_capacity(self.styles.len());
+            for (k, st) in self.styles.iter() {
+                let next = ids.len() as i64;
+                let id = *ids.entry(st).or_insert_with(|| {
+                    table.push(st.to_json());
+                    next
+                });
+                cells.push((k.col, k.row, id));
+            }
+            cells.sort_unstable();
+            let mut runs = Vec::new();
+            let mut i = 0;
+            while i < cells.len() {
+                let (col, first, id) = cells[i];
+                let mut last = first;
+                let mut j = i + 1;
+                while j < cells.len() && cells[j].0 == col && cells[j].1 == last + 1 && cells[j].2 == id {
+                    last += 1;
+                    j += 1;
+                }
+                runs.push(Json::Arr(vec![Json::Int(col as i64), Json::Int(first as i64), Json::Int(last as i64), Json::Int(id)]));
+                i = j;
+            }
+            out.push(("style_table", Json::Arr(table)));
+            out.push(("style_runs", Json::Arr(runs)));
+        }
+        out.push(("merges", Json::Arr(self.merges.iter().map(|m| Json::Arr(vec![a1(m.start()), a1(m.end())])).collect())));
+        let rules = self
+            .cond_rules
+            .iter()
+            .map(|r| {
+                let mut o = Json::obj();
+                o.set("from", a1(r.area.start()));
+                o.set("to", a1(r.area.end()));
+                o.set("kind", Json::Int(r.kind as i64));
+                if let Some(m) = r.mid_color {
+                    o.set("mid_color", Json::Int(m as i64));
+                }
+                o.set("low_color", Json::Int(r.low_color as i64));
+                o.set("criterion", Json::str(&r.criterion));
+                o.set("style", r.style.to_json());
+                o
+            })
+            .collect();
+        out.push(("cond_rules", Json::Arr(rules)));
+        out.push(("row_heights", Json::Arr(self.row_heights.iter().map(|(r, h)| Json::Arr(vec![Json::Int(*r as i64), Json::Int(*h as i64)])).collect())));
+        if !self.hidden_rows.is_empty() {
+            out.push(("hidden_rows", Json::Arr(self.hidden_rows.iter().map(|r| Json::Int(*r as i64)).collect())));
+        }
+        if !self.hidden_cols.is_empty() {
+            out.push(("hidden_cols", Json::Arr(self.hidden_cols.iter().map(|c| Json::Int(*c as i64)).collect())));
+        }
+        for (k, m) in [("notes", &self.notes), ("links", &self.links)] {
+            if !m.is_empty() {
+                out.push((k, Json::Arr(m.iter().map(|(at, t)| Json::Arr(vec![a1(*at), Json::str(t)])).collect())));
+            }
+        }
+        let vals = self
+            .validations
+            .iter()
+            .map(|v| {
+                let mut o = Json::obj();
+                o.set("from", a1(v.area.start()));
+                o.set("to", a1(v.area.end()));
+                o.set("spec", Json::str(v.spec()));
+                o
+            })
+            .collect();
+        out.push(("validations", Json::Arr(vals)));
+        if let Some(f) = &self.filter {
+            let mut o = Json::obj();
+            o.set("header_row", Json::Int(f.header_row as i64));
+            o.set("c0", Json::Int(f.c0 as i64));
+            o.set("c1", Json::Int(f.c1 as i64));
+            let cols: BTreeSet<u32> = f.criteria.keys().chain(f.values.keys()).copied().collect();
+            let crit = cols
+                .iter()
+                .map(|c| {
+                    let mut e = vec![Json::Int(*c as i64), Json::str(f.criteria.get(c).cloned().unwrap_or_default())];
+                    if let Some(s) = f.second.get(c) {
+                        e.push(Json::str(&s.criterion));
+                        e.push(Json::Bool(s.and));
+                    }
+                    if let Some(vals) = f.values.get(c) {
+                        e.push(Json::Arr(vals.iter().map(Json::str).collect()));
+                    }
+                    Json::Arr(e)
+                })
+                .collect();
+            o.set("criteria", Json::Arr(crit));
+            out.push(("filter", o));
+        }
+        let charts = self
+            .charts
+            .iter()
+            .map(|ch| {
+                let mut o = Json::obj();
+                o.set("type", Json::Int(ch.kind as i64));
+                o.set("title", Json::str(&ch.title));
+                o.set("from", a1(ch.data.start()));
+                o.set("to", a1(ch.data.end()));
+                o.set("anchor", a1(ch.anchor));
+                o.set("w", Json::Int(ch.width as i64));
+                o.set("h", Json::Int(ch.height as i64));
+                if ch.labels {
+                    o.set("labels", Json::Bool(true));
+                }
+                if !ch.legend {
+                    o.set("legend", Json::Bool(false));
+                }
+                if !ch.grid {
+                    o.set("grid", Json::Bool(false));
+                }
+                if !ch.series_names.is_empty() {
+                    o.set("series_names", Json::Arr(ch.series_names.iter().map(Json::str).collect()));
+                }
+                if ch.switch_rc {
+                    o.set("switch_rc", Json::Bool(true));
+                }
+                o
+            })
+            .collect();
+        out.push(("charts", Json::Arr(charts)));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(a: &str) -> CellCoord {
+        CellCoord::from_a1(a).unwrap()
+    }
+
+    #[test]
+    fn json_round_trip_and_style_runs() {
+        let mut look = Look::default();
+        let bold = CellStyle { bold: true, fill_color: Some(0xFFEE00), num_format: "#,##0.00".into(), borders: BORDER_BOTTOM, ..Default::default() };
+        look.styles.set(at("B2"), bold.clone());
+        look.merge(Area::new(at("A1"), at("C1"))).unwrap();
+        assert!(look.merge(Area::new(at("B1"), at("B3"))).is_err());
+        look.row_heights.insert(3, 40);
+        look.hidden_cols.insert(4);
+        look.notes.insert(at("A2"), "checked by QA".into());
+        look.links.insert(at("A3"), "https://example.com".into());
+        look.cond_rules.push(CondRule::highlight(Area::new(at("B2"), at("B9")), ">=100", CellStyle { bold: true, ..Default::default() }));
+        look.validations.push(Validation::parse("서울,부산", Area::new(at("D1"), at("D9"))).unwrap());
+        let mut f = AutoFilter { header_row: 0, c0: 0, c1: 2, ..Default::default() };
+        f.criteria.insert(1, ">5".into());
+        f.second.insert(1, FilterClause { criterion: "<9".into(), and: true });
+        look.filter = Some(f);
+        look.charts.push(Chart::new(ChartKind::Line, Area::new(at("A1"), at("C9")), at("E2")));
+        let mut extras: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+        extras.push(("pivots".into(), "[]".into()));
+        let back = Look::take_from(&mut extras);
+        assert_eq!(extras.len(), 1, "unknown keys stay");
+        assert_eq!(back.style(at("B2")), Some(&bold));
+        assert_eq!(back.merges, look.merges);
+        assert_eq!(back.row_height(3), 40);
+        assert_eq!(back.notes, look.notes);
+        assert_eq!(back.links, look.links);
+        assert_eq!(back.cond_rules, look.cond_rules);
+        assert_eq!(back.validations, look.validations);
+        assert_eq!(back.filter, look.filter);
+        assert_eq!(back.charts, look.charts);
+
+        // many styled cells use the table + runs form
+        let mut big = Look::default();
+        for r in 0..60_000 {
+            big.styles.set(CellCoord::new(r, 0), bold.clone());
+        }
+        let keys = big.to_json_keys();
+        assert!(keys.iter().any(|(k, _)| *k == "style_runs"));
+        let mut extras: Vec<(String, String)> = keys.into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+        let back = Look::take_from(&mut extras);
+        assert_eq!(back.styles.len(), 60_000);
+    }
+
+    #[test]
+    fn shifts_validation_filter_and_formats() {
+        let mut look = Look::default();
+        look.styles.set(at("A5"), CellStyle { italic: true, ..Default::default() });
+        look.merges.push(Area::new(at("A4"), at("B6")));
+        look.shift(Axis::Rows, 1, 2);
+        assert!(look.style(at("A7")).is_some_and(|s| s.italic));
+        assert_eq!(look.merges[0], Area::new(at("A6"), at("B8")));
+        look.shift(Axis::Rows, 6, -3);
+        assert!(look.style(at("A7")).is_none());
+        assert_eq!(look.merges[0], Area::new(at("A6"), at("B6")));
+
+        let v = Validation::parse("정수 1~10", Area::default()).unwrap();
+        assert!(v.check("5").is_ok() && v.check("5.5").is_err() && v.check("11").is_err() && v.check("").is_ok());
+        assert_eq!(v.spec(), "정수 1~10");
+
+        let st = CellStyle { num_format: "0.0%".into(), ..Default::default() };
+        assert_eq!(st.display(&Value::num(0.125)), "12.5%");
+
+        let mut f = AutoFilter { header_row: 0, c0: 0, c1: 0, ..Default::default() };
+        f.criteria.insert(0, ">=10".into());
+        look.filter = Some(f);
+        let vals = [Value::text("n"), Value::num(5.0), Value::num(12.0), Value::num(3.0)];
+        let hidden = look.filtered_rows(3, &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty));
+        assert_eq!(hidden.into_iter().collect::<Vec<_>>(), vec![1, 3]);
+
+        look.cond_rules.push(CondRule {
+            kind: CondKind::ColorScale,
+            ..CondRule::highlight(Area::new(at("A2"), at("A4")), "", CellStyle { fill_color: Some(0x0000FF), ..Default::default() })
+        });
+        let mut ext = HashMap::new();
+        let (st, _) = look.cond_style(at("A3"), &Value::num(12.0), &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty), &|_, _, _| false, &mut ext);
+        assert_eq!(st.unwrap().fill_color, Some(0x0000FF));
+    }
+
+    #[test]
+    fn chart_series() {
+        let grid = [["", "Jan", "Feb"], ["North", "10", "20"], ["South", "5", "7"]];
+        let value = |c: CellCoord| {
+            let s = grid.get(c.row as usize).and_then(|r| r.get(c.col as usize)).copied().unwrap_or("");
+            crate::value::parse_input(s)
+        };
+        let ch = Chart::new(ChartKind::Column, Area::new(at("A1"), at("C3")), at("E1"));
+        let d = Look::chart_data(&ch, &value);
+        assert_eq!(d.categories, vec!["North", "South"]);
+        assert_eq!(d.series[1], ("Feb".to_string(), vec![Some(20.0), Some(7.0)]));
+    }
+}

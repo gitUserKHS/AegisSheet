@@ -93,6 +93,8 @@ pub struct Sheet {
     pub extras: Vec<(String, String)>,
     /// Ciphertexts of encrypted cells
     pub(crate) blobs: BTreeMap<CellCoord, EncryptedBlob>,
+    /// Styles, merges, notes, conditional formats, filter, charts ...
+    pub look: crate::present::Look,
 }
 
 impl Sheet {

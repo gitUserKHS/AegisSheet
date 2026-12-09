@@ -8,11 +8,16 @@
 //! - Export: the same, with cached formula results, spilled arrays as array formulas, units as
 //!   number formats. Locked encrypted cells are never written.
 //!
+//! - Formatting both ways: fonts, fills, borders, number formats, alignment, wrapping, merged
+//!   cells, row heights, hidden rows and columns, hyperlinks and data validation. Notes are
+//!   imported. Charts, pivots and conditional formats are not written to .xlsx yet.
+//!
 //! Zero-trust: ZIP bomb / zip-slip pre-check, bounded DEFLATE, DOCTYPE/ENTITY rejection.
-//! Styles beyond number formats, charts, pivots and conditional formats are not ported yet.
 
+use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
 use crate::zip::{self, Entry};
+use aegis_core::present::{link_allowed, AutoFilter, CellStyle};
 use aegis_core::value::{col_name, format_roundtrip, input_text};
 use aegis_core::{CellCoord, Decimal128, ErrorCode, IsoDate, Unit, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::{validate_xml, ZipLimits};
@@ -519,8 +524,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
 
     // number formats of cell styles
     let mut xf_styles: Vec<NumStyle> = Vec::new();
+    let mut xf_looks: Vec<CellStyle> = Vec::new();
     let styles_part = wb_rels.values().find(|t| t.to_ascii_lowercase().ends_with("styles.xml")).cloned().unwrap_or_else(|| format!("{wb_dir}/styles.xml"));
     if let Some(t) = x.text(&styles_part)? {
+        xf_looks = xlsx_style::parse_styles(&t, &|c| !is_date_format(c) && unit_from_format(c).is_none())?;
         let mut fmts: HashMap<u32, String> = HashMap::new();
         let mut r = Reader::new(&t);
         let mut in_xfs = false;
@@ -560,6 +567,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         let mut widths: Vec<(u32, u32, u32)> = Vec::new();
         let mut shared: HashMap<String, (String, CellCoord)> = HashMap::new();
         let mut array_ranges: Vec<(CellCoord, CellCoord)> = Vec::new();
+        let mut hyperlinks: Vec<(CellCoord, String)> = Vec::new();
+        let (part_dir, part_file) = part.rsplit_once('/').unwrap_or(("", part.as_str()));
+        let sheet_rels = match x.text(&format!("{part_dir}/_rels/{part_file}.rels"))? {
+            Some(t) => xlsx_style::sheet_rels(&t)?,
+            None => HashMap::new(),
+        };
         let sh = &mut wb.sheets_mut()[si];
         let mut r = Reader::new(&text);
         let mut row: u64 = 0;
@@ -576,19 +589,69 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     if let Some(w) = attr(&a, "width").and_then(|v| v.parse::<f64>().ok()) {
                         widths.push((lo.max(1) - 1, hi.clamp(lo, 16_384) - 1, (w * 7.0 + 5.0).round().clamp(40.0, 1790.0) as u32));
                     }
+                    if matches!(attr(&a, "hidden"), Some("1" | "true")) && hi - lo < 16_384 {
+                        sh.look.hidden_cols.extend(lo.max(1) - 1..hi.clamp(lo, 16_384));
+                    }
                 }
                 Event::Start("row", a, _) => {
                     if let Some(rv) = attr(&a, "r").and_then(|v| v.parse::<u64>().ok()) {
                         row = rv.saturating_sub(1);
                     }
                     next_col = 0;
+                    if matches!(attr(&a, "customHeight"), Some("1" | "true")) {
+                        if let Some(ht) = attr(&a, "ht").and_then(|v| v.parse::<f64>().ok()).filter(|h| h.is_finite()) {
+                            sh.look.row_heights.insert(row, (ht * 96.0 / 72.0).round().clamp(2.0, 2000.0) as u32);
+                        }
+                    }
+                    if matches!(attr(&a, "hidden"), Some("1" | "true")) {
+                        sh.look.hidden_rows.insert(row);
+                    }
+                }
+                Event::Start("mergeCell", a, _) => {
+                    if let Some(m) = attr(&a, "ref").and_then(xlsx_style::area_ref) {
+                        let _ = sh.look.merge(m);
+                    }
+                }
+                Event::Start("hyperlink", a, _) => {
+                    let target = attr(&a, "id").and_then(|id| sheet_rels.get(id)).filter(|t| t.1).map(|t| t.0.clone());
+                    if let (Some(at), Some(t)) = (attr(&a, "ref").and_then(xlsx_style::area_ref), target) {
+                        hyperlinks.push((at.start(), t));
+                    }
+                }
+                Event::Start("autoFilter", a, _) => {
+                    if let Some(f) = attr(&a, "ref").and_then(xlsx_style::area_ref) {
+                        sh.look.filter = Some(AutoFilter { header_row: f.r0, c0: f.c0, c1: f.c1, ..Default::default() });
+                    }
+                }
+                Event::Start("dataValidation", a, empty) => {
+                    let kind = attr(&a, "type").unwrap_or("").to_string();
+                    let op = attr(&a, "operator").map(str::to_string);
+                    let sqref = attr(&a, "sqref").unwrap_or("").to_string();
+                    let (mut f1, mut f2) = (String::new(), String::new());
+                    if !empty {
+                        while let Some(ev) = r.next() {
+                            match ev? {
+                                Event::Start("formula1", _, false) => f1 = r.text_until_end("formula1")?,
+                                Event::Start("formula2", _, false) => f2 = r.text_until_end("formula2")?,
+                                Event::End("dataValidation") => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(v) = xlsx_style::validation_from(&kind, op.as_deref(), &sqref, &f1, &f2) {
+                        sh.look.validations.push(v);
+                    }
                 }
                 Event::End("row") => row += 1,
                 Event::Start("c", a, empty) => {
                     let at = attr(&a, "r").and_then(CellCoord::from_a1).unwrap_or(CellCoord::new(row, next_col));
                     next_col = at.col + 1;
                     let ty = attr(&a, "t").unwrap_or("n").to_string();
-                    let style = attr(&a, "s").and_then(|v| v.parse::<usize>().ok()).and_then(|i| xf_styles.get(i)).cloned().unwrap_or(NumStyle::Plain);
+                    let s_idx = attr(&a, "s").and_then(|v| v.parse::<usize>().ok());
+                    let style = s_idx.and_then(|i| xf_styles.get(i)).cloned().unwrap_or(NumStyle::Plain);
+                    if let Some(look) = s_idx.and_then(|i| xf_looks.get(i)).filter(|l| !l.is_default()) {
+                        sh.look.styles.set(at, look.clone());
+                    }
                     let (mut v_text, mut f_text, mut is_text): (Option<String>, Option<String>, Option<String>) = (None, None, None);
                     let mut f_attrs: Vec<(String, String)> = Vec::new();
                     if !empty {
@@ -684,6 +747,19 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 _ => {}
             }
         }
+        for (at, url) in hyperlinks {
+            if link_allowed(&url) {
+                sh.look.links.insert(at, url);
+            }
+        }
+        for (_, (target, external)) in sheet_rels.iter().filter(|(_, t)| !t.1 && t.0.to_ascii_lowercase().contains("comments")) {
+            let _ = external;
+            if let Some(t) = x.text(&resolve(part_dir, target))? {
+                for (at, note) in xlsx_style::parse_comments(&t)? {
+                    sh.look.notes.insert(at, note);
+                }
+            }
+        }
         let used = sh.used_size().1;
         for (lo, hi, px) in widths {
             for c in lo..=hi.min(used.saturating_sub(1)) {
@@ -709,59 +785,6 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
 const EXCEL_ERRORS: &[ErrorCode] =
     &[ErrorCode::DivZero, ErrorCode::Value, ErrorCode::Ref, ErrorCode::Name, ErrorCode::Num, ErrorCode::NA, ErrorCode::Spill, ErrorCode::Calc];
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum StyleKey {
-    Date,
-    DateTime,
-    Unit(String),
-}
-
-struct Styles {
-    keys: Vec<StyleKey>,
-}
-
-impl Styles {
-    fn id(&mut self, k: StyleKey) -> usize {
-        match self.keys.iter().position(|x| *x == k) {
-            Some(i) => i + 1,
-            None => {
-                self.keys.push(k);
-                self.keys.len()
-            }
-        }
-    }
-
-    fn xml(&self) -> String {
-        let mut fmts = String::new();
-        let mut xfs = String::from(r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#);
-        for (i, k) in self.keys.iter().enumerate() {
-            let code = match k {
-                StyleKey::Date => "yyyy-mm-dd".to_string(),
-                StyleKey::DateTime => "yyyy-mm-dd hh:mm:ss".to_string(),
-                StyleKey::Unit(u) => format!("General\"{}\"", format!(" {u}").replace('"', "")),
-            };
-            fmts.push_str(&format!(r#"<numFmt numFmtId="{}" formatCode="{}"/>"#, 164 + i, escape(&code, true)));
-            xfs.push_str(&format!(r#"<xf numFmtId="{}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#, 164 + i));
-        }
-        let numfmts = if self.keys.is_empty() { String::new() } else { format!(r#"<numFmts count="{}">{fmts}</numFmts>"#, self.keys.len()) };
-        format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{}"#,
-                r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>"#,
-                r#"<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>"#,
-                r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
-                r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
-                r#"<cellXfs count="{}">{}</cellXfs>"#,
-                r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
-            ),
-            numfmts,
-            self.keys.len() + 1,
-            xfs
-        )
-    }
-}
-
 struct Sst {
     list: Vec<String>,
     index: HashMap<String, usize>,
@@ -780,10 +803,10 @@ impl Sst {
     }
 }
 
-/// `<c>` element for a value (formula text optional).
-fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, styles: &mut Styles, sst: &mut Sst) -> String {
+/// `<c>` element for a value (formula text optional) in a cell style.
+fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, look: Option<&CellStyle>, styles: &mut StyleSheet, sst: &mut Sst) -> String {
     if let Value::Array(a) = v {
-        return cell_xml(at, a.data.first().unwrap_or(&Value::Empty), formula, styles, sst);
+        return cell_xml(at, a.data.first().unwrap_or(&Value::Empty), formula, look, styles, sst);
     }
     let r = at.to_a1();
     let f = formula.map(|(text, array_ref)| match array_ref {
@@ -791,13 +814,14 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, s
         None => format!("<f>{}</f>", escape(&formula_to_ooxml(text), false)),
     });
     let fx = f.as_deref().unwrap_or("");
-    let style = |styles: &mut Styles, v: &Value| -> String {
-        match v {
-            Value::Date(d) => format!(r#" s="{}""#, styles.id(if d.has_time() { StyleKey::DateTime } else { StyleKey::Date })),
-            _ => match v.unit().map(|u| u.to_string()).filter(|u| !u.is_empty()) {
-                Some(u) => format!(r#" s="{}""#, styles.id(StyleKey::Unit(u))),
-                None => String::new(),
-            },
+    let style = |styles: &mut StyleSheet, v: &Value| -> String {
+        let value_fmt = match v {
+            Value::Date(d) => Some(if d.has_time() { "yyyy-mm-dd hh:mm:ss".to_string() } else { "yyyy-mm-dd".to_string() }),
+            _ => v.unit().map(|u| u.to_string()).filter(|u| !u.is_empty()).map(|u| format!("General\"{}\"", format!(" {u}").replace('"', ""))),
+        };
+        match styles.xf(look, value_fmt.as_deref()) {
+            0 => String::new(),
+            i => format!(r#" s="{i}""#),
         }
     };
     match v {
@@ -810,13 +834,16 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, s
             format!(r#"<c r="{r}"{}>{fx}<v>{num}</v></c>"#, style(styles, v))
         }
         Value::Date(d) => format!(r#"<c r="{r}"{}>{fx}<v>{}</v></c>"#, style(styles, v), format_roundtrip(d.to_excel_serial())),
-        Value::Bool(b) => format!(r#"<c r="{r}" t="b">{fx}<v>{}</v></c>"#, *b as u8),
-        Value::Error(e) if EXCEL_ERRORS.contains(e) => format!(r#"<c r="{r}" t="e">{fx}<v>{}</v></c>"#, e.as_str()),
-        Value::Error(e) => format!(r#"<c r="{r}" t="str">{fx}<v>{}</v></c>"#, e.as_str()),
-        Value::Text(s) if f.is_some() => format!(r#"<c r="{r}" t="str">{fx}<v>{}</v></c>"#, escape(s, false)),
-        Value::Text(s) => format!(r#"<c r="{r}" t="s"><v>{}</v></c>"#, sst.id(s)),
-        Value::Empty if f.is_some() => format!(r#"<c r="{r}">{fx}</c>"#),
-        Value::Empty => String::new(),
+        Value::Bool(b) => format!(r#"<c r="{r}"{} t="b">{fx}<v>{}</v></c>"#, style(styles, v), *b as u8),
+        Value::Error(e) if EXCEL_ERRORS.contains(e) => format!(r#"<c r="{r}"{} t="e">{fx}<v>{}</v></c>"#, style(styles, v), e.as_str()),
+        Value::Error(e) => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), e.as_str()),
+        Value::Text(s) if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), escape(s, false)),
+        Value::Text(s) => format!(r#"<c r="{r}"{} t="s"><v>{}</v></c>"#, style(styles, v), sst.id(s)),
+        Value::Empty if f.is_some() => format!(r#"<c r="{r}"{}>{fx}</c>"#, style(styles, v)),
+        Value::Empty => match style(styles, v) {
+            s if s.is_empty() => String::new(),
+            s => format!(r#"<c r="{r}"{s}/>"#),
+        },
         Value::Array(_) => String::new(),
     }
 }
@@ -824,7 +851,8 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, s
 /// Exports the workbook as an .xlsx archive.
 pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportReport), String> {
     let mut rep = ExportReport::default();
-    let mut styles = Styles { keys: Vec::new() };
+    let mut styles = StyleSheet::new();
+    let mut sheet_rels: Vec<Option<String>> = Vec::new();
     let mut sst = Sst { list: Vec::new(), index: HashMap::new(), refs: 0 };
     let mut sheet_xml: Vec<String> = Vec::new();
     for sh in wb.sheets() {
@@ -849,24 +877,42 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                                 continue;
                             }
                             let p = CellCoord::new(at.row + r as u64, at.col + c as u32);
-                            let x = cell_xml(p, arr.at(r, c), None, &mut styles, &mut sst);
+                            let x = cell_xml(p, arr.at(r, c), None, sh.look.style(p), &mut styles, &mut sst);
                             if !x.is_empty() {
                                 cells.insert((p.row, p.col), x);
                             }
                         }
                     }
-                    cell_xml(*at, arr.at(0, 0), Some((&cell.input, Some(format!("{}:{}", at.to_a1(), end.to_a1())))), &mut styles, &mut sst)
+                    cell_xml(*at, arr.at(0, 0), Some((&cell.input, Some(format!("{}:{}", at.to_a1(), end.to_a1())))), sh.look.style(*at), &mut styles, &mut sst)
                 }
-                (_, true) => cell_xml(*at, &cell.value, Some((&cell.input, None)), &mut styles, &mut sst),
-                _ => cell_xml(*at, &cell.value, None, &mut styles, &mut sst),
+                (_, true) => cell_xml(*at, &cell.value, Some((&cell.input, None)), sh.look.style(*at), &mut styles, &mut sst),
+                _ => cell_xml(*at, &cell.value, None, sh.look.style(*at), &mut styles, &mut sst),
             };
             if !xml.is_empty() {
                 cells.insert((at.row, at.col), xml);
                 rep.cells += 1;
             }
         }
+        // formatted cells without a value
+        for (at, st) in sh.look.styles.iter() {
+            if let std::collections::btree_map::Entry::Vacant(e) = cells.entry((at.row, at.col)) {
+                if sh.cell(*at).is_some() {
+                    continue;
+                }
+                let x = cell_xml(*at, &Value::Empty, None, Some(st), &mut styles, &mut sst);
+                if !x.is_empty() {
+                    e.insert(x);
+                }
+            }
+        }
         if skipped_enc > 0 {
             rep.warnings.push(format!("{}: {skipped_enc} encrypted cell(s) not exported", sh.name));
+        }
+        let look = &sh.look;
+        for (what, n) in [("chart(s)", look.charts.len()), ("conditional format(s)", look.cond_rules.len()), ("note(s)", look.notes.len())] {
+            if n > 0 {
+                rep.warnings.push(format!("{}: {n} {what} not written to .xlsx (kept in .aegis files)", sh.name));
+            }
         }
         let mut x = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
@@ -884,32 +930,80 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 if sh.frozen_rows > 0 { format!(r#" ySplit="{}""#, sh.frozen_rows) } else { String::new() },
             ));
         }
-        let widths: Vec<String> = sh
-            .columns
+        let col_set: std::collections::BTreeSet<u32> =
+            sh.columns.iter().enumerate().filter(|(_, c)| c.width_px != 110).map(|(i, _)| i as u32).chain(look.hidden_cols.iter().copied()).collect();
+        let widths: Vec<String> = col_set
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.width_px != 110)
-            .map(|(i, c)| format!(r#"<col min="{0}" max="{0}" width="{1:.2}" customWidth="1"/>"#, i + 1, (c.width_px as f64 - 5.0) / 7.0))
+            .map(|&i| {
+                let px = sh.column(i).map_or(110, |c| c.width_px);
+                let hidden = if look.hidden_cols.contains(&i) { r#" hidden="1""# } else { "" };
+                format!(r#"<col min="{0}" max="{0}" width="{1:.2}" customWidth="1"{hidden}/>"#, i + 1, (px as f64 - 5.0) / 7.0)
+            })
             .collect();
         if !widths.is_empty() {
             x.push_str(&format!("<cols>{}</cols>", widths.concat()));
         }
         x.push_str("<sheetData>");
-        let mut cur_row: Option<u64> = None;
-        for ((r, _), c) in &cells {
-            if cur_row != Some(*r) {
-                if cur_row.is_some() {
-                    x.push_str("</row>");
-                }
-                x.push_str(&format!(r#"<row r="{}">"#, r + 1));
-                cur_row = Some(*r);
+        let row_attrs = |r: u64| -> String {
+            let mut a = String::new();
+            if let Some(h) = look.row_heights.get(&r) {
+                a.push_str(&format!(r#" ht="{:.2}" customHeight="1""#, *h as f64 * 72.0 / 96.0));
             }
-            x.push_str(c);
+            if look.hidden_rows.contains(&r) {
+                a.push_str(r#" hidden="1""#);
+            }
+            a
+        };
+        let mut rows: BTreeMap<u64, Vec<&String>> = BTreeMap::new();
+        for ((r, _), c) in &cells {
+            rows.entry(*r).or_default().push(c);
         }
-        if cur_row.is_some() {
-            x.push_str("</row>");
+        for r in look.row_heights.keys().chain(look.hidden_rows.iter()) {
+            rows.entry(*r).or_default();
         }
-        x.push_str("</sheetData></worksheet>");
+        for (r, list) in &rows {
+            if list.is_empty() {
+                x.push_str(&format!(r#"<row r="{}"{}/>"#, r + 1, row_attrs(*r)));
+            } else {
+                x.push_str(&format!(r#"<row r="{}"{}>"#, r + 1, row_attrs(*r)));
+                for c in list {
+                    x.push_str(c);
+                }
+                x.push_str("</row>");
+            }
+        }
+        x.push_str("</sheetData>");
+        if let Some(f) = &look.filter {
+            x.push_str(&xlsx_style::filter_xml(f, sh.used_size().0.saturating_sub(1)));
+        }
+        if !look.merges.is_empty() {
+            x.push_str(&format!(r#"<mergeCells count="{}">"#, look.merges.len()));
+            for m in &look.merges {
+                x.push_str(&format!(r#"<mergeCell ref="{}"/>"#, m.label()));
+            }
+            x.push_str("</mergeCells>");
+        }
+        x.push_str(&xlsx_style::validations_xml(&look.validations));
+        if look.links.is_empty() {
+            sheet_rels.push(None);
+        } else {
+            let mut rel = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            );
+            x.push_str("<hyperlinks>");
+            for (i, (at, url)) in look.links.iter().enumerate() {
+                x.push_str(&format!(r#"<hyperlink ref="{}" r:id="rIdL{}"/>"#, at.to_a1(), i + 1));
+                rel.push_str(&format!(
+                    r#"<Relationship Id="rIdL{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="{}" TargetMode="External"/>"#,
+                    i + 1,
+                    escape(url, true)
+                ));
+            }
+            x.push_str("</hyperlinks>");
+            rel.push_str("</Relationships>");
+            sheet_rels.push(Some(rel));
+        }
+        x.push_str("</worksheet>");
         sheet_xml.push(x);
     }
 
@@ -974,6 +1068,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
 
     let styles_xml = styles.xml();
     let names_owned: Vec<String> = (1..=n).map(|i| format!("xl/worksheets/sheet{i}.xml")).collect();
+    let rel_names: Vec<String> = (1..=n).map(|i| format!("xl/worksheets/_rels/sheet{i}.xml.rels")).collect();
     let mut entries: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", ct.as_bytes()),
         ("_rels/.rels", root_rels.as_bytes()),
@@ -984,6 +1079,9 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     ];
     for (i, x) in sheet_xml.iter().enumerate() {
         entries.push((&names_owned[i], x.as_bytes()));
+        if let Some(rel) = &sheet_rels[i] {
+            entries.push((&rel_names[i], rel.as_bytes()));
+        }
     }
     Ok((zip::pack(&entries, &[])?, rep))
 }
@@ -1056,5 +1154,39 @@ mod tests {
         let s1 = back.sheet("Sheet1").unwrap();
         assert_eq!(s1.column(0).unwrap().width_px, 200);
         assert_eq!(s1.frozen_rows, 1);
+    }
+
+    #[test]
+    fn formatting_round_trip() {
+        use aegis_core::present::{Area, HAlign, Validation};
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let mut wb = Workbook::new();
+        for (a, t) in [("A1", "Region"), ("B1", "Sales"), ("A2", "North"), ("B2", "1234.5"), ("C2", "2026-03-01")] {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        wb.recalc();
+        let money = CellStyle { num_format: "#,##0.00".into(), bold: true, fill_color: Some(0xDDEBF7), align: HAlign::Right, ..Default::default() };
+        let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
+        look.styles.set(at("B2"), money.clone());
+        look.styles.set(at("D5"), CellStyle { fill_color: Some(0xFF0000), ..Default::default() });
+        look.merge(Area::new(at("E1"), at("F1"))).unwrap();
+        look.row_heights.insert(1, 40);
+        look.hidden_cols.insert(6);
+        look.hidden_rows.insert(9);
+        look.links.insert(at("A2"), "https://example.com/north".into());
+        look.validations.push(Validation::parse("North,South", Area::new(at("A2"), at("A9"))).unwrap());
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let (back, _) = import(&bytes, &ImportOptions::default()).unwrap();
+        let s1 = back.sheet("Sheet1").unwrap();
+        assert_eq!(s1.look.style(at("B2")), Some(&money));
+        assert_eq!(s1.look.style(at("D5")).and_then(|s| s.fill_color), Some(0xFF0000));
+        assert!(s1.look.style(at("C2")).is_none(), "date format is carried by the value");
+        assert_eq!(back.value_a1("Sheet1", "C2"), wb.value_a1("Sheet1", "C2"));
+        assert_eq!(s1.look.merges, vec![Area::new(at("E1"), at("F1"))]);
+        assert_eq!(s1.look.row_height(1), 40);
+        assert!(s1.look.hidden_cols.contains(&6) && s1.look.hidden_rows.contains(&9));
+        assert_eq!(s1.look.links.get(&at("A2")).map(String::as_str), Some("https://example.com/north"));
+        assert_eq!(s1.look.validations.len(), 1);
     }
 }
