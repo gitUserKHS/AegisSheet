@@ -154,6 +154,25 @@ C++20 + Direct2D/DirectWrite + Windows CNG(AES-256-GCM)로 만들었고 외부 �
 
 ---
 
+## AegisSheet 2 (Rust, 개발 중): STEM 계산 엔진
+
+C++ 버전을 Rust로 단계별로 다시 작성하면서 과학·수학·경제학용 계산 엔진을 더하고 있습니다. 표준 라이브러리만 쓰는 코어·STEM 엔진(R1)과 파일 입출력·보안(R2: `.aegis`, xlsx, CSV, JSONL, AES-256-GCM 열 암호화, PII 탐지, 감사 기록), 명령줄 도구가 `crates/`에 들어 있습니다. 데스크톱 앱과 설치 파일은 아직 C++ 버전입니다.
+
+- **미분방정식**: `=ODE.SOLVE("dx/dt = a*x - b*x*y; dy/dt = d*x*y - g*y", "x=10, y=10", 50, 0.05, "RK45", "a=1.1, b=0.4, d=0.1, g=0.4")` 결과가 시계열 표로 펼쳐집니다. 평형점·안정성(`ODE.EQUILIBRIUM`), 반응-확산·파동 PDE도 있습니다.
+- **Monte Carlo**: `=MC.SIM("max(S*exp((r-v^2/2)*T + v*sqrt(T)*Z) - K, 0)*exp(-r*T)", "Z~N(0,1)", 200000, 7, "S=100,K=100,r=0.05,v=0.2,T=1")` — 같은 시드면 항상 같은 결과(결정적 병렬).
+- **행렬·최적화·금융·통계**: 고유값·SVD·행렬 지수, 마르코프·레온티예프, 제약 최적화·선형계획, 블랙–숄즈·이항 트리·VaR·효율적 투자선, 회귀·곡선 맞춤, 토네이도·Sobol 민감도, 트러스 FEM 등 STEM 함수 62개와 엑셀 호환 함수 약 230개.
+- **4시트 모형 템플릿**: `01_Control`(매개변수) → `02_Formula`(방정식) → `03_Data_Buffer`(시뮬레이션 결과) → `04_Dashboard`(분석).
+
+```powershell
+cargo run --release -p aegis-cli -- template stem
+cargo run --release -p aegis-cli -- book examples/stem_demo.txt
+cargo run --release -p aegis-cli -- eval "=EIGEN({2,1;1,3})"
+cargo run --release -p aegis-cli -- convert data.xlsx data.aegis
+cargo run --release -p aegis-cli -- pii data.aegis
+```
+
+함수 설명은 [docs/STEM.md](docs/STEM.md), 전환 계획과 남은 C++ 기능은 [docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md)에 있습니다.
+
 ## 빌드 & 테스트
 
 ```powershell

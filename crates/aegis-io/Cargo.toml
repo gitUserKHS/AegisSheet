@@ -1,0 +1,11 @@
+[package]
+name = "aegis-io"
+description = "AegisSheet file IO: .aegis v2/v3, xlsx, CSV, JSONL, audit trail; JSON, DEFLATE and ZIP written from scratch (Rust std only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-security = { path = "../aegis-security" }

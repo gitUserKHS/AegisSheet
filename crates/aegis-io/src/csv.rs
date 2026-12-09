@@ -1,0 +1,270 @@
+//! Hardened CSV import and export (RFC 4180).
+//!
+//! Import: size, field and column limits; UTF-8 BOM removed; non-UTF-8 text (CP949 from a Korean
+//! Excel) converted from the system code page; column types inferred without damaging codes such
+//! as `00123`. Fields that look like formulas (`=cmd|...`, `@x`, `+82-...`) are stored as text and
+//! never evaluated. Export neutralises such fields with a leading `'`.
+//!
+//! Column contracts and the quarantine sheet of the C++ importer are not ported yet.
+
+use aegis_core::value::{parse_typed, StrongType};
+use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook};
+use aegis_security::guard::is_formula_injection;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+pub struct ImportOptions {
+    pub max_file_bytes: usize,
+    pub max_field_bytes: usize,
+    pub max_columns: usize,
+    pub has_header: bool,
+    pub infer_types: bool,
+    /// zero-based column -> type, checked before the sheet is replaced
+    pub column_types: BTreeMap<u32, StrongType>,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        ImportOptions {
+            max_file_bytes: 512 << 20,
+            max_field_bytes: 65536,
+            max_columns: 1024,
+            has_header: true,
+            infer_types: true,
+            column_types: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ImportReport {
+    pub rows: u64,
+    pub cols: u32,
+    /// formula-like fields kept as text
+    pub formula_like_fields: u64,
+    pub converted_from_ansi: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Splits CSV text into records.
+pub fn parse_records(text: &str, opts: &ImportOptions) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => quoted = true,
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                    if row.len() > opts.max_columns {
+                        return Err(format!("more than {} columns", opts.max_columns));
+                    }
+                }
+                '\r' | '\n' => {
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    if !(row.len() == 1 && row[0].is_empty()) {
+                        rows.push(std::mem::take(&mut row));
+                    }
+                    row.clear();
+                }
+                c => field.push(c),
+            }
+        }
+        if field.len() > opts.max_field_bytes {
+            return Err(format!("a field is larger than {} bytes (possible DoS)", opts.max_field_bytes));
+        }
+    }
+    if quoted {
+        return Err("malformed CSV: unterminated quoted field".into());
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn excess_fraction(v: &str) -> bool {
+    v.split_once('.').is_some_and(|(_, f)| f.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().trim_end_matches('0').len() > 9)
+}
+
+/// Typed parse of one field: Any keeps exact decimals and falls back to text.
+fn field_value(raw: &str, ty: StrongType, schema: &ColumnSchema) -> Value {
+    if ty == StrongType::Decimal128 && excess_fraction(raw) {
+        return Value::text(raw);
+    }
+    parse_typed(raw, ty, schema.unit.as_ref()).unwrap_or_else(|_| Value::text(raw))
+}
+
+fn infer(rows: &[Vec<String>], c: usize) -> StrongType {
+    let (mut any, mut int, mut dec, mut date, mut code, mut unit) = (false, true, true, true, false, false);
+    for r in rows {
+        let Some(v) = r.get(c).map(|v| v.trim()).filter(|v| !v.is_empty()) else { continue };
+        any = true;
+        let b = v.as_bytes();
+        if b.len() >= 2 && b[0] == b'0' && b[1].is_ascii_digit() {
+            code = true;
+        }
+        if IsoDate::parse(v).is_none() {
+            date = false;
+        }
+        if parse_typed(v, StrongType::Int64, None).is_err() {
+            int = false;
+        }
+        match parse_typed(v, StrongType::Decimal128, None) {
+            Ok(d) if !excess_fraction(v) => unit |= d.unit().is_some_and(|u| !u.is_empty()),
+            _ => dec = false,
+        }
+    }
+    match () {
+        _ if !any => StrongType::Any,
+        _ if code => StrongType::String,
+        _ if unit => StrongType::Any,
+        _ if date => StrongType::IsoDate,
+        _ if int => StrongType::Int64,
+        _ if dec => StrongType::Decimal128,
+        _ => StrongType::String,
+    }
+}
+
+/// Imports CSV bytes into `sheet` (created, or replaced when it exists).
+pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, String> {
+    let mut rep = ImportReport::default();
+    if bytes.len() > opts.max_file_bytes {
+        return Err(format!("the CSV is larger than {} MiB", opts.max_file_bytes >> 20));
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t.to_string(),
+        Err(_) => {
+            let t = aegis_security::fs::ansi_to_utf8(bytes).ok_or("the CSV is neither UTF-8 nor text in the system code page")?;
+            rep.converted_from_ansi = true;
+            rep.warnings.push("converted from the system code page (e.g. CP949) to UTF-8".into());
+            t
+        }
+    };
+    let rows = parse_records(&text, opts)?;
+    let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if opts.column_types.keys().next_back().is_some_and(|c| *c as usize >= ncols) {
+        return Err("a column type was given for a column outside the CSV".into());
+    }
+    let (header, data): (Option<&Vec<String>>, &[Vec<String>]) =
+        if opts.has_header && !rows.is_empty() { (Some(&rows[0]), &rows[1..]) } else { (None, &rows[..]) };
+    let mut schemas = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let mut cs = ColumnSchema::new(c as u32);
+        cs.name = header.and_then(|h| h.get(c)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Col{}", c + 1));
+        cs.ty = match opts.column_types.get(&(c as u32)) {
+            Some(t) => {
+                if let Some((i, _)) = data.iter().enumerate().find(|(_, r)| r.get(c).is_some_and(|v| !v.is_empty() && parse_typed(v, *t, None).is_err())) {
+                    return Err(format!("record {} column '{}' does not fit {}", i + 1 + header.is_some() as usize, cs.name, t.as_str()));
+                }
+                *t
+            }
+            None if opts.infer_types => infer(data, c),
+            None => StrongType::Any,
+        };
+        schemas.push(cs);
+    }
+    rep.formula_like_fields = data.iter().flatten().filter(|f| is_formula_injection(f)).count() as u64;
+    if rep.formula_like_fields > 0 {
+        rep.warnings.push(format!("{} formula-like field(s) kept as plain text (never evaluated)", rep.formula_like_fields));
+    }
+    let si = wb.replace_sheet(sheet)?;
+    let sh = &mut wb.sheets_mut()[si];
+    sh.columns = schemas;
+    for (r, row) in data.iter().enumerate() {
+        for (c, raw) in row.iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            let cs = &sh.columns[c];
+            let v = if is_formula_injection(raw) { Value::text(raw.as_str()) } else { field_value(raw, cs.ty, cs) };
+            let input = aegis_core::value::input_text(&v);
+            sh.put_value(CellCoord::new(r as u64, c as u32), input, v);
+        }
+    }
+    rep.rows = data.len() as u64;
+    rep.cols = ncols as u32;
+    wb.recalc();
+    Ok(rep)
+}
+
+/// Quotes a CSV field when needed; `guard` prefixes formula-like fields with `'`.
+pub fn escape_field(s: &str, guard: bool) -> String {
+    let s = if guard && is_formula_injection(s) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// CSV of a sheet: a header row of column names, then lossless values (exact doubles, units).
+pub fn export(wb: &Workbook, sheet: &str, header: bool, guard: bool) -> Result<String, String> {
+    let sh = wb.sheet(sheet).ok_or_else(|| format!("no sheet '{sheet}'"))?;
+    let (rows, used_cols) = sh.used_size();
+    let cols = used_cols.max(sh.columns.len() as u32);
+    let mut out = String::new();
+    if header {
+        let names: Vec<String> =
+            (0..cols).map(|c| escape_field(&sh.column(c).map_or_else(|| aegis_core::value::col_name(c), |s| s.name.clone()), guard)).collect();
+        out.push_str(&names.join(","));
+        out.push('\n');
+    }
+    for r in 0..rows {
+        let line: Vec<String> = (0..cols).map(|c| escape_field(&sh.value(CellCoord::new(r, c)).storage_string(), guard)).collect();
+        out.push_str(&line.join(","));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_types_and_guards() {
+        let csv = "\u{feff}code,qty,price,when,note\n00123,5,1.25,2026-01-02,\"hello, \"\"world\"\"\"\n00456,7,2.5,2026-02-03,=cmd|' /C calc'!A0\r\n";
+        let mut wb = Workbook::new();
+        let rep = import(&mut wb, "Data", csv.as_bytes(), &ImportOptions::default()).unwrap();
+        assert_eq!((rep.rows, rep.cols, rep.formula_like_fields), (2, 5, 1));
+        let sh = wb.sheet("Data").unwrap();
+        let types: Vec<StrongType> = sh.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(types, vec![StrongType::String, StrongType::Int64, StrongType::Decimal128, StrongType::IsoDate, StrongType::String]);
+        assert_eq!(wb.value_a1("Data", "A1").display(), "00123");
+        assert_eq!(wb.value_a1("Data", "E1").display(), "hello, \"world\"");
+        assert_eq!(wb.value_a1("Data", "E2"), Value::text("=cmd|' /C calc'!A0"));
+        let out = export(&wb, "Data", true, true).unwrap();
+        assert!(out.starts_with("code,qty,price,when,note\n00123,5,1.25,2026-01-02,"));
+        assert!(out.contains("'=cmd|"), "{out}");
+    }
+
+    #[test]
+    fn limits_and_errors() {
+        let mut wb = Workbook::new();
+        assert!(import(&mut wb, "S", b"\"open", &ImportOptions::default()).is_err());
+        let wide = ImportOptions { max_columns: 3, ..Default::default() };
+        assert!(import(&mut wb, "S", b"a,b,c,d,e\n", &wide).is_err());
+        let typed = ImportOptions { column_types: [(0, StrongType::Int64)].into(), ..Default::default() };
+        assert!(import(&mut wb, "S", b"n\n1\nx\n", &typed).unwrap_err().contains("record 3"));
+    }
+}

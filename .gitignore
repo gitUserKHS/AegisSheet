@@ -28,3 +28,6 @@ fuzz-crash-*.bin
 
 # Python test helpers
 __pycache__/
+
+# Rust (cargo)
+/target/

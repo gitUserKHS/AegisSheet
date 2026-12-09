@@ -1,0 +1,222 @@
+//! Strict ISO-8601 dates (`YYYY-MM-DD`, optionally ` HH:MM[:SS]`). "1-2" is never a date.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IsoDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    /// Seconds after midnight (0..86399), or -1 for a plain date
+    pub secs: i32,
+}
+
+impl fmt::Display for IsoDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)?;
+        if self.secs >= 0 {
+            let (h, m, s) = (self.secs / 3600, self.secs / 60 % 60, self.secs % 60);
+            if s == 0 {
+                write!(f, " {h:02}:{m:02}")?;
+            } else {
+                write!(f, " {h:02}:{m:02}:{s:02}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+pub fn days_in_month(y: i64, m: u8) -> u8 {
+    const D: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if m == 2 && is_leap(y) {
+        29
+    } else {
+        D[(m as usize).clamp(1, 12) - 1]
+    }
+}
+
+impl IsoDate {
+    pub fn ymd(year: i32, month: u8, day: u8) -> IsoDate {
+        IsoDate { year, month, day, secs: -1 }
+    }
+
+    pub fn has_time(&self) -> bool {
+        self.secs >= 0
+    }
+
+    pub fn date_only(&self) -> IsoDate {
+        IsoDate { secs: -1, ..*self }
+    }
+
+    pub fn parse(text: &str) -> Option<IsoDate> {
+        let s = text.trim().as_bytes();
+        let mut secs = -1;
+        let date = if s.len() == 16 || s.len() == 19 {
+            if s[10] != b' ' && s[10] != b'T' {
+                return None;
+            }
+            let two = |i: usize| -> Option<i32> {
+                if s[i].is_ascii_digit() && s[i + 1].is_ascii_digit() {
+                    Some(((s[i] - b'0') * 10 + (s[i + 1] - b'0')) as i32)
+                } else {
+                    None
+                }
+            };
+            let hh = two(11)?;
+            if s[13] != b':' {
+                return None;
+            }
+            let mm = two(14)?;
+            let ss = if s.len() == 19 {
+                if s[16] != b':' {
+                    return None;
+                }
+                two(17)?
+            } else {
+                0
+            };
+            if hh > 23 || mm > 59 || ss > 59 {
+                return None;
+            }
+            secs = hh * 3600 + mm * 60 + ss;
+            &s[..10]
+        } else {
+            s
+        };
+        if date.len() != 10 || date[4] != b'-' || date[7] != b'-' {
+            return None;
+        }
+        let num = |r: std::ops::Range<usize>| -> Option<i64> {
+            let part = &date[r];
+            if !part.iter().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            std::str::from_utf8(part).ok()?.parse().ok()
+        };
+        let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+        if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m as u8) as i64 {
+            return None;
+        }
+        Some(IsoDate { year: y as i32, month: m as u8, day: d as u8, secs })
+    }
+
+    /// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
+    pub fn to_days(&self) -> i64 {
+        let m = self.month as i64;
+        let d = self.day as i64;
+        let y = self.year as i64 - i64::from(m <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    pub fn from_days(z: i64) -> IsoDate {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        IsoDate::ymd((y + i64::from(m <= 2)) as i32, m as u8, d as u8)
+    }
+
+    pub fn from_days_secs(days: i64, secs: i64) -> IsoDate {
+        let carry = secs.div_euclid(86_400);
+        let mut out = IsoDate::from_days(days + carry);
+        out.secs = secs.rem_euclid(86_400) as i32;
+        out
+    }
+
+    /// Excel DATE(): month and day overflow roll into the next unit.
+    pub fn from_ymd(y: i64, m: i64, d: i64) -> Option<IsoDate> {
+        let m0 = m - 1;
+        let y = y + m0.div_euclid(12);
+        let m0 = m0.rem_euclid(12);
+        if !(1..=9999).contains(&y) {
+            return None;
+        }
+        let out = IsoDate::from_days(IsoDate::ymd(y as i32, (m0 + 1) as u8, 1).to_days() + (d - 1));
+        if out.year < 1 || out.year > 9999 {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Days since 1970 with the time of day as a fraction.
+    pub fn to_days_fraction(&self) -> f64 {
+        self.to_days() as f64 + if self.secs > 0 { self.secs as f64 / 86_400.0 } else { 0.0 }
+    }
+
+    /// Excel 1900 date-system serial (honours the phantom 1900-02-29).
+    pub fn to_excel_serial(&self) -> f64 {
+        let base = IsoDate::ymd(1899, 12, 30).to_days();
+        let mut serial = self.to_days() - base;
+        if serial <= 60 {
+            serial -= 1;
+        }
+        serial as f64 + if self.secs > 0 { self.secs as f64 / 86_400.0 } else { 0.0 }
+    }
+
+    pub fn from_excel_serial(serial: f64) -> Option<IsoDate> {
+        if !serial.is_finite() || !(1.0..=2_958_465.0).contains(&serial) {
+            return None;
+        }
+        let mut s = serial.floor() as i64;
+        let mut tsec = -1i64;
+        if serial != serial.floor() {
+            tsec = ((serial - serial.floor()) * 86_400.0).round() as i64;
+            if tsec >= 86_400 {
+                tsec -= 86_400;
+                s += 1;
+            }
+        }
+        let base = IsoDate::ymd(1899, 12, 30).to_days();
+        let mut out = if s == 60 { IsoDate::ymd(1900, 2, 28) } else { IsoDate::from_days(base + if s < 60 { s + 1 } else { s }) };
+        out.secs = tsec as i32;
+        Some(out)
+    }
+
+    /// ISO weekday 1 = Monday .. 7 = Sunday.
+    pub fn iso_weekday(&self) -> u8 {
+        ((self.to_days() + 3).rem_euclid(7) + 1) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_parsing() {
+        assert_eq!(IsoDate::parse("2026-03-15"), Some(IsoDate::ymd(2026, 3, 15)));
+        assert!(IsoDate::parse("2026-02-29").is_none());
+        assert!(IsoDate::parse("2024-02-29").is_some());
+        assert!(IsoDate::parse("1-2").is_none());
+        assert!(IsoDate::parse("2026/03/15").is_none());
+        let dt = IsoDate::parse("2026-03-15 18:30").unwrap();
+        assert_eq!(dt.secs, 18 * 3600 + 30 * 60);
+        assert_eq!(dt.to_string(), "2026-03-15 18:30");
+    }
+
+    #[test]
+    fn day_arithmetic_and_serials() {
+        let d = IsoDate::ymd(2000, 1, 1);
+        assert_eq!(d.to_days(), 10_957);
+        assert_eq!(IsoDate::from_days(d.to_days()), d);
+        assert_eq!(IsoDate::from_ymd(2026, 14, 1), Some(IsoDate::ymd(2027, 2, 1)));
+        assert_eq!(IsoDate::from_ymd(2026, 3, 0), Some(IsoDate::ymd(2026, 2, 28)));
+        assert_eq!(IsoDate::ymd(2026, 1, 1).to_excel_serial(), 46_023.0);
+        assert_eq!(IsoDate::from_excel_serial(46_023.0), Some(IsoDate::ymd(2026, 1, 1)));
+        assert_eq!(IsoDate::ymd(1900, 1, 1).to_excel_serial(), 1.0);
+        assert_eq!(IsoDate::ymd(2026, 12, 9).iso_weekday(), 3);
+    }
+}

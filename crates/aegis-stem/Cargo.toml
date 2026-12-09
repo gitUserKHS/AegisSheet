@@ -1,0 +1,9 @@
+[package]
+name = "aegis-stem"
+description = "AegisSheet STEM engine: equation compiler, ODE/PDE, Monte Carlo, linear algebra, optimization, sensitivity (Rust std only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

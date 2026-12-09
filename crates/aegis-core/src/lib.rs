@@ -1,0 +1,22 @@
+//! AegisSheet core: exact Decimal128 numbers, SI/currency units, ISO dates, typed values, the
+//! formula engine and the workbook with dependency-ordered recalculation.
+//!
+//! The crate uses only the Rust standard library (plus the in-workspace `aegis-stem`).
+
+// NaN-aware guards such as `!(x > 0.0)` are deliberate (they also reject NaN), published
+// coefficients keep their full printed precision, and solver entry points mirror the
+// mathematical signature (S, K, T, r, sigma, q, ...).
+#![allow(clippy::neg_cmp_op_on_partial_ord, clippy::excessive_precision, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains)]
+
+pub mod date;
+pub mod decimal;
+pub mod formula;
+pub mod unit;
+pub mod value;
+pub mod workbook;
+
+pub use date::IsoDate;
+pub use decimal::Decimal128;
+pub use unit::Unit;
+pub use value::{Array, CellCoord, ErrorCode, StrongType, Value};
+pub use workbook::{ColumnSchema, DefinedName, EncryptedBlob, Sheet, Workbook, LOCKED_TEXT};

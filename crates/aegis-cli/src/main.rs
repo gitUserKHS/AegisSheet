@@ -1,0 +1,612 @@
+//! `aegis` command line: evaluate formulas, run workbook scripts and STEM templates, open and
+//! convert .aegis / .xlsx / CSV / JSONL files, encrypt columns, scan for PII, export audit trails.
+//!
+//! ```text
+//! aegis eval "=ODE.SOLVE(\"dx/dt = -k*x\", \"x=1\", 5, 0.5, \"RK4\", \"k=0.3\")"
+//! aegis book model.txt [--csv DIR] [--rows N]
+//! aegis template stem [--csv DIR] [--rows N]
+//! aegis convert data.xlsx data.aegis
+//! aegis encrypt data.aegis --sheet Sheet1 --col B --key hr
+//! ```
+
+use aegis_core::formula::{functions, stem};
+use aegis_core::{CellCoord, Value, Workbook};
+use aegis_io::{aegis, audit, csv, jsonl, xlsx};
+use aegis_security::{keystore, pii, KeyStore};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+AegisSheet 2 (Rust) — spreadsheet engine with a STEM toolkit
+
+USAGE:
+  aegis eval <formula> [--csv] [--rows N]   evaluate one formula (arrays print as a table)
+  aegis book <script> [--csv DIR] [--rows N] run a workbook script and print every sheet
+  aegis template stem [--csv DIR] [--rows N] build the 4-sheet STEM model (Lotka-Volterra)
+  aegis functions [STEM|EXCEL]               list the available functions
+
+FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
+  aegis open <file> [--sheet S] [--rows N]   load a file and print its sheets
+  aegis convert <in> <out> [--sheet S] [--v2] [--include-decrypted]
+                                             convert between formats (by extension); .aegis is
+                                             written as v3 (ZIP) unless --v2
+  aegis encrypt <file.aegis> --sheet S --col B --key ID [--output F]
+                                             encrypt a column with AES-256-GCM (a new key ID is
+                                             created from the passphrase)
+  aegis decrypt <file.aegis> --sheet S --col B [--output F]
+                                             turn an encrypted column back into plaintext
+  aegis pii <file> [--sheet S]               find columns holding personal data or secrets
+  aegis audit <file.aegis> [--format json|csv] [--actor User|AI|System] [--output F]
+                                             export the edit history (encrypted values redacted)
+
+  Passphrases are read from the environment variable AEGIS_PASSPHRASE (or --pass-env NAME),
+  never from the command line.
+
+SCRIPT FORMAT (aegis book):
+  [Sheet name]            start or select a sheet
+  A1: 1.5                 set a cell (numbers, TRUE, 2026-01-31, text)
+  B1: =A1*2               formulas start with '='
+  Other!C3: 'text         a leading ' keeps text as text; Sheet! targets another sheet
+  name rate: 0.05         define a workbook name
+  # comment
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+struct Opts {
+    csv: Option<PathBuf>,
+    csv_stdout: bool,
+    rows: usize,
+    positional: Vec<String>,
+    /// `--name value` options and `--switch` flags (value "1")
+    named: HashMap<String, String>,
+}
+
+impl Opts {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.named.get(k).map(String::as_str)
+    }
+
+    fn need(&self, k: &str) -> Result<&str, String> {
+        self.get(k).ok_or_else(|| format!("--{k} is required"))
+    }
+}
+
+const SWITCHES: &[&str] = &["v2", "include-decrypted"];
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new() };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--csv" => match args.get(i + 1).filter(|a| !a.starts_with("--")) {
+                Some(dir) if o.positional.first().map(String::as_str) != Some("eval") => {
+                    o.csv = Some(PathBuf::from(dir));
+                    i += 1;
+                }
+                _ => o.csv_stdout = true,
+            },
+            "--rows" => {
+                let n = args.get(i + 1).ok_or("--rows needs a number")?;
+                o.rows = n.parse().map_err(|_| format!("--rows: '{n}' is not a number"))?;
+                i += 1;
+            }
+            a if a.starts_with("--") && a.len() > 2 => {
+                let k = a[2..].to_string();
+                if SWITCHES.contains(&k.as_str()) {
+                    o.named.insert(k, "1".into());
+                } else {
+                    let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
+                    o.named.insert(k, v.clone());
+                    i += 1;
+                }
+            }
+            a => o.positional.push(a.to_string()),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn run(args: &[String]) -> Result<String, String> {
+    let o = parse_opts(args)?;
+    let cmd = o.positional.first().map(String::as_str).unwrap_or("help");
+    match cmd {
+        "eval" => {
+            let formula = o.positional.get(1).ok_or("eval needs a formula")?;
+            let wb = Workbook::new();
+            stem::clear_message();
+            let v = wb.evaluate("Sheet1", formula)?;
+            let mut out = if o.csv_stdout { csv_of(&v) } else { render_value(&v, o.rows) };
+            if v.is_error() {
+                if let Some(m) = stem::last_message() {
+                    let _ = writeln!(out, "  reason: {m}");
+                }
+            }
+            Ok(out)
+        }
+        "book" => {
+            let path = o.positional.get(1).ok_or("book needs a script file")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let mut wb = load_script(&text)?;
+            wb.recalc();
+            report(&wb, &o)
+        }
+        "template" => {
+            match o.positional.get(1).map(String::as_str) {
+                Some("stem") | None => {}
+                Some(t) => return Err(format!("unknown template '{t}' (available: stem)")),
+            }
+            report(&Workbook::stem_template(), &o)
+        }
+        "functions" => {
+            let which = o.positional.get(1).map(|s| s.to_ascii_uppercase());
+            let mut out = String::new();
+            if which.as_deref() != Some("EXCEL") {
+                out.push_str("STEM functions:\n");
+                for (_, sig) in stem::CATALOG {
+                    let _ = writeln!(out, "  {sig}");
+                }
+            }
+            if which.as_deref() != Some("STEM") {
+                let _ = writeln!(out, "\nSpreadsheet functions ({}):", functions::NAMES.len());
+                for chunk in functions::NAMES.chunks(8) {
+                    let _ = writeln!(out, "  {}", chunk.join(", "));
+                }
+            }
+            Ok(out)
+        }
+        "open" => {
+            let path = o.positional.get(1).ok_or("open needs a file")?;
+            let mut ks = KeyStore::new();
+            let (wb, notes) = load_any(Path::new(path), &mut ks)?;
+            let mut out = notes.iter().map(|n| format!("note: {n}\n")).collect::<String>();
+            match o.get("sheet") {
+                Some(s) => {
+                    let sh = wb.sheet(s).ok_or_else(|| format!("no sheet '{s}'"))?;
+                    let _ = writeln!(out, "== {} ==", sh.name);
+                    out.push_str(&render_grid(&wb.grid(&sh.name), o.rows, true));
+                }
+                None => out.push_str(&report(&wb, &o)?),
+            }
+            Ok(out)
+        }
+        "convert" => {
+            let (src, dst) = (o.positional.get(1).ok_or("convert needs <in> <out>")?, o.positional.get(2).ok_or("convert needs <in> <out>")?);
+            let mut ks = KeyStore::new();
+            let (mut wb, mut notes) = load_any(Path::new(src), &mut ks)?;
+            if o.get("include-decrypted").is_some() {
+                unlock_all(&mut ks, &mut wb, &o)?;
+                notes.retain(|n| !n.ends_with("stay locked (****)"));
+            }
+            let mut out = notes.iter().map(|n| format!("note: {n}\n")).collect::<String>();
+            out.push_str(&save_any(&wb, &ks, Path::new(dst), &o)?);
+            Ok(out)
+        }
+        "encrypt" | "decrypt" => {
+            let path = o.positional.get(1).ok_or_else(|| format!("{cmd} needs a .aegis file"))?;
+            let sheet = o.need("sheet")?;
+            let col = column_arg(o.need("col")?)?;
+            let mut ks = KeyStore::new();
+            let (mut wb, _) = aegis::load(Path::new(path), &mut ks)?;
+            let pass = passphrase(&o)?;
+            let msg = if cmd == "encrypt" {
+                let key = o.need("key")?;
+                if ks.metadata().contains_key(key) {
+                    ks.unlock(key, &pass)?;
+                } else {
+                    ks.create_key(key, &pass, keystore::DEFAULT_KDF_ITERATIONS)?;
+                }
+                ks.reveal(&mut wb)?;
+                let n = ks.encrypt_column(&mut wb, sheet, col, key)?;
+                format!("encrypted {n} cell(s) of {sheet}!{} with key '{key}'", aegis_core::value::col_name(col))
+            } else {
+                let key =
+                    wb.sheet(sheet).and_then(|s| s.column(col)).filter(|c| c.encrypted).map(|c| c.key_id.clone()).ok_or("that column is not encrypted")?;
+                ks.unlock(&key, &pass)?;
+                ks.reveal(&mut wb)?;
+                ks.decrypt_column(&mut wb, sheet, col)?;
+                format!("decrypted {sheet}!{}", aegis_core::value::col_name(col))
+            };
+            let target = o.get("output").unwrap_or(path);
+            aegis::save(&wb, &ks, Path::new(target), aegis::Version::V3)?;
+            Ok(format!("{msg}; saved {target}\n"))
+        }
+        "pii" => {
+            let path = o.positional.get(1).ok_or("pii needs a file")?;
+            let mut ks = KeyStore::new();
+            let (wb, _) = load_any(Path::new(path), &mut ks)?;
+            let mut out = String::new();
+            let sheets: Vec<String> = match o.get("sheet") {
+                Some(s) => vec![s.to_string()],
+                None => wb.sheets().iter().map(|s| s.name.clone()).collect(),
+            };
+            for s in sheets {
+                for f in pii::scan_sheet(&wb, &s, &pii::ScanOptions::default()) {
+                    let kinds: Vec<String> = f.counts.iter().map(|(k, n)| format!("{} {n}", k.name_ko())).collect();
+                    let _ = writeln!(
+                        out,
+                        "{}!{} ({}): {} - {}/{} cells ({:.0}%) [{}]",
+                        f.sheet,
+                        aegis_core::value::col_name(f.col),
+                        f.col_name,
+                        f.dominant.name_ko(),
+                        f.matched,
+                        f.scanned,
+                        f.ratio * 100.0,
+                        kinds.join(", ")
+                    );
+                }
+            }
+            if out.is_empty() {
+                out.push_str("no personal data found\n");
+            } else {
+                out.push_str("encrypt these columns with: aegis encrypt <file.aegis> --sheet S --col X --key ID\n");
+            }
+            Ok(out)
+        }
+        "audit" => {
+            let path = o.positional.get(1).ok_or("audit needs a .aegis file")?;
+            let mut ks = KeyStore::new();
+            let (wb, _) = aegis::load(Path::new(path), &mut ks)?;
+            let actor = o.get("actor");
+            if let Some(a) = actor {
+                if !["user", "ai", "system", "human", "agent", "mcp"].contains(&a.to_ascii_lowercase().as_str()) {
+                    return Err(format!("--actor must be User, AI or System (got '{a}')"));
+                }
+            }
+            let text = match o.get("format").unwrap_or("json") {
+                "json" => audit::export_json(&wb, actor),
+                "csv" => audit::export_csv(&wb, actor),
+                f => return Err(format!("--format must be json or csv (got '{f}')")),
+            };
+            match o.get("output") {
+                Some(p) => {
+                    aegis_security::fs::atomic_write(Path::new(p), text.as_bytes(), None)?;
+                    Ok(format!("wrote {p}\n"))
+                }
+                None => Ok(text + "\n"),
+            }
+        }
+        "help" | "--help" | "-h" => Ok(USAGE.to_string()),
+        "--version" | "-V" | "version" => Ok(format!("aegis {}\n", env!("CARGO_PKG_VERSION"))),
+        other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
+    }
+}
+
+/// Builds a workbook from the script format described in `USAGE`.
+fn load_script(text: &str) -> Result<Workbook, String> {
+    let mut wb = Workbook::empty();
+    let mut current: Option<String> = None;
+    for (no, raw) in text.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        let t = line.trim();
+        let at = |m: String| format!("line {}: {m}", no + 1);
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let name = t[1..t.len() - 1].trim().to_string();
+            if wb.sheet(&name).is_none() {
+                wb.add_sheet(&name).map_err(at)?;
+            }
+            current = Some(name);
+            continue;
+        }
+        let (target, value) = t.split_once(':').ok_or_else(|| at("expected 'A1: value' or '[Sheet]'".into()))?;
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        let target = target.trim();
+        if let Some(name) = target.strip_prefix("name ") {
+            wb.define_name(name.trim(), value).map_err(at)?;
+            continue;
+        }
+        let (sheet, addr) = match target.rsplit_once('!') {
+            Some((s, a)) => (s.trim().trim_matches('\'').to_string(), a.trim()),
+            None => {
+                if current.is_none() {
+                    wb.add_sheet("Sheet1").map_err(at)?;
+                    current = Some("Sheet1".into());
+                }
+                (current.clone().unwrap_or_default(), target)
+            }
+        };
+        if wb.sheet(&sheet).is_none() {
+            wb.add_sheet(&sheet).map_err(at)?;
+        }
+        let coord = CellCoord::from_a1(addr).ok_or_else(|| at(format!("bad cell address '{addr}'")))?;
+        wb.set(&sheet, coord, value).map_err(at)?;
+    }
+    if wb.sheets().is_empty() {
+        wb.add_sheet("Sheet1")?;
+    }
+    Ok(wb)
+}
+
+fn report(wb: &Workbook, o: &Opts) -> Result<String, String> {
+    let mut out = String::new();
+    if let Some(dir) = &o.csv {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for s in wb.sheets() {
+            let file = dir.join(format!("{}.csv", safe_file_name(&s.name)));
+            std::fs::write(&file, wb.to_csv(&s.name)).map_err(|e| format!("{}: {e}", file.display()))?;
+            let _ = writeln!(out, "wrote {}", file.display());
+        }
+        return Ok(out);
+    }
+    for s in wb.sheets() {
+        let _ = writeln!(out, "== {} ==", s.name);
+        out.push_str(&render_grid(&wb.grid(&s.name), o.rows, true));
+        out.push('\n');
+    }
+    // explain failing STEM formulas
+    let mut notes = String::new();
+    for s in wb.sheets() {
+        for (at, c) in s.cells() {
+            if c.formula.is_some() && c.value.is_error() {
+                stem::clear_message();
+                let _ = wb.evaluate(&s.name, &c.input);
+                if let Some(m) = stem::last_message() {
+                    let _ = writeln!(notes, "  {}!{} {}: {m}", s.name, at.to_a1(), c.value.display());
+                }
+            }
+        }
+    }
+    if !notes.is_empty() {
+        out.push_str("notes:\n");
+        out.push_str(&notes);
+    }
+    Ok(out)
+}
+
+fn ext(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// Loads any supported file; the notes list conversion warnings.
+fn load_any(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), String> {
+    let limit = 4u64 << 30;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Sheet1");
+    let sheet: String = stem.chars().filter(|c| !"[]:*?/\\".contains(*c)).take(31).collect();
+    let sheet = if sheet.trim().is_empty() { "Sheet1".to_string() } else { sheet };
+    match ext(path).as_str() {
+        "aegis" => {
+            let (wb, rep) = aegis::load(path, ks)?;
+            let mut notes = rep.warnings;
+            if rep.encrypted_cells > 0 {
+                notes.push(format!("{} encrypted cell(s) stay locked (****)", rep.encrypted_cells));
+            }
+            if !rep.formulas_unparsed.is_empty() {
+                notes.push(format!("{} formula(s) this engine cannot run yet are kept as written (#NAME?)", rep.formulas_unparsed.len()));
+            }
+            Ok((wb, notes))
+        }
+        "xlsx" | "xlsm" => {
+            let bytes = aegis_security::fs::read_limited(path, limit)?;
+            let (wb, rep) = xlsx::import(&bytes, &xlsx::ImportOptions::default())?;
+            let mut notes = rep.warnings;
+            notes.insert(0, format!("{} cells, {} formulas from {} sheet(s)", rep.cells, rep.formulas, rep.sheets.len()));
+            Ok((wb, notes))
+        }
+        "csv" => {
+            let bytes = aegis_security::fs::read_limited(path, limit)?;
+            let mut wb = Workbook::empty();
+            let rep = csv::import(&mut wb, &sheet, &bytes, &csv::ImportOptions::default())?;
+            let mut notes = rep.warnings;
+            notes.insert(0, format!("{} rows x {} columns", rep.rows, rep.cols));
+            Ok((wb, notes))
+        }
+        "jsonl" | "ndjson" => {
+            let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut wb = Workbook::empty();
+            let rep = jsonl::import(&mut wb, &sheet, std::io::BufReader::new(f), &jsonl::ImportOptions::default())?;
+            let mut notes = rep.warnings;
+            notes.insert(0, format!("{} rows x {} columns ({} line(s) skipped)", rep.rows, rep.cols, rep.skipped));
+            Ok((wb, notes))
+        }
+        "txt" => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut wb = load_script(&text)?;
+            wb.recalc();
+            Ok((wb, Vec::new()))
+        }
+        e => Err(format!("unsupported file type '.{e}' (use .aegis, .xlsx, .xlsm, .csv, .jsonl, .ndjson or a .txt script)")),
+    }
+}
+
+fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<String, String> {
+    match ext(path).as_str() {
+        "aegis" => {
+            let v = if o.get("v2").is_some() { aegis::Version::V2 } else { aegis::Version::V3 };
+            aegis::save(wb, ks, path, v)?;
+            Ok(format!("wrote {} ({})\n", path.display(), if v == aegis::Version::V2 { "v2" } else { "v3" }))
+        }
+        "xlsx" => {
+            let opts = xlsx::ExportOptions { include_decrypted: o.get("include-decrypted").is_some() };
+            let (bytes, rep) = xlsx::export(wb, &opts)?;
+            aegis_security::fs::atomic_write(path, &bytes, None)?;
+            let mut out = rep.warnings.iter().map(|w| format!("note: {w}\n")).collect::<String>();
+            let _ = writeln!(out, "wrote {} ({} cells)", path.display(), rep.cells);
+            Ok(out)
+        }
+        "csv" => {
+            let sheet = o.get("sheet").map(str::to_string).or_else(|| wb.sheets().first().map(|s| s.name.clone())).ok_or("the workbook has no sheets")?;
+            let text = csv::export(wb, &sheet, true, true)?;
+            aegis_security::fs::atomic_write(path, text.as_bytes(), None)?;
+            Ok(format!("wrote {} (sheet {sheet})\n", path.display()))
+        }
+        e => Err(format!("cannot write '.{e}' files (use .aegis, .xlsx or .csv)")),
+    }
+}
+
+fn passphrase(o: &Opts) -> Result<String, String> {
+    let var = o.get("pass-env").unwrap_or("AEGIS_PASSPHRASE");
+    std::env::var(var).map_err(|_| format!("set the passphrase in the environment variable {var}"))
+}
+
+fn unlock_all(ks: &mut KeyStore, wb: &mut Workbook, o: &Opts) -> Result<(), String> {
+    let ids: Vec<String> = ks.metadata().keys().cloned().collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let pass = passphrase(o)?;
+    for id in ids {
+        ks.unlock(&id, &pass).map_err(|e| format!("key '{id}': {e}"))?;
+    }
+    ks.reveal(wb)?;
+    wb.recalc();
+    Ok(())
+}
+
+/// Column letter (`B`) or 1-based number (`2`) -> zero-based index.
+fn column_arg(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(n) if n >= 1 => Ok(n - 1),
+        _ => aegis_core::value::col_index(&s.to_ascii_uppercase()).ok_or_else(|| format!("bad column '{s}' (use a letter like B or a number)")),
+    }
+}
+
+fn safe_file_name(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+fn as_grid(v: &Value) -> Vec<Vec<String>> {
+    match v {
+        Value::Array(a) => (0..a.rows).map(|r| a.row(r).iter().map(Value::display).collect()).collect(),
+        v => vec![vec![v.display()]],
+    }
+}
+
+fn render_value(v: &Value, max_rows: usize) -> String {
+    match v {
+        Value::Array(_) => render_grid(&as_grid(v), max_rows, false),
+        v => format!("{}\n", v.display()),
+    }
+}
+
+fn csv_of(v: &Value) -> String {
+    let mut out = String::new();
+    for row in as_grid(v) {
+        let cells: Vec<String> = row.iter().map(|c| if c.contains([',', '"', '\n']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.clone() }).collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Fixed-width table; long tables show the first and last rows.
+fn render_grid(grid: &[Vec<String>], max_rows: usize, headers: bool) -> String {
+    if grid.is_empty() {
+        return "(empty)\n".to_string();
+    }
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    let shown: Vec<(usize, &Vec<String>)> = if grid.len() > max_rows.max(4) {
+        let head = max_rows.max(4) - 2;
+        grid.iter().enumerate().take(head).chain(grid.iter().enumerate().skip(grid.len() - 2)).collect()
+    } else {
+        grid.iter().enumerate().collect()
+    };
+    let width = |s: &str| s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum::<usize>();
+    let label_w = if headers { (grid.len()).to_string().len() } else { 0 };
+    let mut w = vec![1usize; cols];
+    for (_, row) in &shown {
+        for (c, cell) in row.iter().enumerate() {
+            w[c] = w[c].max(width(cell).min(40));
+        }
+    }
+    let mut out = String::new();
+    if headers {
+        let _ = write!(out, "{:label_w$} ", "");
+        for (c, wc) in w.iter().enumerate() {
+            let name = aegis_core::value::col_name(c as u32);
+            let _ = write!(out, " {name:<wc$}");
+        }
+        out.push('\n');
+    }
+    let mut last = None;
+    for (r, row) in shown {
+        if let Some(prev) = last {
+            if r != prev + 1 {
+                let _ = writeln!(out, "  ... {} more rows ...", r - prev - 1);
+            }
+        }
+        last = Some(r);
+        if headers {
+            let _ = write!(out, "{:>label_w$} ", r + 1);
+        }
+        for (c, wc) in w.iter().enumerate() {
+            let cell = row.get(c).map(String::as_str).unwrap_or("");
+            let cell: String = if width(cell) > 40 { cell.chars().take(37).collect::<String>() + "..." } else { cell.to_string() };
+            let pad = wc.saturating_sub(width(&cell));
+            let numeric = cell.parse::<f64>().is_ok();
+            if numeric {
+                let _ = write!(out, " {}{cell}", " ".repeat(pad));
+            } else {
+                let _ = write!(out, " {cell}{}", " ".repeat(pad));
+            }
+        }
+        let trimmed = out.trim_end_matches(' ').len();
+        out.truncate(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_wide(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_loads_and_recalcs() {
+        let mut wb = load_script("[Data]\nA1: 2\nA2: =A1^10\nname k: 3\nB1: =k*A1\nOther!A1: =Data!A2+1\n").unwrap();
+        wb.recalc();
+        assert_eq!(wb.value_a1("Data", "A2").display(), "1024");
+        assert_eq!(wb.value_a1("Data", "B1").display(), "6");
+        assert_eq!(wb.value_a1("Other", "A1").display(), "1025");
+    }
+
+    #[test]
+    fn convert_round_trips_through_files() {
+        let dir = std::env::temp_dir().join(format!("aegis-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(p("m.txt"), "A1: 120 kg\nA2: 0.5 kg\nA3: =SUM(A1:A2)\nB1: kim@example.com\nB2: lee@example.com\n").unwrap();
+        for out in ["m.aegis", "m.xlsx", "m.csv"] {
+            run(&["convert".into(), p("m.txt"), p(out)]).unwrap();
+        }
+        let shown = run(&["open".into(), p("m.xlsx")]).unwrap();
+        assert!(shown.contains("120.5 kg"), "{shown}");
+        let shown = run(&["open".into(), p("m.aegis"), "--sheet".into(), "Sheet1".into()]).unwrap();
+        assert!(shown.contains("120.5 kg"), "{shown}");
+        let found = run(&["pii".into(), p("m.csv")]).unwrap();
+        assert!(found.contains("이메일"), "{found}");
+        assert_eq!(column_arg("B").unwrap(), 1);
+        assert_eq!(column_arg("3").unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn eval_command_prints_tables_and_reasons() {
+        let out = run(&["eval".into(), "=MINVERSE({2,0;0,4})".into()]).unwrap();
+        assert!(out.contains("0.5") && out.contains("0.25"), "{out}");
+        let out = run(&["eval".into(), "=LINSOLVE({1,2;2,4},{1;2})".into()]).unwrap();
+        assert!(out.contains("#NUM!") && out.contains("reason"), "{out}");
+    }
+}

@@ -85,3 +85,55 @@ jobs:
 
       - name: Test (unit suites + fuzz corpus)
         run: ctest --test-dir build --output-on-failure --timeout 1200
+
+  # Rust rewrite (R1): std-only core + STEM engine + CLI on Windows and Linux.
+  rust:
+    name: Rust workspace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: CLI smoke test
+        shell: bash
+        run: |
+          cargo run --release --locked -p aegis-cli -- template stem --rows 6
+          cargo run --release --locked -p aegis-cli -- eval '=BS.PRICE("call",100,100,1,0.05,0.2)'
+
+      - name: File and encryption smoke test
+        shell: bash
+        env:
+          AEGIS_PASSPHRASE: ci-smoke-passphrase
+        run: |
+          A=target/release/aegis
+          [ -f "$A.exe" ] && A="$A.exe"
+          mkdir -p smoke
+          printf 'A1: 120 kg\nA2: 0.5 kg\nA3: =SUM(A1:A2)\nB1: kim@example.com\nB2: lee@example.com\n' > smoke/m.txt
+          "$A" convert smoke/m.txt smoke/m.aegis
+          "$A" convert smoke/m.aegis smoke/m.xlsx
+          "$A" convert smoke/m.xlsx smoke/m.csv
+          "$A" pii smoke/m.csv | grep -q 'B'
+          "$A" encrypt smoke/m.aegis --sheet Sheet1 --col B --key ci
+          "$A" open smoke/m.aegis | grep -q '\*\*\*\*'
+          "$A" convert smoke/m.aegis smoke/plain.csv --include-decrypted
+          grep -q 'kim@example.com' smoke/plain.csv
+          "$A" audit smoke/m.aegis --format csv > /dev/null
