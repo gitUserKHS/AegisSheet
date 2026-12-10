@@ -45,6 +45,7 @@ pub const NAMES: &[&str] = &[
     "ATANH",
     "AVEDEV",
     "AVERAGE",
+    "AVG",
     "AVERAGEA",
     "AVERAGEIF",
     "AVERAGEIFS",
@@ -265,7 +266,27 @@ pub const NAMES: &[&str] = &[
     "YEAR",
 ];
 
+/// Fewest arguments of the functions whose bodies read their arguments by position; fewer give
+/// `#VALUE!` (Excel refuses such a formula).
+fn min_args(name: &str) -> usize {
+    match name {
+        "REPLACE" => 4,
+        "BINOM.DIST" | "DATE" | "DATEDIF" | "MID" | "NORM.DIST" | "NORM.INV" | "NORMDIST" | "NORMINV" | "STANDARDIZE" | "SUBSTITUTE" | "TIME" => 3,
+        "ATAN2" | "CHISQ.DIST" | "COMBIN" | "CONVERT_UNIT" | "DAYS" | "EDATE" | "EOMONTH" | "EXACT" | "EXPON.DIST" | "FIND" | "MOD" | "MROUND" | "PERMUT"
+        | "POISSON.DIST" | "POWER" | "QUOTIENT" | "REPT" | "SEARCH" | "T.DIST" | "T.DIST.2T" | "T.INV" | "T.INV.2T" | "TEXT" | "TEXTAFTER" | "TEXTBEFORE" => 2,
+        "ABS" | "ACOS" | "ACOSH" | "ASIN" | "ASINH" | "ATAN" | "ATANH" | "CEILING" | "CEILING.MATH" | "CHAR" | "CODE" | "COS" | "COSH" | "DATEVALUE"
+        | "DAY" | "DEGREES" | "EVEN" | "EXP" | "FACT" | "FLOOR" | "FLOOR.MATH" | "HOUR" | "INT" | "ISEVEN" | "ISODD" | "LEFT" | "LEN" | "LN" | "LOG"
+        | "LOG10" | "LOWER" | "MINUTE" | "MONTH" | "N" | "NORM.S.DIST" | "NORM.S.INV" | "NORMSDIST" | "NORMSINV" | "ODD" | "PROPER" | "RADIANS" | "RIGHT"
+        | "ROUND" | "ROUNDDOWN" | "ROUNDUP" | "SECOND" | "SIGN" | "SIN" | "SINH" | "SQRT" | "STRIP_UNIT" | "T" | "TAN" | "TANH" | "TIMEVALUE" | "TRIM"
+        | "TRUNC" | "UNICHAR" | "UNICODE" | "UNIT" | "UPPER" | "VALUE" | "WEEKDAY" | "XIRR" | "YEAR" => 1,
+        _ => 0,
+    }
+}
+
 pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
+    if a.len() < min_args(name) {
+        return Some(Value::err(ErrorCode::Value));
+    }
     Some(match name {
         // ---- logical ----
         "IF" => w(f_if(ev, a)),
@@ -325,7 +346,8 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "ROWS" | "COLUMNS" => w(ev_array1(ev, a).map(|arr| Value::int(if name == "ROWS" { arr.rows } else { arr.cols } as i64))),
         // ---- aggregates ----
         "SUM" => w(sum(ev, a)),
-        "AVERAGE" => w(average(ev, a)),
+        "AVERAGE" | "AVG" => w(average(ev, a)),
+        "CONVERT_FX" => w(f_convert_fx(ev, a)),
         "AVERAGEA" => w(stat_list(ev, a, true, |x| Ok(x.iter().sum::<f64>() / x.len().max(1) as f64))),
         "MIN" | "MAX" => w(minmax(ev, a, name == "MAX")),
         "MINA" | "MAXA" => w(stat_list(
@@ -1236,6 +1258,65 @@ fn f_choose(ev: &mut Evaluator, a: &[Expr]) -> R {
     Ok(ev.eval(&a[k]))
 }
 
+/// `CONVERT_FX(amount, "USD", "KRW", [date])` with the workbook's exchange-rate table.
+fn f_convert_fx(ev: &mut Evaluator, a: &[Expr]) -> R {
+    arity(a, 3, 4)?;
+    let mut amount = match ev.scalar(&a[0]) {
+        Value::Empty => Value::int(0),
+        t @ Value::Text(_) => match ops::coerce_numeric_text(&t) {
+            v if v.is_numeric() => v,
+            _ => return Err(ErrorCode::Value),
+        },
+        Value::Error(e) => return Err(e),
+        v => v,
+    };
+    if !amount.is_numeric() {
+        return Err(ErrorCode::Value);
+    }
+    let code = |v: Value| -> Result<[u8; 3], ErrorCode> {
+        match v {
+            Value::Text(s) => crate::unit::parse_currency(s.trim()).ok_or(ErrorCode::Value),
+            Value::Error(e) => Err(e),
+            _ => Err(ErrorCode::Value),
+        }
+    };
+    let from = code(ev.scalar(&a[1]))?;
+    let to = code(ev.scalar(&a[2]))?;
+    if let Some(u) = amount.unit() {
+        if !(u.is_pure_currency() && u.currency == Some(from)) {
+            return Err(ErrorCode::Unit);
+        }
+    }
+    let on = match a.get(3).map(|e| ev.scalar(e)) {
+        None | Some(Value::Empty) => None,
+        Some(v) => Some(to_date(&v)?),
+    };
+    amount = amount.with_unit(Some(Arc::new(crate::unit::Unit::currency_unit(from))));
+    if from == to {
+        return Ok(amount);
+    }
+    let fx = ev.host.fx().ok_or(ErrorCode::NA)?;
+    convert_currency(&amount, from, to, fx, on).ok_or(ErrorCode::NA)
+}
+
+/// Converts a numeric value between currencies; exact amounts stay exact, doubles stay doubles.
+pub fn convert_currency(amount: &Value, from: [u8; 3], to: [u8; 3], fx: &crate::fx::FxTable, on: Option<IsoDate>) -> Option<Value> {
+    let unit = Some(Arc::new(crate::unit::Unit::currency_unit(to)));
+    match amount {
+        Value::Double(x, _) => {
+            if let Some(c) = Decimal128::from_f64(*x).and_then(|d| fx.convert(d, from, to, on).ok()) {
+                return Some(Value::Double(c.amount.to_f64(), unit));
+            }
+            let per = fx.convert(Decimal128::from_i64(1_000_000_000), from, to, on).ok()?;
+            Some(Value::Double(x * (per.amount.to_f64() / 1e9), unit))
+        }
+        v => {
+            let c = fx.convert(v.as_decimal()?, from, to, on).ok()?;
+            Some(Value::Decimal(c.amount, unit))
+        }
+    }
+}
+
 fn f_let(ev: &mut Evaluator, a: &[Expr]) -> R {
     if a.len() < 3 || a.len() % 2 == 0 {
         return Err(ErrorCode::Value);
@@ -1246,8 +1327,12 @@ fn f_let(ev: &mut Evaluator, a: &[Expr]) -> R {
             ev.pop_locals(pushed);
             return Err(ErrorCode::Value);
         };
-        let v = ev.eval(&pair[1]);
-        ev.push_local(n, v);
+        if matches!(&pair[1], Expr::Call(f, _) if f == "LAMBDA") {
+            ev.push_lambda(n, &pair[1]);
+        } else {
+            let v = ev.eval(&pair[1]);
+            ev.push_local(n, v);
+        }
         pushed += 1;
     }
     let r = ev.eval(&a[a.len() - 1]);

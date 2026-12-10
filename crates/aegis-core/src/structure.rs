@@ -4,6 +4,7 @@
 //! rewritten so it keeps pointing at the same data.
 
 use crate::formula::rewrite::{self, Axis, LAST_COL, LAST_ROW};
+use crate::pivot;
 use crate::present::CondKind;
 use crate::value::{col_name, CellCoord};
 use crate::workbook::{ColumnSchema, Workbook};
@@ -73,6 +74,8 @@ impl Workbook {
                 return Err("Inserting would push data off the end of the sheet".into());
             }
         }
+        self.check_pivots(&target, axis, at, count)?;
+        self.shift_pivots(&target, axis, at, count);
         let move_coord = |c: CellCoord| crate::present::shift_coord(c, axis, at, count);
         let sh = &mut self.sheets[si];
         sh.cells = std::mem::take(&mut sh.cells).into_iter().filter_map(|(k, v)| Some((move_coord(k)?, v))).collect();
@@ -116,6 +119,92 @@ impl Workbook {
         Ok(())
     }
 
+    /// Refuses an insert or delete that would cut through a pivot result or remove a row or
+    /// column a pivot needs (as the C++ app does).
+    fn check_pivots(&self, target: &str, axis: Axis, at: u64, count: i64) -> Result<(), String> {
+        let insert = count > 0;
+        let n = count.unsigned_abs();
+        for sh in &self.sheets {
+            for p in pivot::pivots(sh) {
+                let (o0, o1) = if axis == Axis::Rows { (p.output.r0, p.output.r1) } else { (p.output.c0 as u64, p.output.c1 as u64) };
+                let hits_output = if insert { at > o0 && at <= o1 } else { at <= o1 && at + n > o0 };
+                if sh.name.eq_ignore_ascii_case(target) && hits_output {
+                    return Err("Cannot change part of a pivot table".into());
+                }
+                if !insert && p.source_sheet.eq_ignore_ascii_case(target) {
+                    let gone = |line: u64| line >= at && line < at + n;
+                    let needed = match axis {
+                        Axis::Rows => gone(p.source.r0) || (p.source.r1 - p.source.r0 == 1 && gone(p.source.r1)),
+                        Axis::Cols => gone(p.group_col as u64) || gone(p.value_col as u64),
+                    };
+                    if needed {
+                        return Err("This row or field is required by a pivot table".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves pivot sources and results after rows or columns of `target` moved.
+    fn shift_pivots(&mut self, target: &str, axis: Axis, at: u64, count: i64) {
+        let last = if axis == Axis::Rows { LAST_ROW } else { LAST_COL as u64 };
+        for sh in &mut self.sheets {
+            let here = sh.name.eq_ignore_ascii_case(target);
+            let mut list = pivot::pivots(sh);
+            let mut changed = false;
+            for p in &mut list {
+                if p.source_sheet.eq_ignore_ascii_case(target) {
+                    if let Some(a) = p.source.shifted(axis, at, count) {
+                        p.source = a;
+                    }
+                    if axis == Axis::Cols {
+                        for c in [&mut p.group_col, &mut p.value_col] {
+                            if let Some(v) = rewrite::shift_line(*c as u64, at, count, last) {
+                                *c = v as u32;
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                if here {
+                    if let Some(a) = p.output.shifted(axis, at, count) {
+                        p.output = a;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                pivot::set_pivots(sh, &list);
+            }
+        }
+    }
+
+    /// Renames column `col` of `sheet` (its schema name); structured references follow it.
+    pub fn rename_column(&mut self, sheet: &str, col: u32, new: &str) -> Result<(), String> {
+        let new = new.trim();
+        if new.is_empty() || new.chars().count() > 255 {
+            return Err("Column names have 1 to 255 characters".into());
+        }
+        let si = self.sheet_index(sheet).ok_or_else(|| format!("Sheet not found: {sheet}"))?;
+        if col > LAST_COL {
+            return Err("The column is outside the sheet".into());
+        }
+        let sh = &self.sheets[si];
+        if sh.columns.iter().enumerate().any(|(i, c)| i as u32 != col && c.name.eq_ignore_ascii_case(new)) {
+            return Err(format!("Column name already used: {new}"));
+        }
+        let old = sh.columns.get(col as usize).map(|c| c.name.clone()).unwrap_or_else(|| col_name(col));
+        let target = sh.name.clone();
+        self.sheets[si].column_mut(col).name = new.to_string();
+        if !old.eq_ignore_ascii_case(new) {
+            self.rewrite_formulas(|text, host| rewrite::rename_column(text, host, &target, &old, new));
+        }
+        self.dirty = true;
+        self.recalc();
+        Ok(())
+    }
+
     /// Renames a sheet; formulas, names and the edit history follow it.
     pub fn rename_sheet(&mut self, old: &str, new: &str) -> Result<(), String> {
         let new = new.trim();
@@ -139,6 +228,15 @@ impl Workbook {
             return Ok(());
         }
         self.sheets[si].name = new.to_string();
+        for sh in &mut self.sheets {
+            let mut list = pivot::pivots(sh);
+            if list.iter().any(|p| p.source_sheet.eq_ignore_ascii_case(&old_exact)) {
+                for p in list.iter_mut().filter(|p| p.source_sheet.eq_ignore_ascii_case(&old_exact)) {
+                    p.source_sheet = new.to_string();
+                }
+                pivot::set_pivots(sh, &list);
+            }
+        }
         self.rewrite_formulas(|text, _| rewrite::rename_sheet(text, &old_exact, new));
         self.history.rename_sheet_refs(&old_exact, new);
         self.dirty = true;

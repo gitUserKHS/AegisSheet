@@ -223,6 +223,8 @@ pub struct Workbook {
     pub wasm: crate::wasm::WasmSandbox,
     /// Microseconds each formula took in the last recalculation (Formula X-Ray bottlenecks)
     pub(crate) eval_us: HashMap<(usize, CellCoord), f64>,
+    /// Exchange rates `CONVERT_FX` uses
+    pub fx: crate::fx::FxTable,
 }
 
 /// Formula node identity in the dependency graph.
@@ -665,6 +667,19 @@ impl Workbook {
             }
             rects.push((rs, r0, c0, r1, c1));
         });
+        expr.visit(&mut |e| {
+            if let Expr::Struct(s) = e {
+                let rs = match &s.table {
+                    Some(t) => self.sheet_index(t),
+                    None => Some(si),
+                };
+                if let Some(rs) = rs {
+                    if let Some(c) = self.column_index(&self.sheets[rs].name, &s.column) {
+                        rects.push((rs, 0, c, u64::MAX, c));
+                    }
+                }
+            }
+        });
         let mut names = Vec::new();
         expr.visit_names(&mut |n| names.push(n.to_uppercase()));
         for n in names {
@@ -822,11 +837,57 @@ impl Host for Workbook {
     fn wasm_call(&self, module: &str, func: &str, args: &[Value]) -> Value {
         self.wasm.formula_call(module, func, args)
     }
+
+    fn fx(&self) -> Option<&crate::fx::FxTable> {
+        Some(&self.fx)
+    }
+
+    fn column_index(&self, sheet: &str, name: &str) -> Option<u32> {
+        self.sheet(sheet)?.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|i| i as u32)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lambda_structured_refs_avg_and_fx() {
+        let mut wb = book(&[
+            ("A1", "Qty"),
+            ("A2", "2"),
+            ("A3", "3"),
+            ("B2", "=[@Qty]*10"),
+            ("B3", "=[@Qty]*10"),
+            ("C1", "=SUM([Qty])"),
+            ("C2", "=LAMBDA(x,y,x*y+1)(3,4)"),
+            ("C3", "=LET(sq,LAMBDA(n,n*n),sq(5)+sq(2))"),
+            ("C4", "=dbl(21)"),
+            ("C5", "=AVG(A2:A3)"),
+            ("C6", "=LAMBDA(x,x)"),
+            ("D1", "=CONVERT_FX(2,\"USD\",\"KRW\")"),
+            ("D2", "=CONVERT_FX(5,\"KRW\",\"KRW\")"),
+            ("D3", "=CONVERT_FX(1,\"USD\",\"EUR\")"),
+        ]);
+        wb.sheet_mut("Sheet1").unwrap().column_mut(0).name = "Qty".into();
+        wb.define_name("dbl", "=LAMBDA(_xlpm.v,_xlpm.v*2)").unwrap();
+        wb.fx = crate::fx::FxTable::parse_text("2026-01-31 USD KRW 1350.25").unwrap();
+        wb.recalc();
+        assert_eq!(v(&wb, "B3"), "30");
+        assert_eq!(v(&wb, "C1"), "5");
+        assert_eq!(v(&wb, "C2"), "13");
+        assert_eq!(v(&wb, "C3"), "29");
+        assert_eq!(v(&wb, "C4"), "42");
+        assert_eq!(v(&wb, "C5"), "2.5");
+        assert_eq!(v(&wb, "C6"), "#CALC!");
+        assert!(v(&wb, "D1").starts_with("2700.5"), "{}", v(&wb, "D1"));
+        assert!(v(&wb, "D2").starts_with('5'));
+        assert_eq!(v(&wb, "D3"), "#N/A");
+        // the column total follows a changed input
+        wb.set_a1("Sheet1", "A3", "10").unwrap();
+        wb.recalc();
+        assert_eq!(v(&wb, "C1"), "12");
+    }
 
     fn book(cells: &[(&str, &str)]) -> Workbook {
         let mut wb = Workbook::new();

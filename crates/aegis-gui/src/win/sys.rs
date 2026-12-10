@@ -53,7 +53,7 @@ pub fn error(hwnd: HWND, text: &str) {
 }
 
 /// Filter entries are (label, "*.a;*.b").
-fn file_dialog(hwnd: HWND, save: bool, filters: &[(&str, &str)], default_ext: &str, initial: Option<&str>) -> Option<PathBuf> {
+pub fn file_dialog(hwnd: HWND, save: bool, filters: &[(&str, &str)], default_ext: &str, initial: Option<&str>) -> Option<PathBuf> {
     let mut filter: Vec<u16> = Vec::new();
     for (label, pat) in filters {
         filter.extend(label.encode_utf16().chain([0]));
@@ -108,7 +108,13 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
 }
 
 pub fn save_dialog(hwnd: HWND, initial: Option<&str>) -> Option<PathBuf> {
-    file_dialog(hwnd, true, &[("AegisSheet (*.aegis)", "*.aegis"), ("Excel (*.xlsx)", "*.xlsx"), ("CSV, 현재 시트 (*.csv)", "*.csv")], "aegis", initial)
+    file_dialog(
+        hwnd,
+        true,
+        &[("AegisSheet (*.aegis)", "*.aegis"), ("Excel (*.xlsx)", "*.xlsx"), ("Excel 매크로 사용 (*.xlsm)", "*.xlsm"), ("CSV, 현재 시트 (*.csv)", "*.csv")],
+        "aegis",
+        initial,
+    )
 }
 
 // ---- a small modal text prompt ------------------------------------------------------------------

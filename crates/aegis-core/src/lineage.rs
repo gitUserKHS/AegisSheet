@@ -531,6 +531,7 @@ fn trace_expr(ev: &mut Evaluator, e: &Expr, out: &mut Vec<TraceStep>, truncated:
         Expr::Ref(r) => ("LoadCell".into(), ref_label(r)),
         Expr::Spill(r) => ("LoadSpill".into(), format!("{}#", ref_label(r))),
         Expr::Name(n) => ("LoadName".into(), n.clone()),
+        Expr::Struct(s) => (if s.at { "LoadRangeAt" } else { "LoadRange" }.into(), format!("{}[{}]", s.table.as_deref().unwrap_or(""), s.column)),
         Expr::Neg(_) => ("Neg".into(), String::new()),
         Expr::Percent(_) => ("Percent".into(), String::new()),
         Expr::Bin(op, _, _) => {

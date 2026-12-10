@@ -259,6 +259,7 @@ impl App {
         let g = &self.gfx;
         let v = &self.view;
         g.clear(p.bg);
+        self.ui.hits.borrow_mut().clear();
 
         self.paint_toolbar(&l);
         // formula bar strip
@@ -266,6 +267,8 @@ impl App {
         let fx = 6.0 + NAME_W;
         g.text("fx", Font::UiCenter, fx + 4.0, TOOL_H + 6.0, fx + 30.0, TOOL_H + 30.0, if self.mode == Mode::Ready { p.muted } else { p.accent });
         g.line(0.0, TOP - 0.5, l.w, TOP - 0.5, p.strong, 1.0);
+        self.paint_kpi(&l);
+        self.paint_banner(&l);
 
         let cols = v.visible_cols(l.cells_w);
         let rows = v.visible_rows(l.cells_h);
@@ -273,12 +276,15 @@ impl App {
         let (fr, fc) = v.frozen();
 
         // column headers
-        g.fill(0.0, TOP, l.w - SB, l.cells_y, p.header, 1.0);
+        let (top, hdr1) = (l.top, l.top + COL_HDR_H);
+        let gx1 = l.panel_x - SB;
+        g.push_clip(0.0, top, gx1, l.cells_y);
+        g.fill(0.0, top, gx1, l.cells_y, p.header, 1.0);
         for (i, &(c, x, w)) in cols.iter().enumerate() {
             let x0 = l.cells_x + x;
             let on = c >= sel.c0 && c <= sel.c1;
             if on {
-                g.fill(x0, TOP, x0 + w, l.cells_y, p.header_sel, 1.0);
+                g.fill(x0, top, x0 + w, l.cells_y, p.header_sel, 1.0);
                 g.line(x0, l.cells_y - 1.0, x0 + w, l.cells_y - 1.0, p.sel_border, 2.0);
             }
             let sch = v.sheet().column(c);
@@ -291,14 +297,16 @@ impl App {
                     label.push_str(" 🔒");
                 }
             }
-            g.text(&label, Font::Header, x0 + 2.0, TOP, x0 + w - 2.0, l.cells_y, if on { p.text } else { p.muted });
+            g.text(&label, Font::Header, x0 + 2.0, top, x0 + w - 2.0, hdr1, if on { p.text } else { p.muted });
+            self.paint_profile_header(&l, c, x0, w);
             // a hidden column before this one
             let hidden_before = c > 0 && v.col_hidden(c - 1) && (i == 0 || cols[i - 1].0 != c - 1);
-            g.line(x0 + w - 0.5, TOP + 4.0, x0 + w - 0.5, l.cells_y, p.strong, 1.0);
+            g.line(x0 + w - 0.5, top + 4.0, x0 + w - 0.5, l.cells_y, p.strong, 1.0);
             if hidden_before {
-                g.line(x0 + 1.0, TOP + 3.0, x0 + 1.0, l.cells_y - 3.0, p.accent, 2.0);
+                g.line(x0 + 1.0, top + 3.0, x0 + 1.0, l.cells_y - 3.0, p.accent, 2.0);
             }
         }
+        g.pop_clip();
         // row headers
         g.fill(0.0, l.cells_y, l.cells_x, l.grid_bottom, p.header, 1.0);
         for (i, &(r, y, rh)) in rows.iter().enumerate() {
@@ -330,8 +338,9 @@ impl App {
                 g.line(4.0, y0 + 1.0, l.cells_x - 4.0, y0 + 1.0, p.accent, 2.0);
             }
         }
-        g.line(l.cells_x - 0.5, TOP, l.cells_x - 0.5, l.grid_bottom, p.strong, 1.0);
-        g.line(0.0, l.cells_y - 0.5, l.w - SB, l.cells_y - 0.5, p.strong, 1.0);
+        g.line(l.cells_x - 0.5, top, l.cells_x - 0.5, l.grid_bottom, p.strong, 1.0);
+        g.line(0.0, l.cells_y - 0.5, gx1, l.cells_y - 0.5, p.strong, 1.0);
+        self.paint_outline(&l, &rows, false);
 
         // cells
         let (cx1, cy1) = (l.cells_x + l.cells_w, l.cells_y + l.cells_h);
@@ -403,6 +412,8 @@ impl App {
                 }
             }
         }
+        self.paint_outline(&l, &rows, true);
+        self.paint_outliers(&l, &rows, &cols);
         // selection tint (not over the active cell or its merged block)
         let active = v.merge_at(v.cursor).unwrap_or(Area::cell(v.cursor));
         for &(r, y, rh) in rows.iter().filter(|r| r.0 >= sel.r0 && r.0 <= sel.r1) {
@@ -469,10 +480,15 @@ impl App {
                 draw_chart(g, &p, ch, &data, x, y, w, h, self.chart_sel == Some(i));
             }
         }
+        self.paint_xray(&l);
+        self.paint_tag(&l);
         g.pop_clip();
         // corner box
-        g.fill(0.0, TOP, l.cells_x, l.cells_y, p.header, 1.0);
-        g.line(l.cells_x - 0.5, TOP, l.cells_x - 0.5, l.cells_y, p.strong, 1.0);
+        g.fill(0.0, top, l.cells_x, l.cells_y, p.header, 1.0);
+        g.line(l.cells_x - 0.5, top, l.cells_x - 0.5, l.cells_y, p.strong, 1.0);
+        if self.painter.is_some() {
+            g.text("🖌", Font::UiCenter, 0.0, top, l.cells_x, l.cells_y, p.accent);
+        }
 
         // sheet tabs
         let ty = l.grid_bottom;
@@ -506,6 +522,7 @@ impl App {
         let plus = (x + 4.0, x + 30.0);
         g.text("+", Font::UiBold, plus.0, ty + 1.0, plus.1, ty + TAB_H - 3.0, p.muted);
 
+        self.paint_panel(&l);
         // status bar
         let sy = l.h - STATUS_H;
         g.fill(0.0, sy, l.w, l.h, p.panel, 1.0);
@@ -524,6 +541,7 @@ impl App {
         let rw = self.gfx.measure(&right, Font::UiRight) + 20.0;
         g.text(&self.status, Font::Ui, 70.0, sy, (l.w - rw).max(80.0), l.h, if self.status_err { p.red } else { p.text });
         g.text(&right, Font::UiRight, l.w - rw, sy, l.w - 10.0, l.h, p.text);
+        self.paint_assist(&l);
         self.gfx.end()?;
         self.tabs = tabs;
         self.plus_tab = plus;
@@ -551,6 +569,7 @@ impl App {
                 super::menus::ID_WRAP => st.wrap,
                 super::menus::ID_MERGE => self.view.merge_at(self.view.cursor).is_some(),
                 super::menus::ID_FILTER => self.view.look().filter.is_some(),
+                super::assist::ID_PAINTER => self.painter.is_some(),
                 _ => false,
             };
             if on {
@@ -594,6 +613,15 @@ impl App {
                         let bx = cx - 7.0 + k as f32 * 5.5;
                         g.fill(bx, cy + 7.0 - hgt, bx + 4.0, cy + 7.0, SERIES_COLORS[k], 1.0);
                     }
+                }
+                Glyph::Painter => {
+                    // a paint brush: the bristles, the ferrule and the handle
+                    g.fill(cx - 7.0, cy - 8.0, cx + 5.0, cy - 2.0, self.last_fill, 1.0);
+                    g.frame(cx - 7.0, cy - 8.0, cx + 5.0, cy - 2.0, p.text, 1.0);
+                    g.line(cx + 5.0, cy - 5.0, cx + 8.0, cy - 5.0, p.text, 1.2);
+                    g.line(cx + 8.0, cy - 5.0, cx + 8.0, cy, p.text, 1.2);
+                    g.line(cx + 8.0, cy, cx - 1.0, cy + 1.0, p.text, 1.2);
+                    g.fill(cx - 2.5, cy + 1.0, cx + 0.5, cy + 9.0, p.text, 1.0);
                 }
                 Glyph::Text(t) => g.text(t, Font::UiCenter, x0, y0, x1, y1, p.text),
                 Glyph::Sep => {}

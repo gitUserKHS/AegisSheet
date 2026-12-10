@@ -1,8 +1,9 @@
 //! Opening and saving workbooks by file extension, as the `aegis` command line does.
 
-use aegis_core::Workbook;
+use aegis_core::{StrongType, Workbook};
 use aegis_io::{aegis, csv, jsonl, xlsx};
 use aegis_security::KeyStore;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const MAX_FILE_BYTES: u64 = 4 << 30;
@@ -11,11 +12,65 @@ fn ext(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
-/// Loads a file; returns the workbook and notes worth showing (warnings, locked cells ...).
-pub fn load(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), String> {
+pub fn is_csv(path: &Path) -> bool {
+    ext(path) == "csv"
+}
+
+/// The sheet name a file imports into (its name without the extension).
+pub fn sheet_name_for(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Sheet1");
     let sheet: String = stem.chars().filter(|c| !"[]:*?/\\".contains(*c)).take(31).collect();
-    let sheet = if sheet.trim().is_empty() { "Sheet1".to_string() } else { sheet };
+    if sheet.trim().is_empty() {
+        "Sheet1".to_string()
+    } else {
+        sheet
+    }
+}
+
+/// The first rows of a CSV file, for the import options.
+pub fn csv_preview(path: &Path, rows: usize) -> Vec<Vec<String>> {
+    let Ok(bytes) = aegis_security::fs::read_limited(path, MAX_FILE_BYTES) else { return Vec::new() };
+    let head = &bytes[..bytes.len().min(64 << 10)];
+    let text = match std::str::from_utf8(head) {
+        Ok(t) => t.to_string(),
+        Err(e) => String::from_utf8_lossy(&head[..e.valid_up_to()]).into_owned(),
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    let mut out = csv::parse_records(text, &csv::ImportOptions::default()).unwrap_or_default();
+    out.truncate(rows);
+    out
+}
+
+/// `1=Text, 3=Decimal128` (1-based columns) -> zero-based column types.
+pub fn parse_column_types(text: &str) -> Result<BTreeMap<u32, StrongType>, String> {
+    let mut out = BTreeMap::new();
+    for part in text.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (col, ty) = part.split_once('=').ok_or_else(|| format!("'{part}': 열번호=형식 으로 쓰세요 (예: 1=Text)"))?;
+        let col: u32 = col.trim().parse().ok().filter(|c| (1..=1024).contains(c)).ok_or_else(|| format!("'{part}': 열 번호는 1~1024입니다"))?;
+        let ty = StrongType::parse(ty).ok_or_else(|| format!("'{part}': 형식은 Text, Int64, Double, Decimal128, ISO-Date, Bool 중 하나입니다"))?;
+        if out.insert(col - 1, ty).is_some() {
+            return Err(format!("{col}열이 두 번 나옵니다"));
+        }
+    }
+    Ok(out)
+}
+
+/// Imports a CSV file into a new workbook with the given options.
+pub fn load_csv(path: &Path, sheet: &str, opts: &csv::ImportOptions) -> Result<(Workbook, Vec<String>), String> {
+    let bytes = aegis_security::fs::read_limited(path, MAX_FILE_BYTES)?;
+    let mut wb = Workbook::empty();
+    let rep = csv::import(&mut wb, sheet, &bytes, opts)?;
+    let mut notes = rep.warnings;
+    if rep.converted_from_ansi {
+        notes.insert(0, "UTF-8이 아니어서 ANSI(CP949)로 읽었습니다".into());
+    }
+    wb.recalc();
+    Ok((wb, notes))
+}
+
+/// Loads a file; returns the workbook and notes worth showing (warnings, locked cells ...).
+pub fn load(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), String> {
+    let sheet = sheet_name_for(path);
     let (mut wb, notes) = match ext(path).as_str() {
         "aegis" => {
             let (wb, rep) = aegis::load(path, ks)?;
@@ -67,8 +122,8 @@ pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str) -> Result<St
             aegis::save(wb, ks, path, aegis::Version::V3)?;
             Ok("saved".into())
         }
-        "xlsx" => {
-            let (bytes, rep) = xlsx::export(wb, &xlsx::ExportOptions { include_decrypted: false })?;
+        e @ ("xlsx" | "xlsm") => {
+            let (bytes, rep) = xlsx::export(wb, &xlsx::ExportOptions { macro_enabled: e == "xlsm", ..Default::default() })?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
             Ok(rep.warnings.first().cloned().unwrap_or_else(|| "exported to Excel".into()))
         }
@@ -77,13 +132,34 @@ pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str) -> Result<St
             aegis_security::fs::atomic_write(path, text.as_bytes(), None)?;
             Ok(if wb.sheets().len() > 1 { format!("saved sheet '{sheet}' only (CSV holds one sheet)") } else { "saved".into() })
         }
-        e => Err(format!("AegisSheet cannot write '.{e}' files (use .aegis, .xlsx or .csv)")),
+        e => Err(format!("AegisSheet cannot write '.{e}' files (use .aegis, .xlsx, .xlsm or .csv)")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_options_helpers() {
+        let t = parse_column_types("1=Text, 3 = decimal128").unwrap();
+        assert_eq!(t.get(&0), Some(&StrongType::String));
+        assert_eq!(t.get(&2), Some(&StrongType::Decimal128));
+        assert!(parse_column_types("0=Text").is_err());
+        assert!(parse_column_types("1=Text,1=Bool").is_err());
+        assert!(parse_column_types("x").is_err());
+        assert!(parse_column_types("").unwrap().is_empty());
+        assert_eq!(sheet_name_for(Path::new("C:/d/a[1].csv")), "a1");
+        let dir = std::env::temp_dir().join(format!("aegis-gui-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.csv");
+        std::fs::write(&f, "\u{feff}id,qty\n007,3\n008,4\n").unwrap();
+        assert_eq!(csv_preview(&f, 2), vec![vec!["id".to_string(), "qty".into()], vec!["007".into(), "3".into()]]);
+        let opts = csv::ImportOptions { column_types: parse_column_types("1=Text").unwrap(), ..Default::default() };
+        let (wb, _) = load_csv(&f, "P", &opts).unwrap();
+        assert_eq!(wb.sheet("P").unwrap().value(aegis_core::CellCoord::new(0, 0)).display(), "007");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trip_by_extension() {

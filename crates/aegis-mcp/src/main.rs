@@ -149,11 +149,7 @@ fn run() -> Result<(), (i32, String)> {
         let stamp = Mutex::new(std::fs::metadata(&path).and_then(|m| m.modified()).ok());
         let is_xlsx = matches!(ext(&path).as_str(), "xlsx" | "xlsm");
         server.set_persist(move |gk| {
-            let bytes = if is_xlsx {
-                xlsx::export(&gk.wb, &xlsx::ExportOptions { include_decrypted: false })?.0
-            } else {
-                aegis::to_bytes(&gk.wb, &gk.ks, aegis_version)?
-            };
+            let bytes = if is_xlsx { xlsx::export(&gk.wb, &xlsx::ExportOptions::default())?.0 } else { aegis::to_bytes(&gk.wb, &gk.ks, aegis_version)? };
             let mut stamp = stamp.lock().unwrap_or_else(|e| e.into_inner());
             aegis_security::fs::atomic_write(&path, &bytes, *stamp)?;
             *stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok().or(Some(SystemTime::now()));

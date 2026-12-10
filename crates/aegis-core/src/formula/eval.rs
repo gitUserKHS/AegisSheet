@@ -1,7 +1,7 @@
 //! Tree-walking formula evaluator over a `Host` (the workbook), with argument helpers shared
 //! by the function library.
 
-use super::parser::{parse_formula, BinOp, Expr, RefExpr};
+use super::parser::{parse_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INVOKE};
 use super::{functions, ops, stem};
 use crate::date::IsoDate;
 use crate::value::{Array, CellCoord, ErrorCode, Value};
@@ -32,6 +32,14 @@ pub trait Host {
     fn wasm_call(&self, _module: &str, _func: &str, _args: &[Value]) -> Value {
         Value::err(ErrorCode::Security)
     }
+    /// Index of the column whose schema name is `name` (structured references).
+    fn column_index(&self, _sheet: &str, _name: &str) -> Option<u32> {
+        None
+    }
+    /// The workbook's exchange rates (`CONVERT_FX`); hosts without a table give #N/A.
+    fn fx(&self) -> Option<&crate::fx::FxTable> {
+        None
+    }
 }
 
 pub type R = Result<Value, ErrorCode>;
@@ -41,6 +49,8 @@ pub struct Evaluator<'h> {
     pub sheet: String,
     pub cell: Option<CellCoord>,
     locals: Vec<(String, Value)>,
+    /// LAMBDA bindings: name, the LAMBDA call node, index of its slot in `locals`
+    lambdas: Vec<(String, Arc<Expr>, usize)>,
     names_in_use: Vec<String>,
     depth: usize,
 }
@@ -66,7 +76,7 @@ impl Rect {
 
 impl<'h> Evaluator<'h> {
     pub fn new(host: &'h dyn Host, sheet: &str, cell: Option<CellCoord>) -> Evaluator<'h> {
-        Evaluator { host, sheet: sheet.to_string(), cell, locals: Vec::new(), names_in_use: Vec::new(), depth: 0 }
+        Evaluator { host, sheet: sheet.to_string(), cell, locals: Vec::new(), lambdas: Vec::new(), names_in_use: Vec::new(), depth: 0 }
     }
 
     /// Evaluates an expression; the result may be an array.
@@ -91,6 +101,10 @@ impl<'h> Evaluator<'h> {
                 Err(e) => Value::Error(e),
             },
             Expr::Name(n) => self.eval_name(n),
+            Expr::Struct(s) => match self.struct_ref(s) {
+                Ok(r) => self.eval_ref(&r),
+                Err(e) => Value::Error(e),
+            },
             Expr::Neg(a) => {
                 let v = self.eval(a);
                 ops::lift1(&v, &ops::neg)
@@ -98,6 +112,26 @@ impl<'h> Evaluator<'h> {
             Expr::Percent(a) => {
                 let v = self.eval(a);
                 ops::lift1(&v, &ops::percent)
+            }
+            Expr::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) if self.host.fx().is_some_and(|t| !t.rates().is_empty()) => {
+                let x = self.eval(a);
+                let y = self.eval(b);
+                let fx = self.host.fx();
+                let sub = *op == BinOp::Sub;
+                // KRW + USD: the right side is converted into the left side's currency
+                ops::lift2(&x, &y, &move |p, q| {
+                    let (p, q) = (ops::coerce_numeric_text(p), ops::coerce_numeric_text(q));
+                    if let (Some(fx), Some(u), Some(w)) = (fx, p.unit().filter(|u| u.is_pure_currency()), q.unit().filter(|u| u.is_pure_currency())) {
+                        if let (Some(cp), Some(cq)) = (u.currency, w.currency) {
+                            if cp != cq && p.is_numeric() && q.is_numeric() {
+                                if let Some(c) = super::functions::convert_currency(&q, cq, cp, fx, None) {
+                                    return ops::add_sub(&p, &c, sub);
+                                }
+                            }
+                        }
+                    }
+                    ops::add_sub(&p, &q, sub)
+                })
             }
             Expr::Bin(op, a, b) => {
                 let x = self.eval(a);
@@ -123,12 +157,26 @@ impl<'h> Evaluator<'h> {
                 Value::array(Array::new(r, c, data))
             }
             Expr::Call(name, args) if name == "WASM" || name.starts_with("WASM.") => self.eval_wasm(name, args),
+            Expr::Call(name, _) if name == "LAMBDA" => Value::err(ErrorCode::Calc),
+            Expr::Call(name, args) if name == INVOKE => match args.split_first() {
+                Some((callee, rest)) => match self.lambda_of(callee) {
+                    Some(lam) => self.invoke(&lam, rest),
+                    None => Value::err(ErrorCode::Value),
+                },
+                None => Value::err(ErrorCode::Value),
+            },
             Expr::Call(name, args) => {
+                if let Some(lam) = self.local_lambda(name) {
+                    return self.invoke(&lam, args);
+                }
                 if let Some(v) = functions::call(self, name, args) {
                     return v;
                 }
                 if let Some(v) = stem::call(self, name, args) {
                     return v;
+                }
+                if let Some(lam) = self.lambda_of(&Expr::Name(name.clone())) {
+                    return self.invoke(&lam, args);
                 }
                 Value::err(ErrorCode::Name)
             }
@@ -182,9 +230,91 @@ impl<'h> Evaluator<'h> {
         self.locals.push((name.to_uppercase(), v));
     }
 
+    /// Binds a LET name to a LAMBDA (it can then be called like a function).
+    pub fn push_lambda(&mut self, name: &str, lambda: &Expr) {
+        self.locals.push((name.to_uppercase(), Value::err(ErrorCode::Calc)));
+        self.lambdas.push((name.to_uppercase(), Arc::new(lambda.clone()), self.locals.len() - 1));
+    }
+
     pub fn pop_locals(&mut self, n: usize) {
         let keep = self.locals.len().saturating_sub(n);
         self.locals.truncate(keep);
+        self.lambdas.retain(|l| l.2 < keep);
+    }
+
+    /// The LAMBDA a LET name is bound to, if the innermost binding of that name is one.
+    fn local_lambda(&self, name: &str) -> Option<Arc<Expr>> {
+        let up = name.to_uppercase();
+        let slot = self.locals.iter().rposition(|(k, _)| *k == up)?;
+        self.lambdas.iter().rev().find(|l| l.2 == slot).map(|l| l.1.clone())
+    }
+
+    /// The LAMBDA an expression stands for: a LAMBDA itself, a LET name or a defined name.
+    fn lambda_of(&self, e: &Expr) -> Option<Arc<Expr>> {
+        match e {
+            Expr::Call(n, _) if n == "LAMBDA" => Some(Arc::new(e.clone())),
+            Expr::Name(n) => {
+                if let Some(l) = self.local_lambda(n) {
+                    return Some(l);
+                }
+                let up = n.to_uppercase();
+                if self.locals.iter().any(|(k, _)| *k == up) {
+                    return None;
+                }
+                let e = parse_formula(&self.host.name_formula(&up)?).ok()?;
+                matches!(&e, Expr::Call(n, _) if n == "LAMBDA").then(|| Arc::new(e))
+            }
+            _ => None,
+        }
+    }
+
+    /// Calls a LAMBDA: the arguments are evaluated here, then bound to its parameters.
+    fn invoke(&mut self, lambda: &Expr, args: &[Expr]) -> Value {
+        let Expr::Call(_, parts) = lambda else { return Value::err(ErrorCode::Value) };
+        let Some((body, params)) = parts.split_last() else { return Value::err(ErrorCode::Calc) };
+        if params.len() != args.len() || params.len() > 253 {
+            return Value::err(ErrorCode::Value);
+        }
+        let mut bound = Vec::with_capacity(args.len());
+        for (p, a) in params.iter().zip(args) {
+            let Expr::Name(p) = p else { return Value::err(ErrorCode::Value) };
+            let lam = match a {
+                Expr::Call(n, _) if n == "LAMBDA" => Some(Arc::new(a.clone())),
+                Expr::Name(n) => self.local_lambda(n),
+                _ => None,
+            };
+            match lam {
+                Some(l) => bound.push((p.clone(), Err(l))),
+                None => {
+                    let v = self.eval(a);
+                    bound.push((p.clone(), Ok(v)));
+                }
+            }
+        }
+        let n = bound.len();
+        for (p, v) in bound {
+            match v {
+                Ok(v) => self.push_local(&p, v),
+                Err(l) => self.push_lambda(&p, &l),
+            }
+        }
+        let v = self.eval(body);
+        self.pop_locals(n);
+        v
+    }
+
+    /// The reference a structured reference stands for: the whole column, or with `@` the
+    /// formula's own row.
+    pub fn struct_ref(&self, s: &StructRef) -> Result<RefExpr, ErrorCode> {
+        let sheet = s.table.clone().unwrap_or_else(|| self.sheet.clone());
+        let col = self.host.column_index(&sheet, &s.column).ok_or(ErrorCode::Ref)?;
+        let part = |row: u64| RefPart { row, col, row_abs: true, col_abs: true };
+        let sheet = s.table.clone();
+        if s.at {
+            let row = self.cell.ok_or(ErrorCode::Value)?.row;
+            return Ok(RefExpr { sheet, start: part(row), end: None, whole_col: false });
+        }
+        Ok(RefExpr { sheet, start: part(0), end: Some(part(0)), whole_col: true })
     }
 
     pub fn sheet_of(&self, r: &RefExpr) -> String {
@@ -348,7 +478,7 @@ impl<'h> Evaluator<'h> {
                     }
                 }
                 v => {
-                    let is_ref = matches!(a, Expr::Ref(_) | Expr::Spill(_) | Expr::Name(_));
+                    let is_ref = matches!(a, Expr::Ref(_) | Expr::Spill(_) | Expr::Name(_) | Expr::Struct(_));
                     match v {
                         v if v.is_numeric() => out.push(v),
                         Value::Date(d) => out.push(Value::num(d.to_excel_serial())),

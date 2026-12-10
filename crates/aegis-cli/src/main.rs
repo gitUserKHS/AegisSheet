@@ -29,9 +29,13 @@ USAGE:
 
 FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
   aegis open <file> [--sheet S] [--rows N]   load a file and print its sheets
-  aegis convert <in> <out> [--sheet S] [--v2] [--include-decrypted]
+  aegis convert <in> <out> [--sheet S] [--v2] [--include-decrypted] [--fail-on-formula-loss]
                                              convert between formats (by extension); .aegis is
-                                             written as v3 (ZIP) unless --v2
+                                             written as v3 (ZIP) unless --v2; with
+                                             --fail-on-formula-loss an .xlsx whose formulas this
+                                             engine cannot run is not converted (exit 2)
+  aegis import-jsonl <in.jsonl> [--sheet S] [--no-flatten] [--sql \"SELECT ...\"] [--sql-sheet S]
+             [--output F]                    stream-import JSONL/NDJSON, optionally bind a SQL view
   aegis encrypt <file.aegis> --sheet S --col B --key ID [--output F]
                                              encrypt a column with AES-256-GCM (a new key ID is
                                              created from the passphrase)
@@ -40,6 +44,15 @@ FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
   aegis pii <file> [--sheet S]               find columns holding personal data or secrets
   aegis audit <file.aegis> [--format json|csv] [--actor User|AI|System] [--output F]
                                              export the edit history (encrypted values redacted)
+
+DATA QUALITY AND PERFORMANCE:
+  aegis validate-schema <schema.json> <data> [--sheet S] [--output F] [--report F.json]
+                                             check a column contract; rows that break it move to
+                                             _Quarantine_<Sheet> (exit 0 valid, 2 violations, 1 error)
+  aegis optimize <file> [--dry-run] [--output F]
+                                             remove ghost styles and bloat, rewrite slow formulas;
+                                             applied only when every value stays the same
+  aegis bench [--size N]                     2,000,000-row benchmark and engine showcase
 
 VERSIONS AND ANALYSIS:
   aegis branch <file.aegis> [list | create <name> [desc] | checkout <name> | delete <name>]
@@ -73,6 +86,7 @@ SCRIPT FORMAT (aegis book):
 ";
 
 mod more;
+mod tools;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,6 +104,7 @@ fn main() -> ExitCode {
 }
 
 /// A failed command: the exit code, what it printed before failing and the error message.
+#[derive(Debug)]
 struct Fail {
     code: u8,
     out: String,
@@ -119,6 +134,10 @@ fn dispatch(args: &[String]) -> Result<String, Fail> {
         Some("brief") => more::brief(&o),
         Some("xray") => more::xray(&o),
         Some("wasm") => more::wasm(&o),
+        Some("validate-schema") => tools::validate_schema(&o),
+        Some("optimize") => tools::optimize(&o),
+        Some("import-jsonl") => tools::import_jsonl(&o),
+        Some("bench") => tools::bench(&o),
         _ => Ok(run(args)?),
     }
 }
@@ -142,7 +161,7 @@ impl Opts {
     }
 }
 
-const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run"];
+const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss"];
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new() };
@@ -244,6 +263,16 @@ fn run(args: &[String]) -> Result<String, String> {
         "convert" => {
             let (src, dst) = (o.positional.get(1).ok_or("convert needs <in> <out>")?, o.positional.get(2).ok_or("convert needs <in> <out>")?);
             let mut ks = KeyStore::new();
+            if o.get("fail-on-formula-loss").is_some() && matches!(ext(Path::new(src)).as_str(), "xlsx" | "xlsm") {
+                let bytes = aegis_security::fs::read_limited(Path::new(src), 1 << 30)?;
+                let (_, rep) = xlsx::import(&bytes, &xlsx::ImportOptions::default())?;
+                if rep.formulas_as_values > 0 {
+                    return Err(format!(
+                        "conversion stopped: {} formula(s) would be replaced by cached values; the output was not written",
+                        rep.formulas_as_values
+                    ));
+                }
+            }
             let (mut wb, mut notes) = load_any(Path::new(src), &mut ks)?;
             if o.get("include-decrypted").is_some() {
                 unlock_all(&mut ks, &mut wb, &o)?;
@@ -490,8 +519,8 @@ fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<Strin
             aegis::save(wb, ks, path, v)?;
             Ok(format!("wrote {} ({})\n", path.display(), if v == aegis::Version::V2 { "v2" } else { "v3" }))
         }
-        "xlsx" => {
-            let opts = xlsx::ExportOptions { include_decrypted: o.get("include-decrypted").is_some() };
+        e @ ("xlsx" | "xlsm") => {
+            let opts = xlsx::ExportOptions { include_decrypted: o.get("include-decrypted").is_some(), macro_enabled: e == "xlsm", ..Default::default() };
             let (bytes, rep) = xlsx::export(wb, &opts)?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
             let mut out = rep.warnings.iter().map(|w| format!("note: {w}\n")).collect::<String>();
@@ -504,7 +533,7 @@ fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<Strin
             aegis_security::fs::atomic_write(path, text.as_bytes(), None)?;
             Ok(format!("wrote {} (sheet {sheet})\n", path.display()))
         }
-        e => Err(format!("cannot write '.{e}' files (use .aegis, .xlsx or .csv)")),
+        e => Err(format!("cannot write '.{e}' files (use .aegis, .xlsx, .xlsm or .csv)")),
     }
 }
 

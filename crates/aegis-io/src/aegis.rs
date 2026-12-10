@@ -219,7 +219,11 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
                 | "wasm_modules"
                 | "wasm_udfs"
         ) {
-            wb.extras.push((k.clone(), v.dump()));
+            if k == "fx" {
+                wb.fx = aegis_core::fx::FxTable::from_json(v);
+            } else {
+                wb.extras.push((k.clone(), v.dump()));
+            }
         }
     }
     wb.recalc();
@@ -395,6 +399,9 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
     }
     history_json::write_history(&mut root, wb);
     write_wasm(&mut root, wb);
+    if !wb.fx.is_empty() {
+        root.set("fx", wb.fx.to_json());
+    }
     for (k, v) in &wb.extras {
         root.set(k, Json::Raw(v.clone()));
     }
@@ -468,7 +475,8 @@ mod tests {
         let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
         look.styles.set(CellCoord::new(0, 0), aegis_core::present::CellStyle { bold: true, num_format: "0.0".into(), ..Default::default() });
         look.notes.insert(CellCoord::new(1, 1), "note".into());
-        wb.extras.push(("fx".into(), "{\"rates\":[]}".into()));
+        wb.extras.push(("vba_project".into(), "\"00ff\"".into()));
+        wb.fx = aegis_core::fx::FxTable::parse_text("2026-01-31 USD KRW 1350.25").unwrap();
         wb.edit("Sheet1", CellCoord::new(5, 5), "7", "alice", "human", "", aegis_core::history::AuditMeta::default()).unwrap();
         wb.recalc();
         wb
@@ -493,6 +501,7 @@ mod tests {
             assert!(back.sheet("Sheet1").unwrap().look.style(CellCoord::new(0, 0)).is_some_and(|st| st.bold && st.num_format == "0.0"));
             assert_eq!(back.sheet("Sheet1").unwrap().look.notes.len(), 1);
             assert_eq!(back.extras, wb.extras);
+            assert_eq!(back.fx, wb.fx);
             assert_eq!(back.history.commits(), wb.history.commits());
             // saving again gives the same bytes
             assert_eq!(to_bytes(&back, &ks2, ver).unwrap(), bytes);

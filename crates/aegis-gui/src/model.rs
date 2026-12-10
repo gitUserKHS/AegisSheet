@@ -4,16 +4,21 @@
 //! changes are undone from snapshots), the clipboard as tab-separated text, fill, find and
 //! replace, sorting, pivot summaries, charts and the status-bar totals. Unit tests run on every OS.
 
+use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
+use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
 use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
+use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
+use aegis_core::outline::SmartOutline;
+use aegis_core::pivot::PivotTable;
 use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartKind, CondRule, DataBar, HAlign, Look, Validation, ValidationKind};
 use aegis_core::sql::{SqlOptions, SqlResult};
 use aegis_core::structure::Layout;
 use aegis_core::tidy::TidyResult;
-use aegis_core::value::parse_input;
-use aegis_core::{CellCoord, Decimal128, Sheet, Value, Workbook, LOCKED_TEXT};
+use aegis_core::{CellCoord, Decimal128, Sheet, StrongType, Value, Workbook, LOCKED_TEXT};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_ROWS: u64 = 1_048_576;
 pub const MAX_COLS: u32 = 16_384;
@@ -23,6 +28,21 @@ pub const DEFAULT_COL_W: f32 = 110.0;
 const UNDO_LIMIT: usize = 200;
 /// Most cells one formatting command touches.
 const FORMAT_LIMIT: u64 = 2_000_000;
+
+static REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    REV.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Cell formats picked up by the format painter.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Formats {
+    pub rows: u64,
+    pub cols: u32,
+    /// row-major
+    pub styles: Vec<Option<CellStyle>>,
+}
 
 /// A change of the presentation made together with cell edits.
 type LookFn<'a> = &'a dyn Fn(&mut Look) -> Result<(), String>;
@@ -87,13 +107,7 @@ pub enum Align {
     Right,
 }
 
-/// Aggregation of a pivot summary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PivotOp {
-    Sum,
-    Count,
-    Average,
-}
+pub use aegis_core::pivot::PivotOp;
 
 /// One undoable step. Cell edits are replayed through the workbook (and recorded as commits);
 /// formatting restores the sheet's presentation; structural edits restore a full snapshot.
@@ -122,8 +136,19 @@ struct SheetPos {
 struct Clip {
     text: String,
     inputs: Vec<Vec<String>>,
+    /// the values as input text (Paste Special > Values)
+    values: Vec<Vec<String>>,
     styles: Vec<Vec<Option<CellStyle>>>,
     origin: CellCoord,
+}
+
+/// What Paste Special takes from the copied cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteMode {
+    Values,
+    Formulas,
+    Formats,
+    Transpose,
 }
 
 pub struct View {
@@ -149,6 +174,12 @@ pub struct View {
     positions: HashMap<String, SheetPos>,
     /// Rows the AutoFilter of the active sheet hides
     filtered: BTreeSet<u64>,
+    /// Changes with every edit; views and caches of the data key on it
+    pub rev: u64,
+    /// Smart Outline (runs of one column folded into summary rows) of one sheet
+    pub outline: Option<SmartOutline>,
+    /// Colour new borders get (None = automatic)
+    pub border_rgb: Option<u32>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -184,6 +215,9 @@ impl View {
             clip: None,
             positions: HashMap::new(),
             filtered: BTreeSet::new(),
+            rev: next_rev(),
+            outline: None,
+            border_rgb: None,
         };
         v.refilter();
         v
@@ -319,7 +353,21 @@ impl View {
     }
 
     pub fn row_hidden(&self, r: u64) -> bool {
-        self.look().hidden_rows.contains(&r) || self.filtered.contains(&r)
+        self.look().hidden_rows.contains(&r) || self.filtered.contains(&r) || self.outline_here().is_some_and(|o| o.hides(r))
+    }
+
+    /// The Smart Outline when it belongs to the active sheet.
+    pub fn outline_here(&self) -> Option<&SmartOutline> {
+        self.outline.as_ref().filter(|o| o.sheet == self.sheet().name)
+    }
+
+    /// After an edit: marks the workbook changed, moves the revision on and regroups the outline.
+    pub fn touch(&mut self) {
+        self.modified = true;
+        self.rev = next_rev();
+        if let Some(o) = &self.outline {
+            self.outline = o.rebuilt(&self.wb);
+        }
     }
 
     pub fn col_hidden(&self, c: u32) -> bool {
@@ -706,7 +754,7 @@ impl View {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.modified = true;
+        self.touch();
     }
 
     /// Sets several cells of the active sheet as one undoable step and one commit. Either every
@@ -863,7 +911,7 @@ impl View {
         };
         let meta = AuditMeta { actor_id: self.author.clone(), ..Default::default() };
         self.wb.history.record_commit("main", &self.author, "User", msg, changes, meta);
-        self.modified = true;
+        self.touch();
         Ok(done)
     }
 
@@ -943,7 +991,7 @@ impl View {
         if let Some(a) = area {
             self.select(CellCoord::new(a.r0, a.c0), CellCoord::new(a.r1, a.c1));
         }
-        self.modified = true;
+        self.touch();
         self.refilter();
         let label = st.label.clone();
         if back {
@@ -1008,6 +1056,7 @@ impl View {
             return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
         }
         let kind = kind.to_string();
+        let rgb = self.border_rgb;
         self.change_look(&format!("Borders: {kind}"), |look| {
             for at in r.cells() {
                 let mut st = look.style(at).cloned().unwrap_or_default();
@@ -1020,7 +1069,7 @@ impl View {
                 let mut put = |bit: u8, pattern: u8| {
                     let i = [BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, BORDER_BOTTOM].iter().position(|b| *b == bit).unwrap_or(0);
                     st.borders |= bit;
-                    st.pens[i] = Pen { pattern, rgb: None };
+                    st.pens[i] = Pen { pattern, rgb };
                 };
                 match kind.as_str() {
                     "none" => {
@@ -1183,14 +1232,20 @@ impl View {
         let mut shown = Vec::new();
         let mut inputs = Vec::new();
         let mut styles = Vec::new();
+        let mut values = Vec::new();
         for r in sel.r0..=sel.r1 {
             let at = |c| CellCoord::new(r, c);
             shown.push((sel.c0..=sel.c1).map(|c| self.shown(at(c)).0).collect::<Vec<_>>());
             inputs.push((sel.c0..=sel.c1).map(|c| self.input(at(c))).collect::<Vec<_>>());
+            values.push(
+                (sel.c0..=sel.c1)
+                    .map(|c| if self.sheet().is_encrypted(c) { self.input(at(c)) } else { aegis_core::value::input_text(&self.sheet().value(at(c))) })
+                    .collect::<Vec<_>>(),
+            );
             styles.push((sel.c0..=sel.c1).map(|c| self.look().style(at(c)).cloned()).collect::<Vec<_>>());
         }
         let text = to_tsv(&shown);
-        self.clip = Some(Clip { text: text.clone(), inputs, styles, origin: CellCoord::new(sel.r0, sel.c0) });
+        self.clip = Some(Clip { text: text.clone(), inputs, values, styles, origin: CellCoord::new(sel.r0, sel.c0) });
         text
     }
 
@@ -1264,10 +1319,14 @@ impl View {
 
     // ---- fill, find, sort --------------------------------------------------------------------
 
-    /// Extends `src` over `dst` (which contains it and shares its rows or columns): two or more
-    /// numbers continue as a linear series, anything else repeats, formulas move along and
-    /// formats are copied.
+    /// Extends `src` over `dst` (which contains it and shares its rows or columns) the way the
+    /// automatic fill does: patterns continue as series, formulas move along, formats are copied.
     pub fn fill(&mut self, src: Rect, dst: Rect) -> Result<usize, String> {
+        self.fill_mode(src, dst, FillMode::Automatic)
+    }
+
+    /// `fill` with an explicit mode (series, copy, formats only, values without formats).
+    pub fn fill_mode(&mut self, src: Rect, dst: Rect, mode: FillMode) -> Result<usize, String> {
         let vertical = dst.c0 == src.c0 && dst.c1 == src.c1;
         if !vertical && !(dst.r0 == src.r0 && dst.r1 == src.r1) {
             return Err("Fill extends the selection down, up, left or right".into());
@@ -1282,34 +1341,20 @@ impl View {
         let mut edits = Vec::new();
         let mut styles = Vec::new();
         for x in x0..=x1 {
-            let inputs: Vec<String> = (s0..=s1).map(|p| self.input(coord(p, x))).collect();
-            let nums: Vec<Option<f64>> =
-                inputs.iter().map(|t| if t.starts_with('=') { None } else { parse_input(t).as_f64().filter(|_| parse_input(t).is_numeric()) }).collect();
-            let series = n >= 2 && nums.iter().all(Option::is_some);
-            let (first, last) = (nums[0].unwrap_or(0.0), nums[n as usize - 1].unwrap_or(0.0));
-            let step = if series { (last - first) / (n - 1) as f64 } else { 0.0 };
+            let seeds: Vec<Seed> = (s0..=s1).map(|p| Seed { origin: coord(p, x), raw: self.input(coord(p, x)) }).collect();
             for p in d0..=d1 {
                 if (s0..=s1).contains(&p) {
                     continue;
                 }
                 let at = coord(p, x);
-                let idx = ((p as i64 - s0 as i64).rem_euclid(n as i64)) as u64;
-                let from = coord(s0 + idx, x);
-                let text = if series {
-                    let k = p as f64 - s1 as f64;
-                    let v = if p > s1 { last + step * k } else { first + step * (p as f64 - s0 as f64) };
-                    let v = (v * 1e10).round() / 1e10;
-                    Value::num(v).display()
-                } else {
-                    let t = &inputs[idx as usize];
-                    if t.starts_with('=') {
-                        translate(t, at.row as i64 - from.row as i64, at.col as i64 - from.col as i64)
-                    } else {
-                        t.clone()
-                    }
-                };
-                edits.push((at, text));
-                styles.push((at, self.look().style(from).cloned()));
+                let k = p as i64 - s0 as i64;
+                let from = coord(s0 + cycle_index(k, n as usize) as u64, x);
+                if mode != FillMode::Formats {
+                    edits.push((at, fill_value(&seeds, k, at, mode)));
+                }
+                if mode != FillMode::WithoutFormats {
+                    styles.push((at, self.look().style(from).cloned()));
+                }
             }
         }
         let label = format!("Fill {}", dst.label());
@@ -1338,7 +1383,7 @@ impl View {
             return Ok(0);
         }
         // a single source line always repeats (no series)
-        self.fill(src, sel)
+        self.fill_mode(src, sel, FillMode::Copy)
     }
 
     /// The next cell after the active one (row by row, wrapping) whose shown text or formula
@@ -1527,8 +1572,8 @@ impl View {
 
     // ---- pivot summary and charts ------------------------------------------------------------
 
-    /// Groups the current region by `group_col` and aggregates `value_col` into a new sheet
-    /// (a static summary). Returns the new sheet's name.
+    /// Creates a live pivot table of the current region on a new sheet (`group_col` grouped,
+    /// `value_col` summed, counted or averaged); returns the sheet's name.
     pub fn pivot(&mut self, group_col: u32, value_col: u32, op: PivotOp) -> Result<String, String> {
         let r = self.current_region();
         if r.rows() < 2 {
@@ -1537,77 +1582,128 @@ impl View {
         if !(r.c0..=r.c1).contains(&group_col) || !(r.c0..=r.c1).contains(&value_col) {
             return Err("Both columns must be inside the block".into());
         }
-        if self.sheet().is_encrypted(group_col) || self.sheet().is_encrypted(value_col) {
-            return Err("Encrypted columns cannot be summarised".into());
-        }
-        let s = self.sheet();
-        let title = |c: u32| s.value(CellCoord::new(r.r0, c)).display();
-        let mut groups: std::collections::BTreeMap<String, (Decimal128, u64, u64)> = std::collections::BTreeMap::new();
-        let mut grand = (Decimal128::default(), 0u64, 0u64);
-        for row in r.r0 + 1..=r.r1 {
-            let key = s.value(CellCoord::new(row, group_col)).display();
-            let v = s.value(CellCoord::new(row, value_col));
-            let g = groups.entry(key).or_insert((Decimal128::default(), 0, 0));
-            if !v.is_empty() {
-                g.2 += 1;
-                grand.2 += 1;
-            }
-            if let (true, Some(d)) = (v.is_numeric(), v.as_decimal()) {
-                g.0 = g.0.checked_add(&d).ok_or("The sum is too large")?;
-                g.1 += 1;
-                grand.0 = grand.0.checked_add(&d).ok_or("The sum is too large")?;
-                grand.1 += 1;
-            }
-        }
-        if groups.len() > 100_000 {
-            return Err("More than 100,000 groups".into());
-        }
-        let result = |g: &(Decimal128, u64, u64)| -> String {
-            match op {
-                PivotOp::Sum => g.0.to_string(),
-                PivotOp::Count => g.2.to_string(),
-                PivotOp::Average if g.1 == 0 => "#DIV/0!".into(),
-                PivotOp::Average => {
-                    g.0.checked_div(&Decimal128::from_i64(g.1 as i64)).map_or_else(|| (g.0.to_f64() / g.1 as f64).to_string(), |d| d.to_string())
-                }
-            }
+        let name = self.free_name("Pivot");
+        let p = PivotTable {
+            name: String::new(),
+            source_sheet: self.sheet_name(),
+            source: Area::new(CellCoord::new(r.r0, r.c0), CellCoord::new(r.r1, r.c1)),
+            output: Area::cell(CellCoord::new(0, 0)),
+            group_col,
+            value_col,
+            op,
+            caption: String::new(),
         };
-        let opname = match op {
-            PivotOp::Sum => "Sum",
-            PivotOp::Count => "Count",
-            PivotOp::Average => "Average",
-        };
-        let mut rows: Vec<(String, String)> = vec![(title(group_col), format!("{opname} of {}", title(value_col)))];
-        rows.extend(groups.iter().map(|(k, g)| (if k.is_empty() { "(blank)".to_string() } else { k.clone() }, result(g))));
-        rows.push(("Grand total".into(), result(&grand)));
-        let mut n = 1;
-        while self.wb.sheet(&format!("Pivot{n}")).is_some() {
-            n += 1;
-        }
-        let name = format!("Pivot{n}");
-        let source = self.sheet_name();
-        let quote = |t: &str| {
-            if t.starts_with('=') || parse_input(t).is_numeric() && !t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
-                format!("'{t}")
-            } else {
-                t.to_string()
-            }
-        };
-        self.change_layout(&format!("Pivot summary of {source}"), |wb| {
-            wb.add_sheet(&name)?;
-            for (i, (k, v)) in rows.iter().enumerate() {
-                let label = if i == 0 || i == rows.len() - 1 { k.clone() } else { quote(k) };
-                wb.set(&name, CellCoord::new(i as u64, 0), &label)?;
-                wb.set(&name, CellCoord::new(i as u64, 1), v)?;
-            }
+        self.change_layout(&format!("Pivot table {name}"), |wb| {
+            wb.create_pivot(&name, p)?;
             let sh = wb.sheet_mut(&name).ok_or("pivot sheet missing")?;
             let bold = CellStyle { bold: true, fill_color: Some(0xE2EFDA), ..Default::default() };
             sh.look.styles.set(CellCoord::new(0, 0), bold.clone());
-            sh.look.styles.set(CellCoord::new(0, 1), bold.clone());
-            sh.look.styles.set(CellCoord::new(rows.len() as u64 - 1, 0), CellStyle { bold: true, ..Default::default() });
-            sh.look.styles.set(CellCoord::new(rows.len() as u64 - 1, 1), CellStyle { bold: true, ..Default::default() });
+            sh.look.styles.set(CellCoord::new(0, 1), bold);
             sh.column_mut(0).width_px = 160;
             sh.column_mut(1).width_px = 140;
+            Ok(())
+        })?;
+        if let Some(i) = self.wb.sheet_index(&name) {
+            self.select_sheet(i);
+        }
+        Ok(name)
+    }
+
+    /// Recomputes every live pivot table of the workbook from its source.
+    pub fn refresh_pivots(&mut self) -> Result<usize, String> {
+        let mut n = 0;
+        self.change_layout("Refresh pivot tables", |wb| {
+            let (done, errs) = wb.refresh_all_pivots();
+            n = done;
+            match errs.first() {
+                Some(e) if done == 0 => Err(e.clone()),
+                _ => Ok(()),
+            }
+        })?;
+        Ok(n)
+    }
+
+    /// Pastes AegisSheet's own clipboard as values, formulas, formats only or transposed.
+    pub fn paste_special(&mut self, mode: PasteMode) -> Result<usize, String> {
+        let c = self.clip.clone().ok_or("Copy cells in AegisSheet first (Paste Special uses its own clipboard)")?;
+        let sel = self.selection();
+        let mut edits = Vec::new();
+        let mut styles: Vec<(CellCoord, Option<CellStyle>)> = Vec::new();
+        for (dr, row) in c.inputs.iter().enumerate() {
+            for (dc, input) in row.iter().enumerate() {
+                let (tr, tc) = if mode == PasteMode::Transpose { (dc as u64, dr as u32) } else { (dr as u64, dc as u32) };
+                let (r, col) = (sel.r0 + tr, sel.c0 as u64 + tc as u64);
+                if r >= MAX_ROWS || col >= MAX_COLS as u64 {
+                    continue;
+                }
+                let at = CellCoord::new(r, col as u32);
+                let src = CellCoord::new(c.origin.row + dr as u64, c.origin.col + dc as u32);
+                let moved =
+                    || if input.starts_with('=') { translate(input, at.row as i64 - src.row as i64, at.col as i64 - src.col as i64) } else { input.clone() };
+                match mode {
+                    PasteMode::Values => edits.push((at, c.values[dr][dc].clone())),
+                    PasteMode::Formulas => edits.push((at, moved())),
+                    PasteMode::Formats => styles.push((at, c.styles[dr][dc].clone())),
+                    PasteMode::Transpose => {
+                        edits.push((at, moved()));
+                        styles.push((at, c.styles[dr][dc].clone()));
+                    }
+                }
+            }
+        }
+        if edits.iter().any(|(_, t)| t == LOCKED_TEXT) {
+            return Err("locked encrypted cells (****) cannot be pasted; unlock the key first".into());
+        }
+        let n = edits.len().max(styles.len());
+        let label = format!("Paste special into {}", CellCoord::new(sel.r0, sel.c0).to_a1());
+        if mode == PasteMode::Formats {
+            self.change_look(&label, |look| {
+                for (at, st) in &styles {
+                    match st {
+                        Some(s) => look.styles.set(*at, s.clone()),
+                        None => look.styles.remove(*at),
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(n);
+        }
+        if styles.is_empty() {
+            self.apply(edits, &label)?;
+        } else {
+            self.apply_full(
+                edits,
+                &label,
+                Some(&move |look: &mut Look| {
+                    for (at, st) in &styles {
+                        match st {
+                            Some(s) => look.styles.set(*at, s.clone()),
+                            None => look.styles.remove(*at),
+                        }
+                    }
+                    Ok(())
+                }),
+            )?;
+        }
+        Ok(n)
+    }
+
+    /// Copies the current sheet (cells, formatting, charts) to a new sheet after it.
+    pub fn duplicate_sheet(&mut self) -> Result<String, String> {
+        let mut copy = self.sheet().clone();
+        let base: String = copy.name.chars().take(24).collect();
+        let mut n = 2;
+        while self.wb.sheet(&format!("{base} ({n})")).is_some() {
+            n += 1;
+        }
+        copy.name = format!("{base} ({n})");
+        copy.extras.retain(|(k, _)| k != "pivots" && k != "sql_binding");
+        let at = self.sheet + 1;
+        let mut name = String::new();
+        self.change_layout("Duplicate sheet", |wb| {
+            name = wb.adopt_sheet(copy, false);
+            let from = wb.sheets().len() - 1;
+            wb.move_sheet(from, at)?;
             wb.recalc();
             Ok(())
         })?;
@@ -1615,6 +1711,151 @@ impl View {
             self.select_sheet(i);
         }
         Ok(name)
+    }
+
+    /// Renames column `col` of the current sheet; `Sheet[Column]` references follow.
+    pub fn rename_column(&mut self, col: u32, new: &str) -> Result<(), String> {
+        let sheet = self.sheet_name();
+        self.change_layout("Rename column", |wb| wb.rename_column(&sheet, col, new))
+    }
+
+    /// Sets the type, unit and contract of column `col` (empty strings leave a part unset).
+    pub fn set_column_schema(&mut self, col: u32, ty: StrongType, unit: Option<aegis_core::Unit>, contract: &Contract) -> Result<(), String> {
+        let sheet = self.sheet_name();
+        self.change_layout("Column settings", |wb| {
+            let sh = wb.sheet_mut(&sheet).ok_or("no sheet")?;
+            let c = sh.column_mut(col);
+            c.ty = ty;
+            c.unit = unit;
+            c.set_contract(contract);
+            if let Some(why) = aegis_core::contract::validate_definition(c) {
+                return Err(why);
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks the current sheet's column contracts below `header_rows`; with `quarantine` the
+    /// rows that break them move to `_Quarantine_<Sheet>`.
+    pub fn check_contracts(&mut self, header_rows: u64, quarantine: bool) -> Result<ContractReport, String> {
+        let sheet = self.sheet_name();
+        if !self.sheet().columns.iter().any(|c| c.has_contract()) {
+            return Err("No column of this sheet has a contract (Data > Column settings)".into());
+        }
+        if !quarantine {
+            let mut wb = self.wb.clone();
+            return wb.enforce_contract(&sheet, header_rows, false, None);
+        }
+        let mut out = None;
+        self.change_layout("Check data contract", |wb| {
+            out = Some(wb.enforce_contract(&sheet, header_rows, true, None)?);
+            Ok(())
+        })?;
+        out.ok_or_else(|| "no result".into())
+    }
+
+    /// Replaces the exchange-rate table (`기준일 YYYY-MM-DD` and `YYYY-MM-DD USD KRW 1350.25`
+    /// lines); currency arithmetic and CONVERT_FX use it. Not undoable.
+    pub fn set_fx(&mut self, text: &str) -> Result<usize, String> {
+        let t = aegis_core::fx::FxTable::parse_text(text)?;
+        let n = t.rates().len();
+        self.wb.fx = t;
+        self.wb.recalc();
+        self.touch();
+        Ok(n)
+    }
+
+    /// Runs the optimizer; `apply` keeps the result when every value stays the same.
+    pub fn optimize(&mut self, apply: bool) -> Result<OptimizeReport, String> {
+        if !apply {
+            let mut wb = self.wb.clone();
+            return Ok(optimize::run(&mut wb, &OptimizeOptions { dry_run: true, ..Default::default() }));
+        }
+        let mut rep = None;
+        self.change_layout("Optimize workbook", |wb| {
+            let r = optimize::run(wb, &OptimizeOptions { dry_run: false, ..Default::default() });
+            let ok = r.ok && r.all_values_match;
+            let err = r.error.clone();
+            rep = Some(r);
+            if ok {
+                Ok(())
+            } else {
+                Err(if err.is_empty() { "Some values would change; nothing was applied".into() } else { err })
+            }
+        })?;
+        rep.ok_or_else(|| "no result".into())
+    }
+
+    /// Re-runs the SQL query bound to every query sheet.
+    pub fn refresh_queries(&mut self) -> Result<usize, String> {
+        let author = self.author.clone();
+        let mut n = 0;
+        self.change_layout("Refresh SQL sheets", |wb| {
+            let (done, errs) = wb.refresh_all_queries(&SqlOptions { mask_encrypted: true, ..Default::default() }, &author);
+            n = done;
+            match errs.first() {
+                Some(e) if done == 0 => Err(e.clone()),
+                _ => Ok(()),
+            }
+        })?;
+        Ok(n)
+    }
+
+    /// Freezes the first row (`rows`) or the first column.
+    pub fn freeze_first(&mut self, rows: bool) {
+        let name = self.sheet_name();
+        if let Some(sh) = self.wb.sheet_mut(&name) {
+            if rows {
+                sh.frozen_rows = 1;
+                sh.frozen_cols = 0;
+            } else {
+                sh.frozen_rows = 0;
+                sh.frozen_cols = 1;
+            }
+            self.modified = true;
+        }
+    }
+
+    /// Records the inputs of the selection as input macro `name`.
+    pub fn record_macro(&mut self, name: &str) -> Result<(), String> {
+        let sheet = self.sheet_name();
+        let a = self.selection().area();
+        self.change_layout("Record input macro", |wb| wb.record_macro(&sheet, a, name))
+    }
+
+    /// Replays input macro `name` at the active cell.
+    pub fn play_macro(&mut self, name: &str) -> Result<usize, String> {
+        let edits = self.wb.macro_edits(&self.sheet_name(), name, self.cursor)?;
+        let n = edits.len();
+        self.apply(edits, &format!("Play macro {name}"))?;
+        Ok(n)
+    }
+
+    /// Fills the selection from its first row (or column, for a one-row selection) with `mode`.
+    pub fn fill_series(&mut self, mode: FillMode) -> Result<usize, String> {
+        let sel = self.selection();
+        if sel.r1 > sel.r0 {
+            let src = Rect { r0: sel.r0, c0: sel.c0, r1: sel.r0, c1: sel.c1 };
+            let dst = Rect { r0: sel.r0, c0: sel.c0, r1: sel.r1, c1: sel.c1 };
+            self.fill_mode(src, dst, mode)
+        } else if sel.c1 > sel.c0 {
+            let src = Rect { r0: sel.r0, c0: sel.c0, r1: sel.r1, c1: sel.c0 };
+            self.fill_mode(src, sel, mode)
+        } else {
+            Err("Select the cells to fill, starting with the first value".into())
+        }
+    }
+
+    /// Removes custom heights from the selected rows (they fit their text again).
+    pub fn autofit_rows(&mut self) -> Result<(), String> {
+        let sel = self.selection();
+        self.change_look("Autofit row height", |look| {
+            let rows: Vec<u64> = look.row_heights.range(sel.r0..=sel.r1).map(|(r, _)| *r).collect();
+            for r in rows {
+                look.row_heights.remove(&r);
+            }
+            Ok(())
+        })
     }
 
     /// Adds a chart of the current region next to it; returns its index.
@@ -1792,11 +2033,124 @@ impl View {
         Ok(res)
     }
 
+    // ---- smart outline, format painter, border colour ------------------------------------------
+
+    /// Groups the rows below the title row by runs of equal values in the active cell's column.
+    pub fn outline_by_column(&mut self) -> Result<String, String> {
+        let header = self.look().filter.as_ref().map_or(1, |f| f.header_row + 1);
+        let o = SmartOutline::build(&self.wb, &self.sheet_name(), self.cursor.col, header)?;
+        let msg = format!("{} 열 기준 그룹 {}개 (행 머리글의 ▼/▶로 접고 펼칩니다)", aegis_core::value::col_name(o.group_col), o.groups.len());
+        self.outline = Some(o);
+        Ok(msg)
+    }
+
+    /// Folds or unfolds the group whose first row is `r`.
+    pub fn outline_toggle(&mut self, r: u64) -> bool {
+        let here = self.sheet_name();
+        let Some(o) = self.outline.as_mut().filter(|o| o.sheet == here) else { return false };
+        let done = o.toggle(r);
+        if done && self.row_hidden(self.cursor.row) {
+            self.set_cursor(CellCoord::new(r, self.cursor.col), false);
+        }
+        done
+    }
+
+    pub fn outline_all(&mut self, collapsed: bool) {
+        let here = self.sheet_name();
+        if let Some(o) = self.outline.as_mut().filter(|o| o.sheet == here) {
+            o.set_all(collapsed);
+        }
+        if self.row_hidden(self.cursor.row) {
+            if let Some(g) = self.outline_here().and_then(|o| o.groups.iter().find(|g| (g.start..=g.end).contains(&self.cursor.row))) {
+                let at = CellCoord::new(g.start, self.cursor.col);
+                self.set_cursor(at, false);
+            }
+        }
+    }
+
+    /// The formats of the selection (at most 100,000 cells), for the format painter.
+    pub fn copy_formats(&self) -> Formats {
+        let r = self.clip_rect(self.selection());
+        let rows = (r.r1 - r.r0 + 1).min(1000);
+        let cols = (r.c1 - r.c0 + 1).min(100);
+        let look = self.look();
+        let mut styles = Vec::with_capacity((rows * cols as u64) as usize);
+        for dr in 0..rows {
+            for dc in 0..cols {
+                styles.push(look.style(CellCoord::new(r.r0 + dr, r.c0 + dc)).cloned());
+            }
+        }
+        Formats { rows, cols, styles }
+    }
+
+    /// Paints `f` over the selection, repeating it across a larger one (one undoable step).
+    pub fn apply_formats(&mut self, f: &Formats) -> Result<usize, String> {
+        let sel = self.selection();
+        let target = if sel.cell_count() == 1 {
+            Rect { r0: sel.r0, c0: sel.c0, r1: (sel.r0 + f.rows - 1).min(MAX_ROWS - 1), c1: (sel.c0 + f.cols - 1).min(MAX_COLS - 1) }
+        } else {
+            self.format_rect()
+        };
+        if target.cell_count() > FORMAT_LIMIT {
+            return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
+        }
+        let f = f.clone();
+        self.change_look("Format painter", |look| {
+            for at in target.cells() {
+                let (dr, dc) = ((at.row - target.r0) % f.rows, (at.col - target.c0) % f.cols);
+                match &f.styles[(dr * f.cols as u64 + dc as u64) as usize] {
+                    Some(st) => look.styles.set(at, st.clone()),
+                    None => look.styles.remove(at),
+                }
+            }
+            Ok(())
+        })?;
+        self.select(CellCoord::new(target.r0, target.c0), CellCoord::new(target.r1, target.c1));
+        Ok(target.cell_count() as usize)
+    }
+
+    /// The colour of borders drawn from now on; the borders already in the selection take it too.
+    pub fn set_border_color(&mut self, rgb: Option<u32>) -> Result<usize, String> {
+        self.border_rgb = rgb;
+        let r = self.format_rect();
+        if r.cell_count() > FORMAT_LIMIT {
+            return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
+        }
+        let mut n = 0;
+        let cells: Vec<CellCoord> = r.cells().filter(|at| self.look().style(*at).is_some_and(|s| s.borders != 0)).collect();
+        if cells.is_empty() {
+            return Ok(0);
+        }
+        self.change_look("Border colour", |look| {
+            for at in &cells {
+                if let Some(mut st) = look.style(*at).cloned() {
+                    for p in st.pens.iter_mut().filter(|p| p.pattern > 0) {
+                        p.rgb = rgb;
+                    }
+                    look.styles.set(*at, st);
+                    n += 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    /// The clipboard text came from this view's own copy (Paste Special can redo it).
+    pub fn clip_is_own(&self, text: &str) -> bool {
+        self.clip.as_ref().is_some_and(|c| normalize(&c.text) == normalize(text))
+    }
+
+    /// Changes undo can step back over, for the paste and fill option buttons.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
     /// After a change undo cannot step back over (scenario switch, merge, review).
     pub fn forget_undo(&mut self) {
         self.undo.clear();
         self.redo.clear();
-        self.modified = true;
+        self.touch();
         self.sheet = self.sheet.min(self.wb.sheets().len() - 1);
         self.refilter();
     }
@@ -2156,9 +2510,19 @@ mod tests {
 
         let p = t.pivot(0, 1, PivotOp::Sum).unwrap();
         assert_eq!(t.sheet_name(), p);
-        assert_eq!(t.input(at("B1")), "Sum of Sales");
-        assert_eq!((t.input(at("A3")), t.input(at("B3"))), ("North".into(), "17".into()));
+        assert_eq!(t.input(at("B1")), "합계: Sales");
+        assert_eq!(aegis_core::pivot::pivots(t.sheet()).len(), 1, "the pivot is live");
+        let shown: Vec<(String, String)> = (1..5).map(|r| (t.input(CellCoord::new(r, 0)), t.input(CellCoord::new(r, 1)))).collect();
+        assert!(shown.contains(&("North".into(), "17".into())), "{shown:?}");
+        assert_eq!(t.input(at("A5")), "총합계");
         assert_eq!(t.input(at("B5")), "23");
+        t.select_sheet(0);
+        t.set_cursor(at("B2"), false);
+        t.set_input(at("B2"), "100").unwrap();
+        assert_eq!(t.refresh_pivots().unwrap(), 1);
+        let pi = t.wb.sheet_index(&p).unwrap();
+        t.select_sheet(pi);
+        assert_ne!(t.input(at("B5")), "23", "refresh reads the new source");
         t.select_sheet(0);
         t.set_cursor(at("A1"), false);
         let i = t.add_chart(ChartKind::Column).unwrap();
@@ -2207,5 +2571,44 @@ mod tests {
         assert_eq!((sheet.as_str(), v.sheet_name().as_str(), res.rows.len()), ("Query1", "Query1", 2));
         v.undo().unwrap();
         assert!(v.wb.sheet("Query1").is_none());
+    }
+
+    #[test]
+    fn painter_border_colour_and_outline() {
+        let mut v = View::new(Workbook::new());
+        let rows = [["지역", "매출"], ["서울", "10"], ["서울", "20"], ["부산", "5"]];
+        let edits = rows.iter().enumerate().flat_map(|(r, row)| row.iter().enumerate().map(move |(c, x)| (CellCoord::new(r as u64, c as u32), x.to_string())));
+        v.apply(edits.collect(), "seed").unwrap();
+        // format painter: a 1x2 pattern repeated over a 2x4 selection
+        v.select(at("A1"), at("A1"));
+        v.format("bold", |s| s.bold = true).unwrap();
+        v.select(at("A1"), at("B1"));
+        let f = v.copy_formats();
+        assert_eq!((f.rows, f.cols), (1, 2));
+        v.select(at("D1"), at("G2"));
+        assert_eq!(v.apply_formats(&f).unwrap(), 8);
+        assert!(v.style(at("D2")).bold && !v.style(at("E2")).bold && v.style(at("F1")).bold);
+        v.undo().unwrap();
+        assert!(!v.style(at("D2")).bold);
+        // border colour: existing borders and new ones
+        v.select(at("A1"), at("B2"));
+        v.set_borders("all").unwrap();
+        assert_eq!(v.set_border_color(Some(0xFF0000)).unwrap(), 4);
+        assert_eq!(v.style(at("B2")).pens[0].rgb, Some(0xFF0000));
+        v.select(at("C3"), at("C3"));
+        v.set_borders("bottom").unwrap();
+        assert_eq!(v.style(at("C3")).pens[3].rgb, Some(0xFF0000));
+        // outline: folding hides the group's other rows and follows edits
+        v.select(at("A2"), at("A2"));
+        let rev = v.rev;
+        v.outline_by_column().unwrap();
+        assert!(v.outline_toggle(1));
+        assert!(v.row_hidden(2) && !v.row_hidden(1) && !v.row_hidden(3));
+        v.set_input(at("B4"), "7").unwrap();
+        assert!(v.rev != rev && v.row_hidden(2), "the outline is rebuilt and stays folded");
+        v.outline_all(false);
+        assert!(!v.row_hidden(2));
+        v.add_sheet().unwrap();
+        assert!(v.outline_here().is_none());
     }
 }

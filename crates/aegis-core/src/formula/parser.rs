@@ -62,6 +62,59 @@ pub enum Expr {
     Array(Vec<Vec<Expr>>),
     /// an omitted argument: `IF(A1,,1)`
     Missing,
+    /// `Table[Column]`, `[Column]`, `[@Column]`: a column found by its schema name (the table is
+    /// a sheet name)
+    Struct(StructRef),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructRef {
+    pub table: Option<String>,
+    pub column: String,
+    /// `[@Column]`: only the formula's own row
+    pub at: bool,
+}
+
+/// Name of the call node `LAMBDA(x, x*2)(5)` parses to: the callee, then the arguments.
+pub const INVOKE: &str = "#INVOKE";
+
+/// Strips Excel's `_xlpm.` prefix from a LAMBDA parameter name.
+pub fn strip_xlpm(name: &str) -> &str {
+    if name.len() > 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"_xlpm.") {
+        &name[6..]
+    } else {
+        name
+    }
+}
+
+/// Splits the text inside a structured reference's brackets: `Col`, `@Col`, `@[Col]`, `[Col]`,
+/// `[#This Row],[Col]`. `'` escapes `[`, `]`, `#` and `'` in a column name.
+pub fn split_struct(inner: &str) -> Option<(String, bool)> {
+    let mut body = inner.trim();
+    let mut at = false;
+    if body.len() >= 11 && body.is_char_boundary(11) && body[..11].eq_ignore_ascii_case("[#this row]") {
+        at = true;
+        body = body[11..].trim_start().strip_prefix(',')?.trim();
+    } else if let Some(rest) = body.strip_prefix('@') {
+        at = true;
+        body = rest.trim();
+    }
+    if let Some(b) = body.strip_prefix('[').and_then(|b| b.strip_suffix(']')) {
+        body = b;
+    }
+    if body.is_empty() || body.starts_with('#') {
+        return None;
+    }
+    let mut col = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => col.push(chars.next()?),
+            '[' | ']' => return None,
+            c => col.push(c),
+        }
+    }
+    Some((col, at))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +146,8 @@ pub enum Tok {
     LBrace,
     RBrace,
     Hash,
+    /// `Table[...]` or `[...]`: table and the text inside the outer brackets
+    Struct(Option<String>, String),
     End,
 }
 
@@ -166,9 +221,33 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
     let at = |k: usize| -> char { chars.get(k).map_or('\0', |c| c.1) };
     let pos = |k: usize| -> usize { chars.get(k).map_or(src.len(), |c| c.0) };
     let mut out: Vec<Spanned> = Vec::new();
+    // `[` at k: the text inside the brackets and the index after the closing one
+    let bracket = |k: usize| -> Result<(String, usize), ParseError> {
+        let mut j = k + 1;
+        let mut depth = 1;
+        while j < n && depth > 0 {
+            match at(j) {
+                '\'' if j + 1 < n => j += 1,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return Err(ParseError { message: "unterminated [ in a structured reference".into(), position: pos(k) });
+        }
+        Ok((chars[k + 1..j - 1].iter().map(|c| c.1).collect(), j))
+    };
     let mut k = 0;
     while k < n {
         let c = at(k);
+        if c == '[' {
+            let (inner, j) = bracket(k)?;
+            out.push(Spanned { tok: Tok::Struct(None, inner), start: pos(k), end: pos(j) });
+            k = j;
+            continue;
+        }
         if c.is_whitespace() {
             k += 1;
             continue;
@@ -266,6 +345,12 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
                 s.push(at(k));
                 k += 1;
             }
+            if at(k) == '[' {
+                let (inner, j) = bracket(k)?;
+                out.push(Spanned { tok: Tok::Struct(Some(s), inner), start: pos(start), end: pos(j) });
+                k = j;
+                continue;
+            }
             if at(k) != '!' {
                 return Err(ParseError { message: "expected '!' after quoted sheet name".into(), position: pos(k) });
             }
@@ -278,6 +363,12 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
                 k += 1;
             }
             let mut word: String = chars[w0..k].iter().map(|c| c.1).collect();
+            if sheet.is_none() && at(k) == '[' {
+                let (inner, j) = bracket(k)?;
+                out.push(Spanned { tok: Tok::Struct(Some(word), inner), start: pos(start), end: pos(j) });
+                k = j;
+                continue;
+            }
             if sheet.is_none() && at(k) == '!' {
                 sheet = Some(word.clone());
                 k += 1;
@@ -510,6 +601,12 @@ impl Parser {
                         _ => return self.err("'#' must follow a single cell reference"),
                     };
                 }
+                Tok::LParen if matches!(&e, Expr::Call(n, _) if n == "LAMBDA" || n == INVOKE) => {
+                    self.next();
+                    let mut args = vec![e];
+                    args.extend(self.args()?);
+                    e = Expr::Call(INVOKE.into(), args);
+                }
                 _ => return Ok(e),
             }
         }
@@ -548,15 +645,20 @@ impl Parser {
                     let args = self.args()?;
                     let up = name.to_ascii_uppercase();
                     let up = up.strip_prefix("_XLFN.").map(str::to_string).unwrap_or(up);
+                    let up = up.strip_prefix("_XLPM.").map(str::to_string).unwrap_or(up);
                     Ok(Expr::Call(up, args))
                 } else {
                     match name.to_ascii_uppercase().as_str() {
                         "TRUE" => Ok(Expr::Lit(Value::Bool(true))),
                         "FALSE" => Ok(Expr::Lit(Value::Bool(false))),
-                        _ => Ok(Expr::Name(name)),
+                        _ => Ok(Expr::Name(strip_xlpm(&name).to_string())),
                     }
                 }
             }
+            Tok::Struct(table, inner) => match split_struct(&inner) {
+                Some((column, at)) => Ok(Expr::Struct(StructRef { table, column, at })),
+                None => self.err(format!("unsupported structured reference [{inner}]")),
+            },
             Tok::LParen => {
                 let e = self.expr()?;
                 if self.next() != Tok::RParen {
@@ -639,7 +741,22 @@ impl Expr {
             }
             Expr::Call(_, args) => args.iter().for_each(|a| a.visit_refs(f)),
             Expr::Array(rows) => rows.iter().flatten().for_each(|a| a.visit_refs(f)),
-            Expr::Lit(_) | Expr::Name(_) | Expr::Missing => {}
+            Expr::Lit(_) | Expr::Name(_) | Expr::Missing | Expr::Struct(_) => {}
+        }
+    }
+
+    /// Visits every node, parents first.
+    pub fn visit(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        match self {
+            Expr::Neg(a) | Expr::Percent(a) => a.visit(f),
+            Expr::Bin(_, a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            Expr::Call(_, args) => args.iter().for_each(|a| a.visit(f)),
+            Expr::Array(rows) => rows.iter().flatten().for_each(|a| a.visit(f)),
+            _ => {}
         }
     }
 
@@ -692,6 +809,16 @@ mod tests {
         assert!(matches!(parse_formula("=LOG10(100)").unwrap(), Expr::Call(..)));
         assert!(matches!(parse_formula("=rate").unwrap(), Expr::Name(_)));
         assert!(matches!(parse_formula("=데이터!A1").unwrap(), Expr::Ref(_)));
+        let s = |f: &str| match parse_formula(f).unwrap() {
+            Expr::Struct(s) => (s.table, s.column, s.at),
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(s("=[매출]"), (None, "매출".into(), false));
+        assert_eq!(s("=Data[@[Unit Price]]"), (Some("Data".into()), "Unit Price".into(), true));
+        assert_eq!(s("='My Data'[[#This Row],[a']b]]"), (Some("My Data".into()), "a]b".into(), true));
+        assert!(parse_formula("=[#Headers]").is_err());
+        assert!(matches!(parse_formula("=LAMBDA(x,x*2)(5)").unwrap(), Expr::Call(n, a) if n == INVOKE && a.len() == 2));
+        assert_eq!(parse_formula("=_xlpm.x").unwrap(), Expr::Name("x".into()));
     }
 
     #[test]

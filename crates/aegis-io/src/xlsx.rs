@@ -9,14 +9,20 @@
 //!   number formats. Locked encrypted cells are never written.
 //!
 //! - Formatting both ways: fonts, fills, borders, number formats, alignment, wrapping, merged
-//!   cells, row heights, hidden rows and columns, hyperlinks and data validation. Notes are
-//!   imported. Charts, pivots and conditional formats are not written to .xlsx yet.
+//!   cells, row heights, hidden rows and columns, hyperlinks, data validation, conditional
+//!   formats, notes, charts and live pivot tables.
+//! - .xlsm: the VBA project and code names are kept as they are (never run).
+//! - Sheets whose columns have names get them as row 1, marked by a hidden `_AegisSchemaHeader`
+//!   name; importing such a file gives the names back to the schema and removes the row.
 //!
 //! Zero-trust: ZIP bomb / zip-slip pre-check, bounded DEFLATE, DOCTYPE/ENTITY rejection.
 
+use crate::xlsx_extra::{self, PivotParts, SCHEMA_HEADER};
 use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
 use crate::zip::{self, Entry};
+use aegis_core::json::Json;
+use aegis_core::pivot;
 use aegis_core::present::{link_allowed, AutoFilter, CellStyle};
 use aegis_core::value::{col_name, format_roundtrip, input_text};
 use aegis_core::{CellCoord, Decimal128, ErrorCode, IsoDate, Unit, Value, Workbook, LOCKED_TEXT};
@@ -46,10 +52,40 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExportOptions {
     /// Write the plaintext of unlocked encrypted columns (otherwise they are left out)
     pub include_decrypted: bool,
+    /// Write the names of named columns as row 1 (read back by `import`)
+    pub header_row_for_named_columns: bool,
+    /// .xlsm: macro-enabled workbook with its VBA project
+    pub macro_enabled: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions { include_decrypted: false, header_row_for_named_columns: true, macro_enabled: false }
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+}
+
+fn extra_str(extras: &[(String, String)], key: &str) -> Option<String> {
+    extras.iter().find(|(k, _)| k == key).and_then(|(_, v)| Json::parse(v).ok()).and_then(|j| j.as_str().map(str::to_string)).filter(|s| !s.is_empty())
+}
+
+fn set_extra_str(extras: &mut Vec<(String, String)>, key: &str, v: &str) {
+    extras.retain(|(k, _)| k != key);
+    extras.push((key.to_string(), Json::str(v).dump()));
 }
 
 #[derive(Debug, Default)]
@@ -383,12 +419,16 @@ fn number_value(text: &str) -> Option<Value> {
     t.parse::<f64>().ok().filter(|v| v.is_finite()).map(Value::num)
 }
 
-struct Xlsx {
+pub(crate) struct Xlsx {
     parts: HashMap<String, Vec<u8>>,
 }
 
 impl Xlsx {
-    fn text(&self, name: &str) -> Result<Option<String>, String> {
+    pub(crate) fn bytes(&self, name: &str) -> Option<&[u8]> {
+        self.parts.get(&name.to_ascii_lowercase()).map(Vec::as_slice)
+    }
+
+    pub(crate) fn text(&self, name: &str) -> Result<Option<String>, String> {
         let Some(b) = self.parts.get(&name.to_ascii_lowercase()) else { return Ok(None) };
         validate_xml(b).map_err(|e| format!("{name}: {e}"))?;
         String::from_utf8(b.clone()).map(Some).map_err(|_| format!("{name} is not UTF-8"))
@@ -411,7 +451,7 @@ fn rels(text: &str, base_dir: &str) -> Result<HashMap<String, String>, String> {
     Ok(out)
 }
 
-fn resolve(base_dir: &str, target: &str) -> String {
+pub(crate) fn resolve(base_dir: &str, target: &str) -> String {
     let mut parts: Vec<&str> = if let Some(abs) = target.strip_prefix('/') {
         return abs.to_string();
     } else {
@@ -459,10 +499,15 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut sheets: Vec<(String, String)> = Vec::new();
     let mut names: Vec<(String, String)> = Vec::new();
     let mut date1904 = false;
+    let mut code_name = String::new();
+    let mut header_idx: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut r = Reader::new(&wb_xml);
     while let Some(ev) = r.next() {
         match ev? {
-            Event::Start("workbookPr", a, _) => date1904 = matches!(attr(&a, "date1904"), Some("1" | "true")),
+            Event::Start("workbookPr", a, _) => {
+                date1904 = matches!(attr(&a, "date1904"), Some("1" | "true"));
+                code_name = attr(&a, "codeName").unwrap_or("").to_string();
+            }
             Event::Start("sheet", a, _) => {
                 if let (Some(n), Some(id)) = (attr(&a, "name"), attr(&a, "id")) {
                     if let Some(t) = wb_rels.get(id) {
@@ -474,8 +519,14 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 let n = attr(&a, "name").unwrap_or("").to_string();
                 let local = attr(&a, "localSheetId").is_some();
                 let text = r.text_until_end("definedName")?;
-                if n.starts_with("_Aegis") {
+                if n == SCHEMA_HEADER {
+                    if let Some(i) = attr(&a, "localSheetId").and_then(|v| v.parse().ok()) {
+                        header_idx.insert(i);
+                    }
+                } else if n.starts_with("_Aegis") {
                     // markers written by C++ AegisSheet (e.g. the schema header row)
+                } else if n == "_xlnm._FilterDatabase" {
+                    // the AutoFilter's range, read from the sheet's autoFilter element
                 } else if n.starts_with("_xlnm.") || local {
                     rep.warnings.push(format!("defined name '{n}' (sheet-level or built-in) not imported"));
                 } else {
@@ -525,9 +576,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     // number formats of cell styles
     let mut xf_styles: Vec<NumStyle> = Vec::new();
     let mut xf_looks: Vec<CellStyle> = Vec::new();
+    let mut dxfs: Vec<CellStyle> = Vec::new();
     let styles_part = wb_rels.values().find(|t| t.to_ascii_lowercase().ends_with("styles.xml")).cloned().unwrap_or_else(|| format!("{wb_dir}/styles.xml"));
     if let Some(t) = x.text(&styles_part)? {
         xf_looks = xlsx_style::parse_styles(&t, &|c| !is_date_format(c) && unit_from_format(c).is_none())?;
+        dxfs = xlsx_style::parse_dxfs(&t)?;
         let mut fmts: HashMap<u32, String> = HashMap::new();
         let mut r = Reader::new(&t);
         let mut in_xfs = false;
@@ -556,7 +609,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     }
 
     let mut wb = Workbook::empty();
-    for (name, part) in &sheets {
+    let mut header_sheets: Vec<String> = Vec::new();
+    let mut name_map: HashMap<String, String> = HashMap::new();
+    let mut pending_pivots: Vec<(String, pivot::PivotTable)> = Vec::new();
+    for (k, (name, part)) in sheets.iter().enumerate() {
         let Some(text) = x.text(part)? else {
             rep.warnings.push(format!("worksheet part {part} missing; sheet '{name}' skipped"));
             continue;
@@ -564,6 +620,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         let sname = unique_name(&wb, name);
         let si = wb.add_sheet(&sname)?;
         rep.sheets.push(sname.clone());
+        name_map.insert(name.clone(), sname.clone());
+        if header_idx.contains(&k) {
+            header_sheets.push(sname.clone());
+        }
+        let mut cf_ranges: Vec<aegis_core::present::Area> = Vec::new();
         let mut widths: Vec<(u32, u32, u32)> = Vec::new();
         let mut shared: HashMap<String, (String, CellCoord)> = HashMap::new();
         let mut array_ranges: Vec<(CellCoord, CellCoord)> = Vec::new();
@@ -616,6 +677,21 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     let target = attr(&a, "id").and_then(|id| sheet_rels.get(id)).filter(|t| t.1).map(|t| t.0.clone());
                     if let (Some(at), Some(t)) = (attr(&a, "ref").and_then(xlsx_style::area_ref), target) {
                         hyperlinks.push((at.start(), t));
+                    }
+                }
+                Event::Start("sheetPr", a, _) => {
+                    if let Some(cn) = attr(&a, "codeName").filter(|v| !v.is_empty()) {
+                        set_extra_str(&mut sh.extras, "code_name", cn);
+                    }
+                }
+                Event::Start("conditionalFormatting", a, _) => {
+                    cf_ranges = attr(&a, "sqref").unwrap_or("").split_whitespace().filter_map(xlsx_style::area_ref).collect();
+                }
+                Event::Start("cfRule", a, empty) => {
+                    let c = xlsx_extra::read_cf_rule(&mut r, &a, empty)?;
+                    match xlsx_extra::cond_rules_from(&c, &cf_ranges, &dxfs) {
+                        Ok(list) => sh.look.cond_rules.extend(list),
+                        Err(ty) => rep.warnings.push(format!("{sname}: conditional format rule '{ty}' is not supported and was skipped")),
                     }
                 }
                 Event::Start("autoFilter", a, _) => {
@@ -760,6 +836,16 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 }
             }
         }
+        for rel in xlsx_extra::rels_of(&x, part)?.iter().filter(|r| !r.external) {
+            if rel.ty.ends_with("/drawing") {
+                sh.look.charts.extend(xlsx_extra::read_charts(&x, &rel.target)?);
+            } else if rel.ty.ends_with("/pivotTable") {
+                match xlsx_extra::read_pivot(&x, &rel.target)? {
+                    Some(p) => pending_pivots.push((sname.clone(), p)),
+                    None => rep.warnings.push(format!("{sname}: unsupported pivot layout; only the displayed cells were imported")),
+                }
+            }
+        }
         let used = sh.used_size().1;
         for (lo, hi, px) in widths {
             for c in lo..=hi.min(used.saturating_sub(1)) {
@@ -775,6 +861,47 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     }
     if wb.sheets().is_empty() {
         return Err("no readable worksheets".into());
+    }
+    for (sheet, mut p) in pending_pivots {
+        p.source_sheet = name_map.get(&p.source_sheet).cloned().unwrap_or(p.source_sheet);
+        if wb.sheet(&p.source_sheet).is_none() {
+            rep.warnings.push(format!("{sheet}: pivot '{}' reads a sheet that is not in the file; kept as values", p.name));
+            continue;
+        }
+        if let Some(sh) = wb.sheet_mut(&sheet) {
+            let mut list = pivot::pivots(sh);
+            list.push(p);
+            pivot::set_pivots(sh, &list);
+        }
+    }
+    // the VBA project of an .xlsm is kept (as hex, like the C++ app) and written back unchanged
+    for rel in xlsx_extra::rels_of(&x, &wb_part)?.iter().filter(|r| r.ty.ends_with("/vbaProject") && !r.external) {
+        if let Some(b) = x.bytes(&rel.target) {
+            set_extra_str(&mut wb.extras, "vba_project", &to_hex(b));
+            if x.parts.keys().any(|k| ["xl/vbaprojectsignature", "xl/activex/", "xl/ctrlprops/", "customui/"].iter().any(|p| k.starts_with(p))) {
+                rep.warnings.push("VBA code is preserved. Signatures, controls and custom ribbons are not exported; save edits to a separate file.".into());
+            }
+        }
+    }
+    if !code_name.is_empty() {
+        set_extra_str(&mut wb.extras, "code_name", &code_name);
+    }
+    wb.recalc();
+    // Row 1 of a sheet written with named columns holds those names, not data: give them back to
+    // the schema and remove the row (formulas, merges, rules and charts move up with it)
+    for name in header_sheets {
+        let Some(sh) = wb.sheet(&name) else { continue };
+        let cols = sh.used_size().1.max(sh.columns.len() as u32);
+        let headers: Vec<String> = (0..cols).map(|c| sh.value(CellCoord::new(0, c)).display().trim().to_string()).collect();
+        if let Err(e) = wb.delete_rows(&name, 0, 1) {
+            rep.warnings.push(format!("Sheet '{name}': the header row was kept as data ({e})"));
+            continue;
+        }
+        if let Some(sh) = wb.sheet_mut(&name) {
+            for (c, h) in headers.iter().enumerate().filter(|(_, h)| !h.is_empty()) {
+                sh.column_mut(c as u32).name = h.clone();
+            }
+        }
     }
     wb.recalc();
     Ok((wb, rep))
@@ -851,15 +978,61 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, l
 /// Exports the workbook as an .xlsx archive.
 pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportReport), String> {
     let mut rep = ExportReport::default();
+    let vba = match extra_str(&wb.extras, "vba_project") {
+        Some(h) => Some(from_hex(&h).ok_or("the workbook's VBA project is damaged")?),
+        None => None,
+    };
+    if vba.is_some() && !opts.macro_enabled {
+        return Err("Save as .xlsm or .aegis to preserve the workbook's VBA project".into());
+    }
+    // Sheets whose columns carry names get them as a header row; everything below moves down one
+    // row on a copy, the way a row insertion moves formulas, merges, rules, charts and pivots.
+    let named: Vec<String> = if opts.header_row_for_named_columns {
+        wb.sheets().iter().filter(|sh| sh.columns.iter().enumerate().any(|(c, s)| s.name != col_name(c as u32))).map(|sh| sh.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut header_sheets: Vec<String> = Vec::new();
+    let shifted;
+    let wb: &Workbook = if named.is_empty() {
+        wb
+    } else {
+        let mut w = wb.clone();
+        for n in named {
+            let frozen = w.sheet(&n).map_or(0, |s| s.frozen_rows);
+            if let Err(e) = w.insert_rows(&n, 0, 1) {
+                rep.warnings.push(format!("{n}: column names not written as a header row ({e})"));
+                continue;
+            }
+            let Some(sh) = w.sheet_mut(&n) else { continue };
+            for c in 0..sh.columns.len() as u32 {
+                let name = sh.columns[c as usize].name.clone();
+                let at = CellCoord::new(0, c);
+                sh.put_value(at, input_text(&Value::text(name.clone())), Value::text(name));
+                sh.look.styles.set(at, CellStyle { bold: true, ..Default::default() });
+            }
+            sh.frozen_rows = frozen + 1;
+            header_sheets.push(n);
+        }
+        w.recalc();
+        shifted = w;
+        &shifted
+    };
     let mut styles = StyleSheet::new();
+    let mut pivots = PivotParts::default();
+    let mut extra_files: Vec<(String, String)> = Vec::new();
+    let mut extra_types = String::new();
+    let (mut drawings, mut charts, mut notes) = (0usize, 0usize, 0usize);
     let mut sheet_rels: Vec<Option<String>> = Vec::new();
     let mut sst = Sst { list: Vec::new(), index: HashMap::new(), refs: 0 };
     let mut sheet_xml: Vec<String> = Vec::new();
     for sh in wb.sheets() {
         let mut cells: BTreeMap<(u64, u32), String> = BTreeMap::new();
         let mut skipped_enc = 0u64;
+        let header_row = header_sheets.contains(&sh.name);
         for (at, cell) in sh.cells() {
             if sh.is_encrypted(at.col)
+                && !(header_row && at.row == 0)
                 && (!opts.include_decrypted
                     || cell.input == LOCKED_TEXT
                     || !wb.is_key_unlocked(&sh.column(at.col).map(|c| c.key_id.clone()).unwrap_or_default()))
@@ -909,14 +1082,12 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             rep.warnings.push(format!("{}: {skipped_enc} encrypted cell(s) not exported", sh.name));
         }
         let look = &sh.look;
-        for (what, n) in [("chart(s)", look.charts.len()), ("conditional format(s)", look.cond_rules.len()), ("note(s)", look.notes.len())] {
-            if n > 0 {
-                rep.warnings.push(format!("{}: {n} {what} not written to .xlsx (kept in .aegis files)", sh.name));
-            }
-        }
         let mut x = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
         );
+        if let Some(cn) = extra_str(&sh.extras, "code_name") {
+            x.push_str(&format!(r#"<sheetPr codeName="{}"/>"#, escape(&cn, true)));
+        }
         if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
             let tl = CellCoord::new(sh.frozen_rows, sh.frozen_cols).to_a1();
             let pane = match (sh.frozen_rows > 0, sh.frozen_cols > 0) {
@@ -983,13 +1154,10 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             }
             x.push_str("</mergeCells>");
         }
+        x.push_str(&xlsx_extra::cond_xml(&look.cond_rules, &mut styles));
         x.push_str(&xlsx_style::validations_xml(&look.validations));
-        if look.links.is_empty() {
-            sheet_rels.push(None);
-        } else {
-            let mut rel = String::from(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-            );
+        let mut rel = String::new();
+        if !look.links.is_empty() {
             x.push_str("<hyperlinks>");
             for (i, (at, url)) in look.links.iter().enumerate() {
                 x.push_str(&format!(r#"<hyperlink ref="{}" r:id="rIdL{}"/>"#, at.to_a1(), i + 1));
@@ -1000,29 +1168,79 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 ));
             }
             x.push_str("</hyperlinks>");
-            rel.push_str("</Relationships>");
-            sheet_rels.push(Some(rel));
         }
+        for p in pivot::pivots(sh) {
+            match pivots.add(wb, &p) {
+                Ok(r) => rel.push_str(&r),
+                Err(e) => rep.warnings.push(format!("{}: {e}", sh.name)),
+            }
+        }
+        if !look.charts.is_empty() {
+            drawings += 1;
+            x.push_str(r#"<drawing r:id="rIdD1"/>"#);
+            rel.push_str(&xlsx_extra::rel("rIdD1", "drawing", &format!("../drawings/drawing{drawings}.xml")));
+            let mut drels = String::new();
+            for (k, ch) in look.charts.iter().enumerate() {
+                charts += 1;
+                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, &sh.name, &|at| sh.value(at))));
+                extra_types.push_str(&format!(
+                    r#"<Override PartName="/xl/charts/chart{charts}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#
+                ));
+                drels.push_str(&xlsx_extra::rel(&format!("rId{}", k + 1), "chart", &format!("../charts/chart{charts}.xml")));
+            }
+            extra_files.push((format!("xl/drawings/drawing{drawings}.xml"), xlsx_extra::drawing_xml(&look.charts)));
+            extra_files.push((format!("xl/drawings/_rels/drawing{drawings}.xml.rels"), xlsx_extra::rels_doc(&drels)));
+            extra_types.push_str(&format!(
+                r#"<Override PartName="/xl/drawings/drawing{drawings}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#
+            ));
+        }
+        if !look.notes.is_empty() {
+            notes += 1;
+            x.push_str(r#"<legacyDrawing r:id="rIdV1"/>"#);
+            rel.push_str(&xlsx_extra::rel("rIdC1", "comments", &format!("../comments{notes}.xml")));
+            rel.push_str(&xlsx_extra::rel("rIdV1", "vmlDrawing", &format!("../drawings/vmlDrawing{notes}.vml")));
+            extra_files.push((format!("xl/comments{notes}.xml"), xlsx_extra::comments_xml(&look.notes)));
+            extra_files.push((format!("xl/drawings/vmlDrawing{notes}.vml"), xlsx_extra::notes_vml(&look.notes, notes)));
+            extra_types.push_str(&format!(
+                r#"<Override PartName="/xl/comments{notes}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>"#
+            ));
+        }
+        sheet_rels.push(if rel.is_empty() { None } else { Some(xlsx_extra::rels_doc(&rel)) });
         x.push_str("</worksheet>");
         sheet_xml.push(x);
     }
 
     let n = sheet_xml.len();
     let mut wbx = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>"#,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
     );
+    if let Some(cn) = extra_str(&wb.extras, "code_name") {
+        wbx.push_str(&format!(r#"<workbookPr codeName="{}"/>"#, escape(&cn, true)));
+    }
+    wbx.push_str("<bookViews><workbookView/></bookViews><sheets>");
     for (i, sh) in wb.sheets().iter().enumerate() {
         wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#, escape(&sh.name, true), i + 1, i + 1));
     }
     wbx.push_str("</sheets>");
-    let names: Vec<String> = wb
+    let mut names: Vec<String> = wb
         .names()
         .map(|d| format!(r#"<definedName name="{}">{}</definedName>"#, escape(&d.name, true), escape(&formula_to_ooxml(&d.formula), false)))
         .collect();
+    for (i, sh) in wb.sheets().iter().enumerate().filter(|(_, sh)| header_sheets.contains(&sh.name)) {
+        let last = CellCoord::new(0, (sh.columns.len() as u32).max(1) - 1);
+        names.push(format!(
+            r#"<definedName name="{SCHEMA_HEADER}" localSheetId="{i}" hidden="1">{}</definedName>"#,
+            escape(&xlsx_extra::sheet_ref(&sh.name, CellCoord::new(0, 0), last), false)
+        ));
+    }
     if !names.is_empty() {
         wbx.push_str(&format!("<definedNames>{}</definedNames>", names.concat()));
     }
-    wbx.push_str(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>"#);
+    wbx.push_str(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#);
+    if !pivots.caches.is_empty() {
+        wbx.push_str(&format!("<pivotCaches>{}</pivotCaches>", pivots.caches));
+    }
+    wbx.push_str("</workbook>");
 
     let mut wb_rels = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -1038,6 +1256,10 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#,
         n + 2
     ));
+    wb_rels.push_str(&pivots.workbook_rels);
+    if vba.is_some() {
+        wb_rels.push_str(r#"<Relationship Id="vbaProject" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>"#);
+    }
     wb_rels.push_str("</Relationships>");
 
     let mut sst_xml = format!(
@@ -1063,7 +1285,18 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             r#"<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
         ));
     }
+    if notes > 0 {
+        ct.push_str(r#"<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>"#);
+    }
+    ct.push_str(&extra_types);
+    ct.push_str(&pivots.types);
+    if vba.is_some() {
+        ct.push_str(r#"<Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>"#);
+    }
     ct.push_str("</Types>");
+    if opts.macro_enabled {
+        ct = ct.replace("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", "application/vnd.ms-excel.sheet.macroEnabled.main+xml");
+    }
     let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
 
     let styles_xml = styles.xml();
@@ -1082,6 +1315,12 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         if let Some(rel) = &sheet_rels[i] {
             entries.push((&rel_names[i], rel.as_bytes()));
         }
+    }
+    for (name, data) in extra_files.iter().chain(pivots.files.iter()) {
+        entries.push((name, data.as_bytes()));
+    }
+    if let Some(v) = &vba {
+        entries.push(("xl/vbaProject.bin", v));
     }
     Ok((zip::pack(&entries, &[])?, rep))
 }
@@ -1188,5 +1427,69 @@ mod tests {
         assert!(s1.look.hidden_cols.contains(&6) && s1.look.hidden_rows.contains(&9));
         assert_eq!(s1.look.links.get(&at("A2")).map(String::as_str), Some("https://example.com/north"));
         assert_eq!(s1.look.validations.len(), 1);
+    }
+
+    #[test]
+    fn charts_rules_notes_pivots_and_vba_round_trip() {
+        use aegis_core::pivot::{PivotOp, PivotTable};
+        use aegis_core::present::{Area, CondKind, CondRule};
+        let at = |s: &str| CellCoord::from_a1(s).unwrap();
+        let mut wb = aegis_core::samples::demo_workbook();
+        wb.add_sheet("Data").unwrap();
+        for (a, t) in [("A1", "Region"), ("B1", "Amount"), ("A2", "N"), ("B2", "10"), ("A3", "S"), ("B3", "5"), ("A4", "N"), ("B4", "7")] {
+            wb.set_a1("Data", a, t).unwrap();
+        }
+        let p = PivotTable {
+            name: String::new(),
+            source_sheet: "Data".into(),
+            source: Area::new(at("A1"), at("B4")),
+            output: Area::cell(at("A1")),
+            group_col: 0,
+            value_col: 1,
+            op: PivotOp::Sum,
+            caption: String::new(),
+        };
+        wb.create_pivot("Pivot", p).unwrap();
+        let sales = wb.sheet_mut("Sales").unwrap();
+        sales.look.notes.insert(at("B2"), "check <Busan> & co".into());
+        sales.extras.push(("code_name".into(), "\"Sheet1\"".into()));
+        let lg = wb.sheet_mut("Logistics").unwrap();
+        let mut rule = CondRule::highlight(Area::new(at("D1"), at("D3")), "", CellStyle { italic: true, ..Default::default() });
+        rule.kind = CondKind::Formula;
+        rule.criterion = "=D1>C1".into();
+        lg.look.cond_rules.push(rule);
+        wb.extras.push(("vba_project".into(), "\"d0cf11e0\"".into()));
+        wb.extras.push(("code_name".into(), "\"ThisWorkbook\"".into()));
+        wb.recalc();
+
+        assert!(export(&wb, &ExportOptions::default()).is_err(), "a VBA project needs .xlsm");
+        let (bytes, rep) = export(&wb, &ExportOptions { macro_enabled: true, ..Default::default() }).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let (back, rep) = import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(rep.warnings.iter().all(|w| !w.contains("not supported")), "{:?}", rep.warnings);
+
+        let s = back.sheet("Sales").unwrap();
+        assert_eq!(s.column(0).unwrap().name, "OrderCode", "column names come back from the header row");
+        assert_eq!(back.value_a1("Sales", "A1").display(), "00101");
+        assert_eq!(back.input("Sales", at("E1")), Some("=C1*D1"));
+        assert_eq!(s.look.notes.get(&at("B2")).map(String::as_str), Some("check <Busan> & co"));
+        assert_eq!(extra_str(&s.extras, "code_name").as_deref(), Some("Sheet1"));
+
+        let d = back.sheet("대시보드").unwrap();
+        let (c0, c1) = (&wb.sheet("대시보드").unwrap().look.charts[0], &d.look.charts[0]);
+        assert_eq!((c1.kind, &c1.title, c1.data, c1.anchor, c1.labels, c1.legend), (c0.kind, &c0.title, c0.data, c0.anchor, c0.labels, c0.legend));
+        assert_eq!((c1.width, c1.height), (c0.width, c0.height));
+        let crit: Vec<&str> = d.look.cond_rules.iter().map(|r| r.criterion.as_str()).collect();
+        assert_eq!(crit, [">=2500000", "<200000"]);
+        assert_eq!(d.look.cond_rules[0].style.fill_color, Some(0xDCFCE7));
+        let lg = back.sheet("Logistics").unwrap();
+        assert_eq!(lg.look.cond_rules.last().map(|r| (r.kind, r.criterion.trim_start_matches('='))), Some((CondKind::Formula, "D1>C1")));
+
+        let piv = aegis_core::pivot::pivots(back.sheet("Pivot").unwrap());
+        assert_eq!(piv.len(), 1);
+        assert_eq!((piv[0].source_sheet.as_str(), piv[0].source, piv[0].group_col, piv[0].value_col), ("Data", Area::new(at("A1"), at("B4")), 0, 1));
+        assert_eq!(back.value_a1("Pivot", "B2").display(), "17");
+        assert_eq!(extra_str(&back.extras, "vba_project").as_deref(), Some("d0cf11e0"));
+        assert_eq!(extra_str(&back.extras, "code_name").as_deref(), Some("ThisWorkbook"));
     }
 }

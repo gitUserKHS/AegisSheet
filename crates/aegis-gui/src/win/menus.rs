@@ -233,7 +233,10 @@ pub fn popup_here(hwnd: HWND, items: &[Item]) -> Option<usize> {
 }
 
 pub fn borders_items() -> Vec<Item> {
-    BORDER_KINDS.iter().enumerate().map(|(i, (_, label))| cmd(ID_BORDER_BASE + i, label)).collect()
+    let mut v: Vec<Item> = BORDER_KINDS.iter().enumerate().map(|(i, (_, label))| cmd(ID_BORDER_BASE + i, label)).collect();
+    v.push(Item::Sep);
+    v.push(cmd(super::assist::ID_BORDER_COLOR, "테두리 색..."));
+    v
 }
 
 pub fn number_items() -> Vec<Item> {
@@ -323,7 +326,10 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
         )?;
         let w = wide("최근 문서(&R)");
         AppendMenuW(file, MF_POPUP, recent.0 as usize, pcwstr(&w))?;
-        fill(file, &[Item::Sep, cmd(ID_EXIT, "끝내기(&X)")])?;
+        let mut tail = vec![Item::Sep];
+        tail.extend(super::extra::file_items());
+        tail.extend([Item::Sep, cmd(ID_EXIT, "끝내기(&X)")]);
+        fill(file, &tail)?;
         sub(
             "편집(&E)",
             vec![
@@ -338,6 +344,10 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 Item::Sep,
                 cmd(ID_FILL_DOWN, "아래로 채우기\tCtrl+D"),
                 cmd(ID_FILL_RIGHT, "오른쪽으로 채우기\tCtrl+R"),
+            ]
+            .into_iter()
+            .chain(super::extra::edit_items())
+            .chain([
                 Item::Sep,
                 cmd(ID_FIND, "찾기(&F)...\tCtrl+F"),
                 cmd(ID_FIND_NEXT, "다음 찾기\tF3"),
@@ -346,7 +356,8 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 Item::Sep,
                 cmd(ID_SELECT_ALL, "모두 선택(&A)\tCtrl+A"),
                 cmd(ID_GOTO, "이동(&G)...\tCtrl+G"),
-            ],
+            ])
+            .collect(),
         )?;
         sub(
             "보기(&V)",
@@ -356,8 +367,11 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 cmd(ID_ZOOM_100, "&100%"),
                 Item::Sep,
                 cmd(ID_FREEZE, "현재 셀에서 틀 고정(&F)"),
-                cmd(ID_DARK, "어두운 테마(&D)"),
-            ],
+            ]
+            .into_iter()
+            .chain(super::extra::view_items())
+            .chain([cmd(ID_DARK, "어두운 테마(&D)")])
+            .collect(),
         )?;
         sub(
             "삽입(&I)",
@@ -368,7 +382,7 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 cmd(ID_DELETE_COLS, "열 삭제"),
                 Item::Sep,
                 Item::Sub("차트".into(), chart_items(ID_CHART_BASE)),
-                cmd(ID_PIVOT, "피벗 요약..."),
+                cmd(ID_PIVOT, "피벗 테이블..."),
                 Item::Sep,
                 cmd(ID_NOTE, "메모...\tShift+F2"),
                 cmd(ID_LINK, "링크...\tCtrl+K"),
@@ -378,16 +392,15 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 cmd(ID_DELETE_SHEET, "시트 삭제"),
                 cmd(ID_SHEET_LEFT, "시트를 왼쪽으로"),
                 cmd(ID_SHEET_RIGHT, "시트를 오른쪽으로"),
+                super::extra::insert_items().remove(0),
                 Item::Sep,
                 cmd(ID_STEM, "STEM 모델 통합 문서(&M)"),
             ],
         )?;
         let mut fmt = format_items();
+        fmt.extend([Item::Sep, cmd(ID_ROW_HEIGHT, "행 높이..."), cmd(ID_COL_WIDTH, "열 너비..."), cmd(ID_AUTOFIT, "열 너비 자동 맞춤")]);
+        fmt.extend(super::extra::format_items());
         fmt.extend([
-            Item::Sep,
-            cmd(ID_ROW_HEIGHT, "행 높이..."),
-            cmd(ID_COL_WIDTH, "열 너비..."),
-            cmd(ID_AUTOFIT, "열 너비 자동 맞춤"),
             cmd(ID_HIDE_ROWS, "행 숨기기"),
             cmd(ID_UNHIDE_ROWS, "행 숨기기 취소"),
             cmd(ID_HIDE_COLS, "열 숨기기"),
@@ -416,9 +429,11 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 cmd(ID_SQL, "SQL 쿼리..."),
                 cmd(ID_TIDY, "보고서를 정돈된 표로 (Tidy)"),
                 cmd(ID_BRIEF, "데이터 프로필 (Brief)"),
-                Item::Sep,
-                cmd(ID_UNLOCK, "암호화된 열 잠금 해제(&U)..."),
-            ],
+            ]
+            .into_iter()
+            .chain(super::extra::data_items())
+            .chain([cmd(ID_UNLOCK, "암호화된 열 잠금 해제(&U)...")])
+            .collect(),
         )?;
         sub(
             "검토(&R)",
@@ -431,11 +446,22 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 cmd(ID_SCENARIO_MERGE, "시나리오 병합..."),
                 Item::Sep,
                 cmd(ID_MERGE_FILES, "통합 문서 3방향 병합..."),
-            ],
+            ]
+            .into_iter()
+            .chain(super::extra::review_items())
+            .collect(),
         )?;
         sub(
             "도움말(&H)",
-            vec![cmd(ID_CHECK_UPDATE, "업데이트 확인(&U)..."), cmd(ID_AUTO_UPDATE, "시작할 때 업데이트 확인"), Item::Sep, cmd(ID_ABOUT, "AegisSheet 정보(&A)")],
+            super::extra::help_items()
+                .into_iter()
+                .chain([
+                    cmd(ID_CHECK_UPDATE, "업데이트 확인(&U)..."),
+                    cmd(ID_AUTO_UPDATE, "시작할 때 업데이트 확인"),
+                    Item::Sep,
+                    cmd(ID_ABOUT, "AegisSheet 정보(&A)"),
+                ])
+                .collect(),
         )?;
         Ok((bar, recent))
     }
@@ -556,17 +582,19 @@ pub enum Glyph {
     FillColor,
     FontColor,
     Chart,
+    Painter,
     Sep,
 }
 
 /// (command, glyph, tooltip shown in the status bar)
-pub const TOOLS: [(usize, Glyph, &str); 25] = [
+pub const TOOLS: [(usize, Glyph, &str); 26] = [
     (ID_BOLD, Glyph::Bold, "굵게 (Ctrl+B)"),
     (ID_ITALIC, Glyph::Italic, "기울임꼴 (Ctrl+I)"),
     (ID_UNDERLINE, Glyph::Underline, "밑줄 (Ctrl+U)"),
     (ID_FONT_COLOR, Glyph::FontColor, "글꼴 색"),
     (ID_FILL_COLOR, Glyph::FillColor, "채우기 색"),
     (ID_BORDERS_MENU, Glyph::Borders, "테두리"),
+    (super::assist::ID_PAINTER, Glyph::Painter, "서식 복사: 이 셀의 서식을 다음에 고르는 셀에 붙입니다 (Esc 취소)"),
     (0, Glyph::Sep, ""),
     (ID_ALIGN_LEFT, Glyph::AlignLeft, "왼쪽 맞춤"),
     (ID_ALIGN_CENTER, Glyph::AlignCenter, "가운데 맞춤"),

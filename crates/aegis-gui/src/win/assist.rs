@@ -1,0 +1,423 @@
+//! Help while typing and after an edit: function name completion and argument hints in the
+//! cell editor, the ▾ option button beside pasted or filled cells and the format painter.
+
+use super::gfx::Font;
+use super::inspect::{bold, Hit};
+use super::menus::{cmd, popup_here, Item};
+use super::signatures::SIGNATURES;
+use super::{act, extra, sys, App, Lay, Mode};
+use crate::model::{PasteMode, Rect};
+use aegis_core::autofill::FillMode;
+use aegis_core::CellCoord;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+pub const ID_TAG_MENU: usize = 852;
+pub const ID_PAINTER: usize = 848;
+pub const ID_BORDER_COLOR: usize = 849;
+const ID_TAG_PASTE: usize = 870;
+const MAX_ITEMS: usize = 10;
+const ITEM_H: f32 = 22.0;
+
+/// Function names matching the word before the caret.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggest {
+    /// characters: the word runs from `start` to `end` (the caret)
+    pub start: usize,
+    pub end: usize,
+    pub items: Vec<&'static str>,
+    pub sel: usize,
+}
+
+/// What the ▾ button beside the last paste or fill offers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TagKind {
+    Paste { at: CellCoord },
+    Fill { src: Rect, dst: Rect },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub kind: TagKind,
+    pub rect: Rect,
+    pub sheet: usize,
+    /// undo depth right after the edit: the button goes away with the next one
+    pub depth: usize,
+}
+
+/// Every function name, sorted, once.
+pub fn all_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut v: Vec<&'static str> = aegis_core::formula::functions::NAMES.to_vec();
+        v.extend(aegis_core::formula::stem::CATALOG.iter().map(|c| c.0));
+        v.sort_unstable();
+        v.dedup();
+        v
+    })
+}
+
+fn ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '_'
+}
+
+/// Characters before `caret` outside string literals and quoted sheet names.
+fn in_code(chars: &[char], caret: usize) -> bool {
+    let (mut s, mut q) = (false, false);
+    for &c in &chars[..caret.min(chars.len())] {
+        match c {
+            '"' if !q => s = !s,
+            '\'' if !s => q = !q,
+            _ => {}
+        }
+    }
+    !s && !q
+}
+
+/// Names completing the word before the caret of a formula (`=SU|` -> SUM, SUMIF ...).
+pub fn completions(text: &str, caret: usize) -> Option<Suggest> {
+    let chars: Vec<char> = text.chars().collect();
+    let caret = caret.min(chars.len());
+    if chars.first() != Some(&'=') || !in_code(&chars, caret) {
+        return None;
+    }
+    let mut start = caret;
+    while start > 1 && ident(chars[start - 1]) {
+        start -= 1;
+    }
+    if start == caret || !chars[start].is_ascii_alphabetic() || matches!(chars[start - 1], '!' | ':' | '$' | '[') {
+        return None;
+    }
+    if chars.get(caret).is_some_and(|c| ident(*c) || *c == '(') {
+        return None;
+    }
+    let word: String = chars[start..caret].iter().collect::<String>().to_ascii_uppercase();
+    let items: Vec<&'static str> = all_names().iter().copied().filter(|n| n.starts_with(&word)).take(200).collect();
+    if items.is_empty() || (items.len() == 1 && items[0] == word) {
+        return None;
+    }
+    Some(Suggest { start, end: caret, items, sel: 0 })
+}
+
+/// The innermost function call around the caret and the argument the caret is in.
+pub fn call_at(text: &str, caret: usize) -> Option<(String, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let (mut s, mut q) = (false, false);
+    for i in 0..caret.min(chars.len()) {
+        let c = chars[i];
+        if s {
+            s = c != '"';
+            continue;
+        }
+        if q {
+            q = c != '\'';
+            continue;
+        }
+        match c {
+            '"' => s = true,
+            '\'' => q = true,
+            '(' => {
+                let mut j = i;
+                while j > 0 && ident(chars[j - 1]) {
+                    j -= 1;
+                }
+                stack.push((chars[j..i].iter().collect::<String>().to_ascii_uppercase(), 0));
+            }
+            ')' => {
+                stack.pop();
+            }
+            ',' | ';' => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    while stack.last().is_some_and(|f| f.0.is_empty()) {
+        stack.pop();
+    }
+    stack.pop()
+}
+
+/// The parameter list of a function: from the 1.x hints, the STEM catalogue or nothing.
+pub fn signature(name: &str) -> Option<String> {
+    if let Some((_, s)) = SIGNATURES.iter().find(|(n, _)| *n == name) {
+        return Some(s.to_string());
+    }
+    let (_, line) = aegis_core::formula::stem::CATALOG.iter().find(|(n, _)| *n == name)?;
+    let open = line.find('(')?;
+    let close = line[open..].find(')')? + open;
+    Some(line[open + 1..close].to_string())
+}
+
+/// Which parameter of a signature an argument index lands on (a repeating tail keeps the last).
+pub fn param_index(params: &[&str], arg: usize) -> usize {
+    if params.last() == Some(&"...") && arg + 1 >= params.len() {
+        params.len().saturating_sub(2)
+    } else {
+        arg.min(params.len().saturating_sub(1))
+    }
+}
+
+fn caret_chars(a: &App) -> (String, usize) {
+    let text = super::window_text(a.editor);
+    let mut start = 0u32;
+    let mut end = 0u32;
+    unsafe {
+        SendMessageW(a.editor, 0x00B0 /* EM_GETSEL */, WPARAM(&mut start as *mut u32 as usize), LPARAM(&mut end as *mut u32 as isize));
+    }
+    let n = utf16_to_chars(&text, end as usize);
+    (text, n)
+}
+
+fn utf16_to_chars(text: &str, units: usize) -> usize {
+    let mut used = 0;
+    let mut n = 0;
+    for c in text.chars() {
+        if used >= units {
+            break;
+        }
+        used += c.len_utf16();
+        n += 1;
+    }
+    n
+}
+
+/// After the editor text changed: the completion list follows the word being typed.
+pub(super) fn update(a: &mut App) {
+    if a.mode == Mode::Ready || a.bar_editing {
+        a.suggest = None;
+        return;
+    }
+    let (text, caret) = caret_chars(a);
+    let keep = a.suggest.as_ref().map(|s| s.items.get(s.sel).copied());
+    a.suggest = completions(&text, caret).map(|mut s| {
+        if let Some(Some(name)) = keep {
+            s.sel = s.items.iter().position(|n| *n == name).unwrap_or(0);
+        }
+        s
+    });
+}
+
+/// Puts the chosen name and an opening bracket in place of the typed word.
+pub(super) fn accept(a: &mut App) -> bool {
+    let Some(s) = a.suggest.take() else { return false };
+    let Some(name) = s.items.get(s.sel) else { return false };
+    let text = super::window_text(a.editor);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: String = chars[..s.start.min(chars.len())].iter().collect();
+    out.push_str(name);
+    out.push('(');
+    let caret = out.chars().count();
+    out.extend(chars[s.end.min(chars.len())..].iter());
+    extra::set_editor_text(a, &out, caret);
+    a.suggest = None;
+    true
+}
+
+/// Keys while the completion list is open: arrows choose, Tab accepts, Esc closes.
+pub(super) fn key(a: &mut App, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_TAB, VK_UP};
+    let Some(s) = a.suggest.as_mut() else { return false };
+    let n = s.items.len();
+    match vk {
+        VK_DOWN => s.sel = (s.sel + 1) % n,
+        VK_UP => s.sel = (s.sel + n - 1) % n,
+        VK_NEXT => s.sel = (s.sel + MAX_ITEMS).min(n - 1),
+        VK_PRIOR => s.sel = s.sel.saturating_sub(MAX_ITEMS),
+        VK_TAB => return accept(a),
+        VK_ESCAPE => a.suggest = None,
+        _ => return false,
+    }
+    a.invalidate();
+    true
+}
+
+impl App {
+    /// The completion list and the argument hint under the cell being edited.
+    pub(super) fn paint_assist(&self, l: &Lay) {
+        if self.mode == Mode::Ready || self.bar_editing {
+            return;
+        }
+        let Some((cx, cy, _, ch)) = self.cell_rect(self.view.cursor) else { return };
+        let (g, p) = (&self.gfx, self.pal);
+        let lines = super::window_text(self.editor).matches('\n').count() as f32;
+        let mut y = cy + ch + lines * 18.0 + 2.0;
+        let (text, caret) = caret_chars(self);
+        if let Some((name, arg)) = call_at(&text, caret) {
+            let sig = signature(&name).unwrap_or_else(|| "...".into());
+            let params: Vec<&str> = sig.split(", ").collect();
+            let cur = param_index(&params, arg);
+            let mut pieces = vec![(format!("{name}("), false)];
+            for (i, prm) in params.iter().enumerate() {
+                pieces.push((if i + 1 < params.len() { format!("{prm}, ") } else { prm.to_string() }, i == cur));
+            }
+            pieces.push((")".into(), false));
+            let widths: Vec<f32> = pieces.iter().map(|(t, b)| g.measure(t, if *b { Font::UiBold } else { Font::Ui }) + if *b { 2.0 } else { 0.0 }).collect();
+            let w: f32 = widths.iter().sum::<f32>() + 16.0;
+            let x0 = cx.min(l.w - w - 4.0).max(2.0);
+            g.fill(x0 + 1.0, y + 2.0, x0 + w + 1.0, y + 24.0, 0x000000, 0.12);
+            g.fill(x0, y, x0 + w, y + 22.0, if self.settings.dark { 0x1F2937 } else { 0xFFFFE8 }, 1.0);
+            g.frame(x0 + 0.5, y + 0.5, x0 + w - 0.5, y + 21.5, p.strong, 1.0);
+            let mut x = x0 + 8.0;
+            for ((t, b), wd) in pieces.iter().zip(&widths) {
+                if *b {
+                    bold(g, t, x, y, x + wd + 4.0, y + 22.0, p.text);
+                } else {
+                    g.text(t, Font::Ui, x, y, x + wd + 2.0, y + 22.0, p.muted);
+                }
+                x += wd;
+            }
+            y += 24.0;
+        }
+        let Some(s) = &self.suggest else { return };
+        let first = s.sel.saturating_sub(MAX_ITEMS - 1);
+        let shown: Vec<(usize, &&str)> = s.items.iter().enumerate().skip(first).take(MAX_ITEMS).collect();
+        let w = 240.0;
+        let x0 = cx.min(l.w - w - 4.0).max(2.0);
+        let h = shown.len() as f32 * ITEM_H + 4.0;
+        g.fill(x0 + 2.0, y + 3.0, x0 + w + 2.0, y + h + 3.0, 0x000000, 0.14);
+        g.fill(x0, y, x0 + w, y + h, p.bg, 1.0);
+        g.frame(x0 + 0.5, y + 0.5, x0 + w - 0.5, y + h - 0.5, p.strong, 1.0);
+        for (k, (i, name)) in shown.iter().enumerate() {
+            let iy = y + 2.0 + k as f32 * ITEM_H;
+            if *i == s.sel {
+                g.fill(x0 + 2.0, iy, x0 + w - 2.0, iy + ITEM_H, p.header_sel, 1.0);
+            }
+            g.text(name, Font::Ui, x0 + 10.0, iy, x0 + 120.0, iy + ITEM_H, p.text);
+            if let Some(sig) = signature(name) {
+                g.text(&sig, Font::Ui, x0 + 110.0, iy, x0 + w - 6.0, iy + ITEM_H, p.muted);
+            }
+            self.ui.hits.borrow_mut().push(([x0, iy, x0 + w, iy + ITEM_H], Hit::Suggest(*i)));
+        }
+        if s.items.len() > MAX_ITEMS {
+            g.text(&format!("{}/{}", s.sel + 1, s.items.len()), Font::UiRight, x0, y + h, x0 + w - 4.0, y + h + 16.0, p.muted);
+        }
+    }
+
+    /// The ▾ button at the bottom-right corner of the last paste or fill.
+    pub(super) fn paint_tag(&self, l: &Lay) {
+        let Some(t) = self.live_tag() else { return };
+        let (Some(r), Some(c)) = (self.row_y(t.rect.r1), Some(self.col_x(t.rect.c1))) else { return };
+        let x = l.cells_x + c + self.view.col_w(t.rect.c1) + 2.0;
+        let y = l.cells_y + r + self.view.row_h(t.rect.r1) + 2.0;
+        if x > l.cells_x + l.cells_w || y > l.cells_y + l.cells_h {
+            return;
+        }
+        let (g, p) = (&self.gfx, self.pal);
+        g.fill(x, y, x + 26.0, y + 18.0, p.bg, 1.0);
+        g.frame(x + 0.5, y + 0.5, x + 25.5, y + 17.5, p.strong, 1.0);
+        g.frame(x + 4.0, y + 4.0, x + 12.0, y + 14.0, p.muted, 1.0);
+        g.text("▾", Font::UiCenter, x + 12.0, y, x + 26.0, y + 18.0, p.text);
+        self.ui.hits.borrow_mut().push(([x, y, x + 26.0, y + 18.0], Hit::OptionTag));
+    }
+
+    pub(super) fn live_tag(&self) -> Option<&Tag> {
+        self.tag.as_ref().filter(|t| t.depth == self.view.undo_depth() && t.sheet == self.view.sheet && self.mode == Mode::Ready)
+    }
+
+    /// Remembers the paste or fill that just happened for the ▾ button.
+    pub(super) fn set_tag(&mut self, kind: TagKind) {
+        let rect = match &kind {
+            TagKind::Fill { dst, .. } => *dst,
+            TagKind::Paste { .. } => self.view.selection(),
+        };
+        self.tag = Some(Tag { kind, rect, sheet: self.view.sheet, depth: self.view.undo_depth() });
+    }
+}
+
+/// The menu of the ▾ button: redoes the paste or fill another way.
+pub(super) fn tag_menu(hwnd: HWND) {
+    let Some(t) = super::with(|a| a.live_tag().cloned()).flatten() else { return };
+    let items: Vec<Item> = match t.kind {
+        TagKind::Paste { .. } => vec![
+            cmd(ID_TAG_PASTE, "원본 서식 유지 (기본)"),
+            cmd(extra::ID_PASTE_VALUES, "값만"),
+            cmd(extra::ID_PASTE_FORMULAS, "수식만"),
+            cmd(extra::ID_PASTE_FORMATS, "서식만"),
+            cmd(extra::ID_PASTE_TRANSPOSE, "행/열 바꿈"),
+        ],
+        TagKind::Fill { .. } => vec![
+            cmd(extra::ID_FILL_SERIES, "연속 데이터 채우기"),
+            cmd(extra::ID_FILL_COPY, "셀 복사"),
+            cmd(extra::ID_FILL_FORMATS, "서식만 채우기"),
+            cmd(extra::ID_FILL_NO_FORMATS, "서식 없이 채우기"),
+        ],
+    };
+    let Some(id) = popup_here(hwnd, &items) else { return };
+    let clip = sys::clipboard_get(hwnd).unwrap_or_default();
+    act(|a| {
+        a.view.undo()?;
+        let r = match (&t.kind, id) {
+            (TagKind::Paste { at }, _) => {
+                a.view.select(*at, *at);
+                match id {
+                    extra::ID_PASTE_VALUES => a.view.paste_special(PasteMode::Values),
+                    extra::ID_PASTE_FORMULAS => a.view.paste_special(PasteMode::Formulas),
+                    extra::ID_PASTE_FORMATS => a.view.paste_special(PasteMode::Formats),
+                    extra::ID_PASTE_TRANSPOSE => a.view.paste_special(PasteMode::Transpose),
+                    _ => a.view.paste(&clip),
+                }
+            }
+            (TagKind::Fill { src, dst }, _) => {
+                let mode = match id {
+                    extra::ID_FILL_SERIES => FillMode::Series,
+                    extra::ID_FILL_COPY => FillMode::Copy,
+                    extra::ID_FILL_FORMATS => FillMode::Formats,
+                    _ => FillMode::WithoutFormats,
+                };
+                a.view.fill_mode(*src, *dst, mode)
+            }
+        };
+        let n = r?;
+        a.tag = Some(Tag { depth: a.view.undo_depth(), ..t.clone() });
+        Ok(format!("{n}개 셀을 다시 붙였습니다"))
+    });
+}
+
+/// Starts or cancels the format painter.
+pub(super) fn painter(a: &mut App) -> Result<String, String> {
+    if a.painter.take().is_some() {
+        return Ok("서식 복사를 취소했습니다".into());
+    }
+    let f = a.view.copy_formats();
+    a.painter = Some(f);
+    Ok(format!("서식 복사: {}의 서식을 붙일 셀을 고르세요 (Esc 취소)", a.view.selection().label()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_words() {
+        let s = completions("=SU", 3).unwrap();
+        assert_eq!((s.start, s.end), (1, 3));
+        assert!(s.items.contains(&"SUM") && s.items.contains(&"SUMIF"));
+        assert!(s.items.iter().all(|n| n.starts_with("SU")));
+        assert!(completions("=A1+vl", 6).unwrap().items.contains(&"VLOOKUP"));
+        assert!(completions("SU", 2).is_none(), "not a formula");
+        assert!(completions("=\"SU", 4).is_none(), "inside a string");
+        assert!(completions("=Sheet1!SU", 10).is_none(), "a sheet reference");
+        assert!(completions("=SUM", 4).is_some(), "SUM still offers SUMIF");
+        assert!(completions("=SUMPRODUCT", 11).is_none(), "an exact single match");
+        assert!(completions("=SU(", 3).is_none(), "already followed by a bracket");
+        assert!(completions("=MMU", 4).unwrap().items.contains(&"MMULT"), "STEM names too");
+    }
+
+    #[test]
+    fn hints_follow_the_caret() {
+        assert_eq!(call_at("=VLOOKUP(A1, B:C, ", 18), Some(("VLOOKUP".into(), 2)));
+        assert_eq!(call_at("=SUM(A1, MAX(1,", 15), Some(("MAX".into(), 1)));
+        assert_eq!(call_at("=SUM(A1, MAX(1,2), ", 19), Some(("SUM".into(), 2)));
+        assert_eq!(call_at("=IF(\"a,b\", ", 11), Some(("IF".into(), 1)));
+        assert_eq!(call_at("=(1+2", 5), None);
+        assert_eq!(call_at("=SUM(1)", 7), None);
+        assert!(signature("VLOOKUP").unwrap().contains("범위"));
+        assert_eq!(signature("MMULT").as_deref(), Some("A, B"));
+        let p: Vec<&str> = "숫자1, [숫자2], ...".split(", ").collect();
+        assert_eq!((param_index(&p, 0), param_index(&p, 1), param_index(&p, 5)), (0, 1, 1));
+    }
+}

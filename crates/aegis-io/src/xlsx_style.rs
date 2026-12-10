@@ -35,7 +35,7 @@ fn tint(rgb: u32, t: f64) -> u32 {
 }
 
 /// `<color rgb="FF112233"/>`, `theme="4" tint="0.4"` or `indexed="10"`; None for automatic.
-fn color_of(a: &[(&str, String)]) -> Option<u32> {
+pub(crate) fn color_of(a: &[(&str, String)]) -> Option<u32> {
     if attr(a, "auto") == Some("1") {
         return None;
     }
@@ -271,6 +271,47 @@ pub(crate) fn parse_styles(text: &str, keep_format: &dyn Fn(&str) -> bool) -> Re
     Ok(xfs)
 }
 
+/// The differential formats (`dxfs`) conditional formats refer to by index.
+pub(crate) fn parse_dxfs(text: &str) -> Result<Vec<CellStyle>, String> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(text);
+    let (mut in_dxfs, mut in_font, mut in_fill) = (false, false, false);
+    let mut cur: Option<CellStyle> = None;
+    while let Some(ev) = r.next() {
+        match ev? {
+            Event::Start("dxfs", _, empty) => in_dxfs = !empty,
+            Event::End("dxfs") => in_dxfs = false,
+            Event::Start("dxf", _, empty) if in_dxfs => {
+                if empty {
+                    out.push(CellStyle::default());
+                } else {
+                    cur = Some(CellStyle::default());
+                }
+            }
+            Event::End("dxf") if in_dxfs => out.push(cur.take().unwrap_or_default()),
+            Event::Start("font", _, empty) if cur.is_some() => in_font = !empty,
+            Event::End("font") => in_font = false,
+            Event::Start("fill", _, empty) if cur.is_some() => in_fill = !empty,
+            Event::End("fill") => in_fill = false,
+            Event::Start(tag, a, _) if cur.is_some() && (in_font || in_fill) => {
+                let st = cur.as_mut().expect("dxf");
+                let on = !matches!(attr(&a, "val"), Some("0" | "false"));
+                match (in_font, tag) {
+                    (true, "b") => st.bold = on,
+                    (true, "i") => st.italic = on,
+                    (true, "u") => st.underline = attr(&a, "val") != Some("none"),
+                    (true, "color") => st.font_color = color_of(&a),
+                    (false, "bgColor") => st.fill_color = color_of(&a).or(st.fill_color),
+                    (false, "fgColor") if st.fill_color.is_none() => st.fill_color = color_of(&a),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Relationship id -> (target as written, external)
 pub(crate) fn sheet_rels(text: &str) -> Result<HashMap<String, (String, bool)>, String> {
     let mut out = HashMap::new();
@@ -366,6 +407,7 @@ pub(crate) struct StyleSheet {
     borders: Vec<(u8, [Pen; 4])>,
     xfs: Vec<XfKey>,
     index: HashMap<XfKey, usize>,
+    dxfs: Vec<CellStyle>,
 }
 
 impl StyleSheet {
@@ -378,6 +420,7 @@ impl StyleSheet {
             borders: Vec::new(),
             xfs: vec![base.clone()],
             index: HashMap::from([(base, 0)]),
+            dxfs: Vec::new(),
         }
     }
 
@@ -420,6 +463,13 @@ impl StyleSheet {
         self.xfs.push(key.clone());
         self.index.insert(key, self.xfs.len() - 1);
         self.xfs.len() - 1
+    }
+
+    /// Index of the differential format (`dxfs`) a conditional format applies on a match.
+    pub(crate) fn dxf(&mut self, st: &CellStyle) -> usize {
+        let key =
+            CellStyle { bold: st.bold, italic: st.italic, underline: st.underline, font_color: st.font_color, fill_color: st.fill_color, ..Default::default() };
+        Self::intern(&mut self.dxfs, &key)
     }
 
     pub(crate) fn xml(&self) -> String {
@@ -498,7 +548,31 @@ impl StyleSheet {
                 x.push_str("/>");
             }
         }
-        x.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#);
+        x.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#);
+        if !self.dxfs.is_empty() {
+            x.push_str(&format!(r#"<dxfs count="{}">"#, self.dxfs.len()));
+            for d in &self.dxfs {
+                x.push_str("<dxf>");
+                if d.bold || d.italic || d.underline || d.font_color.is_some() {
+                    x.push_str("<font>");
+                    for (on, tag) in [(d.bold, "<b/>"), (d.italic, "<i/>"), (d.underline, "<u/>")] {
+                        if on {
+                            x.push_str(tag);
+                        }
+                    }
+                    if let Some(c) = d.font_color {
+                        x.push_str(&format!(r#"<color rgb="{}"/>"#, rgb(c)));
+                    }
+                    x.push_str("</font>");
+                }
+                if let Some(c) = d.fill_color {
+                    x.push_str(&format!(r#"<fill><patternFill patternType="solid"><bgColor rgb="{}"/></patternFill></fill>"#, rgb(c)));
+                }
+                x.push_str("</dxf>");
+            }
+            x.push_str("</dxfs>");
+        }
+        x.push_str("</styleSheet>");
         x
     }
 }

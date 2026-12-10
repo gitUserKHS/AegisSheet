@@ -33,13 +33,17 @@ pub struct Settings {
     /// check for an update when the app starts
     pub auto_update: bool,
     pub zoom: f32,
-    /// lines this app does not use (the C++ app's inspector), written back unchanged
+    /// the inspector panel is open, and the share of the window the grid keeps beside it
+    pub inspector: bool,
+    pub inspector_ratio: f32,
+    pub kpi_bar: bool,
+    /// lines this app does not use, written back unchanged
     other: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { dark: false, auto_update: true, zoom: 1.0, other: Vec::new() }
+        Settings { dark: false, auto_update: true, zoom: 1.0, inspector: false, inspector_ratio: 0.66, kpi_bar: false, other: Vec::new() }
     }
 }
 
@@ -52,10 +56,20 @@ impl Settings {
                 "theme=dark" => s.dark = true,
                 "auto_update=on" => s.auto_update = true,
                 "auto_update=off" => s.auto_update = false,
-                _ => match l.strip_prefix("zoom=").and_then(|z| z.parse::<f32>().ok()) {
-                    Some(z) if z.is_finite() => s.zoom = z.clamp(0.5, 3.0),
-                    _ => s.other.push(l),
-                },
+                "inspector=open" => s.inspector = true,
+                "inspector=closed" => s.inspector = false,
+                "kpi_bar=on" => s.kpi_bar = true,
+                "kpi_bar=off" => s.kpi_bar = false,
+                _ => {
+                    let num = |p: &str| l.strip_prefix(p).and_then(|z| z.parse::<f32>().ok()).filter(|z| z.is_finite());
+                    if let Some(z) = num("zoom=") {
+                        s.zoom = z.clamp(0.5, 3.0);
+                    } else if let Some(r) = num("inspector_ratio=") {
+                        s.inspector_ratio = r.clamp(0.30, 0.88);
+                    } else {
+                        s.other.push(l);
+                    }
+                }
             }
         }
         s
@@ -66,6 +80,9 @@ impl Settings {
             if self.dark { "theme=dark" } else { "theme=light" }.to_string(),
             if self.auto_update { "auto_update=on" } else { "auto_update=off" }.to_string(),
             format!("zoom={}", self.zoom),
+            if self.inspector { "inspector=open" } else { "inspector=closed" }.to_string(),
+            format!("inspector_ratio={}", self.inspector_ratio),
+            if self.kpi_bar { "kpi_bar=on" } else { "kpi_bar=off" }.to_string(),
         ];
         lines.extend(self.other.iter().cloned());
         write_lines(file, &lines)
@@ -179,8 +196,13 @@ mod tests {
         assert!(s.dark && !s.auto_update);
         s.zoom = 1.2;
         s.save_to(&f).unwrap();
+        assert!(s.inspector && s.inspector_ratio == 0.5);
+        std::fs::write(&f, "theme=dark\nauto_update=off\ninspector=open\ninspector_ratio=0.5\nother=1\n").unwrap();
+        let mut s = Settings::load_from(&f);
+        s.zoom = 1.2;
+        s.save_to(&f).unwrap();
         let t = std::fs::read_to_string(&f).unwrap();
-        assert!(t.contains("inspector=open") && t.contains("zoom=1.2") && t.starts_with("theme=dark"));
+        assert!(t.contains("inspector=open") && t.contains("other=1") && t.contains("zoom=1.2") && t.starts_with("theme=dark"));
         assert_eq!(Settings::load_from(&f).zoom, 1.2);
         assert_eq!(Settings::load_from(&d.join("missing.txt")), Settings::default());
         let _ = std::fs::remove_dir_all(&d);

@@ -14,79 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-test:
-    name: ${{ matrix.name }}
-    runs-on: windows-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Release (static /MT)
-            asan: "OFF"
-            fuzz_iterations: "2000"
-          - name: AddressSanitizer
-            asan: "ON"
-            fuzz_iterations: "400"
-    steps:
-      - uses: actions/checkout@v4
-
-      # MSVC + CMake + Ninja from the runner's Visual Studio, without third-party actions
-      - name: Set up the MSVC developer environment
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw "Visual Studio with the x64 C++ tools was not found" }
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') {
-              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            }
-          }
-
-      - name: Configure
-        shell: pwsh
-        run: >
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CXX_COMPILER=cl
-          -DAEGIS_ENABLE_ASAN=${{ matrix.asan }}
-          -DAEGIS_FUZZ_ITERATIONS=${{ matrix.fuzz_iterations }}
-
-      - name: Build
-        shell: pwsh
-        run: cmake --build build --parallel
-
-      - name: Test (unit suites + fuzz corpus)
-        shell: pwsh
-        run: ctest --test-dir build --output-on-failure --timeout 1200
-
-  # Headless build (core, security, MCP, CLI, tests) with GCC; encryption through OpenSSL's
-  # libcrypto, local MCP over a Unix domain socket.
-  linux-headless:
-    name: Ubuntu headless (GCC)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install OpenSSL headers (system libcrypto for AES-256-GCM / PBKDF2)
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev
-
-      - name: Configure
-        run: >
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DAEGIS_BUILD_GUI=OFF
-          -DAEGIS_FUZZ_ITERATIONS=1000
-
-      - name: Build
-        run: cmake --build build --parallel
-
-      - name: Test (unit suites + fuzz corpus)
-        run: ctest --test-dir build --output-on-failure --timeout 1200
-
-  # Rust rewrite (R1-R4): std-only core, STEM engine, file IO, security, MCP server, CLI and the desktop app on Windows and Linux.
+  # std-only core, STEM engine, file IO, security, MCP server, CLI and the desktop app on Windows and Linux.
   rust:
     name: Rust workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -113,6 +41,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Longer fuzz run (deterministic, every untrusted-input parser)
+        shell: bash
+        env:
+          AEGIS_FUZZ_ITERATIONS: "2000"
+        run: cargo test --locked -p aegis-io --test fuzz -- --test-threads=1
+
       - name: CLI smoke test
         shell: bash
         run: |
@@ -137,6 +71,23 @@ jobs:
           "$A" convert smoke/m.aegis smoke/plain.csv --include-decrypted
           grep -q 'kim@example.com' smoke/plain.csv
           "$A" audit smoke/m.aegis --format csv > /dev/null
+
+      - name: Data contract and optimizer smoke test
+        shell: bash
+        run: |
+          A=target/release/aegis
+          [ -f "$A.exe" ] && A="$A.exe"
+          mkdir -p smoke
+          printf 'id,qty
+A-1,3
+A-2,-4
+A-2,5
+' > smoke/c.csv
+          printf '{"columns":[{"name":"id","unique":true,"regex":"^A-[0-9]+$"},{"name":"qty","type":"Int64","min":"0"}]}' > smoke/schema.json
+          set +e; "$A" validate-schema smoke/schema.json smoke/c.csv --output smoke/checked.aegis; code=$?; set -e
+          [ "$code" = 2 ] || { echo "validate-schema exit $code, expected 2"; exit 1; }
+          "$A" open smoke/checked.aegis | grep -q '_Quarantine_'
+          "$A" optimize smoke/checked.aegis --dry-run
 
       - name: Versioning, SQL and MCP smoke test
         shell: bash

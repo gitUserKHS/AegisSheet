@@ -8,14 +8,22 @@
 // mathematical signature (S, K, T, r, sigma, q, ...).
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::excessive_precision, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains)]
 
+pub mod autofill;
+pub mod contract;
 pub mod date;
 pub mod decimal;
 pub mod formula;
+pub mod fx;
 pub mod history;
 pub mod json;
 pub mod lineage;
+pub mod optimize;
+pub mod outline;
+pub mod pivot;
 pub mod present;
 pub mod profile;
+pub mod regex;
+pub mod samples;
 pub mod sha256;
 pub mod sql;
 pub mod structure;

@@ -241,9 +241,60 @@ pub fn translate(src: &str, dr: i64, dc: i64) -> String {
 
 /// References naming sheet `old` name `new` instead.
 pub fn rename_sheet(src: &str, old: &str, new: &str) -> String {
-    map_refs(src, &mut |r| match &r.sheet {
+    let src = map_refs(src, &mut |r| match &r.sheet {
         Some(s) if s.eq_ignore_ascii_case(old) => Edit::Replace(RefExpr { sheet: Some(new.to_string()), ..r.clone() }),
         _ => Edit::Keep,
+    });
+    map_structs(&src, &mut |table, column, at| match table {
+        Some(t) if t.eq_ignore_ascii_case(old) => Some(struct_text(Some(new), column, at)),
+        _ => None,
+    })
+}
+
+/// Text of a structured reference: `Table[Column]`, `[@[Column]]`.
+pub fn struct_text(table: Option<&str>, column: &str, at: bool) -> String {
+    let mut esc = String::new();
+    for c in column.chars() {
+        if matches!(c, '[' | ']' | '#' | '\'') {
+            esc.push('\'');
+        }
+        esc.push(c);
+    }
+    let lead = table.map(|t| sheet_prefix(t).trim_end_matches('!').to_string()).unwrap_or_default();
+    if at {
+        format!("{lead}[@[{esc}]]")
+    } else {
+        format!("{lead}[{esc}]")
+    }
+}
+
+/// Applies `f(table, column, at)` to every structured reference; None keeps it.
+pub fn map_structs(src: &str, f: &mut dyn FnMut(Option<&str>, &str, bool) -> Option<String>) -> String {
+    let Ok(toks) = lex(src) else { return src.to_string() };
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut last = 0;
+    for t in &toks {
+        if let Tok::Struct(table, inner) = &t.tok {
+            let Some((column, at)) = super::parser::split_struct(inner) else { continue };
+            let Some(new) = f(table.as_deref(), &column, at) else { continue };
+            out.push_str(&src[last..t.start]);
+            out.push_str(&new);
+            last = t.end;
+        }
+    }
+    if last == 0 {
+        return src.to_string();
+    }
+    out.push_str(&src[last..]);
+    out
+}
+
+/// Structured references to column `old` of `sheet` name `new` instead (`host` is the sheet
+/// holding the formula).
+pub fn rename_column(src: &str, host: &str, sheet: &str, old: &str, new: &str) -> String {
+    map_structs(src, &mut |table, column, at| {
+        let target = table.unwrap_or(host);
+        (target.eq_ignore_ascii_case(sheet) && column.eq_ignore_ascii_case(old)).then(|| struct_text(table, new, at))
     })
 }
 
@@ -258,6 +309,13 @@ pub fn delete_sheet(src: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_reference_renames() {
+        assert_eq!(rename_column("=SUM([Qty])+[@Qty]+Other[Qty]", "S", "S", "qty", "Count"), "=SUM([Count])+[@[Count]]+Other[Qty]");
+        assert_eq!(rename_column("=Data[Price]", "S", "Data", "Price", "Unit Price"), "=Data[Unit Price]");
+        assert_eq!(rename_sheet("=Data[Price]+Data!A1", "Data", "My Data"), "='My Data'[Price]+'My Data'!A1");
+    }
 
     #[test]
     fn structural_shifts() {

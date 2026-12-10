@@ -16,6 +16,10 @@ aegis-io = { path = "../aegis-io" }
 aegis-security = { path = "../aegis-security" }
 
 # The OS layer only: Microsoft's bindings for Win32, Direct2D and DirectWrite.
+# the live MCP pipe lives in the Windows window code
+[target.'cfg(windows)'.dependencies]
+aegis-mcp = { path = "../aegis-mcp" }
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [

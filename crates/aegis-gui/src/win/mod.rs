@@ -7,9 +7,15 @@
 //! busy and fall back to the default behaviour. Handlers therefore run dialogs only after letting
 //! go of the app (see `command`).
 
+mod assist;
+mod extra;
+mod form;
 mod gfx;
+mod inspect;
 mod menus;
 mod paint;
+mod screen;
+mod signatures;
 mod sys;
 
 use crate::files;
@@ -61,6 +67,7 @@ const WM_APP_UPDATE: u32 = WM_APP + 1;
 /// wparam: the column whose filter button was clicked
 const WM_APP_FILTER: u32 = WM_APP + 2;
 const EN_CHANGE: u32 = 0x0300;
+const EM_REPLACESEL: u32 = 0x00C2;
 const EN_SETFOCUS: u32 = 0x0100;
 const TIMER_AUTOSAVE: usize = 73;
 /// The command that shows the list of a list-validated cell
@@ -81,10 +88,29 @@ enum Drag {
     Cells,
     Rows,
     Cols,
-    ColWidth { col: u32, x0: f32, w0: f32 },
-    RowHeight { row: u64, y0: f32, h0: f32 },
-    Fill { src: Rect },
-    Chart { i: usize, resize: bool, x0: f32, y0: f32 },
+    ColWidth {
+        col: u32,
+        x0: f32,
+        w0: f32,
+    },
+    RowHeight {
+        row: u64,
+        y0: f32,
+        h0: f32,
+    },
+    Fill {
+        src: Rect,
+    },
+    Chart {
+        i: usize,
+        resize: bool,
+        x0: f32,
+        y0: f32,
+    },
+    /// picking a reference for the formula being typed with the mouse
+    Point,
+    /// the divider between the grid and the inspector
+    Panel,
 }
 
 /// What a right-click landed on.
@@ -100,6 +126,12 @@ enum Ctx {
 struct Lay {
     w: f32,
     h: f32,
+    /// top of the column headers (below the KPI bar and the PII banner)
+    top: f32,
+    kpi_y: f32,
+    banner_y: f32,
+    /// left edge of the inspector panel (the window width when it is closed)
+    panel_x: f32,
     cells_x: f32,
     cells_y: f32,
     cells_w: f32,
@@ -145,10 +177,20 @@ struct App {
     fill_to: Option<Rect>,
     find_text: String,
     last_fill: u32,
+    /// the reference being picked with the arrow keys in a formula
+    point: Option<extra::Point>,
     last_font: u32,
     /// this window's autosave copy and its side file
     recovery: Option<(PathBuf, PathBuf)>,
     update: Arc<Mutex<Option<UpdateMsg>>>,
+    /// inspector, KPI bar, profile mode, X-Ray and the PII banner
+    ui: inspect::Ui,
+    /// function names offered while typing a formula
+    suggest: Option<assist::Suggest>,
+    /// the formats the painter brush carries
+    painter: Option<crate::model::Formats>,
+    /// the ▾ button beside the last paste or fill
+    tag: Option<assist::Tag>,
 }
 
 thread_local! {
@@ -204,17 +246,26 @@ impl App {
         }
         let s = self.scale();
         let (w, h) = ((rc.right - rc.left) as f32 / s, (rc.bottom - rc.top) as f32 / s);
-        let grid_bottom = (h - STATUS_H - TAB_H).max(TOP + COL_HDR_H + 20.0);
-        let cells_y = TOP + COL_HDR_H;
+        let kpi_y = TOP;
+        let banner_y = kpi_y + if self.ui.kpi { inspect::KPI_H } else { 0.0 };
+        let top = banner_y + if self.ui.pii.is_some() { inspect::BANNER_H } else { 0.0 };
+        let hdr_h = if self.ui.profile { inspect::PROFILE_HDR_H } else { COL_HDR_H };
+        let panel_x = if self.ui.inspector && w >= 760.0 { (w * self.ui.ratio).clamp(460.0, w - 300.0) } else { w };
+        let grid_bottom = (h - STATUS_H - TAB_H).max(top + hdr_h + 20.0);
+        let cells_y = top + hdr_h;
         Lay {
             w,
             h,
+            top,
+            kpi_y,
+            banner_y,
+            panel_x,
             cells_x: ROW_HDR_W,
             cells_y,
-            cells_w: (w - ROW_HDR_W - SB).max(10.0),
+            cells_w: (panel_x - ROW_HDR_W - SB).max(10.0),
             cells_h: (grid_bottom - cells_y).max(10.0),
             grid_bottom,
-            tabs_w: (w * 0.6).max(200.0).min(w - 80.0),
+            tabs_w: (panel_x * 0.6).max(200.0).min(panel_x - 80.0),
         }
     }
 
@@ -242,9 +293,9 @@ impl App {
             let _ = MoveWindow(self.namebox, p(6.0), p(TOOL_H + 6.0), p(NAME_W), p(24.0), true);
             let fx = 6.0 + NAME_W + 34.0;
             let _ = MoveWindow(self.bar, p(fx), p(TOOL_H + 6.0), p((l.w - fx - 6.0).max(40.0)), p(24.0), true);
-            let _ = MoveWindow(self.vscroll, p(l.w - SB), p(TOP), p(SB), p(l.grid_bottom - TOP), true);
+            let _ = MoveWindow(self.vscroll, p(l.panel_x - SB), p(l.top), p(SB), p(l.grid_bottom - l.top), true);
             let hy = l.grid_bottom + (TAB_H - SB) / 2.0;
-            let _ = MoveWindow(self.hscroll, p(l.tabs_w), p(hy), p((l.w - l.tabs_w - SB).max(20.0)), p(SB), true);
+            let _ = MoveWindow(self.hscroll, p(l.tabs_w), p(hy), p((l.panel_x - l.tabs_w - SB).max(20.0)), p(SB), true);
         }
         self.place_editor();
         self.update_scrollbars();
@@ -277,9 +328,12 @@ impl App {
                     let _ = MoveWindow(self.editor, 0, 0, 0, 0, false);
                 }
                 (_, Some((x, y, w, h))) if !self.bar_editing => {
-                    let need = self.gfx.measure(&window_text(self.editor), Font::CellLeft) + 16.0;
+                    let text = window_text(self.editor);
+                    let need = text.split('\n').map(|line| self.gfx.measure(line.trim_end_matches('\r'), Font::CellLeft)).fold(0.0, f32::max) + 16.0;
                     let l = self.lay();
                     let w = w.max(need).min(l.cells_x + l.cells_w - x).max(w);
+                    let lines = text.matches('\n').count() as f32;
+                    let h = (h + lines * 18.0 * self.view.zoom).min(l.cells_y + l.cells_h - y).max(h);
                     let _ = MoveWindow(self.editor, (x * s) as i32 + 1, (y * s) as i32 + 1, (w * s) as i32 - 2, (h * s) as i32 - 2, true);
                 }
                 _ => {
@@ -353,7 +407,7 @@ impl App {
         }
         sys::set_window_text(self.namebox, &self.view.selection_label());
         if !self.bar_editing && self.mode == Mode::Ready {
-            sys::set_window_text(self.bar, &self.view.input(self.view.cursor));
+            sys::set_window_text(self.bar, &crlf(&self.view.input(self.view.cursor)));
         }
         self.update_font_boxes();
         self.place_editor();
@@ -390,7 +444,9 @@ impl App {
         self.chart_sel = None;
         self.mode = mode;
         self.bar_editing = false;
-        let text = if keep { input } else { String::new() };
+        self.point = None;
+        self.suggest = None;
+        let text = if keep { crlf(&input) } else { String::new() };
         sys::set_window_text(self.editor, &text);
         sys::set_window_text(self.bar, &text);
         let n = text.encode_utf16().count();
@@ -407,7 +463,7 @@ impl App {
         if self.mode == Mode::Ready {
             return true;
         }
-        let text = window_text(if self.bar_editing { self.bar } else { self.editor });
+        let text = window_text(if self.bar_editing { self.bar } else { self.editor }).replace("\r\n", "\n");
         let at = self.view.cursor;
         match self.view.set_input(at, &text) {
             Ok(_) => {
@@ -425,6 +481,7 @@ impl App {
     fn end_edit(&mut self) {
         self.mode = Mode::Ready;
         self.bar_editing = false;
+        self.suggest = None;
         sys::set_window_text(self.editor, "");
         unsafe {
             let _ = SetFocus(self.editor);
@@ -454,6 +511,10 @@ impl App {
             self.invalidate();
             return true;
         }
+        if vk == VK_ESCAPE && self.painter.take().is_some() {
+            self.say("서식 복사를 취소했습니다", false);
+            return true;
+        }
         let id = match vk {
             VK_DOWN if alt => Some(ID_LIST_PICK),
             VK_F3 => Some(if shift { ID_FIND_PREV } else { ID_FIND_NEXT }),
@@ -464,6 +525,7 @@ impl App {
                 b'A' => Some(ID_SELECT_ALL),
                 b'C' => Some(ID_COPY),
                 b'X' => Some(ID_CUT),
+                b'V' if shift => Some(extra::ID_PASTE_VALUES),
                 b'V' => Some(ID_PASTE),
                 b'Z' => Some(ID_UNDO),
                 b'Y' => Some(ID_REDO),
@@ -473,6 +535,7 @@ impl App {
                 b'N' => Some(ID_NEW),
                 b'G' => Some(ID_GOTO),
                 b'B' | b'2' => Some(ID_BOLD),
+                b'I' if shift => Some(inspect::ID_INSPECTOR),
                 b'I' | b'3' => Some(ID_ITALIC),
                 b'U' | b'4' => Some(ID_UNDERLINE),
                 b'F' => Some(ID_FIND),
@@ -481,6 +544,9 @@ impl App {
                 b'R' => Some(ID_FILL_RIGHT),
                 b'K' => Some(ID_LINK),
                 b'L' if shift => Some(ID_FILTER),
+                // VK_OEM_PERIOD / VK_OEM_COMMA: '>' and '<' with Shift
+                0xBE if shift => Some(extra::ID_FONT_BIGGER),
+                0xBC if shift => Some(extra::ID_FONT_SMALLER),
                 _ => None,
             },
             _ => None,
@@ -554,8 +620,20 @@ impl App {
     /// Keys while editing in the cell. Returns true when handled.
     fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         let shift = key_down(VK_SHIFT);
+        if assist::key(self, vk) {
+            return true;
+        }
         match vk {
-            VK_RETURN if !key_down(VK_MENU) => {
+            VK_RETURN if key_down(VK_MENU) => {
+                // Alt+Enter: a line break inside the cell
+                let target = if self.bar_editing { self.bar } else { self.editor };
+                let crlf = wide("\r\n");
+                unsafe {
+                    SendMessageW(target, EM_REPLACESEL, WPARAM(1), LPARAM(crlf.as_ptr() as isize));
+                }
+                true
+            }
+            VK_RETURN => {
                 if self.commit() {
                     self.view.step_within(if shift { -1 } else { 1 }, 0);
                     self.refresh(true);
@@ -578,7 +656,17 @@ impl App {
                 self.invalidate();
                 true
             }
+            VK_F4 => extra::f4(self),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.mode == Mode::Enter => {
+                let (dr, dc) = match vk {
+                    VK_LEFT => (0, -1),
+                    VK_RIGHT => (0, 1),
+                    VK_UP => (-1, 0),
+                    _ => (1, 0),
+                };
+                if extra::point_key(self, dr, dc, shift) {
+                    return true;
+                }
                 if self.commit() {
                     self.grid_key(vk);
                 }
@@ -625,7 +713,28 @@ impl App {
 
     fn on_down(&mut self, x: f32, y: f32, double: bool) {
         let l = self.lay();
+        if self.ui.hit_at(x, y).is_some_and(|h| matches!(h, inspect::Hit::Suggest(_))) {
+            inspect::on_down(self, x, y);
+            return;
+        }
+        // a click on a cell while a formula waits for a reference puts the reference in
+        let in_cells = x >= l.cells_x && x < l.cells_x + l.cells_w && y >= l.cells_y && y < l.cells_y + l.cells_h;
+        if self.mode != Mode::Ready && !self.bar_editing && in_cells && !double {
+            if let Some(at) = self.view.hit(x - l.cells_x, y - l.cells_y, l.cells_w, l.cells_h) {
+                if extra::click_ref(self, at, key_down(VK_SHIFT)) {
+                    self.suggest = None;
+                    self.drag = Drag::Point;
+                    unsafe { SetCapture(self.hwnd) };
+                    self.place_editor();
+                    self.invalidate();
+                    return;
+                }
+            }
+        }
         if self.mode != Mode::Ready && !self.commit() {
+            return;
+        }
+        if inspect::on_down(self, x, y) {
             return;
         }
         unsafe {
@@ -651,7 +760,7 @@ impl App {
             }
             return;
         }
-        if y < TOP || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
+        if y < l.top || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
             return;
         }
         let in_col_hdr = y < l.cells_y;
@@ -817,6 +926,17 @@ impl App {
                 self.drag_delta = (x - x0, y - y0);
                 self.invalidate();
             }
+            Drag::Panel => inspect::drag_divider(self, x),
+            Drag::Point => {
+                let cx = (x - l.cells_x).clamp(0.0, l.cells_w - 1.0);
+                let cy = (y - l.cells_y).clamp(0.0, l.cells_h - 1.0);
+                if let Some(at) = self.view.hit(cx, cy, l.cells_w, l.cells_h) {
+                    if self.point.as_ref().is_some_and(|p| p.end() != at) && extra::click_ref(self, at, true) {
+                        self.place_editor();
+                        self.invalidate();
+                    }
+                }
+            }
             Drag::Fill { src } => {
                 let cx = (x - l.cells_x).clamp(0.0, l.cells_w - 1.0);
                 let cy = (y - l.cells_y).clamp(0.0, l.cells_h - 1.0);
@@ -887,10 +1007,24 @@ impl App {
             Drag::Fill { src } => {
                 if let Some(dst) = self.fill_to.take() {
                     let r = self.view.fill(src, dst);
+                    if r.is_ok() {
+                        self.set_tag(assist::TagKind::Fill { src, dst });
+                    }
                     self.done(r, "");
                 } else {
                     self.invalidate();
                 }
+            }
+            Drag::Cells if self.painter.is_some() => {
+                let f = self.painter.take().unwrap_or_default();
+                let r = self.view.apply_formats(&f);
+                let msg = r.as_ref().map(|n| format!("서식을 셀 {n}개에 붙였습니다")).unwrap_or_default();
+                self.done(r, &msg);
+            }
+            Drag::Panel => {
+                self.settings.inspector_ratio = self.ui.ratio;
+                self.layout();
+                self.invalidate();
             }
             Drag::Chart { i, resize, x0, y0 } => {
                 let (dx, dy) = (x - x0, y - y0);
@@ -920,7 +1054,10 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, delta: i32) {
+    fn on_wheel(&mut self, x: f32, delta: i32) {
+        if inspect::on_wheel(self, x, delta) {
+            return;
+        }
         let steps = delta as f32 / 120.0;
         if key_down(VK_CONTROL) {
             self.set_zoom(self.view.zoom + steps * 0.1);
@@ -1095,7 +1232,12 @@ impl App {
             }
             ID_PASTE => {
                 if let Some(text) = sys::clipboard_get(self.hwnd) {
+                    let s = self.view.selection();
+                    let own = self.view.clip_is_own(&text);
                     let r = self.view.paste(&text);
+                    if r.is_ok() && own {
+                        self.set_tag(assist::TagKind::Paste { at: CellCoord::new(s.r0, s.c0) });
+                    }
                     self.done(r, "");
                     self.refresh(true);
                 }
@@ -1497,10 +1639,24 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
 
 fn open_path(hwnd: HWND, path: &Path) {
     let mut ks = KeyStore::new();
-    match files::load(path, &mut ks) {
+    let smoke = with(|a| a.smoke).unwrap_or(true);
+    let loaded = if files::is_csv(path) && !smoke {
+        match screen::csv_options(hwnd, path) {
+            Some((sheet, opts)) => files::load_csv(path, &sheet, &opts),
+            None => return,
+        }
+    } else {
+        files::load(path, &mut ks)
+    };
+    let imported = files::is_csv(path) || path.extension().is_some_and(|e| ["xlsx", "xlsm"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    match loaded {
         Ok((wb, notes)) => {
             with(|a| {
                 a.open_workbook(wb, ks, Some(path.to_path_buf()));
+                a.ui.pii = None;
+                if imported {
+                    screen::check_pii(a);
+                }
                 if !a.smoke {
                     settings::add_recent(path);
                 }
@@ -1655,7 +1811,7 @@ fn offer_recovery(hwnd: HWND) {
                     Ok((wb, _)) => {
                         with(|a| {
                             a.open_workbook(wb, ks, left.original.clone());
-                            a.view.modified = true;
+                            a.view.touch();
                             a.say("자동 저장 사본에서 복구했습니다. 저장하면 원래 파일에 씁니다.", false);
                             a.update_title();
                         });
@@ -1769,6 +1925,9 @@ fn command(hwnd: HWND, id: usize) {
     }
     let cur = with(|a| (a.view.cursor, a.view.style(a.view.cursor), a.view.sheet_name())).map(|c| (c.0, c.1, c.2));
     let Some((at, style, sheet)) = cur else { return };
+    if extra::command(hwnd, id, at) {
+        return;
+    }
     match id {
         ID_NEW => {
             if confirm_discard(hwnd) {
@@ -1934,7 +2093,7 @@ fn command(hwnd: HWND, id: usize) {
         }
         ID_PIVOT => {
             let label = "그룹 열, 값 열, 집계 (예: A B 합계 — 합계/개수/평균)";
-            if let Some(s) = ask(hwnd, "피벗 요약", label, "A B 합계") {
+            if let Some(s) = ask(hwnd, "피벗 테이블", label, "A B 합계") {
                 act(|a| {
                     let parts: Vec<&str> = s.split([' ', ',', '\t']).filter(|p| !p.is_empty()).collect();
                     let (g, v) = match parts.as_slice() {
@@ -1947,7 +2106,7 @@ fn command(hwnd: HWND, id: usize) {
                         Some("평균") | Some("average") | Some("avg") => PivotOp::Average,
                         Some(o) => return Err(format!("집계 '{o}'을(를) 알 수 없습니다 (합계, 개수, 평균)")),
                     };
-                    a.view.pivot(g, v, op).map(|name| format!("{name}에 요약을 만들었습니다"))
+                    a.view.pivot(g, v, op).map(|name| format!("{name}에 피벗 테이블을 만들었습니다 (데이터 > 피벗 테이블 모두 새로 고침)"))
                 });
             }
         }
@@ -2157,18 +2316,12 @@ fn command(hwnd: HWND, id: usize) {
                 Some(Err(e)) => return sys::error(hwnd, &e),
                 None => return,
             }
-            let q = format!("초안 '{name}'을(를) 어떻게 할까요?\n\n예: 승인하고 반영\n아니요: 거절\n취소: 나중에");
+            let q = format!("초안 '{name}'을(를) 어떻게 할까요?\n\n예: 승인하고 반영 (전체 또는 고른 셀)\n아니요: 거절\n취소: 나중에");
             match sys::message(hwnd, &q, "AI 초안 검토", MB_YESNOCANCEL | MB_ICONQUESTION) {
-                IDYES => act(|a| {
-                    let reviewer = a.view.author.clone();
-                    let c = a.view.wb.approve_branch(&name, &reviewer, false)?;
-                    a.view.wb.recalc();
-                    a.view.forget_undo();
-                    Ok(format!("{name}을(를) 승인했습니다 (커밋 {c})"))
-                }),
+                IDYES => screen::approve_draft(hwnd, &name),
                 IDNO => act(|a| {
                     a.view.wb.history.reject_branch(&name, "데스크톱 앱에서 거절")?;
-                    a.view.modified = true;
+                    a.view.touch();
                     Ok(format!("{name}을(를) 거절했습니다"))
                 }),
                 _ => {}
@@ -2286,9 +2439,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     Drag::Fill { .. } => return Some(IDC_CROSS),
                     Drag::Chart { resize: true, .. } => return Some(IDC_SIZENWSE),
                     Drag::Chart { .. } => return Some(IDC_SIZEALL),
+                    Drag::Panel => return Some(IDC_SIZEWE),
                     _ => {}
                 }
-                if (TOP..l.cells_y).contains(&y) && a.col_border(x).is_some() {
+                if a.ui.hit_at(x, y) == Some(inspect::Hit::Divider) {
+                    Some(IDC_SIZEWE)
+                } else if a.ui.hit_at(x, y).is_some() {
+                    Some(IDC_HAND)
+                } else if (l.top..l.cells_y).contains(&y) && a.col_border(x).is_some() {
                     Some(IDC_SIZEWE)
                 } else if x < l.cells_x && y > l.cells_y && a.row_border(y).is_some() {
                     Some(IDC_SIZENS)
@@ -2307,7 +2465,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         WM_MOUSEWHEEL => {
-            with(|a| a.on_wheel(hi(wp.0 as isize)));
+            let mut pt = POINT { x: lo(lp.0), y: hi(lp.0) };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            with(|a| {
+                let x = pt.x as f32 / a.scale();
+                a.on_wheel(x, hi(wp.0 as isize))
+            });
             return LRESULT(0);
         }
         WM_VSCROLL | WM_HSCROLL => {
@@ -2328,7 +2491,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         with(|a| {
                             if a.mode != Mode::Ready && !a.bar_editing {
                                 sys::set_window_text(a.bar, &window_text(a.editor));
+                                assist::update(a);
                                 a.place_editor();
+                                a.invalidate();
                             }
                         });
                     }
@@ -2388,6 +2553,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = CheckMenuItem(menu, ID_DARK as u32, if a.settings.dark { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
                 let _ = CheckMenuItem(menu, ID_AUTO_UPDATE as u32, if a.settings.auto_update { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
                 let _ = CheckMenuItem(menu, ID_FILTER as u32, if a.view.look().filter.is_some() { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                let _ = CheckMenuItem(menu, extra::ID_MCP_PIPE as u32, if extra::live_running() { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                for (id, on) in screen::checks(a) {
+                    let _ = CheckMenuItem(menu, id as u32, if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
+                }
                 let frozen = a.view.frozen() != (0, 0);
                 let label = wide(if frozen { "틀 고정 취소(&F)" } else { "현재 셀에서 틀 고정(&F)" });
                 let _ = ModifyMenuW(menu, ID_FREEZE as u32, MF_BYCOMMAND | MF_STRING, ID_FREEZE, pcwstr(&label));
@@ -2421,12 +2590,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
+        extra::WM_LIVE_PULL => return extra::on_pull(),
+        extra::WM_LIVE_PUSH => return extra::on_push(),
         WM_DESTROY => {
+            extra::stop_live();
             with(|a| {
                 // closed normally: the autosave copy is not needed
                 a.drop_recovery();
                 if !a.smoke {
                     a.settings.zoom = a.view.zoom;
+                    a.settings.inspector = a.ui.inspector;
+                    a.settings.inspector_ratio = a.ui.ratio;
+                    a.settings.kpi_bar = a.ui.kpi;
                     a.settings.save();
                 }
             });
@@ -2455,6 +2630,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if matches!(ch, 0x0D | 0x09 | 0x1B | 0x0A) || (mode == Some(Mode::Ready) && ch < 0x20) {
                 return LRESULT(0); // handled on key-down; no beep
             }
+            // typing ends the reference being picked
+            with(|a| a.point = None);
             if mode == Some(Mode::Ready) && with(|a| a.begin_edit(Mode::Enter, false)) != Some(true) {
                 return LRESULT(0);
             }
@@ -2464,10 +2641,31 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
         }
+        // Alt+Enter was handled on key-down
+        WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
+        WM_KEYUP | WM_LBUTTONUP => {
+            // the argument hint follows the caret
+            let r = DefSubclassProc(hwnd, msg, wp, lp);
+            with(|a| {
+                if a.mode != Mode::Ready {
+                    a.invalidate();
+                }
+            });
+            return r;
+        }
         WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Cell text for the edit controls, which break lines with CR LF.
+fn crlf(text: &str) -> String {
+    if text.contains('\n') {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Enter / Escape / Tab in the formula bar, the name box and the font boxes.
@@ -2508,7 +2706,12 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return LRESULT(0);
             }
         }
+        WM_SYSKEYDOWN if id == ID_BAR && wp.0 == VK_RETURN.0 as usize => {
+            with(|a| a.edit_key(VK_RETURN));
+            return LRESULT(0);
+        }
         WM_CHAR if matches!(wp.0 as u32, 0x0D | 0x09 | 0x1B) => return LRESULT(0),
+        WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
@@ -2526,6 +2729,7 @@ pub fn run() -> i32 {
 /// What `--smoke-test` draws: every kind of format, a merged block, a filter, notes, a link,
 /// a data bar and one chart of each kind.
 fn smoke_scene(a: &mut App) -> Result<(), String> {
+    a.ui.pii = None;
     a.view = View::new(Workbook::stem_template());
     a.view.wb.recalc();
     let at = |s: &str| CellCoord::from_a1(s).ok_or("bad address");
@@ -2581,10 +2785,88 @@ fn smoke_scene(a: &mut App) -> Result<(), String> {
     a.chart_sel = Some(0);
     a.view.select(at("D3")?, at("D3")?);
     a.view.set_validation("예,아니요")?;
+    smoke_screen(a, &at)?;
     a.refresh(false);
     a.paint().map_err(|e| e.to_string())?;
     a.set_theme(true);
     a.paint().map_err(|e| e.to_string())
+}
+
+/// The screen features of the 1.x app in the smoke scene: every inspector tab, the KPI bar,
+/// the profile header, outliers, the outline, X-Ray arrows, the PII banner, the painter, the
+/// ▾ option button, completion and argument hints while typing and an AI draft.
+fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str>) -> Result<(), String> {
+    let sheet = a.view.sheet_name();
+    // a value far from the rest, for the outlier marks
+    a.view.apply(vec![(at("B6")?, "990".into()), (at("A6")?, "서울".into()), (at("C7")?, "=B7*2".into())], "smoke")?;
+    let mut overlay = std::collections::BTreeMap::new();
+    let target = at("C3")?;
+    overlay.insert((sheet.clone(), target), a.view.wb.validate_patch(&sheet, target, "72")?);
+    a.view.wb.history.create_staging(aegis_core::history::StagingBranch {
+        name: "draft/screen".into(),
+        author: "agent:smoke".into(),
+        description: "비용 조정".into(),
+        overlay,
+        ..Default::default()
+    })?;
+    a.view.wb.recalc();
+    a.view.touch();
+    a.ui.kpi = true;
+    a.ui.profile = true;
+    a.ui.xray = true;
+    a.ui.inspector = true;
+    a.ui.pii = Some(vec![inspect::PiiCol { sheet: sheet.clone(), col: 0, name: "지역".into(), kind: "주소".into() }]);
+    a.view.set_cursor(at("A2")?, false);
+    a.view.outline_by_column()?;
+    if !a.view.outline_toggle(1) {
+        return Err("the outline did not fold its first group".into());
+    }
+    a.layout();
+    // the option button after a paste of our own copy
+    a.view.select(at("B2")?, at("C3")?);
+    let clip = a.view.copy();
+    a.view.select(at("H2")?, at("H2")?);
+    a.view.paste(&clip)?;
+    a.set_tag(assist::TagKind::Paste { at: at("H2")? });
+    if a.live_tag().is_none() {
+        return Err("no option button after the paste".into());
+    }
+    a.view.set_cursor(at("B7")?, false);
+    a.painter = Some(a.view.copy_formats());
+    let q = format!("SELECT * FROM \"{sheet}\" LIMIT 5");
+    let res = aegis_core::sql::execute(&a.view.wb, &q, &aegis_core::sql::SqlOptions { mask_encrypted: true, ..Default::default() });
+    if let Err(e) = &res {
+        return Err(format!("smoke SQL failed: {e}"));
+    }
+    a.ui.sql = Some((q, res));
+    for tab in [inspect::Tab::History, inspect::Tab::Drafts, inspect::Tab::Sql, inspect::Tab::Audit, inspect::Tab::Dag] {
+        a.ui.tab = tab;
+        a.paint().map_err(|e| e.to_string())?;
+    }
+    // typing a formula: the completion list and the argument hint
+    a.begin_edit(Mode::Enter, false);
+    extra::set_editor_text(a, "=SU", 3);
+    assist::update(a);
+    if a.suggest.as_ref().map_or(true, |s| !s.items.contains(&"SUM")) {
+        return Err("no completion for =SU".into());
+    }
+    a.paint().map_err(|e| e.to_string())?;
+    if let Some(s) = a.suggest.as_mut() {
+        s.sel = s.items.iter().position(|n| *n == "SUMIF").unwrap_or(0);
+    }
+    assist::accept(a);
+    if window_text(a.editor) != "=SUMIF(" {
+        return Err(format!("completion gave {}", window_text(a.editor)));
+    }
+    extra::set_editor_text(a, "=SUMIF(A2:A6, ", 14);
+    if !extra::click_ref(a, at("A2")?, false) || window_text(a.editor) != "=SUMIF(A2:A6, A2" {
+        return Err(format!("clicking a cell gave {}", window_text(a.editor)));
+    }
+    a.paint().map_err(|e| e.to_string())?;
+    a.cancel_edit();
+    a.painter = None;
+    a.view.set_cursor(at("B7")?, false);
+    Ok(())
 }
 
 fn run_app() -> i32 {
@@ -2611,6 +2893,10 @@ fn run_app() -> i32 {
                     }
                     smoke_scene(a)
                 });
+                let r = match r {
+                    Some(Ok(())) if snapshot.is_none() => Some(extra::smoke_live(hwnd)),
+                    r => r,
+                };
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -2688,8 +2974,10 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             CreateWindowExW(ex, class, PCWSTR::null(), WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, hwnd, HMENU(id as _), inst, None)
         };
         let es = WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        let editor = child(w!("EDIT"), WINDOW_EX_STYLE(0), es, ID_EDITOR)?;
-        let bar = child(w!("EDIT"), WS_EX_CLIENTEDGE, es, ID_BAR)?;
+        // the cell editor and the formula bar take Alt+Enter line breaks
+        let ml = WINDOW_STYLE((ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL) as u32);
+        let editor = child(w!("EDIT"), WINDOW_EX_STYLE(0), ml, ID_EDITOR)?;
+        let bar = child(w!("EDIT"), WS_EX_CLIENTEDGE, ml, ID_BAR)?;
         let namebox = child(w!("EDIT"), WS_EX_CLIENTEDGE, es, ID_NAMEBOX)?;
         let vscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_VERT as u32), ID_VSCROLL)?;
         let hscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_HORZ as u32), ID_HSCROLL)?;
@@ -2716,6 +3004,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         let mut view = View::new(Workbook::new());
         view.zoom = settings.zoom;
         let gfx = Gfx::new(dpi as f32, view.zoom)?;
+        let ui = inspect::Ui::new(settings.inspector, settings.inspector_ratio, settings.kpi_bar);
         let mut app = App {
             hwnd,
             editor,
@@ -2747,9 +3036,14 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             fill_to: None,
             find_text: String::new(),
             last_fill: 0xFFFF00,
+            point: None,
             last_font: 0xC00000,
             recovery: None,
             update: Arc::new(Mutex::new(None)),
+            ui,
+            suggest: None,
+            painter: None,
+            tag: None,
         };
         app.make_font();
         APP.with(|a| *a.borrow_mut() = Some(app));

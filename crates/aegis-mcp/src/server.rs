@@ -14,12 +14,15 @@ pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 type Persist = Box<dyn Fn(&Gatekeeper) -> Result<(), String> + Send + Sync>;
+type SyncIn = Box<dyn Fn(&mut Gatekeeper) + Send + Sync>;
 
 pub struct McpServer {
     pub gatekeeper: Mutex<Gatekeeper>,
     pub token: CapabilityToken,
     /// saves the workbook after a change (applied edits and staged drafts alike)
     persist: Option<Persist>,
+    /// brings the workbook up to date before a request (a host app that edits it too)
+    sync_in: Option<SyncIn>,
 }
 
 fn rpc_result(id: &Json, result: Json) -> Json {
@@ -210,16 +213,26 @@ fn sheet_and_cell(args: &Json) -> Result<(String, CellCoord), Json> {
 
 impl McpServer {
     pub fn new(gk: Gatekeeper, token: CapabilityToken) -> McpServer {
-        McpServer { gatekeeper: Mutex::new(gk), token, persist: None }
+        McpServer { gatekeeper: Mutex::new(gk), token, persist: None, sync_in: None }
     }
 
     pub fn set_persist(&mut self, f: impl Fn(&Gatekeeper) -> Result<(), String> + Send + Sync + 'static) {
         self.persist = Some(Box::new(f));
     }
 
+    /// Runs `f` before every request that reads or changes the workbook, with the gatekeeper
+    /// locked: a host that edits the same workbook hands over its current state here.
+    pub fn set_sync_in(&mut self, f: impl Fn(&mut Gatekeeper) + Send + Sync + 'static) {
+        self.sync_in = Some(Box::new(f));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Gatekeeper> {
         // a panic in one request must not take the session down: the data is still consistent
-        self.gatekeeper.lock().unwrap_or_else(|e| e.into_inner())
+        let mut gk = self.gatekeeper.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = &self.sync_in {
+            f(&mut gk);
+        }
+        gk
     }
 
     fn save(&self, gk: &Gatekeeper) -> Result<(), String> {
@@ -395,7 +408,7 @@ pub fn serve_stdio(mut input: impl BufRead, mut out: impl Write, process: impl F
         if l.is_empty() {
             continue;
         }
-        if l.len() > 15 && l[..15].eq_ignore_ascii_case("content-length:") {
+        if l.len() > 15 && l.as_bytes()[..15].eq_ignore_ascii_case(b"content-length:") {
             let Ok(n) = l[15..].trim().parse::<usize>() else { return Ok(()) };
             if n > MAX_REQUEST_BYTES {
                 return Ok(());

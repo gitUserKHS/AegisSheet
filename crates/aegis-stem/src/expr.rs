@@ -111,16 +111,17 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, ExprError> {
             out.push((Tok::Ident(src[start..i].to_string()), start));
             continue;
         }
-        let two = if i + 1 < b.len() { &src[i..i + 2] } else { "" };
+        // bytes, not str: the next character may be multi-byte
+        let two: &[u8] = if i + 1 < b.len() { &b[i..i + 2] } else { b"" };
         let op2: Option<&'static str> = match two {
-            "<=" => Some("<="),
-            ">=" => Some(">="),
-            "==" => Some("=="),
-            "!=" => Some("!="),
-            "<>" => Some("!="),
-            "&&" => Some("&&"),
-            "||" => Some("||"),
-            "**" => Some("^"),
+            b"<=" => Some("<="),
+            b">=" => Some(">="),
+            b"==" => Some("=="),
+            b"!=" => Some("!="),
+            b"<>" => Some("!="),
+            b"&&" => Some("&&"),
+            b"||" => Some("||"),
+            b"**" => Some("^"),
             _ => None,
         };
         if let Some(op) = op2 {
