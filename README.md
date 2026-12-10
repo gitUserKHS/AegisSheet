@@ -140,7 +140,7 @@ aegis_cli.exe bench                                  # 200만 행 벤치마크
 
 ## AI(MCP) 연결
 
-`aegis_mcp_server.exe`(빌드 이름 `aegis-mcp`)는 MCP(JSON-RPC 2.0) 서버입니다. 도구: 스키마·범위 읽기, SQL, `tidy_sheet`, `import_xlsx`, `simulate_proposal`, `propose_batch_patch`, `get_staging_diff`, `inspect_dag`, `inspect_formula_lineage`, `debug_formula`, `get_scientific_briefing`(열 프로파일·이상치·상관관계, 암호화 열은 `****`), `list_audit_log`, `run_wasm_udf`.
+`aegis_mcp_server.exe`(빌드 이름 `aegis-mcp`)는 MCP(JSON-RPC 2.0) 서버입니다. 처음 연결한 AI도 바로 쓸 수 있도록 연결할 때 사용 요령(`instructions`)을 보내고, 안내 도구 `get_guide`(주소 쓰는 법, 초안 승인 규칙, 도구별 용도, STEM 수식 작성법 — [docs/AI_GUIDE.md](docs/AI_GUIDE.md)와 같은 내용, 리소스 `aegis://guide`), `list_functions`(함수 목록·분류·검색), `describe_function`(인수, 검증된 예제와 그 결과), `try_formula`(빈 연습용 통합 문서에서 수식을 계산하고 실패 이유까지 반환)를 맨 앞에 둡니다. 통합 문서 도구: 스키마·범위 읽기, SQL, `tidy_sheet`, `import_xlsx`, `simulate_proposal`, `propose_batch_patch`, `get_staging_diff`, `inspect_dag`, `inspect_formula_lineage`, `debug_formula`, `get_scientific_briefing`(열 프로파일·이상치·상관관계, 암호화 열은 `****`), `list_audit_log`, `run_wasm_udf`.
 
 - **열린 창에 연결**: 데스크톱 앱의 **검토 → AI 에이전트 연결 (MCP 파이프)**를 켜고 **MCP 설정 JSON 복사**로 설정을 복사합니다. 에이전트는 창에 열린 통합 문서를 보고, 바꾸자는 내용은 **검토 → AI 초안 검토**에 쌓입니다(`Ctrl+Z`로 한 번에 되돌릴 수 있음). 이 설정은 그 창의 프로세스에 연결되므로 앱을 다시 시작하면 다시 복사합니다.
 - **파일에 연결**: 아래처럼 `--file`로 문서를 지정하면 서버가 직접 열고 변경과 초안을 그 파일에 저장합니다. `--auto-approve`를 더하면 제안이 검사를 통과하는 즉시 반영되고, `--read-only`, `--sheets A,B`, `--max-cells N`으로 범위를 좁힙니다.
@@ -167,7 +167,7 @@ cargo build --workspace --release
 target\release\aegis-gui.exe --smoke-test
 ```
 
-실행 파일은 `target\release\`에 `aegis-gui.exe`(데스크톱 앱), `aegis.exe`(명령줄 도구), `aegis-mcp.exe`(MCP 서버)로 생깁니다. `AegisSheet.bat`은 이 폴더의 앱도 찾아 실행합니다. `aegis-gui.exe --smoke-test`는 숨은 창에서 서식·차트·필터, 검사기 패널·KPI 바·프로파일·아웃라인·X-Ray·자동 완성과 라이브 MCP 파이프를 확인하고, `--snapshot 그림.png`는 그 화면을 창 없이 PNG로 그립니다. GitHub Actions가 push·PR마다 Windows와 Ubuntu에서 서식 검사·clippy·테스트·명령줄·MCP 확인과 GUI 스모크 테스트를 실행하고, `v*.*.*` 태그를 올리면 설치 파일(`Setup.exe`)과 포터블 ZIP을 Releases에 게시합니다. 구조와 신뢰 경계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다.
+실행 파일은 `target\release\`에 `aegis-gui.exe`(데스크톱 앱), `aegis.exe`(명령줄 도구), `aegis-mcp.exe`(MCP 서버)로 생깁니다. 이 저장소를 고치는 AI 코딩 에이전트용 안내(크레이트 구조, 검사 명령, 규칙, 함수·도구 추가 방법)는 [AGENTS.md](AGENTS.md)에 있습니다. `AegisSheet.bat`은 이 폴더의 앱도 찾아 실행합니다. `aegis-gui.exe --smoke-test`는 숨은 창에서 서식·차트·필터, 검사기 패널·KPI 바·프로파일·아웃라인·X-Ray·자동 완성과 라이브 MCP 파이프를 확인하고, `--snapshot 그림.png`는 그 화면을 창 없이 PNG로 그립니다. GitHub Actions가 push·PR마다 Windows와 Ubuntu에서 서식 검사·clippy·테스트·명령줄·MCP 확인과 GUI 스모크 테스트를 실행하고, `v*.*.*` 태그를 올리면 설치 파일(`Setup.exe`)과 포터블 ZIP을 Releases에 게시합니다. 구조와 신뢰 경계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에 있습니다.
 
 ## 라이선스
 

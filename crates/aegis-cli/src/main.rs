@@ -9,7 +9,7 @@
 //! aegis encrypt data.aegis --sheet Sheet1 --col B --key hr
 //! ```
 
-use aegis_core::formula::{functions, stem};
+use aegis_core::formula::{functions, guide, stem};
 use aegis_core::{CellCoord, Value, Workbook};
 use aegis_io::{aegis, audit, csv, jsonl, xlsx};
 use aegis_security::{keystore, pii, KeyStore};
@@ -26,6 +26,7 @@ USAGE:
   aegis book <script> [--csv DIR] [--rows N] run a workbook script and print every sheet
   aegis template stem [--csv DIR] [--rows N] build the 4-sheet STEM model (Lotka-Volterra)
   aegis functions [STEM|EXCEL]               list the available functions
+  aegis function <NAME>                      signature, category and a worked example with its result
 
 FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
   aegis open <file> [--sheet S] [--rows N]   load a file and print its sheets
@@ -242,6 +243,23 @@ fn run(args: &[String]) -> Result<String, String> {
                 for chunk in functions::NAMES.chunks(8) {
                     let _ = writeln!(out, "  {}", chunk.join(", "));
                 }
+            }
+            Ok(out)
+        }
+        "function" => {
+            let name = o.positional.get(1).ok_or("function needs a name, e.g. aegis function ODE.SOLVE")?;
+            let d = guide::describe(name).ok_or_else(|| format!("unknown function '{name}' (see aegis functions)"))?;
+            let mut out = format!("{}\n  {} function, {}\n", d.signature, d.kind, d.category);
+            if !d.summary.is_empty() {
+                let _ = writeln!(out, "  {}", d.summary);
+            }
+            if let Some(r) = d.returns {
+                let _ = writeln!(out, "  returns: {r}");
+            }
+            if let Some(ex) = d.example {
+                let _ = writeln!(out, "\nexample:\n  {ex}\n");
+                let v = Workbook::new().evaluate("Sheet1", ex)?;
+                out.push_str(&render_value(&v, o.rows.min(12)));
             }
             Ok(out)
         }

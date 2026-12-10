@@ -4,6 +4,7 @@
 //! person reviews, and every call lands in a SHA-256 hash-chained audit log.
 
 pub mod gatekeeper;
+pub mod help;
 pub mod server;
 pub mod transport;
 

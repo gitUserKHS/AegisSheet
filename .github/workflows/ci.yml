@@ -101,6 +101,9 @@ jobs:
           "$A" sql smoke/t.csv 'SELECT SUM(y) AS s FROM t' --csv | grep -q '^6$'
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             | "$M" --demo | grep -q 'propose_batch_patch'
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"try_formula","arguments":{"formula":"=MDETERM({4,7;2,6})"}}}' \
+            | "$M" --demo | grep -q '"ok":true'
+          "$A" function ODE.SOLVE | grep -q 'example:'
 
       - name: GUI smoke test (Direct2D, hidden window)
         if: runner.os == 'Windows'

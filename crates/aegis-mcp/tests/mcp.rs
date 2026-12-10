@@ -127,8 +127,23 @@ fn json_rpc_and_framing() {
     let server = McpServer::new(Gatekeeper::new(book(), KeyStore::new()), CapabilityToken::default());
     let init = Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)).unwrap();
     assert_eq!(init.get("result").unwrap().str_of("protocolVersion"), Some("2024-11-05"));
+    assert!(init.get("result").unwrap().str_of("instructions").is_some_and(|t| t.contains("get_guide")));
     let list = Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)).unwrap();
-    assert_eq!(list.get("result").unwrap().get("tools").unwrap().as_arr().unwrap().len(), 14);
+    let tools = list.get("result").unwrap().get("tools").unwrap().as_arr().unwrap();
+    assert_eq!(tools.len(), 18);
+    assert_eq!(tools[0].str_of("name"), Some("get_guide"));
+    let guide =
+        Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_guide","arguments":{"topic":"STEM"}}}"#)).unwrap();
+    let text = guide.get("result").unwrap().get("content").unwrap().as_arr().unwrap()[0].str_of("text").unwrap().to_string();
+    assert!(text.starts_with("## 5. STEM functions"));
+    let tried = Json::parse(
+        &server.process(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"try_formula","arguments":{"formula":"=MDETERM({4,7;2,6})"}}}"#),
+    )
+    .unwrap();
+    let res = tried.get("result").unwrap();
+    assert_eq!(res.get("structuredContent").unwrap().get("result").unwrap().dump(), "[[\"10\"]]");
+    let read = Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"aegis://guide"}}"#)).unwrap();
+    assert!(read.dump().contains("text/markdown"));
     assert_eq!(server.process(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), "");
     let bad = Json::parse(&server.process("{nope")).unwrap();
     assert_eq!(bad.get("error").unwrap().get("code").and_then(Json::as_i64), Some(-32700));

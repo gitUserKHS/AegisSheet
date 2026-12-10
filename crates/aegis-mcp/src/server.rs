@@ -1,9 +1,12 @@
 //! MCP server: JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`,
 //! `resources/list`, `resources/read`) over newline-delimited or Content-Length framed stdio,
-//! a Windows named pipe or a Unix socket. Tool names, arguments and result shapes match the
-//! C++ `aegis_mcp_server`.
+//! a Windows named pipe or a Unix socket. The workbook tools' names, arguments and result
+//! shapes match the C++ `aegis_mcp_server`; the help tools (`get_guide`, `list_functions`,
+//! `describe_function`, `try_formula`) and the `instructions` sent on `initialize` are new in
+//! 2.0.1 and are listed first, so an agent meeting the server finds them before anything else.
 
 use crate::gatekeeper::{error_obj, obj, s, CapabilityToken, CellPatch, Gatekeeper};
+use crate::help;
 use aegis_core::json::Json;
 use aegis_core::CellCoord;
 use std::io::{BufRead, Write};
@@ -38,6 +41,12 @@ fn tool_response(payload: Json, is_error: bool) -> Json {
     obj(vec![("content", Json::Arr(vec![text])), ("isError", Json::Bool(is_error)), ("structuredContent", payload)])
 }
 
+/// A tool result whose text is Markdown meant to be read as is (not a JSON dump).
+fn text_response(text: &str, is_error: bool) -> Json {
+    let item = obj(vec![("type", s("text")), ("text", s(text))]);
+    obj(vec![("content", Json::Arr(vec![item])), ("isError", Json::Bool(is_error))])
+}
+
 fn prop(ty: &str, desc: &str) -> Json {
     obj(vec![("type", s(ty)), ("description", s(desc))])
 }
@@ -70,6 +79,43 @@ pub fn tools_list() -> Json {
     let mut wasm_args = prop("array", "Numeric arguments");
     wasm_args.set("items", obj(vec![("type", s("number"))]));
     let tools = vec![
+        tool(
+            "get_guide",
+            "START HERE if you are new to AegisSheet: how to address cells, the rules for proposing edits (drafts a person approves), every tool, and how to write STEM formulas (equations, parameters, distributions) with tested examples. Returns Markdown.",
+            vec![("topic", prop("string", "Optional: only the guide sections whose heading contains this word, e.g. STEM, tools, addresses, session"))],
+            &[],
+        ),
+        tool(
+            "list_functions",
+            "Lists the formula functions: the 62 STEM functions (science, engineering, finance, statistics) with signatures, and the ~230 Excel-compatible spreadsheet functions. Filter by category or a search word.",
+            vec![
+                (
+                    "category",
+                    prop(
+                        "string",
+                        "Optional: linear algebra, differential equations, Monte Carlo, finance, optimization, calculus, sensitivity, statistics, structures, or spreadsheet",
+                    ),
+                ),
+                ("search", prop("string", "Optional: keep names or signatures containing this text, e.g. ODE, lookup, option")),
+            ],
+            &[],
+        ),
+        tool(
+            "describe_function",
+            "Explains one function: signature (optional arguments in [brackets]), category, what it returns, and for STEM functions a tested example formula together with that example's actual result.",
+            vec![("name", prop("string", "Function name, e.g. ODE.SOLVE, MC.SIM, OPTIMIZE, XLOOKUP"))],
+            &["name"],
+        ),
+        tool(
+            "try_formula",
+            "Evaluates a formula in an empty scratch workbook (never the session workbook) and returns the result grid, its shape, and for failures the reason (e.g. 'matrix is singular'). Use it to get a STEM call right before proposing it for a cell. Cell references see only the empty scratch sheet: pass inputs as literals such as {1,2;3,4} or \"k=4, m=1\".",
+            vec![
+                ("formula", prop("string", "Formula, with or without the leading =, e.g. =ODE.FINAL(\"dx/dt = -k*x\", \"x=1\", 5, 0.1, \"RK4\", \"k=0.5\")")),
+                ("max_rows", prop("integer", "Rows of the result to return (1-200, default 20)")),
+                ("max_cols", prop("integer", "Columns of the result to return (1-50, default 12)")),
+            ],
+            &["formula"],
+        ),
         tool(
             "get_schema",
             "Token-efficient semantic schema summary: column names, strong types, units, stats, and DAG topology.",
@@ -243,6 +289,33 @@ impl McpServer {
     }
 
     pub fn call_tool(&self, name: &str, args: &Json) -> Json {
+        // help tools: no workbook, no lock
+        match name {
+            "get_guide" => {
+                let (text, err) = help::get_guide(args.str_of("topic"));
+                return text_response(&text, err);
+            }
+            "list_functions" => {
+                let (out, err) = help::list_functions(args.str_of("category"), args.str_of("search"));
+                return tool_response(out, err);
+            }
+            "describe_function" => {
+                let (out, err) = match args.str_of("name") {
+                    Some(n) => help::describe_function(n),
+                    None => (error_obj("Missing required 'name' string"), true),
+                };
+                return tool_response(out, err);
+            }
+            "try_formula" => {
+                let n = |k: &str, d: i64, hi: i64| args.get(k).and_then(Json::as_i64).unwrap_or(d).clamp(1, hi) as usize;
+                let (out, err) = match args.str_of("formula") {
+                    Some(f) => help::evaluate(f, n("max_rows", 20, 200), n("max_cols", 12, 50)),
+                    None => (error_obj("Missing required 'formula' string"), true),
+                };
+                return tool_response(out, err);
+            }
+            _ => {}
+        }
         let tok = &self.token;
         let mut gk = self.lock();
         let (payload, err) = match name {
@@ -348,6 +421,7 @@ impl McpServer {
                     ("protocolVersion", s(PROTOCOL_VERSION)),
                     ("capabilities", obj(vec![("tools", Json::obj()), ("resources", Json::obj())])),
                     ("serverInfo", obj(vec![("name", s("AegisSheet")), ("version", s(env!("CARGO_PKG_VERSION")))])),
+                    ("instructions", s(help::INSTRUCTIONS)),
                 ]),
             ),
             "ping" => rpc_result(&id, Json::obj()),
@@ -360,22 +434,25 @@ impl McpServer {
                 rpc_result(&id, self.call_tool(name, args))
             }
             "resources/list" => {
-                let r = |uri: &str, name: &str| obj(vec![("uri", s(uri)), ("name", s(name)), ("mimeType", s("application/json"))]);
-                rpc_result(
-                    &id,
-                    obj(vec![("resources", Json::Arr(vec![r("aegis://schema", "Workbook Semantic Schema"), r("aegis://audit", "SHA-256 Audit Log")]))]),
-                )
+                let r = |uri: &str, name: &str, mime: &str| obj(vec![("uri", s(uri)), ("name", s(name)), ("mimeType", s(mime))]);
+                let list = vec![
+                    r("aegis://guide", "Guide for AI agents (start here)", "text/markdown"),
+                    r("aegis://schema", "Workbook Semantic Schema", "application/json"),
+                    r("aegis://audit", "SHA-256 Audit Log", "application/json"),
+                ];
+                rpc_result(&id, obj(vec![("resources", Json::Arr(list))]))
             }
             "resources/read" => {
                 let Some(uri) = req.get("params").and_then(|p| p.str_of("uri")) else {
                     return Some(rpc_error(&id, -32602, "resources/read requires params.uri"));
                 };
-                let text = match uri {
-                    "aegis://schema" => self.lock().get_schema(&self.token, None).0.dump_pretty(2),
-                    "aegis://audit" => self.lock().audit_log(50).0.dump_pretty(2),
+                let (text, mime) = match uri {
+                    "aegis://guide" => (help::GUIDE.to_string(), "text/markdown"),
+                    "aegis://schema" => (self.lock().get_schema(&self.token, None).0.dump_pretty(2), "application/json"),
+                    "aegis://audit" => (self.lock().audit_log(50).0.dump_pretty(2), "application/json"),
                     _ => return Some(rpc_error(&id, -32002, &format!("Unknown resource URI: {uri}"))),
                 };
-                let item = obj(vec![("uri", s(uri)), ("mimeType", s("application/json")), ("text", s(&text))]);
+                let item = obj(vec![("uri", s(uri)), ("mimeType", s(mime)), ("text", s(&text))]);
                 rpc_result(&id, obj(vec![("contents", Json::Arr(vec![item]))]))
             }
             _ => rpc_error(&id, -32601, &format!("Method not found: {method}")),

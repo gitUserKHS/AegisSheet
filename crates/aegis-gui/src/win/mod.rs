@@ -15,7 +15,6 @@ mod inspect;
 mod menus;
 mod paint;
 mod screen;
-mod signatures;
 mod sys;
 
 use crate::files;

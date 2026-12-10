@@ -4,10 +4,10 @@
 use super::gfx::Font;
 use super::inspect::{bold, Hit};
 use super::menus::{cmd, popup_here, Item};
-use super::signatures::SIGNATURES;
 use super::{act, extra, sys, App, Lay, Mode};
 use crate::model::{PasteMode, Rect};
 use aegis_core::autofill::FillMode;
+use aegis_core::formula::signatures::SIGNATURES;
 use aegis_core::CellCoord;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;

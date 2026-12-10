@@ -2,7 +2,7 @@
 
 AegisSheet 2의 Rust 엔진에는 엑셀 호환 함수 약 230개와 과학·수학·경제학용 STEM 함수 62개가 들어 있습니다.
 STEM 함수는 셀에서 바로 쓰며, 결과 대부분은 머리글이 붙은 표로 아래·오른쪽 셀에 펼쳐집니다(동적 배열 spill).
-전체 목록은 `aegis functions STEM`으로 볼 수 있습니다.
+전체 목록은 `aegis functions STEM`, 함수 하나의 인수와 검증된 예제·결과는 `aegis function ODE.SOLVE`처럼 볼 수 있습니다. AI 에이전트용 영어 안내는 [AI_GUIDE.md](AI_GUIDE.md)이고, MCP 도구 `describe_function`·`try_formula`로도 같은 내용을 봅니다.
 
 ## 공통 규칙
 

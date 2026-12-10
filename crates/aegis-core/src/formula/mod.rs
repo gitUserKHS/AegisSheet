@@ -3,9 +3,11 @@
 
 pub mod eval;
 pub mod functions;
+pub mod guide;
 pub mod ops;
 pub mod parser;
 pub mod rewrite;
+pub mod signatures;
 pub mod stem;
 
 pub use eval::{Evaluator, Host};

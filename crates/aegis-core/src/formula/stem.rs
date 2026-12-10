@@ -314,7 +314,9 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             if paths < 1 || steps < 1 || paths * (steps + 1) > 2_000_000 || t <= 0.0 || s0 <= 0.0 {
                 return Err(val_err("need S0 > 0, T > 0, steps, paths >= 1 and at most 2,000,000 points"));
             }
-            let p = finance::gbm_paths(s0, mu, sigma, t, steps as usize, paths as usize, seed);
+            // gbm_paths gives one row per time step; the table wants one series per path
+            let grid = finance::gbm_paths(s0, mu, sigma, t, steps as usize, paths as usize, seed);
+            let p: Vec<Vec<f64>> = (0..paths as usize).map(|k| grid.iter().map(|row| row[k]).collect()).collect();
             Ok(paths_table(&p, t, steps as usize))
         })(),
         "VAR.PARAM" | "VAR.MC" => (|| {
