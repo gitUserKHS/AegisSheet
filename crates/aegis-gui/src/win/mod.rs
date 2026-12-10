@@ -714,7 +714,7 @@ impl App {
     fn on_down(&mut self, x: f32, y: f32, double: bool) {
         let l = self.lay();
         if self.ui.hit_at(x, y).is_some_and(|h| matches!(h, inspect::Hit::Suggest(_))) {
-            inspect::on_down(self, x, y);
+            inspect::on_down(self, x, y, double);
             return;
         }
         // a click on a cell while a formula waits for a reference puts the reference in
@@ -734,7 +734,7 @@ impl App {
         if self.mode != Mode::Ready && !self.commit() {
             return;
         }
-        if inspect::on_down(self, x, y) {
+        if inspect::on_down(self, x, y, double) {
             return;
         }
         unsafe {
@@ -2842,6 +2842,20 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     for tab in [inspect::Tab::History, inspect::Tab::Drafts, inspect::Tab::Sql, inspect::Tab::Audit, inspect::Tab::Dag] {
         a.ui.tab = tab;
         a.paint().map_err(|e| e.to_string())?;
+    }
+    // a graph node: double-click moves there, a click highlights and previews it
+    let node = |a: &App, cell: CellCoord| inspect::node_of(a, &(sheet.clone(), cell)).ok_or(format!("{} is not in the formula graph", cell.to_a1()));
+    let i = node(a, at("C7")?)?;
+    inspect::pick_node(a, i, true);
+    if a.view.cursor != at("C7")? {
+        return Err(format!("double-clicking the dependent moved to {}", a.view.cursor.to_a1()));
+    }
+    a.view.set_cursor(at("B7")?, false);
+    a.refresh(false);
+    let i = node(a, at("B2")?)?;
+    inspect::pick_node(a, i, false);
+    if a.live_focus().map(|f| f.key.1) != Some(at("B2")?) {
+        return Err("clicking a precedent did not highlight it".into());
     }
     // typing a formula: the completion list and the argument hint
     a.begin_edit(Mode::Enter, false);

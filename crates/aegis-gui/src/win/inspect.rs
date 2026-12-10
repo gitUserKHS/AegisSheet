@@ -41,6 +41,8 @@ pub const ID_INSP_APPROVE_ALL: usize = 857;
 pub const ID_INSP_REJECT: usize = 858;
 pub const ID_PII_ENCRYPT: usize = 859;
 pub const ID_PII_DISMISS: usize = 860;
+pub const ID_INSP_GOTO: usize = 861;
+pub const ID_INSP_UNFOCUS: usize = 862;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
@@ -65,6 +67,17 @@ pub enum Hit {
     DraftRow(usize),
     Suggest(usize),
     OptionTag,
+    /// a precedent or dependent in the formula graph (index into the drawn nodes)
+    DagNode(usize),
+}
+
+/// The precedent or dependent picked in the formula graph: highlighted on the sheet and
+/// previewed in the panel while the active cell stays `from`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Focus {
+    pub key: CellKey,
+    pub from: CellKey,
+    pub upstream: bool,
 }
 
 /// A column the PII scan flagged after an import.
@@ -94,6 +107,9 @@ pub struct Ui {
     pub draft_sel: usize,
     pub sql: Option<(String, Result<SqlResult, String>)>,
     pub hits: RefCell<Vec<([f32; 4], Hit)>>,
+    pub focus: Option<Focus>,
+    /// the graph nodes of the last paint: cell and whether it is a precedent
+    dag_keys: RefCell<Vec<(CellKey, bool)>>,
     profiles: RefCell<(u64, String, HashMap<u32, ColumnProfile>)>,
     kpi_cache: RefCell<Option<KpiCache>>,
     xray_cache: RefCell<Option<XrayCache>>,
@@ -555,23 +571,38 @@ impl App {
         g.frame(bx0 + 0.5, gy0 + 0.5, bx1 - 0.5, gy1 - 0.5, p.grid, 1.0);
         let (nw, nh) = (((bx1 - bx0) / 3.0 - 8.0).clamp(60.0, 120.0), 24.0);
         let (cx, cy) = ((bx0 + bx1) / 2.0, (gy0 + gy1) / 2.0);
-        let node = |x: f32, y: f32, label: &str, border: u32| {
-            g.fill(x - nw / 2.0, y - nh / 2.0, x + nw / 2.0, y + nh / 2.0, p.header, 1.0);
-            g.frame(x - nw / 2.0, y - nh / 2.0, x + nw / 2.0, y + nh / 2.0, border, 1.5);
-            g.text(label, Font::UiCenter, x - nw / 2.0 + 3.0, y - nh / 2.0, x + nw / 2.0 - 3.0, y + nh / 2.0, p.text);
+        let focus = self.live_focus().map(|f| f.key.clone());
+        let node = |x: f32, y: f32, label: &str, border: u32, on: bool| {
+            let (x0, y0, x1, y1) = (x - nw / 2.0, y - nh / 2.0, x + nw / 2.0, y + nh / 2.0);
+            if on {
+                g.fill(x0 - 3.0, y0 - 3.0, x1 + 3.0, y1 + 3.0, border, 0.25);
+            }
+            g.fill(x0, y0, x1, y1, if on { p.header_sel } else { p.header }, 1.0);
+            g.frame(x0, y0, x1, y1, border, if on { 3.0 } else { 1.5 });
+            g.text(label, if on { Font::UiBold } else { Font::UiCenter }, x0 + 3.0, y0, x1 - 3.0, y1, p.text);
         };
         let short = |k: &CellKey| if k.0 == sheet { k.1.to_a1() } else { key_label(k) };
+        let mut keys = self.ui.dag_keys.borrow_mut();
+        keys.clear();
         for (i, k) in up.iter().take(4).enumerate() {
             let (nx, ny) = (bx0 + nw / 2.0 + 8.0, gy0 + 24.0 + i as f32 * 36.0);
             g.line(nx + nw / 2.0, ny, cx - nw / 2.0, cy, AMBER, 1.4);
-            node(nx, ny, &short(k), AMBER);
+            node(nx, ny, &short(k), AMBER, focus.as_ref() == Some(k));
+            self.ui.hit(nx - nw / 2.0, ny - nh / 2.0, nx + nw / 2.0, ny + nh / 2.0, Hit::DagNode(keys.len()));
+            keys.push((k.clone(), true));
         }
         for (i, k) in down.iter().take(4).enumerate() {
             let (nx, ny) = (bx1 - nw / 2.0 - 8.0, gy0 + 24.0 + i as f32 * 36.0);
             g.line(cx + nw / 2.0, cy, nx - nw / 2.0, ny, GREEN, 1.4);
-            node(nx, ny, &short(k), GREEN);
+            node(nx, ny, &short(k), GREEN, focus.as_ref() == Some(k));
+            self.ui.hit(nx - nw / 2.0, ny - nh / 2.0, nx + nw / 2.0, ny + nh / 2.0, Hit::DagNode(keys.len()));
+            keys.push((k.clone(), false));
         }
-        node(cx, cy, &at.to_a1(), if insp.has_cycle { p.red } else { p.sel_border });
+        drop(keys);
+        node(cx, cy, &at.to_a1(), if insp.has_cycle { p.red } else { p.sel_border }, false);
+        if !up.is_empty() || !down.is_empty() {
+            g.text("셀을 누르면 강조·미리 보기, 두 번 누르면 이동", Font::UiRight, bx0, gy1 - 18.0, bx1 - 6.0, gy1 - 2.0, p.muted);
+        }
         w.y = gy1 + 6.0;
         w.muted(&format!(
             "선행 {}{} (주황) · 후행 {}{} (초록){}",
@@ -582,6 +613,7 @@ impl App {
             if insp.has_cycle { " · 순환 참조" } else { "" }
         ));
         w.gap();
+        self.panel_preview(w);
         let Some(dbg) = v.wb.debug_formula(&sheet, at) else { return };
         w.line(&format!("계산 결과: {}", dbg.value.display()), p.text);
         if dbg.trace.is_empty() {
@@ -716,6 +748,162 @@ impl App {
     }
 }
 
+impl App {
+    /// The node picked in the formula graph, while the active cell is still the one it belongs to.
+    pub(super) fn live_focus(&self) -> Option<&Focus> {
+        let v = &self.view;
+        self.ui.focus.as_ref().filter(|f| f.from.0 == v.sheet().name && f.from.1 == v.cursor)
+    }
+
+    /// Text of a cell on any sheet as the grid would show it (`****` when its key is locked).
+    fn cell_texts(&self, k: &CellKey) -> (String, String) {
+        let wb = &self.view.wb;
+        let Some(sh) = wb.sheet(&k.0) else { return (String::new(), String::new()) };
+        let locked = sh.column(k.1.col).filter(|c| c.encrypted).is_some_and(|cs| !wb.is_key_unlocked(&cs.key_id));
+        if locked {
+            return (aegis_core::LOCKED_TEXT.into(), aegis_core::LOCKED_TEXT.into());
+        }
+        let input = sh.cell(k.1).map(|c| c.input.clone()).unwrap_or_default();
+        (sh.value(k.1).display(), input)
+    }
+
+    /// The picked cell's value, formula and the cells around it.
+    fn panel_preview(&self, w: &mut Writer) {
+        let Some(f) = self.live_focus().cloned() else { return };
+        let (g, p) = (&self.gfx, self.pal);
+        let color = if f.upstream { AMBER } else { GREEN };
+        w.title(&format!("미리 보기 · {} ({})", key_label(&f.key), if f.upstream { "선행" } else { "후행" }));
+        let (value, input) = self.cell_texts(&f.key);
+        w.line(&format!("값: {}", if value.is_empty() { "(빈 칸)" } else { &value }), p.text);
+        if input.starts_with('=') {
+            w.line(&format!("수식: {input}"), p.accent);
+        }
+        let Some(sh) = self.view.wb.sheet(&f.key.0) else { return };
+        // 5 x 5 cells around it, with letters and numbers
+        let (cols, rows) = (5u32, 5u64);
+        let c0 = f.key.1.col.saturating_sub(2).min(crate::model::MAX_COLS - cols);
+        let r0 = f.key.1.row.saturating_sub(2).min(crate::model::MAX_ROWS - rows);
+        let (hw, rh) = (34.0, 21.0);
+        let cw = ((w.x1 - w.x0 - hw) / cols as f32).max(30.0);
+        let (x0, y0) = (w.x0, w.y + 4.0);
+        let x1 = x0 + hw + cw * cols as f32;
+        let y1 = y0 + rh * (rows + 1) as f32;
+        if w.visible(y1 - w.y) {
+            g.fill(x0, y0, x1, y1, p.bg, 1.0);
+            g.fill(x0, y0, x1, y0 + rh, p.header, 1.0);
+            g.fill(x0, y0, x0 + hw, y1, p.header, 1.0);
+            for i in 0..cols {
+                let cx = x0 + hw + cw * i as f32;
+                let c = c0 + i;
+                g.text(&aegis_core::value::col_name(c), Font::UiCenter, cx, y0, cx + cw, y0 + rh, if c == f.key.1.col { color } else { p.muted });
+                g.line(cx + 0.5, y0, cx + 0.5, y1, p.grid, 1.0);
+            }
+            for j in 0..rows {
+                let ry = y0 + rh * (j + 1) as f32;
+                let r = r0 + j;
+                g.text(&(r + 1).to_string(), Font::UiCenter, x0, ry, x0 + hw, ry + rh, if r == f.key.1.row { color } else { p.muted });
+                g.line(x0, ry + 0.5, x1, ry + 0.5, p.grid, 1.0);
+                for i in 0..cols {
+                    let at = CellCoord::new(r, c0 + i);
+                    let cx = x0 + hw + cw * i as f32;
+                    if at == f.key.1 {
+                        g.fill(cx + 1.0, ry + 1.0, cx + cw, ry + rh, color, 0.22);
+                    }
+                    let (text, _) = self.cell_texts(&(sh.name.clone(), at));
+                    let font = if sh.value(at).is_numeric() { Font::UiRight } else { Font::Ui };
+                    g.text(&text, font, cx + 4.0, ry, cx + cw - 4.0, ry + rh, p.text);
+                    if at == f.key.1 {
+                        g.frame(cx + 1.0, ry + 1.0, cx + cw - 0.5, ry + rh - 0.5, color, 2.5);
+                    }
+                }
+            }
+            g.frame(x0 + 0.5, y0 + 0.5, x1 - 0.5, y1 - 0.5, p.strong, 1.0);
+        }
+        w.y = y1 + 10.0;
+        w.buttons(&[(ID_INSP_GOTO, "이 셀로 이동", true), (ID_INSP_UNFOCUS, "강조 끄기", false)]);
+        w.gap();
+    }
+
+    /// The picked graph node highlighted on the sheet, with an arrow to or from the active cell.
+    pub(super) fn paint_focus(&self, l: &Lay) {
+        let Some(f) = self.live_focus() else { return };
+        if !f.key.0.eq_ignore_ascii_case(&self.view.sheet().name) {
+            return;
+        }
+        let g = &self.gfx;
+        let color = if f.upstream { AMBER } else { GREEN };
+        let Some((x0, y0, x1, y1)) = self.any_cell_box(l, f.key.1, f.key.1) else { return };
+        g.fill(x0, y0, x1, y1, color, 0.22);
+        g.frame(x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, color, 3.0);
+        let label = format!("{} {}", if f.upstream { "선행" } else { "후행" }, f.key.1.to_a1());
+        let tw = g.measure(&label, Font::UiBold) + 12.0;
+        let ty = if y0 - 20.0 >= l.cells_y { y0 - 20.0 } else { y1 + 1.0 };
+        g.fill(x0 - 1.0, ty, x0 - 1.0 + tw, ty + 19.0, color, 1.0);
+        bold(g, &label, x0 + 5.0, ty, x0 + tw, ty + 19.0, 0xFFFFFF);
+        if let Some((a0, b0, a1, b1)) = self.any_cell_box(l, self.view.cursor, self.view.cursor) {
+            let (here, there) = (((a0 + a1) / 2.0, (b0 + b1) / 2.0), ((x0 + x1) / 2.0, (y0 + y1) / 2.0));
+            if f.upstream {
+                arrow(g, there, here, color, 2.0);
+            } else {
+                arrow(g, here, there, color, 2.0);
+            }
+        }
+    }
+}
+
+/// The graph node drawn for a cell on the last paint.
+pub(super) fn node_of(a: &App, key: &CellKey) -> Option<usize> {
+    a.ui.dag_keys.borrow().iter().position(|(k, _)| k == key)
+}
+
+/// Picks node `i` of the formula graph: highlights it and brings it into view (or, `go`,
+/// makes it the active cell, switching sheets when needed).
+pub(super) fn pick_node(a: &mut App, i: usize, go: bool) {
+    let Some((key, upstream)) = a.ui.dag_keys.borrow().get(i).cloned() else { return };
+    let from = (a.view.sheet().name.clone(), a.view.cursor);
+    a.ui.focus = Some(Focus { key, from, upstream });
+    if go {
+        goto_focus(a);
+    } else {
+        reveal_focus(a);
+    }
+}
+
+/// Scrolls the grid so the picked cell shows, without moving the active cell.
+fn reveal_focus(a: &mut App) {
+    let Some(f) = a.live_focus().cloned() else { return };
+    let (value, input) = a.cell_texts(&f.key);
+    let what = if input.starts_with('=') { format!("{input} = {value}") } else { value };
+    if !f.key.0.eq_ignore_ascii_case(&a.view.sheet().name) {
+        a.say(format!("{}: {what} (다른 시트: 두 번 누르거나 '이 셀로 이동')", key_label(&f.key)), false);
+        return;
+    }
+    let l = a.lay();
+    let v = &mut a.view;
+    let (fr, fc) = v.frozen();
+    let at = f.key.1;
+    if at.row >= fr && !v.visible_rows(l.cells_h).iter().rev().skip(1).any(|r| r.0 == at.row) {
+        v.top = at.row.saturating_sub(2).max(fr);
+    }
+    if at.col >= fc && !v.visible_cols(l.cells_w).iter().rev().skip(1).any(|c| c.0 == at.col) {
+        v.left = at.col.saturating_sub(1).max(fc);
+    }
+    a.say(format!("{}: {what}", key_label(&f.key)), false);
+    a.refresh(false);
+}
+
+/// Makes the picked cell the active cell (its sheet first).
+pub(super) fn goto_focus(a: &mut App) {
+    let Some(f) = a.ui.focus.take() else { return };
+    if let Some(i) = a.view.wb.sheet_index(&f.key.0) {
+        a.view.select_sheet(i);
+        a.view.set_cursor(f.key.1, false);
+        a.chart_sel = None;
+        a.say(format!("{}(으)로 이동했습니다", key_label(&f.key)), false);
+        a.refresh(true);
+    }
+}
+
 fn short_time(ts: &str) -> String {
     // 2026-12-10T09:30:12.123Z -> 12-10 09:30
     if ts.len() >= 16 {
@@ -810,7 +998,7 @@ impl Writer<'_> {
 // ---- input ------------------------------------------------------------------------------------
 
 /// A click on something the last paint drew; true when it was handled.
-pub(super) fn on_down(a: &mut App, x: f32, y: f32) -> bool {
+pub(super) fn on_down(a: &mut App, x: f32, y: f32, double: bool) -> bool {
     let Some(hit) = a.ui.hit_at(x, y) else {
         // the panel swallows clicks on its background
         let l = a.lay();
@@ -841,6 +1029,7 @@ pub(super) fn on_down(a: &mut App, x: f32, y: f32) -> bool {
             super::assist::accept(a);
         }
         Hit::OptionTag => post_command(a.hwnd, super::assist::ID_TAG_MENU),
+        Hit::DagNode(i) => pick_node(a, i, double),
     }
     a.invalidate();
     true

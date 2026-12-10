@@ -481,6 +481,7 @@ impl App {
             }
         }
         self.paint_xray(&l);
+        self.paint_focus(&l);
         self.paint_tag(&l);
         g.pop_clip();
         // corner box

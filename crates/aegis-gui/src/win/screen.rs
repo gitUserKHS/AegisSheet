@@ -111,6 +111,15 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
         ID_TAG_MENU => assist::tag_menu(hwnd),
         ID_KEY_CHANGE => change_key(hwnd, at.col),
         ID_VBA_EXCEL => vba_in_excel(hwnd),
+        ID_INSP_GOTO => {
+            with(inspect::goto_focus);
+        }
+        ID_INSP_UNFOCUS => {
+            with(|a| {
+                a.ui.focus = None;
+                a.invalidate();
+            });
+        }
         ID_PII_DISMISS => {
             with(|a| {
                 a.ui.pii = None;

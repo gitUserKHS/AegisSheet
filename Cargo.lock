@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "aegis-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "aegis-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-stem",
 ]
 
 [[package]]
 name = "aegis-gui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-io"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-core",
  "aegis-security",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-mcp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -49,14 +49,14 @@ dependencies = [
 
 [[package]]
 name = "aegis-security"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aegis-core",
 ]
 
 [[package]]
 name = "aegis-stem"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "proc-macro2"
