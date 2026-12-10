@@ -88,6 +88,7 @@ jobs:
       - name: Versioning, SQL and MCP smoke test
         shell: bash
         run: |
+          cargo build --release --locked -p aegis-mcp
           A=target/release/aegis; M=target/release/aegis-mcp
           [ -f "$A.exe" ] && A="$A.exe" && M="$M.exe"
           mkdir -p smoke
