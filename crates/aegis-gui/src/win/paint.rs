@@ -624,7 +624,14 @@ impl App {
                     g.line(cx + 8.0, cy, cx - 1.0, cy + 1.0, p.text, 1.2);
                     g.fill(cx - 2.5, cy + 1.0, cx + 0.5, cy + 9.0, p.text, 1.0);
                 }
-                Glyph::Text(t) => g.text(t, Font::UiCenter, x0, y0, x1, y1, p.text),
+                Glyph::Text(t) => {
+                    let enabled = match id {
+                        super::menus::ID_NAV_BACK => self.view.nav.back_label().is_some(),
+                        super::menus::ID_NAV_FORWARD => self.view.nav.forward_label().is_some(),
+                        _ => true,
+                    };
+                    g.text(t, Font::UiCenter, x0, y0, x1, y1, if enabled { p.text } else { p.muted })
+                }
                 Glyph::Sep => {}
             }
         }

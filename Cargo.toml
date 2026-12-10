@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/aegis-stem", "crates/aegis-core", "crates/aegis-security", "crates/aegis-io", "crates/aegis-mcp", "crates/aegis-cli", "crates/aegis-gui"]
 
 [workspace.package]
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "MIT"
 rust-version = "1.80"

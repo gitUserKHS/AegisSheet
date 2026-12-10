@@ -6,6 +6,7 @@
 
 mod files;
 mod model;
+mod nav;
 mod reports;
 mod settings;
 mod updater;

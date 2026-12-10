@@ -151,7 +151,12 @@ pub const ID_CHART_LEGEND: usize = 602;
 pub const ID_CHART_GRID: usize = 603;
 pub const ID_CHART_LABELS: usize = 604;
 pub const ID_CHART_SWITCH: usize = 605;
+pub const ID_CHART_EDIT: usize = 606;
 pub const ID_CHART_KIND_BASE: usize = 610;
+
+// back / forward through the places visited
+pub const ID_NAV_BACK: usize = 863;
+pub const ID_NAV_FORWARD: usize = 864;
 
 /// Ids of menus built on the fly (filter values, list choices, scenario names)
 pub const ID_DYNAMIC_BASE: usize = 2000;
@@ -362,6 +367,9 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
         sub(
             "보기(&V)",
             vec![
+                cmd(ID_NAV_BACK, "뒤로(&B)\tAlt+←"),
+                cmd(ID_NAV_FORWARD, "앞으로(&N)\tAlt+→"),
+                Item::Sep,
                 cmd(ID_ZOOM_IN, "확대(&I)\tCtrl+휠"),
                 cmd(ID_ZOOM_OUT, "축소(&O)"),
                 cmd(ID_ZOOM_100, "&100%"),
@@ -556,6 +564,8 @@ pub fn tab_menu(can_delete: bool) -> Vec<Item> {
 
 pub fn chart_menu(legend: bool, grid: bool, labels: bool) -> Vec<Item> {
     vec![
+        cmd(ID_CHART_EDIT, "차트 편집 (데이터 범위·계열·크기)...\t두 번 클릭"),
+        Item::Sep,
         Item::Sub("차트 종류".into(), chart_items(ID_CHART_KIND_BASE)),
         cmd(ID_CHART_TITLE, "제목..."),
         Item::Check(ID_CHART_LEGEND, "범례".into(), legend),
@@ -587,7 +597,10 @@ pub enum Glyph {
 }
 
 /// (command, glyph, tooltip shown in the status bar)
-pub const TOOLS: [(usize, Glyph, &str); 26] = [
+pub const TOOLS: [(usize, Glyph, &str); 29] = [
+    (ID_NAV_BACK, Glyph::Text("←"), "뒤로: 앞서 보던 시트·위치로 (Alt+←, 마우스 뒤로 단추)"),
+    (ID_NAV_FORWARD, Glyph::Text("→"), "앞으로 (Alt+→, 마우스 앞으로 단추)"),
+    (0, Glyph::Sep, ""),
     (ID_BOLD, Glyph::Bold, "굵게 (Ctrl+B)"),
     (ID_ITALIC, Glyph::Italic, "기울임꼴 (Ctrl+I)"),
     (ID_UNDERLINE, Glyph::Underline, "밑줄 (Ctrl+U)"),

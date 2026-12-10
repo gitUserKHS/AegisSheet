@@ -1,15 +1,18 @@
 //! Commands of the screen features ported from the 1.x app: the inspector panel and its
 //! buttons, the statistics profile mode, the KPI bar, the X-Ray arrows, the Smart Outline, the
 //! format painter, border colours, the PII banner, the CSV import options, changing a column
-//! key, the AI draft check list and opening the VBA project in Excel.
+//! key, the AI draft check list and opening the VBA project in Excel; and, new in 2.0.2, back /
+//! forward through the places visited and the chart editor.
 
 use super::assist::{self, ID_BORDER_COLOR, ID_PAINTER, ID_TAG_MENU};
 use super::extra;
 use super::form::{form, Field};
 use super::inspect::{self, *};
-use super::menus::{cmd, Item};
+use super::menus::{self, cmd, Item, ID_CHART_EDIT, ID_NAV_BACK, ID_NAV_FORWARD};
 use super::{act, ask, sys, with};
 use crate::files;
+use crate::model::{parse_area, parse_series_names, parse_size, ChartEdit};
+use aegis_core::present::ChartKind;
 use aegis_core::CellCoord;
 use aegis_io::csv;
 use std::path::Path;
@@ -72,6 +75,10 @@ fn toggle(f: impl FnOnce(&mut super::App) -> (bool, &'static str)) {
 
 pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
     match id {
+        ID_NAV_BACK | ID_NAV_FORWARD => {
+            with(|a| a.navigate(id == ID_NAV_FORWARD));
+        }
+        ID_CHART_EDIT => edit_chart(hwnd),
         ID_INSPECTOR => toggle(|a| {
             a.ui.inspector = !a.ui.inspector;
             (a.ui.inspector, "검사기 패널")
@@ -317,6 +324,56 @@ pub fn csv_options(hwnd: HWND, path: &Path) -> Option<(String, csv::ImportOption
                 return Some((sheet, opts));
             }
             Ok(_) => sys::error(hwnd, "시트 이름을 입력하세요."),
+            Err(e) => sys::error(hwnd, &e),
+        }
+    }
+}
+
+/// The chart editor: title, type, data range, series names, size and the display options of
+/// the selected chart, applied as one undoable step.
+fn edit_chart(hwnd: HWND) {
+    let Some((i, ch, sheet, font, scale)) =
+        with(|a| a.chart_sel.and_then(|i| a.view.look().charts.get(i).cloned().map(|c| (i, c, a.view.sheet_name(), a.font, a.scale())))).flatten()
+    else {
+        sys::message(hwnd, "고칠 차트를 먼저 누르세요.", "차트 편집", MB_OK | MB_ICONINFORMATION);
+        return;
+    };
+    let kinds: Vec<String> = ChartKind::ALL.iter().map(|k| menus::chart_kind_label(*k).to_string()).collect();
+    let text = |label: &str, text: String| Field::Text { label: label.into(), text, password: false };
+    let check = |label: &str, on: bool| Field::Check { label: label.into(), on };
+    let mut fields = vec![
+        text("제목 (비우면 계열 이름)", ch.title.clone()),
+        Field::Choice { label: "차트 종류".into(), items: kinds, sel: ChartKind::ALL.iter().position(|k| *k == ch.kind).unwrap_or(0) },
+        text("데이터 범위 (첫 행은 계열 이름, 첫 열은 항목 이름; 예: A1:C10)", ch.data.label()),
+        text("계열 이름 (쉼표로 구분, 비운 자리는 데이터의 머리글)", ch.series_names.join(", ")),
+        text("크기 (너비 x 높이, 픽셀)", format!("{} x {}", ch.width, ch.height)),
+        check("범례", ch.legend),
+        check("눈금선", ch.grid),
+        check("데이터 레이블", ch.labels),
+        check("행/열 전환 (행마다 계열 하나)", ch.switch_rc),
+    ];
+    loop {
+        if !form(hwnd, "차트 편집", &mut fields, "적용", font, scale) {
+            return;
+        }
+        let parsed = parse_area(fields[2].text(), &sheet).and_then(|data| parse_size(fields[4].text()).map(|size| (data, size)));
+        match parsed {
+            Ok((data, (width, height))) => {
+                let e = ChartEdit {
+                    title: fields[0].text().to_string(),
+                    kind: ChartKind::ALL[fields[1].choice().min(ChartKind::ALL.len() - 1)],
+                    data,
+                    series_names: parse_series_names(fields[3].text()),
+                    width,
+                    height,
+                    legend: fields[5].on(),
+                    grid: fields[6].on(),
+                    labels: fields[7].on(),
+                    switch_rc: fields[8].on(),
+                };
+                act(|a| a.view.edit_chart(i, e).map(|_| "차트를 고쳤습니다 (Ctrl+Z로 되돌리기)".to_string()));
+                return;
+            }
             Err(e) => sys::error(hwnd, &e),
         }
     }

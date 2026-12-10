@@ -1,6 +1,6 @@
 //! A modal form: several fields (text, password, check box, drop-down, check list) in one
-//! window with OK and Cancel. Used for the CSV import options, changing a column key and the
-//! cell check list of an AI draft.
+//! window with OK and Cancel. Used for the CSV import options, changing a column key, the
+//! cell check list of an AI draft and the chart editor.
 
 use super::sys::{pcwstr, wide, window_text, EM_SETSEL, WM_SETFONT};
 use std::cell::RefCell;
@@ -25,6 +25,12 @@ pub enum Field {
         label: String,
         on: bool,
     },
+    /// a drop-down list; `sel` is the chosen row
+    Choice {
+        label: String,
+        items: Vec<String>,
+        sel: usize,
+    },
     /// rows with check boxes
     List {
         label: String,
@@ -47,6 +53,10 @@ const LVS_EX_FULLROWSELECT: usize = 0x20;
 const LVIS_STATEIMAGEMASK: u32 = 0xF000;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
 
 struct State {
     done: bool,
@@ -139,7 +149,7 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
         for f in fields.iter() {
             h += match f {
                 Field::Info(t) => label_lines(t) * 19.0 + 6.0,
-                Field::Text { .. } => 56.0,
+                Field::Text { .. } | Field::Choice { .. } => 56.0,
                 Field::Check { .. } => 28.0,
                 Field::List { .. } => 24.0 + 230.0 + 8.0,
             };
@@ -181,6 +191,20 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
                     let e = child(w!("EDIT"), text, es, WS_EX_CLIENTEDGE, 14.0, y + 22.0, cw, 26.0, id);
                     first_input.get_or_insert(e);
                     handles.push(e);
+                    y += 56.0;
+                }
+                Field::Choice { label, items, sel } => {
+                    child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 20.0, 0);
+                    // the height includes the opened list
+                    let c =
+                        child(w!("COMBOBOX"), "", WINDOW_STYLE(CBS_DROPDOWNLIST) | WS_VSCROLL | WS_TABSTOP, WINDOW_EX_STYLE(0), 14.0, y + 22.0, cw, 240.0, id);
+                    for it in items {
+                        let t = wide(it);
+                        SendMessageW(c, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
+                    }
+                    SendMessageW(c, CB_SETCURSEL, WPARAM(*sel), LPARAM(0));
+                    first_input.get_or_insert(c);
+                    handles.push(c);
                     y += 56.0;
                 }
                 Field::Check { label, on } => {
@@ -247,6 +271,12 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
                 match f {
                     Field::Text { text, .. } => *text = window_text(*h),
                     Field::Check { on, .. } => *on = SendMessageW(*h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1,
+                    Field::Choice { sel, items, .. } => {
+                        let i = SendMessageW(*h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        if (0..items.len() as isize).contains(&i) {
+                            *sel = i as usize;
+                        }
+                    }
                     Field::List { items, .. } => {
                         for (k, it) in items.iter_mut().enumerate() {
                             it.1 = is_checked(*h, k);
@@ -264,7 +294,8 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
     }
 }
 
-/// The text of a `Text` field, the state of a `Check`, the ticked rows of a `List`.
+/// The text of a `Text` field, the state of a `Check`, the row of a `Choice`, the ticked rows
+/// of a `List`.
 impl Field {
     pub fn text(&self) -> &str {
         match self {
@@ -275,6 +306,13 @@ impl Field {
 
     pub fn on(&self) -> bool {
         matches!(self, Field::Check { on: true, .. })
+    }
+
+    pub fn choice(&self) -> usize {
+        match self {
+            Field::Choice { sel, .. } => *sel,
+            _ => 0,
+        }
     }
 
     pub fn checked(&self) -> Vec<usize> {

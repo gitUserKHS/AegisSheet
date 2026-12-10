@@ -4,6 +4,7 @@
 //! changes are undone from snapshots), the clipboard as tab-separated text, fill, find and
 //! replace, sorting, pivot summaries, charts and the status-bar totals. Unit tests run on every OS.
 
+use crate::nav::{Nav, Place};
 use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
 use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
@@ -180,6 +181,58 @@ pub struct View {
     pub outline: Option<SmartOutline>,
     /// Colour new borders get (None = automatic)
     pub border_rgb: Option<u32>,
+    /// Back / forward through the places visited
+    pub nav: Nav,
+}
+
+/// What the chart editor changes in one step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartEdit {
+    pub title: String,
+    pub kind: ChartKind,
+    pub data: Area,
+    pub series_names: Vec<String>,
+    pub width: u32,
+    pub height: u32,
+    pub legend: bool,
+    pub grid: bool,
+    pub labels: bool,
+    pub switch_rc: bool,
+}
+
+/// `A1:C10` (also `$A$1:$C$10`, `Sheet!A1:C10` of the chart's own sheet) as an area.
+pub fn parse_area(text: &str, sheet: &str) -> Result<Area, String> {
+    let t = text.trim().replace('$', "");
+    let addr = match t.rsplit_once('!') {
+        Some((s, a)) if s.trim_matches('\'').eq_ignore_ascii_case(sheet) => a.to_string(),
+        Some((s, _)) => return Err(format!("차트는 자기 시트({sheet})의 데이터만 씁니다: {s}")),
+        None => t.clone(),
+    };
+    let (a, b) = addr.split_once(':').unwrap_or((&addr, &addr));
+    match (CellCoord::from_a1(a.trim()), CellCoord::from_a1(b.trim())) {
+        (Some(a), Some(b)) if Area::new(a, b).cell_count() >= 2 => Ok(Area::new(a, b)),
+        (Some(_), Some(_)) => Err("데이터 범위는 두 칸 이상이어야 합니다".into()),
+        _ => Err(format!("'{}'은(는) 셀 범위가 아닙니다 (예: A1:C10)", text.trim())),
+    }
+}
+
+/// `480 x 300` (also `480,300` or `480*300`) as a chart size within 120..4000 px.
+pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let nums: Vec<u32> = text.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    match nums[..] {
+        [w, h] if (120..=4000).contains(&w) && (120..=4000).contains(&h) => Ok((w, h)),
+        _ => Err("크기는 '너비 x 높이'로, 각각 120~4000 픽셀로 적으세요 (예: 480 x 300)".into()),
+    }
+}
+
+/// Series names typed as a comma-separated list (empty entries keep the header of the data).
+pub fn parse_series_names(text: &str) -> Vec<String> {
+    let names: Vec<String> = text.split(',').map(|s| s.trim().to_string()).collect();
+    if names.iter().all(String::is_empty) {
+        Vec::new()
+    } else {
+        names
+    }
 }
 
 fn truthy(v: &Value) -> bool {
@@ -218,6 +271,7 @@ impl View {
             rev: next_rev(),
             outline: None,
             border_rgb: None,
+            nav: Nav::default(),
         };
         v.refilter();
         v
@@ -270,6 +324,7 @@ impl View {
         if let Some(p) = self.positions.remove(&old) {
             self.positions.insert(name.trim().to_string(), p);
         }
+        self.nav.rename(&old, name.trim());
         Ok(())
     }
 
@@ -331,6 +386,45 @@ impl View {
             self.anchor = at;
             self.cursor = at;
         }
+    }
+
+    // ---- back and forward --------------------------------------------------------------------
+
+    /// Where the view is now: sheet, selection and scroll position.
+    pub fn place(&self) -> Place {
+        Place { sheet: self.sheet_name(), anchor: self.anchor, corner: self.corner, cursor: self.cursor, top: self.top, left: self.left }
+    }
+
+    /// Remembers the current place (a new sheet or a long jump becomes a step to go back to).
+    pub fn note_place(&mut self) {
+        let p = self.place();
+        self.nav.note(p);
+    }
+
+    /// Goes back (`forward` false) or forward to a remembered place; returns its label.
+    pub fn go(&mut self, forward: bool) -> Option<String> {
+        let now = self.place();
+        let sheets: Vec<String> = self.wb.sheets().iter().map(|s| s.name.clone()).collect();
+        let exists = |s: &str| sheets.iter().any(|n| n == s);
+        let p = if forward { self.nav.forward(now, exists) } else { self.nav.back(now, exists) }?;
+        if let Some(i) = self.wb.sheet_index(&p.sheet) {
+            self.select_sheet(i);
+        }
+        (self.anchor, self.corner, self.cursor, self.top, self.left) = (p.anchor, p.corner, p.cursor, p.top, p.left);
+        self.focus = p.cursor;
+        Some(p.label())
+    }
+
+    /// Changes everything the chart editor shows in one undoable step.
+    pub fn edit_chart(&mut self, i: usize, e: ChartEdit) -> Result<(), String> {
+        self.update_chart(i, "Edit chart", |c| {
+            c.title = e.title.trim().to_string();
+            c.kind = e.kind;
+            c.data = e.data;
+            c.series_names = e.series_names;
+            (c.width, c.height) = (e.width, e.height);
+            (c.legend, c.grid, c.labels, c.switch_rc) = (e.legend, e.grid, e.labels, e.switch_rc);
+        })
     }
 
     /// Selects a rectangle with the active cell at `from`.
@@ -2323,6 +2417,63 @@ mod tests {
         assert_eq!(v.input(at("B1")), "");
         assert_eq!(v.undo_label(), Some("Edit A1"));
         assert!(v.wb.history.verify_chain());
+    }
+
+    #[test]
+    fn back_and_forward_between_sheets_and_jumps() {
+        let mut v = view();
+        v.add_sheet().unwrap(); // shows Sheet2
+        v.note_place();
+        v.set_cursor(at("B500"), false);
+        v.note_place();
+        assert_eq!(v.nav.back_label().as_deref(), Some("Sheet2!A1"));
+        assert_eq!(v.go(false).as_deref(), Some("Sheet2!A1"));
+        assert_eq!(v.cursor, at("A1"));
+        v.note_place();
+        // Sheet1 was never noted in this test: nothing further back
+        assert!(v.go(false).is_none());
+        assert_eq!(v.go(true).as_deref(), Some("Sheet2!B500"));
+        assert_eq!(v.cursor, at("B500"));
+        v.rename_sheet(1, "Data").unwrap();
+        v.select_sheet(0);
+        v.note_place();
+        assert_eq!(v.go(false).as_deref(), Some("Data!B500"));
+        assert_eq!(v.sheet_name(), "Data");
+    }
+
+    #[test]
+    fn chart_editor_input() {
+        assert_eq!(parse_area("$A$1:$C$10", "S").unwrap(), Area::new(at("A1"), at("C10")));
+        assert_eq!(parse_area("'S'!B2:A1", "S").unwrap(), Area::new(at("A1"), at("B2")));
+        assert!(parse_area("Other!A1:B2", "S").is_err());
+        assert!(parse_area("A1", "S").is_err());
+        assert!(parse_area("hello", "S").is_err());
+        assert_eq!(parse_size("640 x 360").unwrap(), (640, 360));
+        assert_eq!(parse_size("640,360").unwrap(), (640, 360));
+        assert!(parse_size("10 x 10").is_err());
+        assert_eq!(parse_series_names(" , "), Vec::<String>::new());
+        assert_eq!(parse_series_names("Sales, , Cost"), vec!["Sales", "", "Cost"]);
+        let mut v = view();
+        v.select(at("A1"), at("A3"));
+        let i = v.add_chart(ChartKind::Column).unwrap();
+        let e = ChartEdit {
+            title: " Totals ".into(),
+            kind: ChartKind::Line,
+            data: Area::new(at("A1"), at("A2")),
+            series_names: vec!["Amount".into()],
+            width: 640,
+            height: 360,
+            legend: false,
+            grid: true,
+            labels: true,
+            switch_rc: false,
+        };
+        v.edit_chart(i, e).unwrap();
+        let c = &v.look().charts[i];
+        assert_eq!((c.title.as_str(), c.kind, c.width, c.labels, c.legend), ("Totals", ChartKind::Line, 640, true, false));
+        assert_eq!(c.series_names, vec!["Amount"]);
+        assert_eq!(v.undo().unwrap().as_deref(), Some("Edit chart"));
+        assert_eq!(v.look().charts[i].kind, ChartKind::Column);
     }
 
     #[test]

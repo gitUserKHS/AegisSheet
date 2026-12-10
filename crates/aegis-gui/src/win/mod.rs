@@ -397,6 +397,8 @@ impl App {
     /// After the selection or the data changed: scroll, the name box, the formula bar, the
     /// editor, the scrollbars and the title follow.
     fn refresh(&mut self, follow: bool) {
+        // every sheet switch and long jump becomes a place to go back to
+        self.view.note_place();
         if follow {
             let l = self.lay();
             self.view.ensure_visible(l.cells_w, l.cells_h);
@@ -515,6 +517,8 @@ impl App {
             return true;
         }
         let id = match vk {
+            VK_LEFT if alt => Some(ID_NAV_BACK),
+            VK_RIGHT if alt => Some(ID_NAV_FORWARD),
             VK_DOWN if alt => Some(ID_LIST_PICK),
             VK_F3 => Some(if shift { ID_FIND_PREV } else { ID_FIND_NEXT }),
             VK_F2 if shift => Some(ID_NOTE),
@@ -769,7 +773,7 @@ impl App {
             if let Some((i, resize)) = self.chart_at(x, y) {
                 self.chart_sel = Some(i);
                 if double {
-                    post_command(self.hwnd, ID_CHART_TITLE);
+                    post_command(self.hwnd, ID_CHART_EDIT);
                     return;
                 }
                 self.drag = Drag::Chart { i, resize, x0: x, y0: y };
@@ -1461,6 +1465,22 @@ impl App {
         let ok = std::mem::take(&mut self.status);
         self.done(r, &ok);
         true
+    }
+
+    /// Back (`forward` false) or forward to a place visited before, like a web browser.
+    pub(super) fn navigate(&mut self, forward: bool) {
+        if self.mode != Mode::Ready {
+            return;
+        }
+        // a jump made since the last refresh counts too
+        self.view.note_place();
+        let (verb, none) = if forward { ("앞으로", "앞으로 갈 곳이 없습니다") } else { ("뒤로", "뒤로 갈 곳이 없습니다") };
+        match self.view.go(forward) {
+            Some(label) => self.say(format!("{verb}: {label}"), false),
+            None => self.say(none, false),
+        }
+        self.chart_sel = None;
+        self.refresh(false);
     }
 
     fn goto(&mut self, text: &str) {
@@ -2463,6 +2483,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return LRESULT(1);
             }
         }
+        // WM_APPCOMMAND: the mouse's back/forward buttons and a keyboard's browser keys
+        0x0319 => {
+            let cmd = ((lp.0 as u32) >> 16) & 0x0FFF;
+            if cmd == 1 || cmd == 2 {
+                with(|a| a.navigate(cmd == 2));
+                return LRESULT(1);
+            }
+        }
         WM_MOUSEWHEEL => {
             let mut pt = POINT { x: lo(lp.0), y: hi(lp.0) };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
@@ -2540,6 +2568,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
                 en(ID_UNDO, a.view.can_undo());
                 en(ID_REDO, a.view.can_redo());
+                for (id, verb, label, key) in
+                    [(ID_NAV_BACK, "뒤로(&B)", a.view.nav.back_label(), "Alt+←"), (ID_NAV_FORWARD, "앞으로(&N)", a.view.nav.forward_label(), "Alt+→")]
+                {
+                    let text = wide(&match &label {
+                        Some(l) => format!("{verb}: {l}\t{key}"),
+                        None => format!("{verb}\t{key}"),
+                    });
+                    let _ = ModifyMenuW(menu, id as u32, MF_BYCOMMAND | MF_STRING | if label.is_some() { MF_ENABLED } else { MF_GRAYED }, id, pcwstr(&text));
+                }
                 for (id, verb, label, key) in
                     [(ID_UNDO, "실행 취소(&U)", a.view.undo_label(), "Ctrl+Z"), (ID_REDO, "다시 실행(&R)", a.view.redo_label(), "Ctrl+Y")]
                 {
@@ -2878,6 +2915,37 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     a.paint().map_err(|e| e.to_string())?;
     a.cancel_edit();
     a.painter = None;
+    // back and forward: a long jump is a place of its own, a short move is not
+    a.view.set_cursor(at("B7")?, false);
+    a.refresh(false);
+    a.view.set_cursor(at("Z400")?, false);
+    a.refresh(true);
+    a.view.set_cursor(at("Z401")?, false);
+    a.refresh(true);
+    a.navigate(false);
+    if a.view.cursor != at("B7")? {
+        return Err(format!("back went to {}", a.view.cursor.to_a1()));
+    }
+    a.navigate(true);
+    if a.view.cursor != at("Z401")? {
+        return Err(format!("forward went to {}", a.view.cursor.to_a1()));
+    }
+    a.navigate(false);
+    // the chart editor's change
+    let ch = a.view.look().charts.first().cloned().ok_or("no chart")?;
+    let e = crate::model::ChartEdit {
+        title: ch.title.clone(),
+        kind: ch.kind,
+        data: crate::model::parse_area(&ch.data.label(), &a.view.sheet_name())?,
+        series_names: crate::model::parse_series_names("수량"),
+        width: ch.width,
+        height: ch.height,
+        legend: true,
+        grid: ch.grid,
+        labels: ch.labels,
+        switch_rc: ch.switch_rc,
+    };
+    a.view.edit_chart(0, e)?;
     a.view.set_cursor(at("B7")?, false);
     Ok(())
 }
