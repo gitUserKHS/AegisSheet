@@ -362,7 +362,7 @@ impl<'a> Report<'a> {
     fn blank(&self, r: u64) -> bool {
         (0..self.ncols).all(|c| {
             let at = CellCoord::new(r, c);
-            self.sh.blob(at).is_none() && self.sh.cell(at).map_or(true, |cell| cell.formula.is_none() && cell.value.is_empty() && !cell.input.starts_with('='))
+            self.sh.blob(at).is_none() && self.sh.cell(at).is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty() && !cell.input.starts_with('='))
         })
     }
 

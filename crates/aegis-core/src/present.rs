@@ -470,14 +470,32 @@ pub enum ChartKind {
     Area = 4,
     StackedColumn = 5,
     Doughnut = 6,
+    /// XY points: the first column holds the x values
+    Scatter = 7,
+    /// XY points joined by lines
+    ScatterLine = 8,
 }
 
 impl ChartKind {
-    pub const ALL: [ChartKind; 7] =
-        [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie, ChartKind::Area, ChartKind::StackedColumn, ChartKind::Doughnut];
+    pub const ALL: [ChartKind; 9] = [
+        ChartKind::Column,
+        ChartKind::Bar,
+        ChartKind::Line,
+        ChartKind::Pie,
+        ChartKind::Area,
+        ChartKind::StackedColumn,
+        ChartKind::Doughnut,
+        ChartKind::Scatter,
+        ChartKind::ScatterLine,
+    ];
+
+    /// Charts whose first column is a numeric x axis rather than category names.
+    pub fn is_xy(self) -> bool {
+        matches!(self, ChartKind::Scatter | ChartKind::ScatterLine)
+    }
 
     pub fn from_i64(v: i64) -> ChartKind {
-        ChartKind::ALL.get(v.clamp(0, 6) as usize).copied().unwrap_or_default()
+        ChartKind::ALL.get(v.clamp(0, 8) as usize).copied().unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
@@ -489,6 +507,8 @@ impl ChartKind {
             ChartKind::Area => "Area",
             ChartKind::StackedColumn => "Stacked column",
             ChartKind::Doughnut => "Doughnut",
+            ChartKind::Scatter => "Scatter",
+            ChartKind::ScatterLine => "Scatter with lines",
         }
     }
 }
@@ -535,6 +555,8 @@ pub struct ChartData {
     pub categories: Vec<String>,
     /// (name, values)
     pub series: Vec<(String, Vec<Option<f64>>)>,
+    /// x values of an XY chart, one per point (empty for category charts)
+    pub x: Vec<Option<f64>>,
 }
 
 // ---- the presentation of one sheet -------------------------------------------------------------
@@ -764,7 +786,8 @@ impl Look {
         let is_label = |v: &Value| matches!(v, Value::Text(_) | Value::Date(_));
         let header = a.r1 > a.r0 && (a.c0..=a.c1).any(|c| is_label(&value(CellCoord::new(a.r0, c))));
         let body0 = if header { a.r0 + 1 } else { a.r0 };
-        let cat_col = a.c1 > a.c0 && (body0..=a.r1).any(|r| is_label(&value(CellCoord::new(r, a.c0))));
+        // an XY chart always takes its x values from the first column
+        let cat_col = a.c1 > a.c0 && (chart.kind.is_xy() || (body0..=a.r1).any(|r| is_label(&value(CellCoord::new(r, a.c0)))));
         (header, cat_col)
     }
 
@@ -782,7 +805,10 @@ impl Look {
             v.is_numeric().then(|| v.as_f64()).flatten()
         };
         let mut d = ChartData::default();
-        if !chart.switch_rc {
+        if chart.kind.is_xy() {
+            d.x = rows.iter().enumerate().map(|(i, &r)| if cat_col { num(CellCoord::new(r, a.c0)) } else { Some((i + 1) as f64) }).collect();
+        }
+        if !chart.switch_rc || chart.kind.is_xy() {
             d.categories = rows.iter().map(|&r| if cat_col { value(CellCoord::new(r, a.c0)).display() } else { (r - body0 + 1).to_string() }).collect();
             for (i, &c) in cols.iter().enumerate() {
                 let name = chart.series_names.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| {

@@ -1,14 +1,16 @@
-//! Excel-compatible formulas: lexer/parser, operators, evaluator, the function library and the
-//! STEM function bridge.
+//! Excel-compatible formulas: lexer/parser, operators, evaluator, the core function library
+//! and the extensible [`registry::FunctionProvider`] registry for optional packages.
 
 pub mod eval;
 pub mod functions;
 pub mod guide;
+pub mod math;
 pub mod ops;
 pub mod parser;
+pub mod registry;
 pub mod rewrite;
 pub mod signatures;
-pub mod stem;
 
 pub use eval::{Evaluator, Host};
 pub use parser::{parse_formula, Expr, ParseError};
+pub use registry::{clear_message, default_registry, last_message, register_default_provider, set_message, FunctionInfo, FunctionProvider, FunctionRegistry};

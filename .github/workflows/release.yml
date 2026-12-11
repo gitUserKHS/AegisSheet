@@ -62,7 +62,7 @@ jobs:
           # 1. Portable ZIP
           $portableDir = "AegisSheet-$label-win-x64-portable"
           New-Item -ItemType Directory -Path $portableDir | Out-Null
-          Copy-Item stage/aegis_gui.exe, stage/aegis_cli.exe, stage/aegis_mcp_server.exe, AegisSheet.bat, README.md, LICENSE -Destination $portableDir
+          Copy-Item stage/aegis_gui.exe, stage/aegis_cli.exe, stage/aegis_mcp_server.exe, AegisSheet.bat, README.md, LICENSE, THIRD_PARTY_NOTICES.md -Destination $portableDir
           $portableZip = "$portableDir.zip"
           Compress-Archive -Path $portableDir -DestinationPath $portableZip -Force
 

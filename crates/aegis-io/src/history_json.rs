@@ -244,7 +244,10 @@ pub fn column_from_json(cv: &Json, idx: u32) -> ColumnSchema {
     cs.enc_uid = st(cv, "enc_uid");
     cs.width_px = cv.get("width_px").and_then(Json::as_i64).unwrap_or(110).clamp(40, 1790) as u32;
     for (k, v) in cv.as_obj().unwrap_or(&[]) {
-        if !matches!(k.as_str(), "name" | "type" | "unit" | "encrypted" | "key_id" | "enc_uid" | "width_px" | "values" | "formulas" | "encrypted_blobs") {
+        if !matches!(
+            k.as_str(),
+            "name" | "type" | "unit" | "encrypted" | "key_id" | "enc_uid" | "width_px" | "values" | "formulas" | "formula_cache" | "encrypted_blobs"
+        ) {
             cs.extra.push((k.clone(), v.dump()));
         }
     }

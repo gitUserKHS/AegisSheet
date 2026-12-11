@@ -145,7 +145,7 @@ pub fn macros(sh: &Sheet) -> BTreeMap<String, CellMacro> {
     for t in j.as_arr().unwrap_or(&[]) {
         let (Some(origin), Some(cols), Some(name)) = (coord(t.get("origin")), t.get("columns").and_then(Json::as_i64), t.str_of("name")) else { continue };
         let inputs: Vec<String> = t.get("inputs").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
-        if !(1..=1024).contains(&cols) || inputs.is_empty() || inputs.len() as u64 > MACRO_MAX_CELLS || inputs.len() % cols as usize != 0 {
+        if !(1..=1024).contains(&cols) || inputs.is_empty() || inputs.len() as u64 > MACRO_MAX_CELLS || !inputs.len().is_multiple_of(cols as usize) {
             continue;
         }
         out.insert(name.to_string(), CellMacro { origin, columns: cols as u32, inputs });

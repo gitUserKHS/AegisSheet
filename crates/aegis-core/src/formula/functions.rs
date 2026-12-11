@@ -1,13 +1,13 @@
 //! The spreadsheet function library (Excel-compatible names and semantics).
 
 use super::eval::{lift_values, to_date, to_number, Evaluator, R};
+use super::math as special;
+use super::math::percentile_sorted;
 use super::ops::{self, cmp_text, compare};
 use super::parser::Expr;
 use crate::date::{days_in_month, IsoDate};
 use crate::decimal::Decimal128;
 use crate::value::{format_general, Array, ErrorCode, Value};
-use aegis_stem::special;
-use aegis_stem::stats::percentile_sorted;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ pub const NAMES: &[&str] = &[
     "COMBIN",
     "CONCAT",
     "CONCATENATE",
+    "CONVERT_FX",
     "CONVERT_UNIT",
     "CORREL",
     "COS",
@@ -1170,7 +1171,7 @@ fn f_if(ev: &mut Evaluator, a: &[Expr]) -> R {
 }
 
 fn f_ifs(ev: &mut Evaluator, a: &[Expr]) -> R {
-    if a.len() < 2 || a.len() % 2 != 0 {
+    if a.len() < 2 || !a.len().is_multiple_of(2) {
         return Err(ErrorCode::Value);
     }
     for pair in a.chunks(2) {
@@ -1318,7 +1319,7 @@ pub fn convert_currency(amount: &Value, from: [u8; 3], to: [u8; 3], fx: &crate::
 }
 
 fn f_let(ev: &mut Evaluator, a: &[Expr]) -> R {
-    if a.len() < 3 || a.len() % 2 == 0 {
+    if a.len() < 3 || a.len().is_multiple_of(2) {
         return Err(ErrorCode::Value);
     }
     let mut pushed = 0;
@@ -1914,7 +1915,7 @@ fn finish_agg(vals: Vec<Value>, how: &str) -> R {
 }
 
 fn criteria_mask(ev: &mut Evaluator, pairs: &[Expr], shape: Option<(usize, usize)>) -> Result<(Vec<bool>, usize, usize), ErrorCode> {
-    if pairs.is_empty() || pairs.len() % 2 != 0 {
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
         return Err(ErrorCode::Value);
     }
     let mut mask: Option<Vec<bool>> = None;
@@ -2128,7 +2129,7 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
             let bytes: Vec<char> = ip.chars().collect();
             let mut g = String::new();
             for (i, ch) in bytes.iter().enumerate() {
-                if i > 0 && (bytes.len() - i) % 3 == 0 {
+                if i > 0 && (bytes.len() - i).is_multiple_of(3) {
                     g.push(',');
                 }
                 g.push(*ch);
@@ -2895,7 +2896,7 @@ fn irr(vals: &[f64], guess: f64) -> R {
         r = nr;
     }
     // fallback: bisection on [-0.99, 10]
-    aegis_stem::calculus::brent(npv, -0.999, 10.0, 1e-14).map(Value::num).map_err(|_| ErrorCode::Num)
+    super::math::brent(npv, -0.999, 10.0, 1e-14).map(Value::num).map_err(|_| ErrorCode::Num)
 }
 
 fn xnpv_xirr(ev: &mut Evaluator, a: &[Expr], irr_mode: bool) -> R {
@@ -2936,7 +2937,7 @@ fn xnpv_xirr(ev: &mut Evaluator, a: &[Expr], irr_mode: bool) -> R {
         }
         r = nr;
     }
-    aegis_stem::calculus::brent(f, -0.999, 10.0, 1e-14).map(Value::num).map_err(|_| ErrorCode::Num)
+    super::math::brent(f, -0.999, 10.0, 1e-14).map(Value::num).map_err(|_| ErrorCode::Num)
 }
 
 #[allow(dead_code)]

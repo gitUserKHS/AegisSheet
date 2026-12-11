@@ -2,7 +2,8 @@
 //! by the function library.
 
 use super::parser::{parse_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INVOKE};
-use super::{functions, ops, stem};
+use super::registry::FunctionRegistry;
+use super::{functions, ops};
 use crate::date::IsoDate;
 use crate::value::{Array, CellCoord, ErrorCode, Value};
 use std::sync::Arc;
@@ -36,8 +37,16 @@ pub trait Host {
     fn column_index(&self, _sheet: &str, _name: &str) -> Option<u32> {
         None
     }
+    /// Whether `col` on `sheet` is an encrypted column (formula providers that scan sheets must refuse it).
+    fn is_encrypted(&self, _sheet: &str, _col: u32) -> bool {
+        false
+    }
     /// The workbook's exchange rates (`CONVERT_FX`); hosts without a table give #N/A.
     fn fx(&self) -> Option<&crate::fx::FxTable> {
+        None
+    }
+    /// Function provider registry (core + optional packages). Hosts returning `None` fall back to core functions.
+    fn registry(&self) -> Option<&FunctionRegistry> {
         None
     }
 }
@@ -169,10 +178,11 @@ impl<'h> Evaluator<'h> {
                 if let Some(lam) = self.local_lambda(name) {
                     return self.invoke(&lam, args);
                 }
-                if let Some(v) = functions::call(self, name, args) {
-                    return v;
-                }
-                if let Some(v) = stem::call(self, name, args) {
+                if let Some(reg) = self.host.registry() {
+                    if let Some(v) = reg.call(self, name, args) {
+                        return v;
+                    }
+                } else if let Some(v) = functions::call(self, name, args) {
                     return v;
                 }
                 if let Some(lam) = self.lambda_of(&Expr::Name(name.clone())) {

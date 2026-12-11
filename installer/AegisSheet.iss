@@ -82,6 +82,7 @@ Source: "{#BuildDir}\aegis_mcp_server.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#RepoDir}\AegisSheet.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
@@ -111,6 +112,9 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 Filename: "{app}\{#AppExeName}"; Flags: nowait postinstall; Check: IsAutoUpdate
 
 [Code]
+var
+  ProfilePage: TInputOptionWizardPage;
+
 function IsAutoUpdate(): Boolean;
 var
   I: Integer;
@@ -123,5 +127,58 @@ begin
       Result := True;
       Exit;
     end;
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  ProfilePage := CreateInputOptionPage(
+    wpSelectTasks,
+    '기능 프로필 선택 (Feature Profile)',
+    '처음 실행할 때 표시할 내장 기능 패키지를 고르세요.',
+    '설치되는 프로그램 파일은 같으며, 설치 후에도 설정 → 기능 패키지에서 언제든 바꿀 수 있습니다.',
+    True,
+    False
+  );
+  ProfilePage.Add('전체 (권장) — Core + AI + STEM + 계량경제 + DB(Access) + BI + Stata + MATLAB');
+  ProfilePage.Add('기본 — Core만 (가벼운 메뉴와 엑셀 호환 함수)');
+  ProfilePage.Add('연구 — Core + STEM + 계량경제 + Stata + MATLAB');
+  ProfilePage.Add('사무 — Core + DB + BI');
+  ProfilePage.SelectedValueIndex := 0;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = ProfilePage.ID) and IsAutoUpdate();
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  SettingsDir, SettingsFile, PackagesLine, Existing: String;
+  AnsiBuf: AnsiString;
+begin
+  if (CurStep = ssPostInstall) and (not IsAutoUpdate()) then
+  begin
+    case ProfilePage.SelectedValueIndex of
+      1: PackagesLine := 'packages=core';
+      2: PackagesLine := 'packages=core,stem,econ,stata,matlab';
+      3: PackagesLine := 'packages=core,db,bi';
+    else
+      PackagesLine := 'packages=core,ai,stem,econ,db,bi,stata,matlab';
+    end;
+    SettingsDir := ExpandConstant('{localappdata}\AegisSheet');
+    SettingsFile := SettingsDir + '\settings.txt';
+    ForceDirectories(SettingsDir);
+    if FileExists(SettingsFile) then
+    begin
+      if LoadStringFromFile(SettingsFile, AnsiBuf) then
+      begin
+        Existing := String(AnsiBuf);
+        if Pos('packages=', Existing) = 0 then
+          SaveStringToFile(SettingsFile, #10 + PackagesLine + #10, True);
+      end;
+    end
+    else
+      SaveStringToFile(SettingsFile, PackagesLine + #10, False);
   end;
 end;

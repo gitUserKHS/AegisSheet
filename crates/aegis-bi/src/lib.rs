@@ -1,0 +1,327 @@
+//! BI official package (`package = "bi"`): registers `BI.*` formula functions into `aegis-core`'s
+//! [`FunctionRegistry`] and provides dashboard sheets (KPI cards, multi-chart slicers, auto-refresh).
+
+pub mod dashboard;
+
+use aegis_core::formula::eval::{to_number, Evaluator, R};
+use aegis_core::formula::parser::Expr;
+use aegis_core::formula::registry::{register_default_provider, set_message, FunctionInfo, FunctionProvider, FunctionRegistry};
+use aegis_core::value::{ErrorCode, Value};
+use std::borrow::Cow;
+use std::fmt::Display;
+use std::sync::{Arc, OnceLock};
+
+pub use dashboard::{
+    apply_slicer, bi_template, dashboard_sheets, load_dashboard, refresh_all_dashboards, refresh_dashboard, save_dashboard, slicer_form, slicer_options,
+    DashboardSpec, KpiCard, RefreshReport, Slicer, BI_EXT_KEY,
+};
+
+fn val_err(msg: impl Display) -> ErrorCode {
+    set_message(msg);
+    ErrorCode::Value
+}
+
+fn arg(a: &[Expr], i: usize) -> Result<&Expr, ErrorCode> {
+    match a.get(i) {
+        Some(e) if !matches!(e, Expr::Missing) => Ok(e),
+        _ => Err(val_err(format!("missing required argument {}", i + 1))),
+    }
+}
+
+fn present(a: &[Expr], i: usize) -> Option<&Expr> {
+    a.get(i).filter(|e| !matches!(e, Expr::Missing))
+}
+
+/// Parses a slicer selection argument (either `"*"` / empty = all, comma-separated text `"서울,부산"`,
+/// or a range of selected labels).
+fn parse_selection(ev: &mut Evaluator, e: &Expr) -> Result<Option<Vec<String>>, ErrorCode> {
+    let arr = ev.array(e)?;
+    let mut items = Vec::new();
+    for v in &arr.data {
+        if let Value::Error(err) = v {
+            return Err(*err);
+        }
+        let s = v.display();
+        let t = s.trim();
+        if t.is_empty() || t == "*" {
+            continue;
+        }
+        for part in t.split(',') {
+            let p = part.trim();
+            if !p.is_empty() && p != "*" {
+                items.push(p.to_string());
+            }
+        }
+    }
+    if items.is_empty() {
+        Ok(None) // None = All
+    } else {
+        Ok(Some(items))
+    }
+}
+
+fn matches_selection(val: &str, sel: Option<&[String]>) -> bool {
+    match sel {
+        None => true,
+        Some(list) => list.iter().any(|s| s.eq_ignore_ascii_case(val.trim())),
+    }
+}
+
+fn call_bi(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
+    let r: R = match name {
+        "BI.GROWTH" => (|| {
+            let cur = ev.number(arg(a, 0)?)?;
+            let prev = ev.number(arg(a, 1)?)?;
+            if prev.abs() < 1e-15 {
+                return Err(ErrorCode::DivZero);
+            }
+            Ok(Value::num((cur - prev) / prev.abs()))
+        })(),
+        "BI.SHARE" => (|| {
+            let part = ev.number(arg(a, 0)?)?;
+            let total = ev.number(arg(a, 1)?)?;
+            if total.abs() < 1e-15 {
+                return Err(ErrorCode::DivZero);
+            }
+            Ok(Value::num(part / total))
+        })(),
+        "BI.KPI_STATUS" => (|| {
+            let actual = ev.number(arg(a, 0)?)?;
+            let target = ev.number(arg(a, 1)?)?;
+            let warn = ev.number_or(a, 2, 0.9)?;
+            if target <= 0.0 {
+                return Ok(Value::text(if actual >= target { "ON_TRACK" } else { "OFF_TRACK" }));
+            }
+            let ratio = actual / target;
+            let status = if ratio >= 1.0 {
+                "ON_TRACK"
+            } else if ratio >= warn {
+                "AT_RISK"
+            } else {
+                "OFF_TRACK"
+            };
+            Ok(Value::text(status))
+        })(),
+        "BI.FILTERED_SUM" | "BI.FILTERED_AVG" => (|| {
+            let vals = ev.array(arg(a, 0)?)?;
+            let cats = ev.array(arg(a, 1)?)?;
+            let sel = parse_selection(ev, arg(a, 2)?)?;
+            if vals.data.len() != cats.data.len() {
+                return Err(val_err("values and categories ranges must have the same length"));
+            }
+            // Optional secondary criterion: (extra_range, extra_match) for multi-dimensional dashboard tables
+            let extra = match (present(a, 3), present(a, 4)) {
+                (Some(er), Some(em)) => {
+                    let arr = ev.array(er)?;
+                    if arr.data.len() != vals.data.len() {
+                        return Err(val_err("secondary criterion range must match values length"));
+                    }
+                    let m = ev.scalar(em).display();
+                    Some((arr, m))
+                }
+                _ => None,
+            };
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for i in 0..vals.data.len() {
+                if !matches_selection(&cats.data[i].display(), sel.as_deref()) {
+                    continue;
+                }
+                if let Some((ref earr, ref ematch)) = extra {
+                    if !earr.data[i].display().eq_ignore_ascii_case(ematch.trim()) {
+                        continue;
+                    }
+                }
+                if let Ok(x) = to_number(&vals.data[i]) {
+                    if x.is_finite() {
+                        sum += x;
+                        cnt += 1;
+                    }
+                }
+            }
+            if name == "BI.FILTERED_AVG" {
+                if cnt == 0 {
+                    Ok(Value::num(0.0))
+                } else {
+                    Ok(Value::num(sum / cnt as f64))
+                }
+            } else {
+                Ok(Value::num(sum))
+            }
+        })(),
+        "BI.FILTERED_COUNT" => (|| {
+            let cats = ev.array(arg(a, 0)?)?;
+            let sel = parse_selection(ev, arg(a, 1)?)?;
+            let mut cnt = 0i64;
+            for v in &cats.data {
+                if !v.is_empty() && matches_selection(&v.display(), sel.as_deref()) {
+                    cnt += 1;
+                }
+            }
+            Ok(Value::int(cnt))
+        })(),
+        _ => return None,
+    };
+    Some(r.unwrap_or_else(Value::Error))
+}
+
+pub struct BiProvider {
+    infos: Vec<FunctionInfo>,
+}
+
+impl BiProvider {
+    pub fn new() -> BiProvider {
+        let info = |name: &'static str, params: &'static str, summary: &'static str, example: &'static str, returns: &'static str| FunctionInfo {
+            name: Cow::Borrowed(name),
+            package: Cow::Borrowed("bi"),
+            category: Cow::Borrowed("BI"),
+            params: Cow::Borrowed(params),
+            summary: Cow::Borrowed(summary),
+            example: Some(Cow::Borrowed(example)),
+            returns: Some(Cow::Borrowed(returns)),
+            pure: true,
+        };
+        BiProvider {
+            infos: vec![
+                info(
+                    "BI.GROWTH",
+                    "current, previous",
+                    "Period-over-period growth rate (current - previous) / |previous|",
+                    "=BI.GROWTH(120, 100)",
+                    "growth ratio (e.g. 0.2)",
+                ),
+                info("BI.SHARE", "part, total", "Share of a segment relative to the total", "=BI.SHARE(45, 180)", "share ratio (e.g. 0.25)"),
+                info(
+                    "BI.KPI_STATUS",
+                    "actual, target, [warn_ratio]",
+                    "Evaluates KPI status against a target (ON_TRACK, AT_RISK, OFF_TRACK)",
+                    "=BI.KPI_STATUS(95, 100, 0.9)",
+                    "status text",
+                ),
+                info(
+                    "BI.FILTERED_SUM",
+                    "values, categories, slicer_selection, [extra_range], [extra_match]",
+                    "Sums values matching a BI slicer selection (\"*\" = all) and optional breakdown key",
+                    "=BI.FILTERED_SUM({100;200;150}, {\"서울\";\"부산\";\"서울\"}, \"서울\")",
+                    "filtered sum",
+                ),
+                info(
+                    "BI.FILTERED_AVG",
+                    "values, categories, slicer_selection, [extra_range], [extra_match]",
+                    "Averages values matching a BI slicer selection",
+                    "=BI.FILTERED_AVG({100;200;150}, {\"서울\";\"부산\";\"서울\"}, \"서울\")",
+                    "filtered average",
+                ),
+                info(
+                    "BI.FILTERED_COUNT",
+                    "categories, slicer_selection",
+                    "Counts non-empty rows matching a BI slicer selection",
+                    "=BI.FILTERED_COUNT({\"서울\";\"부산\";\"서울\"}, \"서울\")",
+                    "count",
+                ),
+            ],
+        }
+    }
+
+    pub fn shared() -> Arc<BiProvider> {
+        static BI: OnceLock<Arc<BiProvider>> = OnceLock::new();
+        BI.get_or_init(|| Arc::new(BiProvider::new())).clone()
+    }
+}
+
+impl Default for BiProvider {
+    fn default() -> BiProvider {
+        BiProvider::new()
+    }
+}
+
+impl FunctionProvider for BiProvider {
+    fn package(&self) -> &str {
+        "bi"
+    }
+
+    fn functions(&self) -> &[FunctionInfo] {
+        &self.infos
+    }
+
+    fn call(&self, ev: &mut Evaluator, name: &str, args: &[Expr]) -> Option<Value> {
+        call_bi(ev, name, args)
+    }
+}
+
+pub fn provider() -> Arc<dyn FunctionProvider> {
+    BiProvider::shared()
+}
+
+pub fn register_default() {
+    register_default_provider(provider());
+}
+
+pub fn registry_with_bi() -> FunctionRegistry {
+    FunctionRegistry::with_providers([provider()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::Workbook;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn dashboard_slicer_drives_multiple_charts_and_kpi_cards() {
+        let mut wb = bi_template();
+        let dash = load_dashboard(&wb, "Dashboard").unwrap();
+        assert_eq!(dash.kpi_cards.len(), 3);
+        assert_eq!(dash.slicers.len(), 1);
+        assert_eq!(dash.auto_refresh_secs, 60);
+        // All regions: 180k + 140k + 120k + 110k + 95k + 85k = 730,000
+        assert_eq!(dash.kpi_cards[0].cached_value, "730,000원");
+        assert!(dash.kpi_cards[0].cached_delta.as_deref().unwrap().contains("+12.3%"));
+        assert_eq!(wb.value_a1("Dashboard", "B9").display(), "395000"); // Q1 all
+        assert_eq!(wb.value_a1("Dashboard", "B13").display(), "395000"); // Software all
+
+        // Apply slicer = ["서울"] -> BOTH charts' backing tables, KPI cards AND SalesData filter update!
+        let rep = apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into()]).unwrap();
+        assert_eq!((rep.dashboards_refreshed, rep.kpis_updated, rep.slicers_applied), (1, 3, 1));
+        let dash2 = load_dashboard(&wb, "Dashboard").unwrap();
+        assert_eq!(dash2.kpi_cards[0].cached_value, "320,000원");
+        assert_eq!(dash2.kpi_cards[2].cached_value, "2건");
+        assert_eq!(wb.value_a1("Dashboard", "B9").display(), "180000"); // Q1 Seoul
+        assert_eq!(wb.value_a1("Dashboard", "B10").display(), "140000"); // Q2 Seoul
+        assert_eq!(wb.sheet("SalesData").unwrap().look.hidden_rows.len(), 4);
+
+        // Multi-select slicer = ["서울", "부산"] -> comma-separated control cell works too!
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into(), "부산".into()]).unwrap();
+        assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "550,000원");
+        assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[2].cached_value, "4건");
+
+        // Reset slicer to All (empty selection)
+        apply_slicer(&mut wb, "Dashboard", "region", Vec::new()).unwrap();
+        assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "730,000원");
+        assert!(wb.sheet("SalesData").unwrap().look.hidden_rows.is_empty());
+    }
+
+    #[test]
+    fn every_bi_function_has_working_example_and_survives_arity_fuzz() {
+        let reg = registry_with_bi();
+        for info in BiProvider::shared().functions() {
+            let ex = info.example.as_deref().unwrap();
+            let v = Workbook::with_registry(reg.clone()).evaluate("Sheet1", ex).unwrap();
+            assert!(!v.is_error(), "{}: {ex} gave {}", info.name, v.display());
+        }
+        let args = ["", "1", "1,0", "1,2,3", "{1;2},{\"a\";\"b\"},\"a\"", "-1,-1,-1,-1,-1,-1"];
+        let base = Workbook::with_registry(reg);
+        for info in BiProvider::shared().functions() {
+            for a in args {
+                let f = format!("={}({a})", info.name);
+                let mut wb = base.clone();
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    if wb.set_a1("Sheet1", "E5", &f).is_ok() {
+                        wb.recalc();
+                    }
+                }));
+                assert!(r.is_ok(), "BI formula panicked: {f}");
+            }
+        }
+    }
+}

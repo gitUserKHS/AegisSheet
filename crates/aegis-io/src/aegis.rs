@@ -11,14 +11,17 @@
 
 use crate::json::Json;
 use crate::{history_json, zip};
-use aegis_core::value::{input_text, parse_typed};
+use aegis_core::formula::registry::FunctionRegistry;
+use aegis_core::packages::{extensions_from_json, extensions_to_json, PackageRequirement};
+use aegis_core::value::{input_text, parse_typed, Array};
 use aegis_core::wasm::WasmAbi;
-use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, StrongType, Value, Workbook, LOCKED_TEXT};
+use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, ErrorCode, StrongType, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::ZipLimits;
 use aegis_security::keystore::{cell_aad, encrypt, KeyMetadata, MAX_KDF_ITERATIONS, MIN_KDF_ITERATIONS};
 use aegis_security::{from_hex, to_hex, KeyStore};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const FORMAT: &str = "AegisSheet-v1";
 pub const V3_MIME: &str = "application/vnd.aegissheet+zip";
@@ -44,6 +47,10 @@ pub struct LoadReport {
     /// formulas kept as written because this engine cannot parse them yet (shown as #NAME?)
     pub formulas_unparsed: Vec<String>,
     pub encrypted_cells: u64,
+    /// formula cells displaying a preserved cached value because a required package is absent
+    pub cached_formula_cells: u64,
+    /// packages listed in `requires` that are not installed in this build
+    pub missing_packages: Vec<PackageRequirement>,
     pub warnings: Vec<String>,
 }
 
@@ -55,8 +62,14 @@ fn s(v: &str) -> Json {
 
 /// Reads a v2 or v3 file. Key metadata goes into `ks` (keys stay locked).
 pub fn load(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, LoadReport), String> {
+    load_with_registry(path, ks, FunctionRegistry::default())
+}
+
+/// Reads a v2 or v3 file using an explicit [`FunctionRegistry`] (e.g. `core_only()` to simulate
+/// a PC without optional packages installed).
+pub fn load_with_registry(path: &Path, ks: &mut KeyStore, registry: FunctionRegistry) -> Result<(Workbook, LoadReport), String> {
     let bytes = aegis_security::fs::read_limited(path, MAX_PART_BYTES.max(4 * 1024 * 1024 * 1024))?;
-    load_bytes(&bytes, ks)
+    load_bytes_with_registry(&bytes, ks, registry)
 }
 
 /// The v2 root object of a file (v3 parts merged back in).
@@ -111,17 +124,55 @@ fn blob_from(nonce: &Json, ct: &Json, tag: &Json) -> Option<EncryptedBlob> {
 }
 
 pub fn load_bytes(bytes: &[u8], ks: &mut KeyStore) -> Result<(Workbook, LoadReport), String> {
-    let root = root_json(bytes)?;
-    from_json(&root, ks)
+    load_bytes_with_registry(bytes, ks, FunctionRegistry::default())
 }
 
-/// Builds a workbook from the v2 root object.
+pub fn load_bytes_with_registry(bytes: &[u8], ks: &mut KeyStore, registry: FunctionRegistry) -> Result<(Workbook, LoadReport), String> {
+    let root = root_json(bytes)?;
+    from_json_with_registry(&root, ks, registry)
+}
+
+/// Builds a workbook from the v2 root object using the default registry.
 pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport), String> {
+    from_json_with_registry(root, ks, FunctionRegistry::default())
+}
+
+fn decode_cached_cell(j: &Json, ty: StrongType, unit: Option<&aegis_core::Unit>) -> Value {
+    if let Some(t) = j.as_str() {
+        if t.is_empty() {
+            return Value::Empty;
+        }
+        return parse_typed(t, ty, unit).unwrap_or_else(|_| Value::text(t));
+    }
+    if let Some(arr) = j.as_arr() {
+        let Some(text) = arr.first().and_then(Json::as_str) else { return Value::Empty };
+        let flag = arr.get(1).and_then(Json::as_str);
+        return match flag {
+            Some("text") => Value::text(text),
+            Some("error") => ErrorCode::parse(text).map(Value::err).unwrap_or_else(|| Value::text(text)),
+            Some("empty") => Value::Empty,
+            _ => parse_typed(text, ty, unit).unwrap_or_else(|_| Value::text(text)),
+        };
+    }
+    Value::Empty
+}
+
+fn encode_cached_cell(v: &Value, ty: StrongType, unit: Option<&aegis_core::Unit>) -> Json {
+    match v {
+        Value::Empty => Json::Arr(vec![s(""), s("empty")]),
+        Value::Text(t) if !matches!(parse_typed(t, ty, unit), Ok(Value::Text(_))) || t.is_empty() => Json::Arr(vec![s(t), s("text")]),
+        Value::Error(_) => Json::Arr(vec![s(&v.storage_string()), s("error")]),
+        _ => s(&v.storage_string()),
+    }
+}
+
+/// Builds a workbook from the v2 root object using an explicit [`FunctionRegistry`].
+pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: FunctionRegistry) -> Result<(Workbook, LoadReport), String> {
     if root.str_of("format") != Some(FORMAT) {
         return Err("unsupported .aegis format".into());
     }
     let mut rep = LoadReport { version: root.get("version").and_then(Json::as_i64).unwrap_or(1), ..Default::default() };
-    let mut wb = Workbook::empty();
+    let mut wb = Workbook::empty_with_registry(registry);
 
     for km in root.get("key_metadata").and_then(Json::as_arr).unwrap_or(&[]) {
         let (Some(id), Some(salt)) = (km.str_of("key_id"), km.str_of("salt").and_then(from_hex)) else { continue };
@@ -149,8 +200,11 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
         let sh = &mut wb.sheets_mut()[si];
         sh.frozen_rows = sh_v.get("frozen_rows").and_then(Json::as_i64).unwrap_or(0).clamp(0, 2_000_000) as u64;
         sh.frozen_cols = sh_v.get("frozen_cols").and_then(Json::as_i64).unwrap_or(0).clamp(0, 1024) as u32;
+        if let Some(ext) = sh_v.get("extensions") {
+            sh.extensions = extensions_from_json(ext);
+        }
         for (k, v) in sh_v.as_obj().unwrap_or(&[]) {
-            if !matches!(k.as_str(), "name" | "columns" | "frozen_rows" | "frozen_cols" | "max_row") {
+            if !matches!(k.as_str(), "name" | "columns" | "frozen_rows" | "frozen_cols" | "max_row" | "extensions") {
                 sh.extras.push((k.clone(), v.dump()));
             }
         }
@@ -174,10 +228,44 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
                 sh.put_value(at, input, value);
                 rep.cells += 1;
             }
+            let mut fcache: HashMap<u64, (Value, Option<Arc<Array>>)> = HashMap::new();
+            for e in cv.get("formula_cache").and_then(Json::as_arr).unwrap_or(&[]) {
+                let Some(e) = e.as_arr() else { continue };
+                let Some(at) = row_of(e) else { continue };
+                if e.len() >= 5 && e.get(1).and_then(Json::as_str) == Some("array") {
+                    let (Some(rows), Some(cols), Some(items)) = (
+                        e.get(2).and_then(Json::as_i64).filter(|&n| n > 0 && n <= 1_000_000),
+                        e.get(3).and_then(Json::as_i64).filter(|&n| n > 0 && n <= 16_384),
+                        e.get(4).and_then(Json::as_arr),
+                    ) else {
+                        continue;
+                    };
+                    let (rows, cols) = (rows as usize, cols as usize);
+                    if items.len() == rows.saturating_mul(cols) {
+                        let data: Vec<Value> = items.iter().map(|it| decode_cached_cell(it, StrongType::Any, None)).collect();
+                        let top = data.first().cloned().unwrap_or(Value::Empty);
+                        fcache.insert(at.row, (top, Some(Arc::new(Array::new(rows, cols, data)))));
+                    }
+                    continue;
+                }
+                let Some(text) = e.get(1).and_then(Json::as_str) else { continue };
+                let flag = e.get(2).and_then(Json::as_str);
+                let val = match flag {
+                    Some("text") => Value::text(text),
+                    Some("error") => ErrorCode::parse(text).map(Value::err).unwrap_or_else(|| Value::text(text)),
+                    Some("empty") => Value::Empty,
+                    _ => parse_typed(text, ty, unit.as_ref()).unwrap_or_else(|_| Value::text(text)),
+                };
+                fcache.insert(at.row, (val, None));
+            }
             for e in cv.get("formulas").and_then(Json::as_arr).unwrap_or(&[]) {
                 let Some(e) = e.as_arr() else { continue };
                 let (Some(at), Some(text)) = (row_of(e), e.get(1).and_then(Json::as_str)) else { continue };
-                if !sh.put_formula(at, text) {
+                let ok = match fcache.remove(&at.row) {
+                    Some((cached, spill)) => sh.put_formula_with_cache(at, text, cached, spill),
+                    None => sh.put_formula(at, text),
+                };
+                if !ok {
                     rep.formulas_unparsed.push(format!("{}!{}: {text}", sh.name, at.to_a1()));
                 }
                 rep.formulas += 1;
@@ -203,6 +291,16 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
             rep.warnings.push(format!("defined name '{name}' skipped"));
         }
     }
+    if let Some(reqs) = root.get("requires").and_then(Json::as_arr) {
+        for r in reqs {
+            if let Some(req) = PackageRequirement::from_json(r) {
+                wb.requires.push(req);
+            }
+        }
+    }
+    if let Some(ext) = root.get("extensions") {
+        wb.extensions = extensions_from_json(ext);
+    }
     read_wasm(root, &mut wb)?;
     for (k, v) in root.as_obj().unwrap_or(&[]) {
         if !matches!(
@@ -218,6 +316,8 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
                 | "scenario_branches"
                 | "wasm_modules"
                 | "wasm_udfs"
+                | "requires"
+                | "extensions"
         ) {
             if k == "fx" {
                 wb.fx = aegis_core::fx::FxTable::from_json(v);
@@ -227,6 +327,17 @@ pub fn from_json(root: &Json, ks: &mut KeyStore) -> Result<(Workbook, LoadReport
         }
     }
     wb.recalc();
+    for sh in wb.sheets() {
+        for (_, c) in sh.cells() {
+            if c.cached_preserved && !c.missing_functions.is_empty() {
+                rep.cached_formula_cells += 1;
+            }
+        }
+    }
+    rep.missing_packages = wb.missing_packages();
+    for req in &rep.missing_packages {
+        rep.warnings.push(format!("missing package '{}' (>= {}): cached formula values and extension data are preserved", req.id, req.min));
+    }
     rep.warnings.extend(history_json::read_history(root, &mut wb));
     Ok((wb, rep))
 }
@@ -318,8 +429,14 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         let blob_rows = sh.blobs().map(|(a, _)| a.row + 1).max().unwrap_or(0);
         o.set("max_row", Json::Int(rows.max(blob_rows) as i64));
         let ncols = (sh.columns.len() as u32).max(used_cols).max(sh.blobs().map(|(a, _)| a.col + 1).max().unwrap_or(0));
-        // per column: (values, formulas, blobs)
-        let mut per: Vec<(Vec<Json>, Vec<Json>, Vec<Json>)> = (0..ncols).map(|_| Default::default()).collect();
+        #[derive(Default)]
+        struct ColBuckets {
+            values: Vec<Json>,
+            formulas: Vec<Json>,
+            formula_cache: Vec<Json>,
+            blobs: Vec<Json>,
+        }
+        let mut per: Vec<ColBuckets> = (0..ncols).map(|_| ColBuckets::default()).collect();
         for (at, cell) in sh.cells() {
             let cs = sh.column(at.col).cloned().unwrap_or_else(|| ColumnSchema::new(at.col));
             let slot = &mut per[at.col as usize];
@@ -340,9 +457,31 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                         ks.with_key(&cs.key_id, |k| encrypt(k, cell.value.storage_string().as_bytes(), aad.as_bytes()))??
                     }
                 };
-                slot.2.push(Json::Arr(vec![row, s(&to_hex(&blob.nonce)), s(&to_hex(&blob.ct)), s(&to_hex(&blob.tag))]));
+                slot.blobs.push(Json::Arr(vec![row, s(&to_hex(&blob.nonce)), s(&to_hex(&blob.ct)), s(&to_hex(&blob.tag))]));
             } else if cell.input.starts_with('=') && cell.input.len() > 1 {
-                slot.1.push(Json::Arr(vec![row, s(&cell.input)]));
+                slot.formulas.push(Json::Arr(vec![row.clone(), s(&cell.input)]));
+                if let Some(arr) = &cell.spill {
+                    if arr.rows * arr.cols > 1 {
+                        let items: Vec<Json> = arr.data.iter().map(|v| encode_cached_cell(v, StrongType::Any, None)).collect();
+                        slot.formula_cache.push(Json::Arr(vec![row, s("array"), Json::Int(arr.rows as i64), Json::Int(arr.cols as i64), Json::Arr(items)]));
+                    } else if !cell.value.is_empty() {
+                        let mut e = vec![row, s(&cell.value.storage_string())];
+                        match &cell.value {
+                            Value::Text(t) if !matches!(parse_typed(t, cs.ty, cs.unit.as_ref()), Ok(Value::Text(_))) => e.push(s("text")),
+                            Value::Error(_) => e.push(s("error")),
+                            _ => {}
+                        }
+                        slot.formula_cache.push(Json::Arr(e));
+                    }
+                } else if cell.formula.is_some() && !cell.value.is_empty() {
+                    let mut e = vec![row, s(&cell.value.storage_string())];
+                    match &cell.value {
+                        Value::Text(t) if !matches!(parse_typed(t, cs.ty, cs.unit.as_ref()), Ok(Value::Text(_))) => e.push(s("text")),
+                        Value::Error(_) => e.push(s("error")),
+                        _ => {}
+                    }
+                    slot.formula_cache.push(Json::Arr(e));
+                }
             } else if !cell.value.is_empty() {
                 let mut e = vec![row, s(&cell.value.storage_string())];
                 match &cell.value {
@@ -350,11 +489,11 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                     Value::Error(_) => e.push(s("error")),
                     _ => {}
                 }
-                slot.0.push(Json::Arr(e));
+                slot.values.push(Json::Arr(e));
             }
         }
         let mut cols = Vec::with_capacity(ncols as usize);
-        for (ci, (vals, forms, blobs)) in per.into_iter().enumerate() {
+        for (ci, b) in per.into_iter().enumerate() {
             let cs = sh.column(ci as u32).cloned().unwrap_or_else(|| ColumnSchema::new(ci as u32));
             let mut c = Json::obj();
             c.set("name", s(&cs.name));
@@ -369,12 +508,18 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
             for (k, v) in &cs.extra {
                 c.set(k, Json::Raw(v.clone()));
             }
-            c.set("values", Json::Arr(vals));
-            c.set("formulas", Json::Arr(forms));
-            c.set("encrypted_blobs", Json::Arr(blobs));
+            c.set("values", Json::Arr(b.values));
+            c.set("formulas", Json::Arr(b.formulas));
+            if !b.formula_cache.is_empty() {
+                c.set("formula_cache", Json::Arr(b.formula_cache));
+            }
+            c.set("encrypted_blobs", Json::Arr(b.blobs));
             cols.push(c);
         }
         o.set("columns", Json::Arr(cols));
+        if !sh.extensions.is_empty() {
+            o.set("extensions", extensions_to_json(&sh.extensions));
+        }
         for (k, v) in sh.look.to_json_keys() {
             o.set(k, v);
         }
@@ -384,6 +529,13 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         sheets.push(o);
     }
     root.set("sheets", Json::Arr(sheets));
+    let reqs = wb.effective_requires();
+    if !reqs.is_empty() {
+        root.set("requires", Json::Arr(reqs.iter().map(|r| r.to_json()).collect()));
+    }
+    if !wb.extensions.is_empty() {
+        root.set("extensions", extensions_to_json(&wb.extensions));
+    }
     let names: Vec<Json> = wb
         .names()
         .map(|d| {
@@ -567,5 +719,50 @@ mod tests {
         assert_eq!(wb.input("S", CellCoord::new(0, 0)), Some("=1+*2"));
         let back = String::from_utf8(to_bytes(&wb, &ks, Version::V2).unwrap()).unwrap();
         assert!(back.contains("\"formulas\":[[0,\"=1+*2\"]]"));
+    }
+
+    #[test]
+    fn missing_package_preserves_cached_values_spills_extensions_and_requires() {
+        use aegis_core::packages::ExtensionSlot;
+        let reg_stem = aegis_stem_fns::registry_with_stem();
+        let mut wb = Workbook::with_registry(reg_stem.clone());
+        wb.set_a1("Sheet1", "A1", "=MDETERM({4,7;2,6})").unwrap();
+        wb.set_a1("Sheet1", "B1", "=MMULT({1,2;3,4},{5;6})").unwrap();
+        wb.set_a1("Sheet1", "D1", "=SUM(B1:B2)").unwrap();
+        wb.extensions.insert("db".into(), ExtensionSlot::new("1.0", Json::Obj(vec![("tables".into(), Json::Arr(vec![s("Orders")]))])));
+        wb.sheet_mut("Sheet1").unwrap().extensions.insert("bi".into(), ExtensionSlot::new("1.0", Json::Obj(vec![("dashboard".into(), Json::Bool(true))])));
+        wb.recalc();
+        assert_eq!(wb.value_a1("Sheet1", "A1").display(), "10");
+        assert_eq!(wb.value_a1("Sheet1", "B1").display(), "17");
+        assert_eq!(wb.value_a1("Sheet1", "B2").display(), "39");
+        assert_eq!(wb.value_a1("Sheet1", "D1").display(), "56");
+
+        let ks = KeyStore::new();
+        for ver in [Version::V2, Version::V3] {
+            let saved = to_bytes(&wb, &ks, ver).unwrap();
+            // Simulate a PC WITHOUT STEM installed (core_only registry!)
+            let (pc_without_stem, rep) = load_bytes_with_registry(&saved, &mut KeyStore::new(), FunctionRegistry::core_only()).unwrap();
+            assert_eq!(rep.cached_formula_cells, 2);
+            assert!(rep.missing_packages.iter().any(|r| r.id == "stem"));
+            assert!(rep.warnings.iter().any(|w| w.contains("stem")));
+            // Last cached scalar AND spilled array values are visible instead of #NAME?, and downstream SUM still works!
+            assert_eq!(pc_without_stem.value_a1("Sheet1", "A1").display(), "10");
+            assert_eq!(pc_without_stem.value_a1("Sheet1", "B1").display(), "17");
+            assert_eq!(pc_without_stem.value_a1("Sheet1", "B2").display(), "39");
+            assert_eq!(pc_without_stem.value_a1("Sheet1", "D1").display(), "56");
+            assert!(pc_without_stem.missing_package_notice_for_cell("Sheet1", CellCoord::from_a1("A1").unwrap()).unwrap().contains("stem"));
+            // Re-save on the PC without STEM
+            let resaved = to_bytes(&pc_without_stem, &ks, ver).unwrap();
+            // Re-open on a PC WITH STEM: everything recalculates identically and extensions/requires survived!
+            let (pc_with_stem, rep2) = load_bytes_with_registry(&resaved, &mut KeyStore::new(), reg_stem.clone()).unwrap();
+            assert_eq!(rep2.cached_formula_cells, 0);
+            assert_eq!(pc_with_stem.value_a1("Sheet1", "A1").display(), "10");
+            assert_eq!(pc_with_stem.value_a1("Sheet1", "B1").display(), "17");
+            assert_eq!(pc_with_stem.value_a1("Sheet1", "B2").display(), "39");
+            assert_eq!(pc_with_stem.value_a1("Sheet1", "D1").display(), "56");
+            assert_eq!(pc_with_stem.extensions, wb.extensions);
+            assert_eq!(pc_with_stem.sheet("Sheet1").unwrap().extensions, wb.sheet("Sheet1").unwrap().extensions);
+            assert!(pc_with_stem.effective_requires().iter().any(|r| r.id == "stem"));
+        }
     }
 }

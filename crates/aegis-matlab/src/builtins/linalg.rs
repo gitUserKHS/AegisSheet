@@ -1,0 +1,855 @@
+//! Array manipulation, linear algebra, polynomials, interpolation, quadrature of data and FFT.
+
+use super::{arg, like, matrix, one, reals, scalar, text_arg, Handled, Outputs};
+use crate::index::{self, Index};
+use crate::interp::{join, Interp};
+use crate::ops::{self, from_stem, stem_matrix};
+use crate::value::{check_size, MValue, Matrix};
+use num_complex::Complex64;
+use rustfft::FftPlanner;
+
+fn square(m: &Matrix) -> Result<usize, String> {
+    if m.rows != m.cols {
+        return Err(format!("a square matrix is needed, got {}x{}", m.rows, m.cols));
+    }
+    if m.rows > 1500 {
+        return Err("the matrix is too large (limit 1500x1500)".into());
+    }
+    Ok(m.rows)
+}
+
+fn positions(pos: Vec<usize>) -> Index {
+    let n = pos.len();
+    Index::List { pos, rows: 1, cols: n, mask: false }
+}
+
+/// LU factorisation with partial pivoting: (L, U, row permutation, sign).
+fn lu(a: &Matrix) -> (Vec<f64>, Vec<f64>, Vec<usize>, f64) {
+    let (m, n) = (a.rows, a.cols);
+    let k = m.min(n);
+    let mut u = a.to_row_major();
+    let mut l = vec![0.0; m * k];
+    let mut perm: Vec<usize> = (0..m).collect();
+    let mut sign = 1.0;
+    for c in 0..k {
+        let p = (c..m).max_by(|&i, &j| u[i * n + c].abs().total_cmp(&u[j * n + c].abs())).unwrap_or(c);
+        if p != c {
+            for j in 0..n {
+                u.swap(c * n + j, p * n + j);
+            }
+            for j in 0..k {
+                l.swap(c * k + j, p * k + j);
+            }
+            perm.swap(c, p);
+            sign = -sign;
+        }
+        l[c * k + c] = 1.0;
+        let pivot = u[c * n + c];
+        if pivot == 0.0 {
+            continue;
+        }
+        for r in c + 1..m {
+            let f = u[r * n + c] / pivot;
+            l[r * k + c] = f;
+            for j in c..n {
+                u[r * n + j] -= f * u[c * n + j];
+            }
+        }
+    }
+    (l, u[..k * n].to_vec(), perm, sign)
+}
+
+/// Householder QR: `Q` (m x m) and `R` (m x n), both row-major.
+fn qr(a: &Matrix) -> (Vec<f64>, Vec<f64>) {
+    let (m, n) = (a.rows, a.cols);
+    let mut r = a.to_row_major();
+    let mut q = vec![0.0; m * m];
+    for i in 0..m {
+        q[i * m + i] = 1.0;
+    }
+    for k in 0..n.min(m.saturating_sub(1)) {
+        let norm = (k..m).map(|i| r[i * n + k] * r[i * n + k]).sum::<f64>().sqrt();
+        if norm == 0.0 {
+            continue;
+        }
+        let alpha = if r[k * n + k] > 0.0 { -norm } else { norm };
+        let mut v: Vec<f64> = (k..m).map(|i| r[i * n + k]).collect();
+        v[0] -= alpha;
+        let vv: f64 = v.iter().map(|x| x * x).sum();
+        if vv == 0.0 {
+            continue;
+        }
+        for c in k..n {
+            let d: f64 = (k..m).map(|i| v[i - k] * r[i * n + c]).sum();
+            let f = 2.0 * d / vv;
+            for i in k..m {
+                r[i * n + c] -= f * v[i - k];
+            }
+        }
+        for row in 0..m {
+            let d: f64 = (k..m).map(|i| q[row * m + i] * v[i - k]).sum();
+            let f = 2.0 * d / vv;
+            for i in k..m {
+                q[row * m + i] -= f * v[i - k];
+            }
+        }
+        for i in k + 1..m {
+            r[i * n + k] = 0.0;
+        }
+    }
+    (q, r)
+}
+
+/// Extends orthonormal columns (each of length `m`) to a basis of all `m` dimensions.
+fn complete_basis(mut columns: Vec<Vec<f64>>, m: usize) -> Vec<Vec<f64>> {
+    let mut e = 0;
+    while columns.len() < m && e < m {
+        let mut v = vec![0.0; m];
+        v[e] = 1.0;
+        e += 1;
+        for _ in 0..2 {
+            for c in &columns {
+                let d: f64 = c.iter().zip(&v).map(|(a, b)| a * b).sum();
+                v.iter_mut().zip(c).for_each(|(x, y)| *x -= d * y);
+            }
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-8 {
+            v.iter_mut().for_each(|x| *x /= norm);
+            columns.push(v);
+        }
+    }
+    columns
+}
+
+fn eigen(a: &Matrix, nargout: usize) -> Outputs {
+    let n = square(a)?;
+    if a.is_complex() {
+        return Err("eig of a complex matrix is not supported".into());
+    }
+    let s = stem_matrix(a)?;
+    let diagonal = |values: &[Complex64]| {
+        let mut d = vec![Complex64::new(0.0, 0.0); n * n];
+        for (i, v) in values.iter().enumerate() {
+            d[i * n + i] = *v;
+        }
+        Matrix::from_complex(n, n, d)
+    };
+    if s.is_symmetric(1e-12) {
+        let (values, vectors) = s.eig_symmetric().map_err(|e| e.to_string())?;
+        // ascending, as MATLAB returns them
+        let ascending: Vec<f64> = values.iter().rev().copied().collect();
+        if nargout <= 1 {
+            return one(Matrix::column(ascending));
+        }
+        let v = from_stem(&vectors);
+        let reversed = index::index_value(&v.into(), &[Index::All, positions((0..n).rev().collect())])?;
+        let d = diagonal(&ascending.iter().map(|&x| Complex64::new(x, 0.0)).collect::<Vec<_>>());
+        return Ok(vec![reversed, d.into()]);
+    }
+    let mut values: Vec<Complex64> = s.eigenvalues().map_err(|e| e.to_string())?.into_iter().map(|(re, im)| Complex64::new(re, im)).collect();
+    values.sort_by(|a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im)));
+    if nargout <= 1 {
+        return one(Matrix::from_complex(n, usize::from(n > 0), values));
+    }
+    if n > 200 {
+        return Err("eigenvectors of a non-symmetric matrix are limited to 200x200".into());
+    }
+    // inverse iteration, in complex arithmetic
+    let scale = a.re.iter().fold(1.0f64, |m, x| m.max(x.abs()));
+    let mut vectors = Vec::with_capacity(n * n);
+    for &lambda in &values {
+        let mut shifted = a.complex_values();
+        let shift = lambda + Complex64::new(scale * 1e-10, 0.0);
+        for i in 0..n {
+            shifted[i * n + i] -= shift;
+        }
+        let m = Matrix {
+            rows: n,
+            cols: n,
+            re: shifted.iter().map(|z| z.re).collect(),
+            im: Some(shifted.iter().map(|z| z.im).collect()),
+            class: crate::value::Class::Double,
+        };
+        let mut v: Vec<Complex64> = (0..n).map(|i| Complex64::new(1.0 + 0.1 * i as f64, 0.0)).collect();
+        for _ in 0..4 {
+            let rhs = Matrix {
+                rows: n,
+                cols: 1,
+                re: v.iter().map(|z| z.re).collect(),
+                im: Some(v.iter().map(|z| z.im).collect()),
+                class: crate::value::Class::Double,
+            };
+            let Ok((x, _)) = ops::gauss(&m, &rhs) else { break };
+            let norm = x.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+            if !(norm > 0.0 && norm.is_finite()) {
+                break;
+            }
+            v = x.into_iter().map(|z| z / norm).collect();
+        }
+        let norm = v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let big = v.iter().copied().fold(Complex64::new(0.0, 0.0), |a, z| if z.norm() > a.norm() + 1e-12 { z } else { a });
+        // make the largest component real and positive
+        let phase = if big.norm() > 0.0 { big.conj() / big.norm() } else { Complex64::new(1.0, 0.0) };
+        vectors.extend(v.into_iter().map(|z| {
+            let w = z * phase / norm;
+            if lambda.im == 0.0 {
+                Complex64::new(w.re, 0.0)
+            } else {
+                w
+            }
+        }));
+    }
+    Ok(vec![Matrix::from_complex(n, n, vectors).into(), diagonal(&values).into()])
+}
+
+fn svd(args: &[MValue], nargout: usize) -> Outputs {
+    let a = matrix(args, 0)?;
+    let d = stem_matrix(a)?.svd().map_err(|e| e.to_string())?;
+    if nargout <= 1 {
+        return one(Matrix::column(d.s));
+    }
+    let (m, n) = (a.rows, a.cols);
+    let k = d.s.len();
+    let economy = args.len() > 1;
+    let columns = |mat: &aegis_stem::linalg::Matrix, size: usize| -> Vec<Vec<f64>> {
+        let thin: Vec<Vec<f64>> = (0..k).map(|c| mat.col(c)).collect();
+        if economy {
+            thin
+        } else {
+            // rank-deficient columns come back as zeros: rebuild them too
+            complete_basis(thin.into_iter().filter(|c| c.iter().map(|x| x * x).sum::<f64>() > 0.5).collect(), size)
+        }
+    };
+    let u = columns(&d.u, m);
+    let v = columns(&d.v, n);
+    let (sr, sc) = if economy { (k, k) } else { (m, n) };
+    let mut s = vec![0.0; sr * sc];
+    for i in 0..k {
+        s[i * sr + i] = d.s[i];
+    }
+    let flat = |c: Vec<Vec<f64>>, rows: usize| {
+        let cols = c.len();
+        Matrix::new(rows, cols, c.into_iter().flatten().collect())
+    };
+    Ok(vec![flat(u, m).into(), Matrix::new(sr, sc, s).into(), flat(v, n).into()])
+}
+
+fn norm(args: &[MValue]) -> Outputs {
+    let a = matrix(args, 0)?;
+    let p = match args.get(1) {
+        Some(v) if v.is_char() => match v.to_text()?.to_ascii_lowercase().as_str() {
+            "fro" => None,
+            "inf" => Some(f64::INFINITY),
+            other => return Err(format!("unknown norm '{other}'")),
+        },
+        Some(v) => Some(v.to_scalar()?),
+        None => Some(2.0),
+    };
+    let magnitude: Vec<f64> = (0..a.len()).map(|i| a.z(i).norm()).collect();
+    let frobenius = || magnitude.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let value = if a.rows == 1 || a.cols == 1 || a.is_empty() {
+        match p {
+            None => frobenius(),
+            Some(2.0) => frobenius(),
+            Some(p) if p == f64::INFINITY => magnitude.iter().fold(0.0f64, |m, &x| m.max(x)),
+            Some(p) if p == f64::NEG_INFINITY => magnitude.iter().fold(f64::INFINITY, |m, &x| m.min(x)),
+            Some(p) => magnitude.iter().map(|x| x.powf(p)).sum::<f64>().powf(1.0 / p),
+        }
+    } else {
+        match p {
+            None => frobenius(),
+            Some(1.0) => (0..a.cols).map(|c| magnitude[c * a.rows..(c + 1) * a.rows].iter().sum()).fold(0.0, f64::max),
+            Some(p) if p == f64::INFINITY => (0..a.rows).map(|r| (0..a.cols).map(|c| magnitude[c * a.rows + r]).sum()).fold(0.0, f64::max),
+            Some(2.0) => stem_matrix(a)?.svd().map_err(|e| e.to_string())?.s.first().copied().unwrap_or(0.0),
+            Some(p) => return Err(format!("the {p}-norm of a matrix is not supported")),
+        }
+    };
+    one(Matrix::scalar(value))
+}
+
+fn roots(coefficients: &[f64]) -> Result<Matrix, String> {
+    let first = coefficients.iter().position(|&c| c != 0.0);
+    let Some(first) = first else { return Ok(Matrix::empty()) };
+    let last = coefficients.iter().rposition(|&c| c != 0.0).unwrap_or(first);
+    let zeros = coefficients.len() - 1 - last;
+    let c = &coefficients[first..=last];
+    let n = c.len() - 1;
+    if n > 300 {
+        return Err("roots is limited to degree 300".into());
+    }
+    let mut values: Vec<Complex64> = Vec::new();
+    if n > 0 {
+        let mut companion = aegis_stem::linalg::Matrix::zeros(n, n);
+        for j in 0..n {
+            companion[(0, j)] = -c[j + 1] / c[0];
+        }
+        for i in 1..n {
+            companion[(i, i - 1)] = 1.0;
+        }
+        values = companion.eigenvalues().map_err(|e| e.to_string())?.into_iter().map(|(re, im)| Complex64::new(re, im)).collect();
+    }
+    values.extend(std::iter::repeat_n(Complex64::new(0.0, 0.0), zeros));
+    let len = values.len();
+    Ok(Matrix::from_complex(len, usize::from(len > 0), values))
+}
+
+pub fn polyval(p: &[f64], x: Complex64) -> Complex64 {
+    p.iter().fold(Complex64::new(0.0, 0.0), |acc, &c| acc * x + c)
+}
+
+fn convolve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(Vec::new());
+    }
+    if (a.len() as u64) * (b.len() as u64) > 100_000_000 {
+        return Err("conv: the inputs are too long".into());
+    }
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    Ok(out)
+}
+
+/// Second derivatives of the not-a-knot cubic spline through (x, y).
+fn spline_moments(x: &[f64], y: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    if n < 3 {
+        return vec![0.0; n];
+    }
+    let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
+    let d: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / h[i]).collect();
+    if n == 3 {
+        let m = 2.0 * (d[1] - d[0]) / (h[0] + h[1]);
+        return vec![m; 3];
+    }
+    let k = n - 2;
+    let mut lower = vec![0.0; k];
+    let mut diag = vec![0.0; k];
+    let mut upper = vec![0.0; k];
+    let mut rhs = vec![0.0; k];
+    for i in 0..k {
+        lower[i] = h[i];
+        diag[i] = 2.0 * (h[i] + h[i + 1]);
+        upper[i] = h[i + 1];
+        rhs[i] = 6.0 * (d[i + 1] - d[i]);
+    }
+    diag[0] = (h[0] + h[1]) * (h[0] / h[1] + 2.0);
+    upper[0] = h[1] - h[0] * h[0] / h[1];
+    let (a, b) = (h[n - 3], h[n - 2]);
+    diag[k - 1] = (a + b) * (b / a + 2.0);
+    lower[k - 1] = a - b * b / a;
+    for i in 1..k {
+        let f = lower[i] / diag[i - 1];
+        diag[i] -= f * upper[i - 1];
+        rhs[i] -= f * rhs[i - 1];
+    }
+    let mut m = vec![0.0; n];
+    m[k] = rhs[k - 1] / diag[k - 1];
+    for i in (0..k - 1).rev() {
+        m[i + 1] = (rhs[i] - upper[i] * m[i + 2]) / diag[i];
+    }
+    m[0] = ((h[0] + h[1]) * m[1] - h[0] * m[2]) / h[1];
+    m[n - 1] = ((a + b) * m[n - 2] - b * m[n - 3]) / a;
+    m
+}
+
+fn interpolate(x: &[f64], y: &[f64], at: &Matrix, method: &str, extrapolate: Option<f64>) -> Result<Matrix, String> {
+    let n = x.len();
+    if n < 2 || y.len() != n {
+        return Err("interpolation needs at least two points and matching x and y".into());
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
+    let sx: Vec<f64> = order.iter().map(|&i| x[i]).collect();
+    let sy: Vec<f64> = order.iter().map(|&i| y[i]).collect();
+    if sx.windows(2).any(|w| w[1] <= w[0]) {
+        return Err("the x values must be distinct".into());
+    }
+    let moments = if method == "spline" { spline_moments(&sx, &sy) } else { Vec::new() };
+    let out = at
+        .re
+        .iter()
+        .map(|&v| {
+            let outside = v < sx[0] || v > sx[n - 1];
+            if v.is_nan() {
+                return f64::NAN;
+            }
+            if outside && method != "spline" {
+                if let Some(fill) = extrapolate {
+                    return fill;
+                }
+            }
+            let i = sx.partition_point(|&p| p <= v).clamp(1, n - 1) - 1;
+            let h = sx[i + 1] - sx[i];
+            let t = (v - sx[i]) / h;
+            match method {
+                "nearest" => sy[if t < 0.5 { i } else { i + 1 }],
+                "previous" => sy[if v >= sx[i + 1] { i + 1 } else { i }],
+                "next" => sy[if v <= sx[i] { i } else { i + 1 }],
+                "spline" if n == 2 => sy[i] + t * (sy[i + 1] - sy[i]),
+                "spline" => {
+                    let (a, b) = (sx[i + 1] - v, v - sx[i]);
+                    moments[i] * a * a * a / (6.0 * h)
+                        + moments[i + 1] * b * b * b / (6.0 * h)
+                        + (sy[i] / h - moments[i] * h / 6.0) * a
+                        + (sy[i + 1] / h - moments[i + 1] * h / 6.0) * b
+                }
+                _ => sy[i] + t * (sy[i + 1] - sy[i]),
+            }
+        })
+        .collect();
+    Ok(like(at, out))
+}
+
+fn transform(args: &[MValue], inverse: bool) -> Outputs {
+    let m = matrix(args, 0)?;
+    let along_row = m.rows == 1;
+    let (length, count) = if along_row { (m.cols, 1) } else { (m.rows, m.cols) };
+    let n = if args.len() > 1 && !args[1].is_empty() && !args[1].is_char() { arg(args, 1)?.to_count()? } else { length };
+    check_size(n, count)?;
+    if n == 0 {
+        return one(Matrix::empty());
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = if inverse { planner.plan_fft_inverse(n) } else { planner.plan_fft_forward(n) };
+    let mut out = Vec::with_capacity(n * count);
+    for c in 0..count {
+        let mut buffer: Vec<Complex64> = (0..n).map(|k| if k < length { m.z(c * length + k) } else { Complex64::new(0.0, 0.0) }).collect();
+        fft.process(&mut buffer);
+        if inverse {
+            let peak = buffer.iter().fold(0.0f64, |a, z| a.max(z.norm()));
+            for z in &mut buffer {
+                *z /= n as f64;
+                // rounding noise would make a real signal look complex
+                if z.im.abs() <= peak / n as f64 * 1e-13 {
+                    z.im = 0.0;
+                }
+            }
+        }
+        out.extend(buffer);
+    }
+    let (rows, cols) = if along_row { (1, n) } else { (n, count) };
+    one(Matrix::from_complex(rows, cols, out))
+}
+
+fn trapezoid(args: &[MValue], cumulative: bool) -> Outputs {
+    let (x, y) = if args.len() > 1 { (Some(reals(args, 0)?), matrix(args, 1)?) } else { (None, matrix(args, 0)?) };
+    let along_row = y.rows == 1;
+    let (length, count) = if along_row { (y.cols, 1) } else { (y.rows, y.cols) };
+    if let Some(x) = &x {
+        if x.len() != length && x.len() != 1 {
+            return Err("trapz: x and y differ in length".into());
+        }
+    }
+    let step = |k: usize| match &x {
+        Some(x) if x.len() == 1 => x[0],
+        Some(x) => x[k] - x[k - 1],
+        None => 1.0,
+    };
+    let mut out = Vec::new();
+    for c in 0..count {
+        let mut total = 0.0;
+        if cumulative && length > 0 {
+            out.push(0.0);
+        }
+        for k in 1..length {
+            total += step(k) * (y.re[c * length + k] + y.re[c * length + k - 1]) / 2.0;
+            if cumulative {
+                out.push(total);
+            }
+        }
+        if !cumulative {
+            out.push(total);
+        }
+    }
+    if cumulative {
+        one(like(y, out))
+    } else if along_row {
+        one(Matrix::scalar(out.first().copied().unwrap_or(0.0)))
+    } else {
+        one(Matrix::new(1, count, out))
+    }
+}
+
+pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
+    Some(match name {
+        // ---- array manipulation ----
+        "horzcat" => join(args.to_vec(), false).map(|v| vec![v]),
+        "vertcat" => join(args.to_vec(), true).map(|v| vec![v]),
+        "cat" => scalar(args, 0).and_then(|d| join(args[1..].to_vec(), d == 1.0).map(|v| vec![v])),
+        "transpose" | "ctranspose" => matrix(args, 0).and_then(|m| one(m.transpose(name == "ctranspose"))),
+        "fliplr" | "flipud" | "flip" => (|| {
+            let v = arg(args, 0)?;
+            let (r, c) = v.dims();
+            let left_right = match name {
+                "fliplr" => true,
+                "flipud" => false,
+                _ => match args.get(1) {
+                    Some(d) => d.to_scalar()? == 2.0,
+                    None => r == 1,
+                },
+            };
+            let idx = if left_right { [Index::All, positions((0..c).rev().collect())] } else { [positions((0..r).rev().collect()), Index::All] };
+            index::index_value(v, &idx).map(|v| vec![v])
+        })(),
+        "rot90" => (|| {
+            let mut m = matrix(args, 0)?.clone();
+            let times = if args.len() > 1 { (scalar(args, 1)? as i64).rem_euclid(4) } else { 1 };
+            for _ in 0..times {
+                let t = m.transpose(false);
+                let rows = t.rows;
+                m = index::index_value(&t.into(), &[positions((0..rows).rev().collect()), Index::All])?.into_num()?;
+            }
+            one(m)
+        })(),
+        "circshift" => (|| {
+            let v = arg(args, 0)?;
+            let k = scalar(args, 1)? as i64;
+            let (r, c) = v.dims();
+            let dim = match args.get(2) {
+                Some(d) => d.to_scalar()? as usize,
+                None => {
+                    if r == 1 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            };
+            let rotate = |n: usize| (0..n).map(|i| (i as i64 - k).rem_euclid(n.max(1) as i64) as usize).collect::<Vec<_>>();
+            let idx = if dim == 2 { [Index::All, positions(rotate(c))] } else { [positions(rotate(r)), Index::All] };
+            index::index_value(v, &idx).map(|v| vec![v])
+        })(),
+        "diag" => (|| {
+            let m = matrix(args, 0)?;
+            let k = if args.len() > 1 { scalar(args, 1)? as i64 } else { 0 };
+            if m.rows == 1 || m.cols == 1 {
+                let n = m.len() + k.unsigned_abs() as usize;
+                check_size(n, n)?;
+                let mut out = vec![Complex64::new(0.0, 0.0); n * n];
+                for i in 0..m.len() {
+                    let (r, c) = if k >= 0 { (i, i + k as usize) } else { (i + (-k) as usize, i) };
+                    out[c * n + r] = m.z(i);
+                }
+                return one(Matrix::from_complex(n, n, out));
+            }
+            let mut out = Vec::new();
+            for r in 0..m.rows {
+                let c = r as i64 + k;
+                if c >= 0 && (c as usize) < m.cols {
+                    out.push(m.z(c as usize * m.rows + r));
+                }
+            }
+            let n = out.len();
+            one(Matrix::from_complex(n, usize::from(n > 0), out))
+        })(),
+        "triu" | "tril" => (|| {
+            let m = matrix(args, 0)?;
+            let k = if args.len() > 1 { scalar(args, 1)? as i64 } else { 0 };
+            let mut out = m.complex_values();
+            for c in 0..m.cols {
+                for r in 0..m.rows {
+                    let d = c as i64 - r as i64;
+                    if (name == "triu" && d < k) || (name == "tril" && d > k) {
+                        out[c * m.rows + r] = Complex64::new(0.0, 0.0);
+                    }
+                }
+            }
+            one(Matrix::from_complex(m.rows, m.cols, out))
+        })(),
+        "sub2ind" => (|| {
+            let size = reals(args, 0)?;
+            let r = matrix(args, 1)?;
+            let c = reals(args, 2)?;
+            if r.len() != c.len() || size.len() < 2 {
+                return Err("sub2ind: subscripts differ in length".into());
+            }
+            let mut out = Vec::with_capacity(c.len());
+            for (i, &cv) in c.iter().enumerate() {
+                if r.re[i] < 1.0 || r.re[i] > size[0] || cv < 1.0 || cv > size[1] {
+                    return Err("sub2ind: subscript out of range".into());
+                }
+                out.push((cv - 1.0) * size[0] + r.re[i]);
+            }
+            one(like(r, out))
+        })(),
+        "ind2sub" => (|| {
+            let size = reals(args, 0)?;
+            let m = matrix(args, 1)?;
+            let rows = size.first().copied().unwrap_or(1.0).max(1.0);
+            if nargout < 2 {
+                return one(m.clone());
+            }
+            Ok(vec![
+                like(m, m.re.iter().map(|&i| (i - 1.0) % rows + 1.0).collect()).into(),
+                like(m, m.re.iter().map(|&i| ((i - 1.0) / rows).floor() + 1.0).collect()).into(),
+            ])
+        })(),
+
+        // ---- products ----
+        "kron" => (|| {
+            let a = matrix(args, 0)?;
+            let b = matrix(args, 1)?;
+            let (r, c) = (a.rows * b.rows, a.cols * b.cols);
+            check_size(r, c)?;
+            let mut out = vec![Complex64::new(0.0, 0.0); r * c];
+            for ac in 0..a.cols {
+                for ar in 0..a.rows {
+                    for bc in 0..b.cols {
+                        for br in 0..b.rows {
+                            out[(ac * b.cols + bc) * r + ar * b.rows + br] = a.z(ac * a.rows + ar) * b.z(bc * b.rows + br);
+                        }
+                    }
+                }
+            }
+            one(Matrix::from_complex(r, c, out))
+        })(),
+        "dot" => (|| {
+            let a = matrix(args, 0)?;
+            let b = matrix(args, 1)?;
+            if a.len() != b.len() {
+                return Err("dot: vectors differ in length".into());
+            }
+            let sum: Complex64 = (0..a.len()).map(|i| a.z(i).conj() * b.z(i)).sum();
+            one(Matrix::from_complex(1, 1, vec![sum]))
+        })(),
+        "cross" => (|| {
+            let a = reals(args, 0)?;
+            let b = reals(args, 1)?;
+            if a.len() != 3 || b.len() != 3 {
+                return Err("cross needs two vectors of length 3".into());
+            }
+            let v = vec![a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            one(like(matrix(args, 0)?, v))
+        })(),
+
+        // ---- decompositions and solves ----
+        "det" => (|| {
+            let a = matrix(args, 0)?;
+            let n = square(a)?;
+            if a.is_complex() {
+                return Err("det of a complex matrix is not supported".into());
+            }
+            let (_, u, _, sign) = lu(a);
+            one(Matrix::scalar((0..n).fold(sign, |acc, i| acc * u[i * n + i])))
+        })(),
+        "inv" => (|| {
+            let a = matrix(args, 0)?;
+            let n = square(a)?;
+            let (x, _) = ops::gauss(a, &ops::identity(n)?)?;
+            one(Matrix::from_complex(n, n, x))
+        })(),
+        "pinv" => matrix(args, 0).and_then(|a| stem_matrix(a)?.pinv().map_err(|e| e.to_string())).and_then(|m| one(from_stem(&m))),
+        "rank" => matrix(args, 0).and_then(|a| stem_matrix(a)?.rank().map_err(|e| e.to_string())).and_then(|r| one(Matrix::scalar(r as f64))),
+        "cond" => matrix(args, 0).and_then(|a| stem_matrix(a)?.cond().map_err(|e| e.to_string())).and_then(|r| one(Matrix::scalar(r))),
+        "expm" => matrix(args, 0).and_then(|a| stem_matrix(a)?.expm().map_err(|e| e.to_string())).and_then(|m| one(from_stem(&m))),
+        "trace" => matrix(args, 0).and_then(|a| {
+            let n = square(a)?;
+            one(Matrix::from_complex(1, 1, vec![(0..n).map(|i| a.z(i * n + i)).sum()]))
+        }),
+        "norm" => norm(args),
+        "chol" => matrix(args, 0).and_then(|a| {
+            let l = stem_matrix(a)?.cholesky().map_err(|e| e.to_string())?;
+            one(from_stem(&l).transpose(false))
+        }),
+        "lu" => (|| {
+            let a = matrix(args, 0)?;
+            if a.is_complex() || a.len() > 1_000_000 {
+                return Err("lu needs a real matrix of moderate size".into());
+            }
+            let (l, u, perm, _) = lu(a);
+            let k = a.rows.min(a.cols);
+            let u = Matrix::from_row_major(k, a.cols, &u);
+            if nargout >= 3 {
+                let mut p = vec![0.0; a.rows * a.rows];
+                for (i, &j) in perm.iter().enumerate() {
+                    p[j * a.rows + i] = 1.0;
+                }
+                return Ok(vec![Matrix::from_row_major(a.rows, k, &l).into(), u.into(), Matrix::new(a.rows, a.rows, p).into()]);
+            }
+            // two outputs: fold the permutation into L so that A = L*U
+            let mut unpermuted = vec![0.0; a.rows * k];
+            for (i, &j) in perm.iter().enumerate() {
+                unpermuted[j * k..(j + 1) * k].copy_from_slice(&l[i * k..(i + 1) * k]);
+            }
+            Ok(vec![Matrix::from_row_major(a.rows, k, &unpermuted).into(), u.into()])
+        })(),
+        "qr" => (|| {
+            let a = matrix(args, 0)?;
+            if a.is_complex() || a.rows > 1000 || a.cols > 1000 {
+                return Err("qr needs a real matrix up to 1000x1000".into());
+            }
+            let (q, r) = qr(a);
+            let r = Matrix::from_row_major(a.rows, a.cols, &r);
+            if nargout <= 1 {
+                return one(r);
+            }
+            Ok(vec![Matrix::from_row_major(a.rows, a.rows, &q).into(), r.into()])
+        })(),
+        "eig" => matrix(args, 0).and_then(|a| eigen(a, nargout)),
+        "svd" => svd(args, nargout),
+        "linsolve" => matrix(args, 0).and_then(|a| ops::left_divide(a, matrix(args, 1)?).and_then(one)),
+        "lscov" => matrix(args, 0).and_then(|a| ops::left_divide(a, matrix(args, 1)?).and_then(one)),
+
+        // ---- polynomials ----
+        "polyfit" => (|| {
+            let x = reals(args, 0)?;
+            let y = reals(args, 1)?;
+            let degree = arg(args, 2)?.to_count()?;
+            if x.len() != y.len() || x.is_empty() {
+                return Err("polyfit: x and y must have the same length".into());
+            }
+            if degree >= x.len() || degree > 20 {
+                return Err("polyfit: the degree must be below the number of points (and at most 20)".into());
+            }
+            let columns = degree + 1;
+            let mut v = Vec::with_capacity(x.len() * columns);
+            for p in (0..columns).rev() {
+                v.extend(x.iter().map(|xi| xi.powi(p as i32)));
+            }
+            let a = Matrix::new(x.len(), columns, v);
+            let c = ops::left_divide(&a, &Matrix::column(y))?;
+            one(Matrix::row(c.re))
+        })(),
+        "polyval" => (|| {
+            let p = reals(args, 0)?;
+            let x = matrix(args, 1)?;
+            let v = (0..x.len()).map(|i| polyval(&p, x.z(i))).collect();
+            one(Matrix::from_complex(x.rows, x.cols, v))
+        })(),
+        "roots" => reals(args, 0).and_then(|c| roots(&c)).and_then(one),
+        "poly" => (|| {
+            let r = matrix(args, 0)?;
+            if r.len() > 300 {
+                return Err("poly is limited to 300 roots".into());
+            }
+            let mut c = vec![Complex64::new(1.0, 0.0)];
+            for i in 0..r.len() {
+                let root = r.z(i);
+                c.push(Complex64::new(0.0, 0.0));
+                for k in (1..c.len()).rev() {
+                    let prev = c[k - 1];
+                    c[k] -= root * prev;
+                }
+            }
+            // complex roots in conjugate pairs give real coefficients
+            let scale = c.iter().fold(0.0f64, |a, z| a.max(z.norm()));
+            c.iter_mut().for_each(|z| {
+                if z.im.abs() <= scale * 1e-12 {
+                    z.im = 0.0;
+                }
+            });
+            let n = c.len();
+            one(Matrix::from_complex(1, n, c))
+        })(),
+        "polyder" => reals(args, 0).and_then(|p| {
+            let n = p.len();
+            let d: Vec<f64> = p.iter().enumerate().take(n.saturating_sub(1)).map(|(i, c)| c * (n - 1 - i) as f64).collect();
+            one(if d.is_empty() { Matrix::scalar(0.0) } else { Matrix::row(d) })
+        }),
+        "polyint" => (|| {
+            let p = reals(args, 0)?;
+            let k = if args.len() > 1 { scalar(args, 1)? } else { 0.0 };
+            let n = p.len();
+            let mut d: Vec<f64> = p.iter().enumerate().map(|(i, c)| c / (n - i) as f64).collect();
+            d.push(k);
+            one(Matrix::row(d))
+        })(),
+        "conv" => (|| {
+            let a = reals(args, 0)?;
+            let b = reals(args, 1)?;
+            let full = convolve(&a, &b)?;
+            if args.len() > 2 && text_arg(args, 2)? == "same" {
+                let start = b.len() / 2;
+                return one(like(matrix(args, 0)?, full.into_iter().skip(start).take(a.len()).collect()));
+            }
+            let column = matrix(args, 0)?.cols == 1 && a.len() > 1;
+            one(if column { Matrix::column(full) } else { Matrix::row(full) })
+        })(),
+        "deconv" => (|| {
+            let mut remainder = reals(args, 0)?;
+            let d = reals(args, 1)?;
+            if d.first().is_none_or(|&c| c == 0.0) {
+                return Err("deconv: the divisor needs a non-zero leading coefficient".into());
+            }
+            if d.len() > remainder.len() {
+                return Ok(vec![Matrix::scalar(0.0).into(), Matrix::row(remainder).into()]);
+            }
+            let mut q = vec![0.0; remainder.len() - d.len() + 1];
+            for i in 0..q.len() {
+                q[i] = remainder[i] / d[0];
+                for (j, c) in d.iter().enumerate() {
+                    remainder[i + j] -= q[i] * c;
+                }
+            }
+            Ok(vec![Matrix::row(q).into(), Matrix::row(remainder).into()])
+        })(),
+        "filter" => (|| {
+            let b = reals(args, 0)?;
+            let a = reals(args, 1)?;
+            let x = reals(args, 2)?;
+            let a0 = a.first().copied().unwrap_or(0.0);
+            if a0 == 0.0 {
+                return Err("filter: a(1) must not be zero".into());
+            }
+            if (b.len() + a.len()) as u64 * x.len() as u64 > 100_000_000 {
+                return Err("filter: the inputs are too long".into());
+            }
+            let mut y = vec![0.0; x.len()];
+            for n in 0..x.len() {
+                let mut v = 0.0;
+                for (k, bk) in b.iter().enumerate().take(n + 1) {
+                    v += bk * x[n - k];
+                }
+                for (k, ak) in a.iter().enumerate().take(n + 1).skip(1) {
+                    v -= ak * y[n - k];
+                }
+                y[n] = v / a0;
+            }
+            one(like(matrix(args, 2)?, y))
+        })(),
+
+        // ---- interpolation and quadrature of data ----
+        "interp1" => (|| {
+            let x = reals(args, 0)?;
+            let y = reals(args, 1)?;
+            let at = matrix(args, 2)?;
+            let mut method = "linear".to_string();
+            let mut extrapolate = Some(f64::NAN);
+            for a in args.iter().skip(3) {
+                if a.is_char() {
+                    match a.to_text()?.to_ascii_lowercase().as_str() {
+                        "extrap" => extrapolate = None,
+                        m @ ("linear" | "nearest" | "previous" | "next" | "spline") => method = m.to_string(),
+                        other => return Err(format!("interp1: method '{other}' is not supported")),
+                    }
+                } else {
+                    extrapolate = Some(a.to_scalar()?);
+                }
+            }
+            one(interpolate(&x, &y, at, &method, extrapolate)?)
+        })(),
+        "spline" => (|| {
+            let x = reals(args, 0)?;
+            let y = reals(args, 1)?;
+            one(interpolate(&x, &y, matrix(args, 2)?, "spline", None)?)
+        })(),
+        "trapz" => trapezoid(args, false),
+        "cumtrapz" => trapezoid(args, true),
+
+        // ---- Fourier ----
+        "fft" => transform(args, false),
+        "ifft" => it.step().and_then(|()| transform(args, true)),
+        "fftshift" => (|| {
+            let v = arg(args, 0)?;
+            let (r, c) = v.dims();
+            let shift = |n: usize| (0..n).map(|i| (i + n.div_ceil(2)) % n.max(1)).collect::<Vec<_>>();
+            index::index_value(v, &[positions(shift(r)), positions(shift(c))]).map(|v| vec![v])
+        })(),
+        _ => return None,
+    })
+}

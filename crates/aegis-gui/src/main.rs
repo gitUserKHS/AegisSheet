@@ -16,6 +16,13 @@ mod win;
 
 #[cfg(windows)]
 fn main() {
+    aegis_stem_fns::register_default();
+    aegis_econ::register_default();
+    aegis_db::register_default();
+    aegis_bi::register_default();
+    aegis_stata::register_default();
+    aegis_matlab::register_default();
+    let _ = aegis_packages::PackageStore::default_store().register_installed_wasm_default(aegis_core::wasm::WasmPolicy::default());
     std::process::exit(win::run());
 }
 

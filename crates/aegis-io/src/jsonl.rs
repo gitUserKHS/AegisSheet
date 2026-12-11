@@ -49,7 +49,7 @@ fn json_number(j: &Json) -> Value {
         Json::Num(v) => {
             // shortest text of the double; exact as Decimal128 when it has at most 9 decimals
             let text = format!("{v:?}");
-            let short = !text.contains(['e', 'E']) && text.split_once('.').map_or(true, |(_, f)| f.len() <= 9);
+            let short = !text.contains(['e', 'E']) && text.split_once('.').is_none_or(|(_, f)| f.len() <= 9);
             match Decimal128::parse(&text).filter(|_| short) {
                 Some(d) => Value::dec(d),
                 None => Value::num(*v),

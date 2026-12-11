@@ -2,6 +2,7 @@
 //! the C++ app this one replaces.
 
 use super::sys::{pcwstr, wide};
+use aegis_core::packages::PackageSet;
 use aegis_core::present::ChartKind;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -157,6 +158,7 @@ pub const ID_CHART_KIND_BASE: usize = 610;
 // back / forward through the places visited
 pub const ID_NAV_BACK: usize = 863;
 pub const ID_NAV_FORWARD: usize = 864;
+pub const ID_SETTINGS_PACKAGES: usize = 865;
 
 /// Ids of menus built on the fly (filter values, list choices, scenario names)
 pub const ID_DYNAMIC_BASE: usize = 2000;
@@ -170,10 +172,56 @@ pub fn chart_kind_label(k: ChartKind) -> &'static str {
         ChartKind::Area => "영역형",
         ChartKind::StackedColumn => "누적 세로 막대형",
         ChartKind::Doughnut => "도넛형",
+        ChartKind::Scatter => "분산형",
+        ChartKind::ScatterLine => "분산형 (선)",
     }
 }
 
 // ---- menus ---------------------------------------------------------------------------------------
+
+/// Package ID that owns a menu command (`"core"`, `"stem"`, `"ai"`, `"econ"`, `"db"`, `"bi"`,
+/// `"stata"`, `"matlab"`).
+/// Used to hide/show menu items according to the active feature profile without blocking calculation.
+pub fn command_package(id: usize) -> &'static str {
+    if let Some(pkg) = super::packages_ui::command_package(id) {
+        return pkg;
+    }
+    match id {
+        ID_STEM => "stem",
+        ID_REVIEW | super::extra::ID_MCP_PIPE | super::extra::ID_MCP_CONFIG => "ai",
+        _ => "core",
+    }
+}
+
+/// Drops commands belonging to disabled packages and cleans up redundant separators / empty submenus.
+pub fn filter_items(items: Vec<Item>, pkgs: &PackageSet) -> Vec<Item> {
+    // database forms and SQL writes make drafts too, so reviewing them stays visible with `db`
+    let shown = |id: usize| pkgs.is_enabled(command_package(id)) || (id == ID_REVIEW && pkgs.is_enabled("db"));
+    let mut out: Vec<Item> = Vec::new();
+    for it in items {
+        match it {
+            Item::Cmd(id, label) if shown(id) => out.push(Item::Cmd(id, label)),
+            Item::Check(id, label, on) if shown(id) => out.push(Item::Check(id, label, on)),
+            Item::Cmd(..) | Item::Check(..) => {}
+            Item::Grey(label) => out.push(Item::Grey(label)),
+            Item::Sub(label, sub) => {
+                let kept = filter_items(sub, pkgs);
+                if !kept.is_empty() {
+                    out.push(Item::Sub(label, kept));
+                }
+            }
+            Item::Sep => {
+                if !out.is_empty() && !matches!(out.last(), Some(Item::Sep)) {
+                    out.push(Item::Sep);
+                }
+            }
+        }
+    }
+    while matches!(out.last(), Some(Item::Sep)) {
+        out.pop();
+    }
+    out
+}
 
 pub enum Item {
     Cmd(usize, String),
@@ -308,12 +356,14 @@ fn format_items() -> Vec<Item> {
 }
 
 /// The menu bar; returns it and the (empty) recent-files submenu, which is filled when it opens.
-pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
+/// Items belonging to disabled packages in `pkgs` are omitted (calculation is never blocked).
+pub fn build_menu(pkgs: &PackageSet) -> windows::core::Result<(HMENU, HMENU)> {
     unsafe {
         let bar = CreateMenu()?;
         let recent = CreatePopupMenu()?;
         let sub = |title: &str, items: Vec<Item>| -> windows::core::Result<HMENU> {
             let m = CreatePopupMenu()?;
+            let items = filter_items(items, pkgs);
             fill(m, &items)?;
             let w = wide(title);
             AppendMenuW(bar, MF_POPUP, m.0 as usize, pcwstr(&w))?;
@@ -334,6 +384,7 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
         let mut tail = vec![Item::Sep];
         tail.extend(super::extra::file_items());
         tail.extend([Item::Sep, cmd(ID_EXIT, "끝내기(&X)")]);
+        let tail = filter_items(tail, pkgs);
         fill(file, &tail)?;
         sub(
             "편집(&E)",
@@ -403,7 +454,10 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
                 super::extra::insert_items().remove(0),
                 Item::Sep,
                 cmd(ID_STEM, "STEM 모델 통합 문서(&M)"),
-            ],
+            ]
+            .into_iter()
+            .chain(super::packages_ui::insert_items())
+            .collect(),
         )?;
         let mut fmt = format_items();
         fmt.extend([Item::Sep, cmd(ID_ROW_HEIGHT, "행 높이..."), cmd(ID_COL_WIDTH, "열 너비..."), cmd(ID_AUTOFIT, "열 너비 자동 맞춤")]);
@@ -440,7 +494,8 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
             ]
             .into_iter()
             .chain(super::extra::data_items())
-            .chain([cmd(ID_UNLOCK, "암호화된 열 잠금 해제(&U)...")])
+            .chain(super::packages_ui::data_items())
+            .chain([Item::Sep, cmd(ID_UNLOCK, "암호화된 열 잠금 해제(&U)...")])
             .collect(),
         )?;
         sub(
@@ -460,15 +515,20 @@ pub fn build_menu() -> windows::core::Result<(HMENU, HMENU)> {
             .collect(),
         )?;
         sub(
+            "설정(&S)",
+            vec![
+                cmd(ID_SETTINGS_PACKAGES, "기능 패키지(&P)..."),
+                cmd(super::packages_ui::ID_PKG_MANAGE, "외부 패키지 설치 및 관리(&E)..."),
+                Item::Sep,
+                cmd(ID_DARK, "어두운 테마(&D)"),
+                cmd(ID_AUTO_UPDATE, "시작할 때 업데이트 확인"),
+            ],
+        )?;
+        sub(
             "도움말(&H)",
             super::extra::help_items()
                 .into_iter()
-                .chain([
-                    cmd(ID_CHECK_UPDATE, "업데이트 확인(&U)..."),
-                    cmd(ID_AUTO_UPDATE, "시작할 때 업데이트 확인"),
-                    Item::Sep,
-                    cmd(ID_ABOUT, "AegisSheet 정보(&A)"),
-                ])
+                .chain([cmd(ID_CHECK_UPDATE, "업데이트 확인(&U)..."), Item::Sep, cmd(ID_ABOUT, "AegisSheet 정보(&A)")])
                 .collect(),
         )?;
         Ok((bar, recent))

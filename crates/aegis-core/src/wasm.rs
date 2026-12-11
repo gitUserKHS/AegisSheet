@@ -8,10 +8,11 @@
 //! units of 10^-9, so money never takes a detour through floating point.
 
 use crate::sha256::sha256_hex;
-use crate::value::{ErrorCode, Value};
+use crate::value::{Array, ErrorCode, Value};
 use crate::Decimal128;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const VAL_I32: u8 = 0x7F;
 const VAL_I64: u8 = 0x7E;
@@ -23,6 +24,14 @@ pub enum WasmAbi {
     Float64,
     /// exact decimals as i64 scaled by 10^9
     Decimal128Scaled,
+    /// 2D numeric array ABI v1:
+    /// - Each argument `i` is laid out in linear memory as row-major little-endian `f64` values
+    ///   and passed as `(ptr: i32, rows: i32, cols: i32)` (scalars become 1x1 arrays).
+    /// - If the export returns `f64` (with `3 * nargs` `i32` params), it produces a scalar `f64`.
+    /// - If the export returns `i32` (with `3 * nargs + 1` `i32` params, the last being `out_ptr`),
+    ///   returning `0` indicates success and the host reads `out_rows: u32` at `out_ptr + 0`,
+    ///   `out_cols: u32` at `out_ptr + 4`, and `out_rows * out_cols` `f64` values starting at `out_ptr + 8`.
+    ArrayF64,
 }
 
 impl WasmAbi {
@@ -30,6 +39,7 @@ impl WasmAbi {
         match self {
             WasmAbi::Float64 => "Float64",
             WasmAbi::Decimal128Scaled => "Decimal128Scaled",
+            WasmAbi::ArrayF64 => "ArrayF64",
         }
     }
 
@@ -37,6 +47,7 @@ impl WasmAbi {
         match s.trim().to_ascii_uppercase().as_str() {
             "FLOAT64" | "F64" | "DOUBLE" => Some(WasmAbi::Float64),
             "DECIMAL128SCALED" | "DECIMAL128" | "DECIMAL" | "I64" => Some(WasmAbi::Decimal128Scaled),
+            "ARRAYF64" | "ARRAY" | "MATRIX" => Some(WasmAbi::ArrayF64),
             _ => None,
         }
     }
@@ -65,6 +76,7 @@ pub struct WasmResult {
     pub limit_exceeded: bool,
     pub value: f64,
     pub decimal: Option<Decimal128>,
+    pub array: Option<Arc<Array>>,
     pub error: String,
     pub fuel_used: u64,
 }
@@ -78,6 +90,9 @@ impl WasmResult {
     pub fn to_value(&self) -> Value {
         if !self.ok {
             return Value::err(if self.limit_exceeded { ErrorCode::WasmLimit } else { ErrorCode::WasmTrap });
+        }
+        if let Some(arr) = &self.array {
+            return Value::array(arr.as_ref().clone());
         }
         match self.decimal {
             Some(d) => Value::dec(d),
@@ -684,7 +699,7 @@ impl WasmSandbox {
                             if cnt > 256 || f.locals.len() + cnt as usize > 1024 {
                                 return bad("Too many locals");
                             }
-                            f.locals.extend(std::iter::repeat(vt).take(cnt as usize));
+                            f.locals.extend(std::iter::repeat_n(vt, cnt as usize));
                         }
                         f.code = body.data[body.pos..].to_vec();
                     }
@@ -780,6 +795,9 @@ impl WasmSandbox {
 
     /// Calls an exported function (`fuel` 0 = the policy default).
     pub fn call(&self, module: &str, func: &str, args: &[Value], abi: WasmAbi, fuel: u64) -> WasmResult {
+        if abi == WasmAbi::ArrayF64 {
+            return self.call_array(module, func, args, fuel);
+        }
         let Some(m) = self.module(module) else { return WasmResult::fail(format!("WASM module not found: {module}")) };
         let Some((_, idx)) = Self::export(m, func) else { return WasmResult::fail(format!("WASM exported function not found: {func}")) };
         let fuel_max = if fuel > 0 { fuel } else { self.policy.fuel };
@@ -858,6 +876,110 @@ impl WasmSandbox {
             _ => res.value = out.as_f64(),
         }
         res
+    }
+
+    /// Calls an exported function using the `ArrayF64` ABI v1 (pointer + rows + cols per argument,
+    /// and either a scalar `f64` return or an `out_ptr` returning `(rows: u32, cols: u32, f64[])`).
+    pub fn call_array(&self, module: &str, func: &str, args: &[Value], fuel: u64) -> WasmResult {
+        let Some(m) = self.module(module) else { return WasmResult::fail(format!("WASM module not found: {module}")) };
+        let Some((_, idx)) = Self::export(m, func) else { return WasmResult::fail(format!("WASM exported function not found: {func}")) };
+        let fuel_max = if fuel > 0 { fuel } else { self.policy.fuel };
+        if m.initial_pages > self.policy.max_memory_pages {
+            return WasmResult { limit_exceeded: true, ..WasmResult::fail("WASM memory exceeds sandbox page limit") };
+        }
+        if m.initial_pages == 0 {
+            return WasmResult::fail("WASM ArrayF64 module must declare linear memory");
+        }
+        let ty = &m.types[m.funcs[idx as usize].type_idx as usize];
+        let wants_out_ptr = ty.params.len() == args.len() * 3 + 1 && ty.results.as_slice() == [VAL_I32];
+        let scalar_ret = ty.params.len() == args.len() * 3 && ty.results.as_slice() == [VAL_F64];
+        if (!wants_out_ptr && !scalar_ret) || ty.params.iter().any(|&p| p != VAL_I32) {
+            return WasmResult::fail("WASM ArrayF64 signature must be (ptr, rows, cols, ..., [out_ptr]) -> i32|f64");
+        }
+        let mut memory = vec![0u8; m.initial_pages as usize * 65536];
+        let mut cursor: usize = 1024; // leave 0..1024 for module scratch
+        let mut init = Vec::with_capacity(ty.params.len());
+        for a in args {
+            let (rows, cols, elems): (usize, usize, Vec<f64>) = match a {
+                Value::Array(arr) => {
+                    let mut v = Vec::with_capacity(arr.data.len());
+                    for x in &arr.data {
+                        let Some(n) = x.as_f64() else { return WasmResult::fail("WASM ArrayF64 element is not numeric") };
+                        v.push(n);
+                    }
+                    (arr.rows, arr.cols, v)
+                }
+                v => {
+                    let Some(n) = v.as_f64() else { return WasmResult::fail("WASM ArrayF64 argument is not numeric") };
+                    (1, 1, vec![n])
+                }
+            };
+            let bytes_needed = elems.len().saturating_mul(8);
+            if cursor.checked_add(bytes_needed).is_none_or(|end| end > memory.len()) {
+                return WasmResult { limit_exceeded: true, ..WasmResult::fail("WASM ArrayF64 input exceeds linear memory") };
+            }
+            let ptr = cursor;
+            for (k, &x) in elems.iter().enumerate() {
+                memory[ptr + k * 8..ptr + (k + 1) * 8].copy_from_slice(&x.to_le_bytes());
+            }
+            cursor = (cursor + bytes_needed + 7) & !7;
+            init.push(Val::i32(ptr as i32));
+            init.push(Val::i32(rows as i32));
+            init.push(Val::i32(cols as i32));
+        }
+        let out_ptr = cursor;
+        if wants_out_ptr {
+            if out_ptr + 8 > memory.len() {
+                return WasmResult { limit_exceeded: true, ..WasmResult::fail("WASM ArrayF64 output buffer exceeds linear memory") };
+            }
+            init.push(Val::i32(out_ptr as i32));
+        }
+        let mut mc = Machine { module: m, policy: self.policy, fuel: fuel_max, limit: false, overflow: false, memory, stack: Vec::with_capacity(64) };
+        let run = mc.run(idx, init, 0);
+        let run = match run {
+            Ok(()) if mc.overflow => Err("WASM value stack overflow".to_string()),
+            other => other,
+        };
+        let fuel_used = fuel_max - mc.fuel;
+        if let Err(e) = run {
+            let limit = mc.limit || mc.overflow;
+            return WasmResult {
+                limit_exceeded: limit,
+                fuel_used,
+                ..WasmResult::fail(if e.is_empty() { "WASM value stack underflow".to_string() } else { e })
+            };
+        }
+        let Some(ret) = mc.stack.last().copied() else { return WasmResult { fuel_used, ..WasmResult::fail("Missing WASM return value") } };
+        if scalar_ret {
+            return WasmResult { ok: true, value: ret.as_f64(), fuel_used, ..Default::default() };
+        }
+        let status = ret.as_i32();
+        if status != 0 {
+            return WasmResult { fuel_used, ..WasmResult::fail(format!("WASM ArrayF64 function returned error status {status}")) };
+        }
+        let out_rows = u32::from_le_bytes(mc.memory[out_ptr..out_ptr + 4].try_into().expect("4 bytes")) as usize;
+        let out_cols = u32::from_le_bytes(mc.memory[out_ptr + 4..out_ptr + 8].try_into().expect("4 bytes")) as usize;
+        let Some(total) = out_rows.checked_mul(out_cols) else {
+            return WasmResult { fuel_used, ..WasmResult::fail("WASM ArrayF64 output dimensions overflow") };
+        };
+        if total == 0 || total > 65_536 {
+            return WasmResult { fuel_used, ..WasmResult::fail("WASM ArrayF64 output dimensions out of range") };
+        }
+        let data_start = out_ptr + 8;
+        let Some(data_end) = total.checked_mul(8).and_then(|n| data_start.checked_add(n)) else {
+            return WasmResult { limit_exceeded: true, fuel_used, ..WasmResult::fail("WASM ArrayF64 output out of memory bounds") };
+        };
+        if data_end > mc.memory.len() {
+            return WasmResult { limit_exceeded: true, fuel_used, ..WasmResult::fail("WASM ArrayF64 output out of memory bounds") };
+        }
+        let mut data = Vec::with_capacity(total);
+        for k in 0..total {
+            let off = data_start + k * 8;
+            let x = f64::from_le_bytes(mc.memory[off..off + 8].try_into().expect("8 bytes"));
+            data.push(Value::num(x));
+        }
+        let first = data.first().and_then(Value::as_f64).unwrap_or(0.0);
+        WasmResult { ok: true, value: first, array: Some(Arc::new(Array::new(out_rows, out_cols, data))), fuel_used, ..Default::default() }
     }
 
     /// A formula call: `module` empty for `=WASM.NAME(...)`, which may also name `MOD.FUNC`.
@@ -982,6 +1104,55 @@ pub mod samples {
         body.extend_from_slice(&[0x7F, 0x0B]);
         module(&[1, 0x60, 2, 0x7E, 0x7E, 1, 0x7E], None, "dec_fee", &body)
     }
+
+    /// `scale2(in_ptr: i32, rows: i32, cols: i32, out_ptr: i32) -> i32` (`ArrayF64` ABI):
+    /// doubles every element of the input matrix and writes `[rows, cols, elem*2...]` at `out_ptr`.
+    pub fn array_scale_two() -> Vec<u8> {
+        // locals: 0=in_ptr, 1=rows, 2=cols, 3=out_ptr; declared: 4=i (i32), 5=n (i32)
+        let mut body: Vec<u8> = vec![
+            0x01, 0x02, 0x7F, // 1 local decl: 2 x i32 (locals 4, 5)
+            // out_ptr[0] = rows
+            0x20, 0x03, 0x20, 0x01, 0x36, 0x02, 0x00, // out_ptr[4] = cols
+            0x20, 0x03, 0x20, 0x02, 0x36, 0x02, 0x04, // n = rows * cols
+            0x20, 0x01, 0x20, 0x02, 0x6C, 0x21, 0x05, // i = 0
+            0x41, 0x00, 0x21, 0x04, // block { loop {
+            0x02, 0x40, 0x03, 0x40, //   br_if 1 (i >= n)
+            0x20, 0x04, 0x20, 0x05, 0x4E, 0x0D, 0x01, //   dst = out_ptr + 8 + i*8
+            0x20, 0x03, 0x41, 0x08, 0x6A, 0x20, 0x04, 0x41, 0x08, 0x6C, 0x6A, //   val = f64.load(in_ptr + i*8) * 2.0
+            0x20, 0x00, 0x20, 0x04, 0x41, 0x08, 0x6C, 0x6A, 0x2B, 0x03, 0x00, 0x44,
+        ];
+        body.extend_from_slice(&2.0f64.to_le_bytes());
+        body.extend_from_slice(&[
+            0xA2, // f64.mul
+            0x39, 0x03, 0x00, // f64.store
+            //   i = i + 1; br 0
+            0x20, 0x04, 0x41, 0x01, 0x6A, 0x21, 0x04, 0x0C, 0x00, // }} return 0
+            0x0B, 0x0B, 0x41, 0x00, 0x0B,
+        ]);
+        module(&[1, 0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F], Some(&[1, 0x00, 2]), "scale2", &body)
+    }
+
+    /// `sum_arr(in_ptr: i32, rows: i32, cols: i32) -> f64` (`ArrayF64` scalar-return ABI):
+    /// sums all elements of an input matrix.
+    pub fn array_sum() -> Vec<u8> {
+        // params: 0=in_ptr, 1=rows, 2=cols; locals: 3=i(i32), 4=n(i32), 5=acc(f64)
+        let mut body: Vec<u8> = vec![
+            0x02, 0x02, 0x7F, 0x01, 0x7C, // 2 decls: 2 x i32 (3,4), 1 x f64 (5)
+            // n = rows * cols
+            0x20, 0x01, 0x20, 0x02, 0x6C, 0x21, 0x04, // i = 0; acc = 0.0
+            0x41, 0x00, 0x21, 0x03, 0x44,
+        ];
+        body.extend_from_slice(&0.0f64.to_le_bytes());
+        body.extend_from_slice(&[
+            0x21, 0x05, // block { loop {
+            0x02, 0x40, 0x03, 0x40, //   br_if 1 (i >= n)
+            0x20, 0x03, 0x20, 0x04, 0x4E, 0x0D, 0x01, //   acc = acc + f64.load(in_ptr + i*8)
+            0x20, 0x05, 0x20, 0x00, 0x20, 0x03, 0x41, 0x08, 0x6C, 0x6A, 0x2B, 0x03, 0x00, 0xA0, 0x21, 0x05, //   i = i + 1; br 0
+            0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03, 0x0C, 0x00, // }} return acc
+            0x0B, 0x0B, 0x20, 0x05, 0x0B,
+        ]);
+        module(&[1, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7C], Some(&[1, 0x00, 2]), "sum_arr", &body)
+    }
 }
 
 #[cfg(test)]
@@ -1049,5 +1220,21 @@ mod tests {
         wb.recalc();
         let v = |a: &str| wb.value_a1("Sheet1", a).display();
         assert_eq!((v("B1"), v("C1"), v("D1"), v("E1"), v("F1")), ("20".into(), "100".into(), "#WASM_LIMIT!".into(), "#WASM!".into(), "#TYPE!".into()));
+    }
+
+    #[test]
+    fn array_abi_passes_and_returns_matrices() {
+        let mut sb = WasmSandbox::default();
+        sb.register_module("scale", &samples::array_scale_two()).unwrap();
+        sb.register_module("sum", &samples::array_sum()).unwrap();
+        let mat = Value::array(Array::new(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].into_iter().map(Value::num).collect()));
+        let r = sb.call("scale", "scale2", std::slice::from_ref(&mat), WasmAbi::ArrayF64, 0);
+        assert!(r.ok, "{:?}", r.error);
+        let arr = r.array.as_ref().expect("2x3 array result");
+        assert_eq!((arr.rows, arr.cols), (2, 3));
+        assert_eq!(arr.at(0, 0).display(), "2");
+        assert_eq!(arr.at(1, 2).display(), "12");
+        let s = sb.call("sum", "sum_arr", &[mat], WasmAbi::ArrayF64, 0);
+        assert!(s.ok && (s.value - 21.0).abs() < 1e-12, "{s:?}");
     }
 }

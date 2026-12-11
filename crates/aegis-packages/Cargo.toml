@@ -1,0 +1,17 @@
+[package]
+name = "aegis-packages"
+description = "AegisSheet third-party packages: ZIP bundle store, Ed25519 signature verification, WASM function packages, and external process packages over JSON-RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-io = { path = "../aegis-io" }
+aegis-security = { path = "../aegis-security" }
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std", "fast"] }
+
+[[test]]
+name = "process_e2e"
+harness = false

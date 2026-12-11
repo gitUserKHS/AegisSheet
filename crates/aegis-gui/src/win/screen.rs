@@ -8,7 +8,7 @@ use super::assist::{self, ID_BORDER_COLOR, ID_PAINTER, ID_TAG_MENU};
 use super::extra;
 use super::form::{form, Field};
 use super::inspect::{self, *};
-use super::menus::{self, cmd, Item, ID_CHART_EDIT, ID_NAV_BACK, ID_NAV_FORWARD};
+use super::menus::{self, cmd, Item, ID_CHART_EDIT, ID_NAV_BACK, ID_NAV_FORWARD, ID_SETTINGS_PACKAGES};
 use super::{act, ask, sys, with};
 use crate::files;
 use crate::model::{parse_area, parse_series_names, parse_size, ChartEdit};
@@ -78,6 +78,7 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
         ID_NAV_BACK | ID_NAV_FORWARD => {
             with(|a| a.navigate(id == ID_NAV_FORWARD));
         }
+        ID_SETTINGS_PACKAGES => edit_packages(hwnd),
         ID_CHART_EDIT => edit_chart(hwnd),
         ID_INSPECTOR => toggle(|a| {
             a.ui.inspector = !a.ui.inspector;
@@ -449,6 +450,54 @@ fn vba_in_excel(hwnd: HWND) {
         Some(Err(e)) => sys::error(hwnd, &format!("복사본을 저장하지 못했습니다:\n{e}")),
         None => {}
     }
+}
+
+/// Settings → Feature Packages: choose a preset profile or toggle individual built-in packages.
+/// Hiding a package only tidies menus and autocomplete; formulas using it still calculate.
+fn edit_packages(hwnd: HWND) {
+    use aegis_core::packages::{FeatureProfile, BUILTIN_PACKAGES};
+    let Some((cur, font, scale)) = with(|a| (a.settings.packages.clone(), a.font, a.scale())) else {
+        return;
+    };
+    let toggleable: Vec<_> = BUILTIN_PACKAGES.iter().filter(|p| !p.always_on).collect();
+    let mut profile_items = vec!["개별 체크 선택 유지".to_string()];
+    for p in FeatureProfile::ALL {
+        profile_items.push(p.label_ko().to_string());
+    }
+    let mut fields = vec![
+        Field::Info("패키지를 끄면 메뉴와 함수 자동 완성에서만 숨겨집니다.\n이미 파일에 있는 수식은 계속 계산되며, 셀 왼쪽 위 주황 표시로 안내됩니다.".into()),
+        Field::Choice { label: "빠른 기능 프로필 (선택 시 아래 체크보다 우선)".into(), items: profile_items, sel: 0 },
+    ];
+    for p in &toggleable {
+        fields.push(Field::Check { label: format!("{} — {}", p.label_ko, p.description_ko), on: cur.is_enabled(p.id) });
+    }
+    if !form(hwnd, "기능 패키지 설정", &mut fields, "적용", font, scale) {
+        return;
+    }
+    let choice = fields[1].choice();
+    let next = if choice > 0 && choice <= FeatureProfile::ALL.len() {
+        FeatureProfile::ALL[choice - 1].package_set()
+    } else {
+        let mut p = cur;
+        for (i, meta) in toggleable.iter().enumerate() {
+            p.set_enabled(meta.id, fields[2 + i].on());
+        }
+        p
+    };
+    with(|a| {
+        a.settings.packages = next;
+        a.apply_packages();
+        if !a.smoke {
+            a.settings.save();
+        }
+        let label = a
+            .settings
+            .packages
+            .matching_profile()
+            .map(|p| p.label_ko().to_string())
+            .unwrap_or_else(|| format!("사용자 지정 ({})", a.settings.packages.to_setting_value()));
+        a.say(format!("기능 패키지 적용: {label}"), false);
+    });
 }
 
 /// After opening or importing: the PII banner lists the columns that look personal.

@@ -245,6 +245,16 @@ impl App {
             let (tx, ty) = (x0 + w - 1.0, y0 + 1.0);
             g.polygon(&[(tx - 7.0, ty), (tx, ty), (tx, ty + 7.0)], 0xDC2626, 1.0);
         }
+        // Top-left marker: blue when showing preserved cached result for a missing package,
+        // amber when a formula uses a function from a hidden package.
+        let sheet_name = self.view.sheet_name();
+        if self.view.wb.missing_package_notice_for_cell(&sheet_name, at).is_some() {
+            let (tx, ty) = (x0 + 1.0, y0 + 1.0);
+            g.polygon(&[(tx, ty), (tx + 7.0, ty), (tx, ty + 7.0)], 0x2563EB, 1.0);
+        } else if !self.view.wb.hidden_packages_for_cell(&sheet_name, at).is_empty() {
+            let (tx, ty) = (x0 + 1.0, y0 + 1.0);
+            g.polygon(&[(tx, ty), (tx + 7.0, ty), (tx, ty + 7.0)], 0xD97706, 1.0);
+        }
     }
 
     /// True when a cell is a title of the AutoFilter (it shows a drop-down button).
@@ -480,6 +490,7 @@ impl App {
                 draw_chart(g, &p, ch, &data, x, y, w, h, self.chart_sel == Some(i));
             }
         }
+        super::packages_ui::paint_bi_dashboard(self, g, &l);
         self.paint_xray(&l);
         self.paint_focus(&l);
         self.paint_tag(&l);
@@ -715,6 +726,10 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
     if n == 0 {
         return;
     }
+    if ch.kind.is_xy() {
+        draw_xy(g, p, ch, d, [x, px0, py0, px1, py1]);
+        return;
+    }
     let stacked = ch.kind == ChartKind::StackedColumn;
     let (mut lo, mut hi) = (0.0f64, 0.0f64);
     if stacked {
@@ -856,7 +871,66 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
                 }
             }
         }
-        ChartKind::Pie | ChartKind::Doughnut => {}
+        ChartKind::Pie | ChartKind::Doughnut | ChartKind::Scatter | ChartKind::ScatterLine => {}
+    }
+}
+
+/// The plot area of an XY chart: both axes are numeric. `area` is [chart left, plot x0, y0, x1, y1].
+fn draw_xy(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, area: [f32; 5]) {
+    let [x, px0, py0, px1, py1] = area;
+    let n = d.x.len().min(5000);
+    let bounds = |values: &mut dyn Iterator<Item = f64>| -> Option<(f64, f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for v in values {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        if hi - lo <= 0.0 {
+            (lo, hi) = (lo - 0.5, hi + 0.5);
+        }
+        let step = nice_step((hi - lo) / 5.0);
+        Some(((lo / step).floor() * step, (hi / step).ceil() * step, step))
+    };
+    let Some((xlo, xhi, xstep)) = bounds(&mut d.x.iter().take(n).flatten().copied()) else { return };
+    let Some((ylo, yhi, ystep)) = bounds(&mut d.series.iter().flat_map(|s| s.1.iter().take(n).flatten().copied())) else { return };
+    let xpos = |v: f64| px0 + ((v - xlo) / (xhi - xlo)) as f32 * (px1 - px0);
+    let ypos = |v: f64| py1 - ((v - ylo) / (yhi - ylo)) as f32 * (py1 - py0);
+    let ticks = |lo: f64, hi: f64, step: f64| (0..50).map(move |i| lo + step * i as f64).take_while(move |t| *t <= hi + step * 0.5);
+    for t in ticks(ylo, yhi, ystep) {
+        let pos = ypos(t);
+        if ch.grid {
+            g.line(px0, pos, px1, pos, p.grid, 1.0);
+        }
+        g.text(&tick_label(t), Font::UiRight, x + 2.0, pos - 9.0, px0 - 6.0, pos + 9.0, p.muted);
+    }
+    for t in ticks(xlo, xhi, xstep) {
+        let pos = xpos(t);
+        if ch.grid {
+            g.line(pos, py0, pos, py1, p.grid, 1.0);
+        }
+        g.text(&tick_label(t), Font::UiCenter, pos - 30.0, py1 + 2.0, pos + 30.0, py1 + 20.0, p.muted);
+    }
+    g.line(px0, ypos(0.0f64.clamp(ylo, yhi)), px1, ypos(0.0f64.clamp(ylo, yhi)), p.strong, 1.0);
+    g.line(xpos(0.0f64.clamp(xlo, xhi)), py0, xpos(0.0f64.clamp(xlo, xhi)), py1, p.strong, 1.0);
+    for (j, s) in d.series.iter().enumerate() {
+        let color = SERIES_COLORS[j % SERIES_COLORS.len()];
+        let pts: Vec<(f32, f32, f64)> = d.x.iter().zip(&s.1).take(n).filter_map(|(a, b)| Some((xpos((*a)?), ypos((*b)?), (*b)?))).collect();
+        if ch.kind == ChartKind::ScatterLine {
+            for w2 in pts.windows(2) {
+                g.line(w2[0].0, w2[0].1, w2[1].0, w2[1].1, color, 2.0);
+            }
+        }
+        if ch.kind == ChartKind::Scatter || pts.len() <= 30 {
+            for pt in &pts {
+                g.circle(pt.0, pt.1, 3.0, color);
+                if ch.labels && pts.len() <= 30 {
+                    g.text(&tick_label(pt.2), Font::UiCenter, pt.0 - 30.0, pt.1 - 20.0, pt.0 + 30.0, pt.1 - 2.0, p.text);
+                }
+            }
+        }
     }
 }
 

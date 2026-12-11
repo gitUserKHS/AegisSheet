@@ -7,4 +7,3 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-aegis-stem = { path = "../aegis-stem" }

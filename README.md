@@ -1,7 +1,7 @@
 # AegisSheet
 
 **AegisSheet**는 엑셀처럼 쓰면서도 엑셀이 못 하는 것(정확한 계산, 단위 검사, 열 단위 암호화, 변경 기록, AI 제안 검토, 과학·공학·경제 계산)을 더한 Windows 데스크톱 스프레드시트입니다.
-2.0부터 전부 Rust로 작성했습니다. 계산 엔진·파일 입출력·보안·MCP 서버·명령줄 도구는 Rust 표준 라이브러리만 쓰고, 데스크톱 앱(Direct2D/DirectWrite)은 Microsoft의 `windows` 크레이트만 씁니다. 암호화는 운영체제 라이브러리(Windows CNG, Linux·macOS의 OpenSSL libcrypto)를 씁니다. Linux·macOS에서는 데스크톱 앱 없이 명령줄 도구와 MCP 서버를 씁니다.
+2.0부터 전부 Rust로 작성했습니다. 계산 엔진·파일 입출력·보안은 Rust 표준 라이브러리만 쓰고, 데스크톱 앱(Direct2D/DirectWrite)은 Microsoft의 `windows` 크레이트를 씁니다. 데이터베이스·통계·행렬 패키지는 SQLite 등 공개 라이브러리를 씁니다([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). 암호화는 운영체제 라이브러리(Windows CNG, Linux·macOS의 OpenSSL libcrypto)를 씁니다. Linux·macOS에서는 데스크톱 앱 없이 명령줄 도구와 MCP 서버를 씁니다.
 
 ---
 
@@ -61,10 +61,11 @@
 | 시나리오·병합 | **검토 → 새 시나리오 / 시나리오 전환 / 시나리오 병합**, **통합 문서 3방향 병합**(충돌은 셀마다 내 값/가져온 값 선택). |
 | AI 초안 검토 | **검토 → AI 초안 검토** 또는 검사기의 **AI 제안** 탭: 바뀌는 셀과 다시 계산되는 셀을 보고, 체크 목록에서 고른 셀만 또는 전체를 승인하거나 거절합니다. |
 | WASM 사용자 함수 | **파일 → WASM 사용자 함수 불러오기**로 `.wasm`을 등록하고 `=WASM("모듈", "함수", A1)`로 부릅니다. |
+| 기능 패키지·외부 확장 | **설정 → 기능 패키지**에서 프로필(**기본**·**연구**·**사무**·**전체**)을 전환해 메뉴·자동 완성을 정리합니다(계산은 막지 않으며 패키지 없는 PC에서도 캐시 값과 `extensions` 데이터가 보존됩니다). 내장 **계량경제(`ECON.*`)**, **Access 방식 데이터베이스**(`데이터 → 관계형 데이터베이스`: `.accdb/.mdb`·SQLite 가져오기, SQL·크로스탭, 폼·보고서), **Stata 명령 창**과 **MATLAB 명령 창**(`데이터` 메뉴, `STATA.RUN`·`MATLAB.EVAL`), **BI 대시보드(`데이터 → BI 대시보드`)**와 **설정 → 외부 패키지 설치 및 관리**(Ed25519 서명 WASM·외부 프로세스 패키지)를 지원합니다. 자세한 내용은 [docs/PACKAGES.md](docs/PACKAGES.md) 참고. |
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y` — 편집, 서식, 정렬, 행·열·시트 편집, 피벗, 가져오기를 모두 되돌립니다. 암호화·키 잠금 뒤에는 평문이 남지 않도록 되돌리기 기록을 비웁니다. |
 | 자동 저장 | 저장하지 않은 문서를 5분마다 복구용으로 저장하고, 비정상 종료 뒤 다음 실행에서 복구를 묻습니다. |
 
-### 지원 함수 (스프레드시트 함수 231개 + STEM 함수 63개)
+### 지원 함수 (스프레드시트 함수 231개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
 
 - **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
@@ -126,9 +127,17 @@
 ## 명령줄 도구 (`aegis_cli.exe`, 빌드 이름 `aegis`)
 
 ```powershell
-aegis_cli.exe template stem                          # 4시트 STEM 모형
+aegis_cli.exe template stem                          # 4시트 STEM 모형 (db, bi 템플릿도 지원)
 aegis_cli.exe eval "=EIGEN({2,1;1,3})"               # 수식 하나 계산
+aegis_cli.exe eval "=ECON.HPFILTER({10;12;15;14;18;22}, 100)"
 aegis_cli.exe convert data.xlsx data.aegis           # 형식 변환 (.aegis .xlsx .xlsm .csv .jsonl)
+aegis_cli.exe db import shop.accdb --output shop.aegis   # Access·SQLite 파일 가져오기
+aegis_cli.exe db query shop.aegis "SELECT TOP 5 * FROM Orders ORDER BY amount DESC"
+aegis_cli.exe db check db.aegis                      # DB 관계 무결성 검사 (write, make-table, group-report, export 지원)
+aegis_cli.exe stata analysis.do --book data.xlsx     # Stata 문법 do 파일 실행
+aegis_cli.exe matlab script.m --book data.xlsx       # MATLAB 문법 스크립트 실행
+aegis_cli.exe bi refresh bi.aegis --slicer region --select 서울
+aegis_cli.exe pkg list                               # 제3자 WASM/프로세스 패키지 관리 (install, keygen, trust)
 aegis_cli.exe pii data.aegis                         # 개인정보 열 찾기
 aegis_cli.exe validate-schema schema.json data.csv --output checked.aegis
 aegis_cli.exe merge base.aegis ours.aegis theirs.aegis --output merged.aegis
@@ -140,7 +149,7 @@ aegis_cli.exe bench                                  # 200만 행 벤치마크
 
 ## AI(MCP) 연결
 
-`aegis_mcp_server.exe`(빌드 이름 `aegis-mcp`)는 MCP(JSON-RPC 2.0) 서버입니다. 처음 연결한 AI도 바로 쓸 수 있도록 연결할 때 사용 요령(`instructions`)을 보내고, 안내 도구 `get_guide`(주소 쓰는 법, 초안 승인 규칙, 도구별 용도, STEM 수식 작성법 — [docs/AI_GUIDE.md](docs/AI_GUIDE.md)와 같은 내용, 리소스 `aegis://guide`), `list_functions`(함수 목록·분류·검색), `describe_function`(인수, 검증된 예제와 그 결과), `try_formula`(빈 연습용 통합 문서에서 수식을 계산하고 실패 이유까지 반환)를 맨 앞에 둡니다. 통합 문서 도구: 스키마·범위 읽기, SQL, `tidy_sheet`, `import_xlsx`, `simulate_proposal`, `propose_batch_patch`, `get_staging_diff`, `inspect_dag`, `inspect_formula_lineage`, `debug_formula`, `get_scientific_briefing`(열 프로파일·이상치·상관관계, 암호화 열은 `****`), `list_audit_log`, `run_wasm_udf`.
+`aegis_mcp_server.exe`(빌드 이름 `aegis-mcp`)는 MCP(JSON-RPC 2.0) 서버입니다. 처음 연결한 AI도 바로 쓸 수 있도록 연결할 때 사용 요령(`instructions`)을 보내고, 안내 도구 `get_guide`(주소 쓰는 법, 초안 승인 규칙, 도구별 용도, STEM 수식 작성법 — [docs/AI_GUIDE.md](docs/AI_GUIDE.md)와 같은 내용, 리소스 `aegis://guide`), `list_functions`(함수 목록·분류·검색), `describe_function`(인수, 검증된 예제와 그 결과), `try_formula`(빈 연습용 통합 문서에서 수식을 계산하고 실패 이유까지 반환)를 맨 앞에 둡니다. 통합 문서 도구: 스키마·범위 읽기, SQL, `tidy_sheet`, `import_xlsx`, `simulate_proposal`, `propose_batch_patch`, `get_staging_diff`, `inspect_dag`, `inspect_formula_lineage`, `debug_formula`, `get_scientific_briefing`(열 프로파일·이상치·상관관계, 암호화 열은 `****`), `list_audit_log`, `run_wasm_udf`, `db_query`, `db_write`(초안), `run_stata`·`run_matlab`(파일 접근 없음, 셀 변경은 초안).
 
 - **열린 창에 연결**: 데스크톱 앱의 **검토 → AI 에이전트 연결 (MCP 파이프)**를 켜고 **MCP 설정 JSON 복사**로 설정을 복사합니다. 에이전트는 창에 열린 통합 문서를 보고, 바꾸자는 내용은 **검토 → AI 초안 검토**에 쌓입니다(`Ctrl+Z`로 한 번에 되돌릴 수 있음). 이 설정은 그 창의 프로세스에 연결되므로 앱을 다시 시작하면 다시 복사합니다.
 - **파일에 연결**: 아래처럼 `--file`로 문서를 지정하면 서버가 직접 열고 변경과 초안을 그 파일에 저장합니다. `--auto-approve`를 더하면 제안이 검사를 통과하는 즉시 반영되고, `--read-only`, `--sheets A,B`, `--max-cells N`으로 범위를 좁힙니다.
@@ -158,7 +167,7 @@ aegis_cli.exe bench                                  # 200만 행 벤치마크
 
 ## 빌드 & 테스트
 
-[Rust](https://rustup.rs) 1.80 이상이 필요합니다.
+[Rust](https://rustup.rs) 1.87 이상과 C 컴파일러(내장 SQLite 빌드용: Windows는 Visual Studio Build Tools, Linux·macOS는 gcc·clang)가 필요합니다.
 
 ```powershell
 cargo test --workspace

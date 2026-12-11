@@ -97,6 +97,7 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
         false,
         &[
             ("스프레드시트 (*.aegis; *.xlsx; *.xlsm; *.csv; *.jsonl)", "*.aegis;*.xlsx;*.xlsm;*.csv;*.jsonl;*.ndjson"),
+            ("데이터베이스 (*.accdb; *.mdb; *.sqlite; *.db)", "*.accdb;*.mdb;*.sqlite;*.sqlite3;*.db"),
             ("AegisSheet (*.aegis)", "*.aegis"),
             ("Excel (*.xlsx; *.xlsm)", "*.xlsx;*.xlsm"),
             ("CSV (*.csv)", "*.csv"),
@@ -209,7 +210,7 @@ pub fn prompt(owner: HWND, title: &str, label: &str, initial: &str, password: bo
         let _ = SetFocus(edit);
         SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
         let mut msg = MSG::default();
-        while !PROMPT.with(|p| p.borrow().as_ref().map_or(true, |p| p.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !PROMPT.with(|p| p.borrow().as_ref().is_none_or(|p| p.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_KEYDOWN && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize) {
                 let id = if msg.wParam.0 == VK_RETURN.0 as usize { ID_OK } else { ID_CANCEL };
                 SendMessageW(dlg, WM_COMMAND, WPARAM(id), LPARAM(0));
@@ -272,7 +273,7 @@ pub fn show_text(owner: HWND, title: &str, text: &str, font: windows::Win32::Gra
         let _ = SetFocus(edit);
         SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
         let mut msg = MSG::default();
-        while !PROMPT.with(|p| p.borrow().as_ref().map_or(true, |p| p.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !PROMPT.with(|p| p.borrow().as_ref().is_none_or(|p| p.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_KEYDOWN && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize) {
                 SendMessageW(dlg, WM_COMMAND, WPARAM(ID_CANCEL), LPARAM(0));
                 continue;

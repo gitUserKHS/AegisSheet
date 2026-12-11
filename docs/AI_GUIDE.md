@@ -60,6 +60,10 @@ convergence...), `#REF!`, `#NAME?` (unknown function or name), `#DIV/0!`, `#N/A`
 | `tidy_sheet` | normalize a messy report into a tidy table (`dry_run: true` first) | yes (new sheets) |
 | `import_xlsx` | add the sheets of an Excel file | yes |
 | `run_wasm_udf` | call a sandboxed WebAssembly function (if allowed) | no |
+| `db_query` | full SQL `SELECT` / saved / crosstab / parameter query over database tables | no |
+| `db_write` | one `INSERT`, `UPDATE` or `DELETE`, integrity-checked, as a draft | draft / yes |
+| `run_stata` | Stata-syntax commands on the sheets (summaries, regressions, data steps) | draft / yes |
+| `run_matlab` | a MATLAB-syntax script (matrices, fitting, ODEs, FFT) | draft / yes |
 
 The capability token can make the session read-only, limit the sheets you see and cap the number
 of cells per proposal (default 100). A refused call says why; ask the person instead of retrying
@@ -81,6 +85,27 @@ propose_batch_patch {"description":"Raise alpha to 1.2 to test faster prey growt
 
 Tell the person what you proposed and that it waits for their approval
 (desktop app menu **검토 > AI 초안 검토**, or the *AI 제안* tab of the inspector panel).
+
+### Database queries and scripts
+
+```text
+get_schema {}                                  -> "database": tables, keys, saved queries
+db_query {"sql":"SELECT region, SUM(amount) AS total FROM Orders GROUP BY region"}
+db_query {"sql":"SELECT * FROM Orders WHERE amount > :min", "parameters":{"min":1000}}
+db_write {"sql":"UPDATE Orders SET amount = amount + 1 WHERE id = 1", "rationale":"..."}
+run_stata {"sheet":"Data", "code":"summarize\nregress y x1 x2, robust"}
+run_matlab {"sheet":"Data", "code":"A = readmatrix('Data!A2:B20'); p = polyfit(A(:,1), A(:,2), 1)"}
+```
+
+- A database table is a sheet with a header row. Access SQL forms (`TOP n`, `#date#`, `&`,
+  `TRANSFORM ... PIVOT`, `Nz`, `Mid`, `Format`) work in `db_query`.
+- Scripts run without file access. They never edit the workbook directly: writes to cells of
+  existing sheets become one draft; new sheets, charts and column renames a script would make are only
+  reported.
+  A script that stops with an error changes nothing.
+- `run_stata` and `run_matlab` are refused when the token is limited to some sheets. Encrypted
+  columns are not loaded.
+- Each `run_stata` / `run_matlab` call starts a fresh session: send the whole script at once.
 
 ## 5. STEM functions
 
@@ -147,3 +172,27 @@ About 230 Excel-compatible functions (`SUM`, `XLOOKUP`, `FILTER`, `LET`, `LAMBDA
 AegisSheet additions: `CONVERT_FX(amount, "USD", "KRW", [date])` uses the workbook's
 exchange-rate table, and `=WASM("module", "function", args...)` calls a registered WebAssembly
 function.
+
+## 7. Modular packages (Economics, DB, BI, Stata, MATLAB, WASM)
+
+AegisSheet organizes domain functions into modular packages backed by a unified `FunctionRegistry`.
+Call `list_functions` with `category` set to a package ID (`stem`, `econ`, `db`, `bi`, `stata`,
+`matlab`) or a category name, and use `describe_function` / `try_formula` to inspect and test any function:
+
+- **Economics (`econ`, 11 functions)**: `ECON.ARIMA`, `ECON.ADF`, `ECON.KPSS`, `ECON.REGRESS_HC`
+  (HC0–HC3), `ECON.REGRESS_CLUSTER`, `ECON.PANEL_FE` (1-way & 2-way unbalanced), `ECON.HPFILTER`,
+  `ECON.LAG`, `ECON.DIFF`, `ECON.ACF`, `ECON.PACF`.
+- **Database (`db`, 7 functions)**: `DB.LOOKUP`, `DB.COUNT`, `DB.SUM`, `DB.EXISTS`,
+  `DB.UNIQUE_CHECK`, `DB.SQL`, `DB.CROSSTAB`. Relational schemas (PK/FK/types) and saved queries
+  live in `Workbook.extensions["db"]` and show under `database` in `get_schema`.
+- **Stata (`stata`)**: `STATA.RUN(range, "command")` and the tool `run_stata`.
+- **MATLAB (`matlab`)**: `MATLAB.EVAL(code, x1, ...)` and the tool `run_matlab`.
+- **BI (`bi`, 6 functions)**: `BI.GROWTH`, `BI.SHARE`, `BI.KPI_STATUS`, `BI.FILTERED_SUM`,
+  `BI.FILTERED_AVG`, `BI.FILTERED_COUNT`. Dashboard KPI cards and multi-chart slicers live in
+  `Sheet.extensions["bi"]`.
+- **Third-party packages**: installed WASM packages register their functions directly in the
+  registry (sandboxed with fuel/memory limits; zero file/network access), and their
+  `docs/README.md` sections are automatically appended to `get_guide`.
+- **Feature profiles**: starting `aegis-mcp` with `--packages` / `--profile` (`basic`, `research`,
+  `office`, `all`) hides disabled packages from `list_functions` while still allowing formulas in
+  existing workbooks to calculate cleanly.

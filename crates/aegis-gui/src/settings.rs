@@ -2,6 +2,7 @@
 //! (%LOCALAPPDATA%\AegisSheet\settings.txt, recent.txt and recovery\recovery-<pid>.aegis + .txt),
 //! so an installed copy keeps them when it is upgraded to this app.
 
+use aegis_core::packages::PackageSet;
 use std::path::{Path, PathBuf};
 
 pub const MAX_RECENT: usize = 10;
@@ -37,13 +38,24 @@ pub struct Settings {
     pub inspector: bool,
     pub inspector_ratio: f32,
     pub kpi_bar: bool,
+    /// Enabled (visible) feature packages; saved as `packages=core,stem,...`
+    pub packages: PackageSet,
     /// lines this app does not use, written back unchanged
     other: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { dark: false, auto_update: true, zoom: 1.0, inspector: false, inspector_ratio: 0.66, kpi_bar: false, other: Vec::new() }
+        Settings {
+            dark: false,
+            auto_update: true,
+            zoom: 1.0,
+            inspector: false,
+            inspector_ratio: 0.66,
+            kpi_bar: false,
+            packages: PackageSet::default(),
+            other: Vec::new(),
+        }
     }
 }
 
@@ -66,6 +78,8 @@ impl Settings {
                         s.zoom = z.clamp(0.5, 3.0);
                     } else if let Some(r) = num("inspector_ratio=") {
                         s.inspector_ratio = r.clamp(0.30, 0.88);
+                    } else if let Some(p) = l.strip_prefix("packages=") {
+                        s.packages = PackageSet::parse(p);
                     } else {
                         s.other.push(l);
                     }
@@ -83,6 +97,7 @@ impl Settings {
             if self.inspector { "inspector=open" } else { "inspector=closed" }.to_string(),
             format!("inspector_ratio={}", self.inspector_ratio),
             if self.kpi_bar { "kpi_bar=on" } else { "kpi_bar=off" }.to_string(),
+            format!("packages={}", self.packages.to_setting_value()),
         ];
         lines.extend(self.other.iter().cloned());
         write_lines(file, &lines)
@@ -205,6 +220,11 @@ mod tests {
         assert!(t.contains("inspector=open") && t.contains("other=1") && t.contains("zoom=1.2") && t.starts_with("theme=dark"));
         assert_eq!(Settings::load_from(&f).zoom, 1.2);
         assert_eq!(Settings::load_from(&d.join("missing.txt")), Settings::default());
+        std::fs::write(&f, "packages=core,stem\n").unwrap();
+        let p = Settings::load_from(&f);
+        assert!(p.packages.is_enabled("core") && p.packages.is_enabled("stem") && !p.packages.is_enabled("db"));
+        p.save_to(&f).unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().contains("packages=core,stem"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

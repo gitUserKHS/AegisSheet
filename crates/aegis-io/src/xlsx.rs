@@ -52,6 +52,19 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// How cells whose formulas invoke non-core package functions (e.g. `ODE.SOLVE`, `ECON.ARIMA`)
+/// are exported to Excel, which would otherwise show `#NAME?` on recalculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PackageFormulaExport {
+    /// Export formulas as-is alongside cached values (backward compatible).
+    #[default]
+    KeepFormula,
+    /// Export package-function cells as static values and store the original formula in a cell note.
+    ValuesWithNotes,
+    /// Export package-function cells as static values and list all original formulas in a hidden `_AegisFormulas` sheet.
+    ValuesWithHiddenSheet,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     /// Write the plaintext of unlocked encrypted columns (otherwise they are left out)
@@ -60,11 +73,18 @@ pub struct ExportOptions {
     pub header_row_for_named_columns: bool,
     /// .xlsm: macro-enabled workbook with its VBA project
     pub macro_enabled: bool,
+    /// Strategy for formulas referencing non-core packages
+    pub package_formulas: PackageFormulaExport,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { include_decrypted: false, header_row_for_named_columns: true, macro_enabled: false }
+        ExportOptions {
+            include_decrypted: false,
+            header_row_for_named_columns: true,
+            macro_enabled: false,
+            package_formulas: PackageFormulaExport::KeepFormula,
+        }
     }
 }
 
@@ -73,7 +93,7 @@ fn to_hex(b: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
@@ -1026,8 +1046,12 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     let mut sheet_rels: Vec<Option<String>> = Vec::new();
     let mut sst = Sst { list: Vec::new(), index: HashMap::new(), refs: 0 };
     let mut sheet_xml: Vec<String> = Vec::new();
+    let mut sheet_meta: Vec<(String, bool)> = Vec::new();
+    // (sheet, a1, packages, formula) recorded when `ValuesWithHiddenSheet` is active
+    let mut hidden_formulas: Vec<(String, String, String, String)> = Vec::new();
     for sh in wb.sheets() {
         let mut cells: BTreeMap<(u64, u32), String> = BTreeMap::new();
+        let mut extra_notes: BTreeMap<CellCoord, String> = sh.look.notes.clone();
         let mut skipped_enc = 0u64;
         let header_row = header_sheets.contains(&sh.name);
         for (at, cell) in sh.cells() {
@@ -1041,7 +1065,29 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 continue;
             }
             let is_formula = cell.input.starts_with('=') && cell.input.len() > 1;
-            let xml = match (&cell.spill, is_formula) {
+            let pkg_ids =
+                if is_formula && opts.package_formulas != PackageFormulaExport::KeepFormula { wb.packages_for_cell(&sh.name, *at) } else { Vec::new() };
+            let flatten_pkg = !pkg_ids.is_empty();
+            if flatten_pkg {
+                let pkg_list = pkg_ids.join(", ");
+                match opts.package_formulas {
+                    PackageFormulaExport::ValuesWithNotes => {
+                        let note_line = format!("AegisSheet 수식 ({pkg_list}): {}", cell.input);
+                        extra_notes
+                            .entry(*at)
+                            .and_modify(|existing| {
+                                existing.push('\n');
+                                existing.push_str(&note_line);
+                            })
+                            .or_insert(note_line);
+                    }
+                    PackageFormulaExport::ValuesWithHiddenSheet => {
+                        hidden_formulas.push((sh.name.clone(), at.to_a1(), pkg_list, cell.input.clone()));
+                    }
+                    PackageFormulaExport::KeepFormula => {}
+                }
+            }
+            let xml = match (&cell.spill, is_formula && !flatten_pkg) {
                 (Some(arr), true) => {
                     let end = CellCoord::new(at.row + arr.rows as u64 - 1, at.col + arr.cols as u32 - 1);
                     for r in 0..arr.rows {
@@ -1058,8 +1104,23 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                     }
                     cell_xml(*at, arr.at(0, 0), Some((&cell.input, Some(format!("{}:{}", at.to_a1(), end.to_a1())))), sh.look.style(*at), &mut styles, &mut sst)
                 }
-                (_, true) => cell_xml(*at, &cell.value, Some((&cell.input, None)), sh.look.style(*at), &mut styles, &mut sst),
-                _ => cell_xml(*at, &cell.value, None, sh.look.style(*at), &mut styles, &mut sst),
+                (Some(arr), false) => {
+                    for r in 0..arr.rows {
+                        for c in 0..arr.cols {
+                            if r + c == 0 {
+                                continue;
+                            }
+                            let p = CellCoord::new(at.row + r as u64, at.col + c as u32);
+                            let x = cell_xml(p, arr.at(r, c), None, sh.look.style(p), &mut styles, &mut sst);
+                            if !x.is_empty() {
+                                cells.insert((p.row, p.col), x);
+                            }
+                        }
+                    }
+                    cell_xml(*at, arr.at(0, 0), None, sh.look.style(*at), &mut styles, &mut sst)
+                }
+                (None, true) => cell_xml(*at, &cell.value, Some((&cell.input, None)), sh.look.style(*at), &mut styles, &mut sst),
+                (None, false) => cell_xml(*at, &cell.value, None, sh.look.style(*at), &mut styles, &mut sst),
             };
             if !xml.is_empty() {
                 cells.insert((at.row, at.col), xml);
@@ -1194,13 +1255,13 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 r#"<Override PartName="/xl/drawings/drawing{drawings}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#
             ));
         }
-        if !look.notes.is_empty() {
+        if !extra_notes.is_empty() {
             notes += 1;
             x.push_str(r#"<legacyDrawing r:id="rIdV1"/>"#);
             rel.push_str(&xlsx_extra::rel("rIdC1", "comments", &format!("../comments{notes}.xml")));
             rel.push_str(&xlsx_extra::rel("rIdV1", "vmlDrawing", &format!("../drawings/vmlDrawing{notes}.vml")));
-            extra_files.push((format!("xl/comments{notes}.xml"), xlsx_extra::comments_xml(&look.notes)));
-            extra_files.push((format!("xl/drawings/vmlDrawing{notes}.vml"), xlsx_extra::notes_vml(&look.notes, notes)));
+            extra_files.push((format!("xl/comments{notes}.xml"), xlsx_extra::comments_xml(&extra_notes)));
+            extra_files.push((format!("xl/drawings/vmlDrawing{notes}.vml"), xlsx_extra::notes_vml(&extra_notes, notes)));
             extra_types.push_str(&format!(
                 r#"<Override PartName="/xl/comments{notes}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>"#
             ));
@@ -1208,6 +1269,34 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         sheet_rels.push(if rel.is_empty() { None } else { Some(xlsx_extra::rels_doc(&rel)) });
         x.push_str("</worksheet>");
         sheet_xml.push(x);
+        sheet_meta.push((sh.name.clone(), false));
+    }
+
+    if !hidden_formulas.is_empty() {
+        // Replace any pre-existing `_AegisFormulas` sheet so round-trip exports never emit duplicate sheet names
+        if let Some(pos) = sheet_meta.iter().position(|(name, _)| name.eq_ignore_ascii_case("_AegisFormulas")) {
+            sheet_meta.remove(pos);
+            sheet_xml.remove(pos);
+            sheet_rels.remove(pos);
+        }
+        let mut hx = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        let mut write_row = |row_idx: u64, vals: [&str; 4]| {
+            hx.push_str(&format!(r#"<row r="{}">"#, row_idx + 1));
+            for (c, v) in vals.iter().enumerate() {
+                hx.push_str(&cell_xml(CellCoord::new(row_idx, c as u32), &Value::text(*v), None, None, &mut styles, &mut sst));
+            }
+            hx.push_str("</row>");
+        };
+        write_row(0, ["Sheet", "Cell", "Package", "Formula"]);
+        for (i, (s_name, a1, pkg, form)) in hidden_formulas.iter().enumerate() {
+            write_row((i + 1) as u64, [s_name, a1, pkg, form]);
+        }
+        hx.push_str("</sheetData></worksheet>");
+        sheet_xml.push(hx);
+        sheet_rels.push(None);
+        sheet_meta.push(("_AegisFormulas".to_string(), true));
     }
 
     let n = sheet_xml.len();
@@ -1218,8 +1307,9 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         wbx.push_str(&format!(r#"<workbookPr codeName="{}"/>"#, escape(&cn, true)));
     }
     wbx.push_str("<bookViews><workbookView/></bookViews><sheets>");
-    for (i, sh) in wb.sheets().iter().enumerate() {
-        wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#, escape(&sh.name, true), i + 1, i + 1));
+    for (i, (name, hidden)) in sheet_meta.iter().enumerate() {
+        let state = if *hidden { r#" state="hidden""# } else { "" };
+        wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, escape(name, true), i + 1, state, i + 1));
     }
     wbx.push_str("</sheets>");
     let mut names: Vec<String> = wb
@@ -1491,5 +1581,36 @@ mod tests {
         assert_eq!(back.value_a1("Pivot", "B2").display(), "17");
         assert_eq!(extra_str(&back.extras, "vba_project").as_deref(), Some("d0cf11e0"));
         assert_eq!(extra_str(&back.extras, "code_name").as_deref(), Some("ThisWorkbook"));
+    }
+
+    #[test]
+    fn package_formulas_export_as_values_with_notes_or_hidden_sheet() {
+        let mut wb = Workbook::with_registry(aegis_stem_fns::registry_with_stem());
+        wb.set_a1("Sheet1", "A1", "=MDETERM({4,7;2,6})").unwrap();
+        wb.set_a1("Sheet1", "B1", "=A1*2").unwrap();
+        wb.recalc();
+
+        let (bytes_notes, _) = export(&wb, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithNotes, ..Default::default() }).unwrap();
+        let (back_notes, _) = import(&bytes_notes, &ImportOptions::default()).unwrap();
+        // A1 exported as static value 10 (no formula that Excel would fail with #NAME?), formula kept in note; B1 keeps Excel formula
+        assert_eq!(back_notes.value_a1("Sheet1", "A1").display(), "10");
+        assert_eq!(back_notes.input("Sheet1", CellCoord::from_a1("A1").unwrap()), Some("10"));
+        assert!(back_notes.sheet("Sheet1").unwrap().look.notes.get(&CellCoord::from_a1("A1").unwrap()).is_some_and(|n| n.contains("=MDETERM(")));
+        assert_eq!(back_notes.input("Sheet1", CellCoord::from_a1("B1").unwrap()), Some("=A1*2"));
+
+        let (bytes_sheet, _) = export(&wb, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithHiddenSheet, ..Default::default() }).unwrap();
+        let (back_sheet, _) = import(&bytes_sheet, &ImportOptions::default()).unwrap();
+        assert_eq!(back_sheet.value_a1("Sheet1", "A1").display(), "10");
+        assert_eq!(back_sheet.input("Sheet1", CellCoord::from_a1("A1").unwrap()), Some("10"));
+        assert!(back_sheet.sheet("_AegisFormulas").is_some());
+        assert_eq!(back_sheet.value_a1("_AegisFormulas", "D2").display(), "=MDETERM({4,7;2,6})");
+
+        // Re-exporting a workbook that already contains `_AegisFormulas` must not duplicate the sheet
+        let mut wb_dup = wb.clone();
+        wb_dup.add_sheet("_AegisFormulas").unwrap();
+        let (bytes_dup, _) = export(&wb_dup, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithHiddenSheet, ..Default::default() }).unwrap();
+        let (back_dup, _) = import(&bytes_dup, &ImportOptions::default()).unwrap();
+        let count = back_dup.sheets().iter().filter(|s| s.name == "_AegisFormulas").count();
+        assert_eq!(count, 1, "expected exactly 1 _AegisFormulas sheet");
     }
 }

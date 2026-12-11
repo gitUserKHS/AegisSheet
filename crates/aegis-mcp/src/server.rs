@@ -8,7 +8,8 @@
 use crate::gatekeeper::{error_obj, obj, s, CapabilityToken, CellPatch, Gatekeeper};
 use crate::help;
 use aegis_core::json::Json;
-use aegis_core::CellCoord;
+use aegis_core::value::parse_input;
+use aegis_core::{CellCoord, Value};
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
 
@@ -72,6 +73,28 @@ fn patch_array(desc: &str) -> Json {
     arr
 }
 
+/// The `params` object of the db tools, typed like cell input.
+fn parameters(args: &Json) -> Result<Vec<(String, Value)>, String> {
+    match args.get("params") {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Obj(items)) => items
+            .iter()
+            .map(|(k, v)| {
+                let value = match v {
+                    Json::Null => Value::Empty,
+                    Json::Bool(b) => Value::Bool(*b),
+                    Json::Int(i) => Value::int(*i),
+                    Json::Num(x) => Value::num(*x),
+                    Json::Str(t) => parse_input(t),
+                    _ => return Err(format!("parameter '{k}' must be a number, string, boolean or null")),
+                };
+                Ok((k.clone(), value))
+            })
+            .collect(),
+        Some(_) => Err("'params' must be an object of name: value".into()),
+    }
+}
+
 pub fn tools_list() -> Json {
     let sheet_cell = || vec![("sheet", prop("string", "Sheet name")), ("cell", prop("string", "A1 coordinate (e.g. E1)"))];
     let mut lineage = sheet_cell();
@@ -87,23 +110,23 @@ pub fn tools_list() -> Json {
         ),
         tool(
             "list_functions",
-            "Lists the formula functions: the 62 STEM functions (science, engineering, finance, statistics) with signatures, and the ~230 Excel-compatible spreadsheet functions. Filter by category or a search word.",
+            "Lists the formula functions across visible packages: STEM (62), Economics (11), DB (5), BI (6), installed WASM packages, and ~230 Excel-compatible spreadsheet functions. Filter by category, package ID, or a search word.",
             vec![
                 (
                     "category",
                     prop(
                         "string",
-                        "Optional: linear algebra, differential equations, Monte Carlo, finance, optimization, calculus, sensitivity, statistics, structures, or spreadsheet",
+                        "Optional: package ID (stem, econ, db, bi) or category (linear algebra, differential equations, Monte Carlo, finance, optimization, calculus, sensitivity, statistics, structures, Econometrics, Database, BI, or spreadsheet)",
                     ),
                 ),
-                ("search", prop("string", "Optional: keep names or signatures containing this text, e.g. ODE, lookup, option")),
+                ("search", prop("string", "Optional: keep names or signatures containing this text, e.g. ODE, ECON, DB, BI, lookup")),
             ],
             &[],
         ),
         tool(
             "describe_function",
-            "Explains one function: signature (optional arguments in [brackets]), category, what it returns, and for STEM functions a tested example formula together with that example's actual result.",
-            vec![("name", prop("string", "Function name, e.g. ODE.SOLVE, MC.SIM, OPTIMIZE, XLOOKUP"))],
+            "Explains one function: signature (optional arguments in [brackets]), package, category, what it returns, and for package functions a tested example formula together with that example's actual result.",
+            vec![("name", prop("string", "Function name, e.g. ODE.SOLVE, ECON.ARIMA, DB.LOOKUP, BI.GROWTH, XLOOKUP"))],
             &["name"],
         ),
         tool(
@@ -145,6 +168,45 @@ pub fn tools_list() -> Json {
                 ),
             )],
             &["sql"],
+        ),
+        tool(
+            "db_query",
+            "Access-style query over sheets as tables (package db): SELECT with joins, subqueries, window functions, TOP n, #date#, &, LIKE '*', Nz/Format/Left/Mid, parameters, saved query names, and crosstabs (TRANSFORM Sum(x) SELECT ... GROUP BY ... PIVOT col). get_schema lists the DB tables and saved queries. Encrypted values read as ****.",
+            vec![
+                ("sql", prop("string", "One query, or the name of a saved query")),
+                ("params", prop("object", "Optional parameter values, e.g. {\"MinAmount\": 100000} for :MinAmount or a PARAMETERS clause")),
+            ],
+            &["sql"],
+        ),
+        tool(
+            "db_write",
+            "Access-style action query (INSERT / UPDATE / DELETE, also with subqueries) on a DB table. Keys, relationships (cascade rules) and types are checked first; the cell edits then become a draft like propose_batch_patch.",
+            vec![
+                ("sql", prop("string", "One action query, or the name of a saved action query")),
+                ("params", prop("object", "Optional parameter values")),
+                ("rationale", prop("string", "Optional rationale recorded in the audit log")),
+            ],
+            &["sql"],
+        ),
+        tool(
+            "run_stata",
+            "Runs Stata-syntax commands (package stata): use/generate/egen/collapse/reshape/merge, summarize, tabulate, regress (robust, cluster), ivregress, logit, probit, poisson, xtreg, arima, predict, test, margins. Data comes from the current sheet or `import excel using \"workbook\", sheet(\"Name\") firstrow`. No file access. Writes to existing sheets become a draft; new sheets and graphs are not created.",
+            vec![
+                ("code", prop("string", "Commands, one per line")),
+                ("sheet", prop("string", "Sheet the data is taken from (default: the first)")),
+                ("rationale", prop("string", "Optional rationale recorded in the audit log")),
+            ],
+            &["code"],
+        ),
+        tool(
+            "run_matlab",
+            "Runs MATLAB-syntax code (package matlab): matrices, A\\b, linear algebra, statistics, fitting, fft, ode45, fzero, fminsearch, tables of text, functions and loops. Read sheets with readmatrix('Sheet1!A1:C10'), write with writematrix(M, 'Sheet1!E1'). No file access. Writes to existing sheets become a draft; new sheets and plots are not created.",
+            vec![
+                ("code", prop("string", "MATLAB code")),
+                ("sheet", prop("string", "Sheet that ranges without a sheet name refer to (default: the first)")),
+                ("rationale", prop("string", "Optional rationale recorded in the audit log")),
+            ],
+            &["code"],
         ),
         tool("inspect_dag", "Inspects upstream precedents and downstream dependents in the formula DAG.", sheet_cell(), &["sheet", "cell"]),
         tool(
@@ -296,20 +358,23 @@ impl McpServer {
                 return text_response(&text, err);
             }
             "list_functions" => {
-                let (out, err) = help::list_functions(args.str_of("category"), args.str_of("search"));
+                let reg = self.lock().wb.registry.clone();
+                let (out, err) = help::list_functions_in(&reg, args.str_of("category"), args.str_of("search"));
                 return tool_response(out, err);
             }
             "describe_function" => {
+                let reg = self.lock().wb.registry.clone();
                 let (out, err) = match args.str_of("name") {
-                    Some(n) => help::describe_function(n),
+                    Some(n) => help::describe_function_in(&reg, n),
                     None => (error_obj("Missing required 'name' string"), true),
                 };
                 return tool_response(out, err);
             }
             "try_formula" => {
+                let reg = self.lock().wb.registry.clone();
                 let n = |k: &str, d: i64, hi: i64| args.get(k).and_then(Json::as_i64).unwrap_or(d).clamp(1, hi) as usize;
                 let (out, err) = match args.str_of("formula") {
-                    Some(f) => help::evaluate(f, n("max_rows", 20, 200), n("max_cols", 12, 50)),
+                    Some(f) => help::evaluate_in(&reg, f, n("max_rows", 20, 200), n("max_cols", 12, 50)),
                     None => (error_obj("Missing required 'formula' string"), true),
                 };
                 return tool_response(out, err);
@@ -329,6 +394,35 @@ impl McpServer {
                 Some(q) => gk.query_sql(tok, q),
                 None => (error_obj("Missing 'sql'"), true),
             },
+            "db_query" => match (args.str_of("sql"), parameters(args)) {
+                (Some(q), Ok(p)) => gk.db_query(tok, q, &p),
+                (None, _) => (error_obj("Missing 'sql'"), true),
+                (_, Err(e)) => (error_obj(&e), true),
+            },
+            "db_write" | "run_stata" | "run_matlab" => {
+                let rationale = args.str_of("rationale").unwrap_or("");
+                let (mut out, err, _) = if name == "db_write" {
+                    match (args.str_of("sql"), parameters(args)) {
+                        (Some(q), Ok(p)) => gk.db_write(tok, q, &p, rationale),
+                        (None, _) => (error_obj("Missing 'sql'"), true, false),
+                        (_, Err(e)) => (error_obj(&e), true, false),
+                    }
+                } else {
+                    match args.str_of("code") {
+                        Some(code) => gk.run_script(tok, &name[4..], code, args.str_of("sheet").unwrap_or(""), rationale),
+                        None => (error_obj("Missing 'code'"), true, false),
+                    }
+                };
+                // a staged draft is saved so that it can be reviewed after this process ends
+                if !err && (out.get("branch_name").is_some() || out.get("draft").is_some()) {
+                    if let Err(e) = self.save(&gk) {
+                        out.set("status", s("applied_in_memory_save_failed"));
+                        out.set("error", s(&e));
+                        return tool_response(out, true);
+                    }
+                }
+                (out, err)
+            }
             "inspect_dag" => match sheet_and_cell(args) {
                 Ok((sh, at)) => gk.inspect_dag(tok, &sh, at),
                 Err(e) => (e, true),
@@ -447,7 +541,7 @@ impl McpServer {
                     return Some(rpc_error(&id, -32602, "resources/read requires params.uri"));
                 };
                 let (text, mime) = match uri {
-                    "aegis://guide" => (help::GUIDE.to_string(), "text/markdown"),
+                    "aegis://guide" => (help::get_guide(None).0, "text/markdown"),
                     "aegis://schema" => (self.lock().get_schema(&self.token, None).0.dump_pretty(2), "application/json"),
                     "aegis://audit" => (self.lock().audit_log(50).0.dump_pretty(2), "application/json"),
                     _ => return Some(rpc_error(&id, -32002, &format!("Unknown resource URI: {uri}"))),
@@ -474,45 +568,6 @@ impl McpServer {
 }
 
 /// Newline-delimited JSON-RPC, or `Content-Length:` framed messages (replied in the same framing).
-pub fn serve_stdio(mut input: impl BufRead, mut out: impl Write, process: impl Fn(&str) -> String) -> std::io::Result<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let l = line.trim_end_matches(['\r', '\n']);
-        if l.is_empty() {
-            continue;
-        }
-        if l.len() > 15 && l.as_bytes()[..15].eq_ignore_ascii_case(b"content-length:") {
-            let Ok(n) = l[15..].trim().parse::<usize>() else { return Ok(()) };
-            if n > MAX_REQUEST_BYTES {
-                return Ok(());
-            }
-            // remaining headers up to the blank line
-            loop {
-                let mut h = String::new();
-                if input.read_line(&mut h)? == 0 || h.trim_end_matches(['\r', '\n']).is_empty() {
-                    break;
-                }
-            }
-            let mut body = vec![0u8; n];
-            input.read_exact(&mut body)?;
-            let reply = process(&String::from_utf8_lossy(&body));
-            if !reply.is_empty() {
-                write!(out, "Content-Length: {}\r\n\r\n{reply}", reply.len())?;
-                out.flush()?;
-            }
-            continue;
-        }
-        if l.len() > MAX_REQUEST_BYTES {
-            continue;
-        }
-        let reply = process(l);
-        if !reply.is_empty() {
-            writeln!(out, "{reply}")?;
-            out.flush()?;
-        }
-    }
+pub fn serve_stdio(input: impl BufRead, out: impl Write, process: impl Fn(&str) -> String) -> std::io::Result<()> {
+    aegis_core::rpc::serve_stdio(input, out, process)
 }

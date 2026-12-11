@@ -124,13 +124,14 @@ fn encrypted_columns_never_leak() {
 
 #[test]
 fn json_rpc_and_framing() {
+    aegis_mcp::help::ensure_builtin_providers();
     let server = McpServer::new(Gatekeeper::new(book(), KeyStore::new()), CapabilityToken::default());
     let init = Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)).unwrap();
     assert_eq!(init.get("result").unwrap().str_of("protocolVersion"), Some("2024-11-05"));
     assert!(init.get("result").unwrap().str_of("instructions").is_some_and(|t| t.contains("get_guide")));
     let list = Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)).unwrap();
     let tools = list.get("result").unwrap().get("tools").unwrap().as_arr().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 22);
     assert_eq!(tools[0].str_of("name"), Some("get_guide"));
     let guide =
         Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_guide","arguments":{"topic":"STEM"}}}"#)).unwrap();
@@ -188,4 +189,76 @@ fn local_pipe_round_trip() {
     local.stop();
     assert!(transport::roundtrip(&name, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, 0).is_err());
     assert!(!transport::valid_name("../x"));
+}
+
+#[test]
+fn official_packages_discoverable_and_profile_filterable() {
+    aegis_mcp::help::ensure_builtin_providers();
+    let server = McpServer::new(Gatekeeper::new(book(), KeyStore::new()), CapabilityToken::default());
+    // List econ functions
+    let econ =
+        Json::parse(&server.process(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_functions","arguments":{"category":"econ"}}}"#))
+            .unwrap();
+    let fns = econ.get("result").unwrap().get("structuredContent").unwrap().get("stem_functions").unwrap().as_arr().unwrap();
+    assert_eq!(fns.len(), 11);
+    assert!(econ.dump().contains("ECON.ARIMA"));
+    // Evaluate BI and Econ functions via try_formula
+    let bi_try = Json::parse(
+        &server.process(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"try_formula","arguments":{"formula":"=BI.GROWTH(120, 100)"}}}"#),
+    )
+    .unwrap();
+    assert_eq!(bi_try.get("result").unwrap().get("structuredContent").unwrap().get("ok").and_then(Json::as_bool), Some(true));
+    let db_desc = Json::parse(
+        &server.process(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"describe_function","arguments":{"name":"DB.LOOKUP"}}}"#),
+    )
+    .unwrap();
+    assert_eq!(db_desc.get("result").unwrap().get("structuredContent").unwrap().str_of("package"), Some("db"));
+}
+
+#[test]
+fn database_and_script_tools() {
+    let server = McpServer::new(Gatekeeper::new(aegis_db::db_template(), KeyStore::new()), CapabilityToken::default());
+    let call = |name: &str, args: &str| {
+        let result = server.call_tool(name, &Json::parse(args).unwrap());
+        let failed = result.get("isError").and_then(Json::as_bool).unwrap_or(false);
+        (result.get("structuredContent").cloned().unwrap_or(Json::Null), failed)
+    };
+    let (schema, _) = call("get_schema", "{}");
+    let database = schema.get("database").unwrap();
+    assert_eq!(database.get("tables").unwrap().as_arr().unwrap().len(), 2);
+    assert_eq!(database.get("saved_queries").unwrap().as_arr().unwrap()[0].str_of("name"), Some("CustomerTotals"));
+
+    let (r, failed) = call("db_query", r#"{"sql":"SELECT OrderID FROM Orders WHERE Amount > :least ORDER BY OrderID","params":{"least":100000}}"#);
+    assert!(!failed, "{}", r.dump_pretty(1));
+    assert_eq!(r.get("row_count").and_then(Json::as_i64), Some(2));
+    assert!(call("db_query", r#"{"sql":"DELETE FROM Orders"}"#).1);
+    assert!(call("db_write", r#"{"sql":"UPDATE Orders SET CustomerID = 77"}"#).0.str_of("error").unwrap().contains("FK"));
+
+    let (r, failed) = call("db_write", r#"{"sql":"UPDATE Orders SET Amount = 1 WHERE OrderID = 101"}"#);
+    assert!(!failed, "{}", r.dump_pretty(1));
+    assert_eq!(r.str_of("branch_name"), Some("draft/db-update-orders"));
+    assert_eq!(server.gatekeeper.lock().unwrap().wb.value_a1("Orders", "C2").display(), "150000", "waits for review");
+
+    let (r, failed) = call("run_stata", r#"{"code":"summarize Amount","sheet":"Orders"}"#);
+    assert!(!failed && r.str_of("output").unwrap().contains("Amount"), "{}", r.dump_pretty(1));
+    assert!(call("run_stata", r#"{"code":"use \"c:/x.dta\""}"#).1, "no file access");
+
+    let (r, failed) = call("run_matlab", r#"{"code":"s = sum(readmatrix('Orders!C2:C4')); disp(s); writematrix(s, 'Orders!E1'); writematrix(1, 'Fresh!A1')"}"#);
+    assert!(!failed, "{}", r.dump_pretty(1));
+    assert!(r.str_of("output").unwrap().contains("485000"));
+    assert!(r.get("draft").unwrap().str_of("branch_name").is_some());
+    assert!(r.get("not_applied_new_sheets").is_some());
+    assert!(server.gatekeeper.lock().unwrap().wb.sheet("Fresh").is_none());
+    assert!(call("run_matlab", r#"{"code":"x = readmatrix('c:/data.csv')"}"#).1, "no file access");
+
+    // a token limited to some sheets sees only those
+    let limited = CapabilityToken { allowed_sheets: vec!["Customers".into()], ..Default::default() };
+    let mut gk = Gatekeeper::new(aegis_db::db_template(), KeyStore::new());
+    assert!(gk.db_query(&limited, "SELECT * FROM Customers", &[]).0.get("rows").is_some());
+    for sql in ["SELECT * FROM Orders", "CustomerTotals", "SELECT (SELECT Amount FROM [Orders]) FROM Customers"] {
+        assert!(gk.db_query(&limited, sql, &[]).1, "{sql}");
+    }
+    assert!(gk.db_write(&limited, "UPDATE Customers SET Name = (SELECT Amount FROM Orders LIMIT 1)", &[], "").1);
+    assert!(gk.run_script(&limited, "matlab", "1+1", "", "").1);
+    assert!(gk.audit.verify());
 }

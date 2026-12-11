@@ -152,7 +152,7 @@ impl Decimal128 {
 
     /// Whole-number value when the decimal has no fractional part and fits i64.
     pub fn to_i64_exact(&self) -> Option<i64> {
-        if self.mag % SCALE != 0 {
+        if !self.mag.is_multiple_of(SCALE) {
             return None;
         }
         let w = self.mag / SCALE;

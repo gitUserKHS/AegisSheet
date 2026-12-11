@@ -36,7 +36,7 @@ pub fn coerce_numeric_text(v: &Value) -> Value {
 }
 
 fn plain_number(v: &Value) -> bool {
-    v.is_numeric() && v.unit().map_or(true, |u| u.is_dimensionless())
+    v.is_numeric() && v.unit().is_none_or(|u| u.is_dimensionless())
 }
 
 pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {

@@ -121,3 +121,37 @@ fn wasm_modules() {
     assert_eq!(aegis(&["wasm", &f, "remove", "nope"]).0, 2);
     assert!(Path::new(&f).exists());
 }
+
+#[test]
+fn packages_econ_db_bi_cli() {
+    let d = Dir::new("pkgs");
+    // Econ functions & eval
+    assert!(ok(&["functions", "ECON"]).contains("ECON.ARIMA"));
+    assert!(ok(&["function", "ECON.HPFILTER"]).contains("package: econ"));
+    assert!(ok(&["eval", "=BI.GROWTH(120, 100)"]).contains("0.2"));
+    // Feature profile hides econ from list but still evaluates it
+    let basic_list = ok(&["functions", "--profile", "basic"]);
+    assert!(!basic_list.contains("ECON.ARIMA") && !basic_list.contains("ODE.SOLVE"));
+
+    // DB template -> integrity check -> query -> draft write
+    let db_file = d.path("db.aegis");
+    ok(&["template", "db", "--output", &db_file]);
+    assert!(ok(&["db", "check", &db_file]).contains("OK (0 violations)"));
+    assert!(ok(&["db", "query", &db_file, "CustomerTotals", "--csv"]).contains("Total"));
+    assert!(ok(&["db", "write", &db_file, "INSERT INTO Customers (CustomerID, Name, Region) VALUES (4, '최민수', '대전')"]).contains("draft/db-"));
+
+    // BI template -> refresh & slicer apply
+    let bi_file = d.path("bi.aegis");
+    ok(&["template", "bi", "--output", &bi_file]);
+    let ref_all = ok(&["bi", "refresh", &bi_file]);
+    assert!(ref_all.contains("730,000"), "{ref_all}");
+    let ref_seoul = ok(&["bi", "refresh", &bi_file, "--slicer", "region", "--select", "서울"]);
+    assert!(ref_seoul.contains("320,000"), "{ref_seoul}");
+
+    // Package store keygen + trust + list
+    let store_dir = d.path("store");
+    let kg = ok(&["pkg", "keygen"]);
+    let pubkey = kg.lines().find_map(|l| l.trim().strip_prefix("public_key:")).unwrap().trim().to_string();
+    assert!(ok(&["pkg", "trust", "TestPub", &pubkey, "--store", &store_dir]).contains("trusted publisher 'TestPub'"));
+    assert!(ok(&["pkg", "list", "--store", &store_dir]).contains("TestPub"));
+}

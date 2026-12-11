@@ -6,11 +6,13 @@
 
 use crate::nav::{Nav, Place};
 use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
+use aegis_core::changes::ChangeSet;
 use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
 use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
 use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
+use aegis_core::packages::ExtensionMap;
 use aegis_core::pivot::PivotTable;
 use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartKind, CondRule, DataBar, HAlign, Look, Validation, ValidationKind};
 use aegis_core::sql::{SqlOptions, SqlResult};
@@ -119,6 +121,10 @@ struct Step {
     cells: Vec<(CellCoord, String, String)>,
     look: Option<Box<(Look, Look)>>,
     layout: Option<Box<(Layout, Layout)>>,
+    /// package data (the database schema) before and after, when the step changed it
+    data: Option<Box<(ExtensionMap, ExtensionMap)>>,
+    /// cells a script wrote, so that undo and redo reach the history too
+    written: Vec<(String, CellCoord)>,
     sel: Option<Rect>,
 }
 
@@ -886,7 +892,7 @@ impl View {
             return Ok(0);
         }
         let n = cells.len();
-        self.push(Step { label: label.to_string(), sheet, cells, look, layout: None, sel: None });
+        self.push(Step { label: label.to_string(), sheet, cells, look, layout: None, data: None, written: Vec::new(), sel: None });
         self.refilter();
         Ok(n)
     }
@@ -902,7 +908,8 @@ impl View {
             return Err(e);
         }
         let after = sh.look.clone();
-        self.push(Step { label: label.to_string(), sheet: name, cells: Vec::new(), look: Some(Box::new((before, after))), layout: None, sel: Some(sel) });
+        let look = Some(Box::new((before, after)));
+        self.push(Step { label: label.to_string(), sheet: name, cells: Vec::new(), look, layout: None, data: None, written: Vec::new(), sel: Some(sel) });
         self.refilter();
         Ok(())
     }
@@ -910,11 +917,14 @@ impl View {
     /// A structural edit (rows, columns, sheets) as one undoable step.
     pub fn change_layout(&mut self, label: &str, f: impl FnOnce(&mut Workbook) -> Result<(), String>) -> Result<(), String> {
         let before = self.wb.capture_layout();
+        let data_before = self.wb.extensions.clone();
         if let Err(e) = f(&mut self.wb) {
+            self.wb.extensions = data_before;
             self.wb.restore_layout(before);
             return Err(e);
         }
         let after = self.wb.capture_layout();
+        let data = (self.wb.extensions != data_before).then(|| Box::new((data_before, self.wb.extensions.clone())));
         let sel = self.selection();
         self.push(Step {
             label: label.to_string(),
@@ -922,11 +932,49 @@ impl View {
             cells: Vec::new(),
             look: None,
             layout: Some(Box::new((before, after))),
+            data,
+            written: Vec::new(),
             sel: Some(sel),
         });
         self.sheet = self.sheet.min(self.wb.sheets().len() - 1);
         self.refilter();
         Ok(())
+    }
+
+    /// Applies what a script or query produced (cells, new sheets, charts) as one undoable step
+    /// and records the written cells in the history. Returns the number of cells written.
+    pub fn apply_changes(&mut self, label: &str, changes: &ChangeSet) -> Result<usize, String> {
+        let mut seen = BTreeSet::new();
+        let written: Vec<(String, CellCoord)> =
+            changes.cells.iter().filter(|w| seen.insert((w.sheet.clone(), w.at.row, w.at.col))).map(|w| (w.sheet.clone(), w.at)).collect();
+        let states = self.states(&written);
+        self.change_layout(label, |wb| changes.apply(wb).map(|_| ()))?;
+        let n = written.len();
+        self.record(label, states);
+        if let Some(step) = self.undo.last_mut() {
+            step.written = written;
+        }
+        self.touch();
+        Ok(n)
+    }
+
+    fn states(&self, cells: &[(String, CellCoord)]) -> Vec<(String, CellCoord, RawCellState)> {
+        cells.iter().map(|(sheet, at)| (sheet.clone(), *at, self.wb.history_state(sheet, *at))).collect()
+    }
+
+    /// Commits to the history the cells that differ from the captured states.
+    fn record(&mut self, label: &str, before: Vec<(String, CellCoord, RawCellState)>) {
+        let changes: Vec<CellChange> = before
+            .into_iter()
+            .map(|(sheet, at, state)| self.change(&sheet, at, state))
+            .filter(|c| c.encrypted || c.before.exists != c.after.exists || c.before.raw_input != c.after.raw_input)
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        let msg = format!("{label} ({} cells)", changes.len());
+        let meta = AuditMeta { actor_id: self.author.clone(), ..Default::default() };
+        self.wb.history.record_commit("main", &self.author, "User", msg, changes, meta);
     }
 
     pub fn set_input(&mut self, at: CellCoord, text: &str) -> Result<usize, String> {
@@ -1051,8 +1099,14 @@ impl View {
     fn replay(&mut self, back: bool) -> Result<Option<String>, String> {
         let Some(st) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return Ok(None) };
         if let Some(l) = &st.layout {
+            let states = self.states(&st.written);
+            if let Some(d) = &st.data {
+                self.wb.extensions = if back { d.0.clone() } else { d.1.clone() };
+            }
             self.wb.restore_layout(if back { l.0.clone() } else { l.1.clone() });
             self.sheet = self.sheet.min(self.wb.sheets().len() - 1);
+            let verb = if back { "Undo" } else { "Redo" };
+            self.record(&format!("{verb} {}", st.label), states);
         } else {
             if !st.cells.is_empty() {
                 let edits = st.cells.iter().map(|(at, before, after)| (*at, if back { before.clone() } else { after.clone() })).collect();
@@ -2388,6 +2442,26 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_changes_are_one_step_and_reach_the_history() {
+        let mut v = View::new(Workbook::new());
+        v.set_input(CellCoord::new(0, 0), "1").unwrap();
+        let commits = |v: &View| v.wb.history.commits().len();
+        let start = commits(&v);
+        let mut set = ChangeSet { new_sheets: vec!["Out".into()], ..Default::default() };
+        set.write_input("Sheet1", CellCoord::new(0, 0), "5");
+        set.write_input("Out", CellCoord::new(0, 0), "=Sheet1!A1*2");
+        assert_eq!(v.apply_changes("script", &set).unwrap(), 2);
+        assert_eq!(v.wb.value_a1("Out", "A1").display(), "10");
+        assert_eq!(commits(&v), start + 1);
+        v.undo().unwrap();
+        assert!(v.wb.sheet("Out").is_none());
+        assert_eq!(v.wb.value_a1("Sheet1", "A1").display(), "1");
+        assert_eq!(commits(&v), start + 2);
+        v.redo().unwrap();
+        assert_eq!(v.wb.value_a1("Out", "A1").display(), "10");
+    }
 
     fn at(a1: &str) -> CellCoord {
         CellCoord::from_a1(a1).unwrap()

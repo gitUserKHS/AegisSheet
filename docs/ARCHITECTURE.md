@@ -7,26 +7,31 @@
 의존은 한 방향으로만 흐릅니다. 아래 크레이트는 위 크레이트를 알지 못합니다.
 
 ```
-aegis-stem ──► aegis-core ──► aegis-security ──► aegis-io ──► aegis-mcp ──► aegis-gui
-                                                         └──────────────► aegis-cli
+aegis-core ──► aegis-security ──► aegis-io ──► aegis-mcp ──► aegis-gui
+                                          └──────────────► aegis-cli
+aegis-core + aegis-stem ──► aegis-stem-fns (STEM 함수 패키지)
 ```
 
 | 크레이트 | 역할 | 허용되는 의존 |
 |---|---|---|
 | `aegis-stem` | 수치 해석: 식 파서·기호 미분, ODE·PDE, 선형대수, Monte Carlo, 금융공학, 최적화·선형계획, 회귀, 민감도, 트러스 FEM | 표준 라이브러리만 |
-| `aegis-core` | 값(Decimal128, SI·ISO 4217 단위, 날짜), 수식 파서·평가기(동적 배열, LET·LAMBDA, 이름, 구조적 참조), 함수, 통합 문서와 재계산, 서식 모델(`present`), 구조 편집, 버전 관리(해시 체인 커밋·draft·시나리오·3-way 병합), SQL, tidy, 프로파일, 수식 X-Ray, 정규식, 열 계약, 환율표, 최적화기, 피벗·입력 매크로, 자동 채우기, WASM 샌드박스 | stem + 표준 라이브러리 |
+| `aegis-core` | 값(Decimal128, SI·ISO 4217 단위, 날짜), 수식 파서·평가기(동적 배열, LET·LAMBDA, 이름, 구조적 참조), 함수, 통합 문서와 재계산, 서식 모델(`present`), 구조 편집, 버전 관리(해시 체인 커밋·draft·시나리오·3-way 병합), SQL, tidy, 프로파일, 수식 X-Ray, 정규식, 열 계약, 환율표, 최적화기, 피벗·입력 매크로, 자동 채우기, WASM 샌드박스 | 표준 라이브러리만 |
 | `aegis-security` | AES-256-GCM 열 암호화·키 저장소(PBKDF2-HMAC-SHA256), PII 탐지, 무신뢰 입력 검사, 원자적 파일 쓰기, 코드 페이지 변환 | core + 운영체제 암호 라이브러리(Windows CNG `bcrypt.dll`, Linux·macOS는 실행 시 `libcrypto`를 `dlopen`) |
 | `aegis-io` | `.aegis` v2·v3, xlsx/xlsm(서식·조건부 서식·메모·차트·피벗·VBA 보존), CSV, JSONL, 감사 기록 내보내기, DEFLATE·ZIP·XML | security + core |
 | `aegis-mcp` | MCP 서버: JSON-RPC 2.0, stdio·named pipe·Unix 소켓, 게이트키퍼(권한 토큰·감사 로그·마스킹·검토용 draft) | io + security + core |
 | `aegis-cli` | `aegis` 명령 | 위 라이브러리 |
 | `aegis-gui` | Windows 데스크톱 앱(Direct2D/DirectWrite, Win32) | 위 라이브러리 + Microsoft `windows` 크레이트(0.58) |
+| `aegis-db` | Access 방식 데이터베이스 패키지(SQL 엔진, `.accdb/.mdb`·SQLite 파일) | core + `rusqlite`(SQLite 포함), `jetdb` |
+| `aegis-stata` | Stata 문법 통계 패키지 | core·stem·io + `dta`, `regex` |
+| `aegis-matlab` | MATLAB 문법 행렬 언어 패키지 | core·stem + `rustfft`, `num-complex`, `regex` |
 
 규칙:
 
-- GUI 크레이트 밖에서는 외부 크레이트를 쓰지 않습니다. GUI는 Microsoft의 `windows` 크레이트만 씁니다(빌드 때만 쓰는 매크로 크레이트는 실행 파일에 들어가지 않음).
+- 코어(`aegis-core`·`stem`·`security`·`io`)는 외부 크레이트를 쓰지 않습니다. 외부 크레이트는 표에 적은 패키지 크레이트와 `aegis-packages`(`ed25519-dalek`)·GUI(`windows`)에만 두고, 라이선스는 `THIRD_PARTY_NOTICES.md`에 모읍니다.
+- 스크립트·쿼리 엔진은 통합 문서를 직접 고치지 않고 변경 묶음(`aegis_core::changes`)을 돌려줍니다. 파일 접근은 CLI만 허용합니다.
 - 암호화·키 유도·난수는 직접 구현하지 않고 운영체제 라이브러리를 부릅니다. 라이브러리가 없으면 암호화가 실패합니다(평문으로 대신 저장하지 않음).
 - 금액·정밀 수치는 Decimal128 경로를 유지합니다. `00123`, `1-2` 같은 입력은 문자열로 보존하고 숫자·날짜로 임의 변환하지 않습니다.
-- 최소 Rust 버전 1.80, `cargo clippy -D warnings`와 `cargo fmt`(`rustfmt.toml`, 줄 폭 160)를 통과해야 합니다.
+- 최소 Rust 버전 1.87, `cargo clippy -D warnings`와 `cargo fmt`(`rustfmt.toml`, 줄 폭 160)를 통과해야 합니다.
 
 ### 실행 파일
 

@@ -1,0 +1,11 @@
+[package]
+name = "aegis-bi"
+description = "AegisSheet BI package: dashboard sheets, KPI cards, multi-chart slicers, auto-refresh, and BI formula functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-packages = { path = "../aegis-packages" }

@@ -144,22 +144,27 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
         };
         RegisterClassExW(&wc);
         let px = |v: f32| (v * scale).round() as i32;
+        let compact = fields.len() > 7;
+        let field_step = if compact { 46.0 } else { 56.0 };
+        let check_step = if compact { 24.0 } else { 28.0 };
+        let list_h = if compact { 160.0 } else { 230.0 };
         // height of the content
         let mut h = 14.0;
         for f in fields.iter() {
             h += match f {
                 Field::Info(t) => label_lines(t) * 19.0 + 6.0,
-                Field::Text { .. } | Field::Choice { .. } => 56.0,
-                Field::Check { .. } => 28.0,
-                Field::List { .. } => 24.0 + 230.0 + 8.0,
+                Field::Text { .. } | Field::Choice { .. } => field_step,
+                Field::Check { .. } => check_step,
+                Field::List { .. } => 24.0 + list_h + 8.0,
             };
         }
         let has_list = fields.iter().any(|f| matches!(f, Field::List { .. }));
         let (w, total) = (520.0, h + 54.0 + 32.0);
         let mut r = RECT::default();
         let _ = GetWindowRect(owner, &mut r);
-        let (dw, dh) = (px(w), px(total));
-        let (x, y) = ((r.left + r.right - dw) / 2, ((r.top + r.bottom - dh) / 2).max(r.top));
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let (dw, dh) = (px(w), px(total).min(screen_h - 48));
+        let (x, y) = (((r.left + r.right - dw) / 2).max(16), ((r.top + r.bottom - dh) / 2).clamp(16, (screen_h - dh - 16).max(16)));
         let t = wide(title);
         let Ok(dlg) = CreateWindowExW(WS_EX_DLGMODALFRAME, class, pcwstr(&t), WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, dw, dh, owner, None, inst, None) else {
             return false;
@@ -186,18 +191,18 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
                     y += lh + 6.0;
                 }
                 Field::Text { label, text, password } => {
-                    child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 20.0, 0);
+                    child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 18.0, 0);
                     let es = WINDOW_STYLE((ES_AUTOHSCROLL | if *password { ES_PASSWORD } else { 0 }) as u32) | WS_TABSTOP;
-                    let e = child(w!("EDIT"), text, es, WS_EX_CLIENTEDGE, 14.0, y + 22.0, cw, 26.0, id);
+                    let e = child(w!("EDIT"), text, es, WS_EX_CLIENTEDGE, 14.0, y + 19.0, cw, 24.0, id);
                     first_input.get_or_insert(e);
                     handles.push(e);
-                    y += 56.0;
+                    y += field_step;
                 }
                 Field::Choice { label, items, sel } => {
-                    child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 20.0, 0);
+                    child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 18.0, 0);
                     // the height includes the opened list
                     let c =
-                        child(w!("COMBOBOX"), "", WINDOW_STYLE(CBS_DROPDOWNLIST) | WS_VSCROLL | WS_TABSTOP, WINDOW_EX_STYLE(0), 14.0, y + 22.0, cw, 240.0, id);
+                        child(w!("COMBOBOX"), "", WINDOW_STYLE(CBS_DROPDOWNLIST) | WS_VSCROLL | WS_TABSTOP, WINDOW_EX_STYLE(0), 14.0, y + 19.0, cw, 240.0, id);
                     for it in items {
                         let t = wide(it);
                         SendMessageW(c, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
@@ -205,19 +210,19 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
                     SendMessageW(c, CB_SETCURSEL, WPARAM(*sel), LPARAM(0));
                     first_input.get_or_insert(c);
                     handles.push(c);
-                    y += 56.0;
+                    y += field_step;
                 }
                 Field::Check { label, on } => {
-                    let b = child(w!("BUTTON"), label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 14.0, y, cw, 24.0, id);
+                    let b = child(w!("BUTTON"), label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 14.0, y, cw, 22.0, id);
                     SendMessageW(b, BM_SETCHECK, WPARAM(*on as usize), LPARAM(0));
                     first_input.get_or_insert(b);
                     handles.push(b);
-                    y += 28.0;
+                    y += check_step;
                 }
                 Field::List { label, items } => {
                     child(w!("STATIC"), label, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 14.0, y, cw, 20.0, 0);
                     let style = WINDOW_STYLE((0x0001 /* LVS_REPORT */ | 0x4000 /* LVS_NOCOLUMNHEADER */ | 0x0004/* LVS_SINGLESEL */) as u32) | WS_TABSTOP;
-                    let l = child(w!("SysListView32"), "", style, WS_EX_CLIENTEDGE, 14.0, y + 24.0, cw, 230.0, id);
+                    let l = child(w!("SysListView32"), "", style, WS_EX_CLIENTEDGE, 14.0, y + 24.0, cw, list_h, id);
                     SendMessageW(l, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM((LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT) as isize));
                     let col = LVCOLUMNW { mask: windows::Win32::UI::Controls::LVCF_WIDTH, cx: px(cw - 26.0), ..Default::default() };
                     SendMessageW(l, LVM_INSERTCOLUMNW, WPARAM(0), LPARAM(&col as *const _ as isize));
@@ -235,7 +240,7 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
                     first_input.get_or_insert(l);
                     lists.push(l);
                     handles.push(l);
-                    y += 24.0 + 230.0 + 8.0;
+                    y += 24.0 + list_h + 8.0;
                 }
             }
         }
@@ -254,7 +259,7 @@ pub fn form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
             SendMessageW(e, EM_SETSEL, WPARAM(0), LPARAM(-1));
         }
         let mut msg = MSG::default();
-        while !FORM.with(|f| f.borrow().as_ref().map_or(true, |f| f.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !FORM.with(|f| f.borrow().as_ref().is_none_or(|f| f.done)) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_KEYDOWN && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize) {
                 let id = if msg.wParam.0 == VK_RETURN.0 as usize { ID_OK } else { ID_CANCEL };
                 SendMessageW(dlg, WM_COMMAND, WPARAM(id), LPARAM(0));
@@ -321,4 +326,55 @@ impl Field {
             _ => Vec::new(),
         }
     }
+}
+
+/// Renders a shared declarative [`aegis_packages::forms::FormSpec`] (used by third-party process
+/// packages, DB input forms and BI slicers) with the app's native modal form, keeping scaling and
+/// focus consistent and preventing extensions from opening their own windows.
+pub fn run_form_spec(owner: HWND, spec: &aegis_packages::forms::FormSpec, font: HFONT, scale: f32) -> Option<aegis_packages::forms::FormSubmission> {
+    use aegis_core::json::Json;
+    use aegis_packages::forms::{FormField, FormSubmission};
+    let mut keys: Vec<Option<String>> = Vec::with_capacity(spec.fields.len());
+    let mut fields: Vec<Field> = Vec::with_capacity(spec.fields.len());
+    for f in &spec.fields {
+        match f {
+            FormField::Info { text } => {
+                keys.push(None);
+                fields.push(Field::Info(text.clone()));
+            }
+            FormField::Text { key, label, default, password } => {
+                keys.push(Some(key.clone()));
+                fields.push(Field::Text { label: label.clone(), text: default.clone(), password: *password });
+            }
+            FormField::Check { key, label, default } => {
+                keys.push(Some(key.clone()));
+                fields.push(Field::Check { label: label.clone(), on: *default });
+            }
+            FormField::Choice { key, label, items, default } => {
+                keys.push(Some(key.clone()));
+                fields.push(Field::Choice { label: label.clone(), items: items.clone(), sel: (*default).min(items.len().saturating_sub(1)) });
+            }
+            FormField::List { key, label, items } => {
+                keys.push(Some(key.clone()));
+                fields.push(Field::List { label: label.clone(), items: items.clone() });
+            }
+        }
+    }
+    let ok_label = if spec.ok_label.trim().is_empty() { "확인" } else { spec.ok_label.as_str() };
+    if !form(owner, &spec.title, &mut fields, ok_label, font, scale) {
+        return None;
+    }
+    let mut values = std::collections::BTreeMap::new();
+    for (key_opt, field) in keys.into_iter().zip(fields.iter()) {
+        let Some(key) = key_opt else { continue };
+        let val = match field {
+            Field::Text { text, .. } => Json::Str(text.clone()),
+            Field::Check { on, .. } => Json::Bool(*on),
+            Field::Choice { items, sel, .. } => Json::Str(items.get(*sel).cloned().unwrap_or_default()),
+            Field::List { items, .. } => Json::Arr(items.iter().filter(|(_, on)| *on).map(|(s, _)| Json::Str(s.clone())).collect()),
+            Field::Info(_) => continue,
+        };
+        values.insert(key, val);
+    }
+    Some(FormSubmission { values })
 }

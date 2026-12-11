@@ -389,7 +389,7 @@ impl App {
     fn xray_data(&self) -> Option<std::cell::Ref<'_, Option<XrayCache>>> {
         let v = &self.view;
         let key = (v.rev, v.sheet().name.clone(), v.cursor);
-        let stale = self.ui.xray_cache.borrow().as_ref().map_or(true, |c| c.0 != key);
+        let stale = self.ui.xray_cache.borrow().as_ref().is_none_or(|c| c.0 != key);
         if stale {
             let lin = v.wb.formula_lineage(&key.1, key.2, 3, 300)?;
             let slow = v.wb.slowest_formulas(0.05);

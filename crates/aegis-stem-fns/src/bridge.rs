@@ -11,32 +11,26 @@
 //!
 //! When a function fails, the cell shows an error code and `last_message()` holds the reason.
 
-use super::eval::{to_number, Evaluator, R};
-use super::parser::Expr;
-use crate::value::{Array, ErrorCode, Value};
+use aegis_core::formula::eval::{to_number, Evaluator, R};
+use aegis_core::formula::parser::Expr;
+use aegis_core::formula::registry::{clear_message, last_message, set_message};
+use aegis_core::value::{Array, ErrorCode, Value};
 use aegis_stem::expr::{parse_assignments, split_top_level, valid_name, EquationSystem, Function};
 use aegis_stem::linalg::{self, Matrix};
 use aegis_stem::montecarlo::{self, Dist};
 use aegis_stem::{calculus, fem, finance, lp, ode, optimize, pde, sensitivity, stats};
-use std::cell::RefCell;
 use std::fmt::Display;
 
-thread_local! {
-    static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+pub fn stem_last_message() -> Option<String> {
+    last_message()
 }
 
-/// Reason of the most recent STEM function failure on this thread.
-pub fn last_message() -> Option<String> {
-    LAST.with(|l| l.borrow().clone())
-}
-
-pub fn clear_message() {
-    LAST.with(|l| *l.borrow_mut() = None);
+pub fn stem_clear_message() {
+    clear_message()
 }
 
 fn fail(code: ErrorCode, msg: impl Display) -> ErrorCode {
-    let m = msg.to_string();
-    LAST.with(|l| *l.borrow_mut() = Some(m));
+    set_message(msg);
     code
 }
 

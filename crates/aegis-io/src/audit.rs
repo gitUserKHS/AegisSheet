@@ -90,7 +90,7 @@ trait ActorFilter {
 }
 impl ActorFilter for Option<&str> {
     fn is_none_or_kind(&self, kind: ActorKind) -> bool {
-        self.map_or(true, |a| ActorKind::parse(a) == Some(kind))
+        self.is_none_or(|a| ActorKind::parse(a) == Some(kind))
     }
 }
 

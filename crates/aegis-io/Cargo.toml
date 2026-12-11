@@ -9,3 +9,6 @@ rust-version.workspace = true
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 aegis-security = { path = "../aegis-security" }
+
+[dev-dependencies]
+aegis-stem-fns = { path = "../aegis-stem-fns" }

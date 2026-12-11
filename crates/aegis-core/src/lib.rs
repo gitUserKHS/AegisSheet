@@ -1,7 +1,7 @@
 //! AegisSheet core: exact Decimal128 numbers, SI/currency units, ISO dates, typed values, the
 //! formula engine and the workbook with dependency-ordered recalculation.
 //!
-//! The crate uses only the Rust standard library (plus the in-workspace `aegis-stem`).
+//! The crate uses only the Rust standard library.
 
 // NaN-aware guards such as `!(x > 0.0)` are deliberate (they also reject NaN), published
 // coefficients keep their full printed precision, and solver entry points mirror the
@@ -9,6 +9,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::excessive_precision, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains)]
 
 pub mod autofill;
+pub mod changes;
 pub mod contract;
 pub mod date;
 pub mod decimal;
@@ -19,10 +20,12 @@ pub mod json;
 pub mod lineage;
 pub mod optimize;
 pub mod outline;
+pub mod packages;
 pub mod pivot;
 pub mod present;
 pub mod profile;
 pub mod regex;
+pub mod rpc;
 pub mod samples;
 pub mod sha256;
 pub mod sql;

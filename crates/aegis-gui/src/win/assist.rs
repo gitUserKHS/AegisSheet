@@ -7,7 +7,7 @@ use super::menus::{cmd, popup_here, Item};
 use super::{act, extra, sys, App, Lay, Mode};
 use crate::model::{PasteMode, Rect};
 use aegis_core::autofill::FillMode;
-use aegis_core::formula::signatures::SIGNATURES;
+use aegis_core::formula::registry::{self, FunctionRegistry};
 use aegis_core::CellCoord;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -25,7 +25,7 @@ pub struct Suggest {
     /// characters: the word runs from `start` to `end` (the caret)
     pub start: usize,
     pub end: usize,
-    pub items: Vec<&'static str>,
+    pub items: Vec<String>,
     pub sel: usize,
 }
 
@@ -45,16 +45,9 @@ pub struct Tag {
     pub depth: usize,
 }
 
-/// Every function name, sorted, once.
-pub fn all_names() -> &'static [&'static str] {
-    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut v: Vec<&'static str> = aegis_core::formula::functions::NAMES.to_vec();
-        v.extend(aegis_core::formula::stem::CATALOG.iter().map(|c| c.0));
-        v.sort_unstable();
-        v.dedup();
-        v
-    })
+/// Visible function names from `reg`, sorted.
+pub fn visible_names_in(reg: &FunctionRegistry) -> Vec<String> {
+    reg.names(true)
 }
 
 fn ident(c: char) -> bool {
@@ -74,8 +67,9 @@ fn in_code(chars: &[char], caret: usize) -> bool {
     !s && !q
 }
 
-/// Names completing the word before the caret of a formula (`=SU|` -> SUM, SUMIF ...).
-pub fn completions(text: &str, caret: usize) -> Option<Suggest> {
+/// Names completing the word before the caret of a formula (`=SU|` -> SUM, SUMIF ...)
+/// using only visible packages in `reg`.
+pub fn completions_in(reg: &FunctionRegistry, text: &str, caret: usize) -> Option<Suggest> {
     let chars: Vec<char> = text.chars().collect();
     let caret = caret.min(chars.len());
     if chars.first() != Some(&'=') || !in_code(&chars, caret) {
@@ -92,11 +86,16 @@ pub fn completions(text: &str, caret: usize) -> Option<Suggest> {
         return None;
     }
     let word: String = chars[start..caret].iter().collect::<String>().to_ascii_uppercase();
-    let items: Vec<&'static str> = all_names().iter().copied().filter(|n| n.starts_with(&word)).take(200).collect();
+    let items: Vec<String> = visible_names_in(reg).into_iter().filter(|n| n.starts_with(&word)).take(200).collect();
     if items.is_empty() || (items.len() == 1 && items[0] == word) {
         return None;
     }
     Some(Suggest { start, end: caret, items, sel: 0 })
+}
+
+#[allow(dead_code)]
+pub fn completions(text: &str, caret: usize) -> Option<Suggest> {
+    completions_in(&registry::default_registry(), text, caret)
 }
 
 /// The innermost function call around the caret and the argument the caret is in.
@@ -141,15 +140,19 @@ pub fn call_at(text: &str, caret: usize) -> Option<(String, usize)> {
     stack.pop()
 }
 
-/// The parameter list of a function: from the 1.x hints, the STEM catalogue or nothing.
-pub fn signature(name: &str) -> Option<String> {
-    if let Some((_, s)) = SIGNATURES.iter().find(|(n, _)| *n == name) {
-        return Some(s.to_string());
+/// The parameter list of a function from `reg` (works even for hidden packages so typing a
+/// hidden function directly still gets argument hints).
+pub fn signature_in(reg: &FunctionRegistry, name: &str) -> Option<String> {
+    let info = reg.info(name)?;
+    if info.params.is_empty() && info.package == "core" {
+        return Some(String::new());
     }
-    let (_, line) = aegis_core::formula::stem::CATALOG.iter().find(|(n, _)| *n == name)?;
-    let open = line.find('(')?;
-    let close = line[open..].find(')')? + open;
-    Some(line[open + 1..close].to_string())
+    Some(info.params.to_string())
+}
+
+#[allow(dead_code)]
+pub fn signature(name: &str) -> Option<String> {
+    signature_in(&registry::default_registry(), name)
 }
 
 /// Which parameter of a signature an argument index lands on (a repeating tail keeps the last).
@@ -192,9 +195,9 @@ pub(super) fn update(a: &mut App) {
         return;
     }
     let (text, caret) = caret_chars(a);
-    let keep = a.suggest.as_ref().map(|s| s.items.get(s.sel).copied());
-    a.suggest = completions(&text, caret).map(|mut s| {
-        if let Some(Some(name)) = keep {
+    let keep = a.suggest.as_ref().and_then(|s| s.items.get(s.sel).cloned());
+    a.suggest = completions_in(&a.view.wb.registry, &text, caret).map(|mut s| {
+        if let Some(name) = keep {
             s.sel = s.items.iter().position(|n| *n == name).unwrap_or(0);
         }
         s
@@ -247,7 +250,7 @@ impl App {
         let mut y = cy + ch + lines * 18.0 + 2.0;
         let (text, caret) = caret_chars(self);
         if let Some((name, arg)) = call_at(&text, caret) {
-            let sig = signature(&name).unwrap_or_else(|| "...".into());
+            let sig = signature_in(&self.view.wb.registry, &name).unwrap_or_else(|| "...".into());
             let params: Vec<&str> = sig.split(", ").collect();
             let cur = param_index(&params, arg);
             let mut pieces = vec![(format!("{name}("), false)];
@@ -274,7 +277,7 @@ impl App {
         }
         let Some(s) = &self.suggest else { return };
         let first = s.sel.saturating_sub(MAX_ITEMS - 1);
-        let shown: Vec<(usize, &&str)> = s.items.iter().enumerate().skip(first).take(MAX_ITEMS).collect();
+        let shown: Vec<(usize, &String)> = s.items.iter().enumerate().skip(first).take(MAX_ITEMS).collect();
         let w = 240.0;
         let x0 = cx.min(l.w - w - 4.0).max(2.0);
         let h = shown.len() as f32 * ITEM_H + 4.0;
@@ -287,7 +290,7 @@ impl App {
                 g.fill(x0 + 2.0, iy, x0 + w - 2.0, iy + ITEM_H, p.header_sel, 1.0);
             }
             g.text(name, Font::Ui, x0 + 10.0, iy, x0 + 120.0, iy + ITEM_H, p.text);
-            if let Some(sig) = signature(name) {
+            if let Some(sig) = signature_in(&self.view.wb.registry, name) {
                 g.text(&sig, Font::Ui, x0 + 110.0, iy, x0 + w - 6.0, iy + ITEM_H, p.muted);
             }
             self.ui.hits.borrow_mut().push(([x0, iy, x0 + w, iy + ITEM_H], Hit::Suggest(*i)));
@@ -393,30 +396,32 @@ mod tests {
 
     #[test]
     fn completion_words() {
-        let s = completions("=SU", 3).unwrap();
+        let reg = aegis_stem_fns::registry_with_stem();
+        let s = completions_in(&reg, "=SU", 3).unwrap();
         assert_eq!((s.start, s.end), (1, 3));
-        assert!(s.items.contains(&"SUM") && s.items.contains(&"SUMIF"));
+        assert!(s.items.iter().any(|x| x == "SUM") && s.items.iter().any(|x| x == "SUMIF"));
         assert!(s.items.iter().all(|n| n.starts_with("SU")));
-        assert!(completions("=A1+vl", 6).unwrap().items.contains(&"VLOOKUP"));
-        assert!(completions("SU", 2).is_none(), "not a formula");
-        assert!(completions("=\"SU", 4).is_none(), "inside a string");
-        assert!(completions("=Sheet1!SU", 10).is_none(), "a sheet reference");
-        assert!(completions("=SUM", 4).is_some(), "SUM still offers SUMIF");
-        assert!(completions("=SUMPRODUCT", 11).is_none(), "an exact single match");
-        assert!(completions("=SU(", 3).is_none(), "already followed by a bracket");
-        assert!(completions("=MMU", 4).unwrap().items.contains(&"MMULT"), "STEM names too");
+        assert!(completions_in(&reg, "=A1+vl", 6).unwrap().items.iter().any(|x| x == "VLOOKUP"));
+        assert!(completions_in(&reg, "SU", 2).is_none(), "not a formula");
+        assert!(completions_in(&reg, "=\"SU", 4).is_none(), "inside a string");
+        assert!(completions_in(&reg, "=Sheet1!SU", 10).is_none(), "a sheet reference");
+        assert!(completions_in(&reg, "=SUM", 4).is_some(), "SUM still offers SUMIF");
+        assert!(completions_in(&reg, "=SUMPRODUCT", 11).is_none(), "an exact single match");
+        assert!(completions_in(&reg, "=SU(", 3).is_none(), "already followed by a bracket");
+        assert!(completions_in(&reg, "=MMU", 4).unwrap().items.iter().any(|x| x == "MMULT"), "STEM names too");
     }
 
     #[test]
     fn hints_follow_the_caret() {
+        let reg = aegis_stem_fns::registry_with_stem();
         assert_eq!(call_at("=VLOOKUP(A1, B:C, ", 18), Some(("VLOOKUP".into(), 2)));
         assert_eq!(call_at("=SUM(A1, MAX(1,", 15), Some(("MAX".into(), 1)));
         assert_eq!(call_at("=SUM(A1, MAX(1,2), ", 19), Some(("SUM".into(), 2)));
         assert_eq!(call_at("=IF(\"a,b\", ", 11), Some(("IF".into(), 1)));
         assert_eq!(call_at("=(1+2", 5), None);
         assert_eq!(call_at("=SUM(1)", 7), None);
-        assert!(signature("VLOOKUP").unwrap().contains("범위"));
-        assert_eq!(signature("MMULT").as_deref(), Some("A, B"));
+        assert!(signature_in(&reg, "VLOOKUP").unwrap().contains("범위"));
+        assert_eq!(signature_in(&reg, "MMULT").as_deref(), Some("A, B"));
         let p: Vec<&str> = "숫자1, [숫자2], ...".split(", ").collect();
         assert_eq!((param_index(&p, 0), param_index(&p, 1), param_index(&p, 5)), (0, 1, 1));
     }

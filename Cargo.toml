@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/aegis-stem", "crates/aegis-core", "crates/aegis-security", "crates/aegis-io", "crates/aegis-mcp", "crates/aegis-cli", "crates/aegis-gui"]
+members = ["crates/aegis-stem", "crates/aegis-core", "crates/aegis-stem-fns", "crates/aegis-econ", "crates/aegis-db", "crates/aegis-bi", "crates/aegis-matlab", "crates/aegis-stata", "crates/aegis-security", "crates/aegis-io", "crates/aegis-packages", "crates/aegis-mcp", "crates/aegis-cli", "crates/aegis-gui"]
 
 [workspace.package]
 version = "2.0.2"
 edition = "2021"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.87"
 
 [profile.release]
 opt-level = 3

@@ -519,10 +519,8 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
         ID_MCP_PIPE => toggle_live(hwnd),
         ID_MCP_CONFIG => copy_config(hwnd),
         ID_HELP_FUNCS => {
-            let mut names: Vec<&str> = aegis_core::formula::functions::NAMES.to_vec();
-            names.sort_unstable();
-            names.dedup();
-            let mut out = format!("함수 {}개\n\n", names.len());
+            let names: Vec<String> = with(|a| a.view.wb.registry.names(true)).unwrap_or_default();
+            let mut out = format!("활성 함수 {}개\n\n", names.len());
             for row in names.chunks(6) {
                 out.push_str(&row.join(", "));
                 out.push('\n');

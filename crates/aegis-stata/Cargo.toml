@@ -1,0 +1,15 @@
+[package]
+name = "aegis-stata"
+description = "AegisSheet Stata-compatible package: command language, data management, estimation commands, do-files, .dta files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-stem = { path = "../aegis-stem" }
+aegis-econ = { path = "../aegis-econ" }
+aegis-io = { path = "../aegis-io" }
+dta = "0.6"
+regex = "1"

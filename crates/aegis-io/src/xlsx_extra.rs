@@ -369,10 +369,18 @@ pub(crate) fn chart_xml(ch: &Chart, sheet: &str, value: &dyn Fn(CellCoord) -> Va
         } else {
             ser.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", escape(name, false)));
         }
-        if ch.kind == ChartKind::Line {
+        if ch.kind == ChartKind::Scatter {
+            ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#);
+        }
+        if ch.kind == ChartKind::Line || ch.kind.is_xy() {
             ser.push_str(r#"<c:marker><c:symbol val="circle"/></c:marker>"#);
         }
-        if by_row {
+        if ch.kind.is_xy() {
+            if cat_col {
+                ser.push_str(&format!("<c:xVal><c:numRef><c:f>{}</c:f></c:numRef></c:xVal>", f(CellCoord::new(first, c0), CellCoord::new(last, c0))));
+            }
+            ser.push_str(&format!("<c:yVal><c:numRef><c:f>{}</c:f></c:numRef></c:yVal>", f(CellCoord::new(first, sc), CellCoord::new(last, sc))));
+        } else if by_row {
             if header {
                 ser.push_str(&format!("<c:cat><c:strRef><c:f>{}</c:f></c:strRef></c:cat>", f(CellCoord::new(r0, first_c), CellCoord::new(r0, last_c))));
             }
@@ -383,7 +391,7 @@ pub(crate) fn chart_xml(ch: &Chart, sheet: &str, value: &dyn Fn(CellCoord) -> Va
             }
             ser.push_str(&format!("<c:val><c:numRef><c:f>{}</c:f></c:numRef></c:val>", f(CellCoord::new(first, sc), CellCoord::new(last, sc))));
         }
-        if ch.kind == ChartKind::Line {
+        if ch.kind == ChartKind::Line || ch.kind.is_xy() {
             ser.push_str(r#"<c:smooth val="0"/>"#);
         }
         ser.push_str("</c:ser>");
@@ -427,6 +435,19 @@ pub(crate) fn chart_xml(ch: &Chart, sheet: &str, value: &dyn Fn(CellCoord) -> Va
         ChartKind::Pie => format!(r#"<c:pieChart><c:varyColors val="1"/>{sers}{dlbls}<c:firstSliceAng val="0"/></c:pieChart>"#),
         ChartKind::Doughnut => {
             format!(r#"<c:doughnutChart><c:varyColors val="1"/>{sers}{dlbls}<c:firstSliceAng val="0"/><c:holeSize val="55"/></c:doughnutChart>"#)
+        }
+        ChartKind::Scatter | ChartKind::ScatterLine => {
+            let grid = if ch.grid { "<c:majorGridlines/>" } else { "" };
+            let axis = |id: &str, cross: &str, pos: &str| {
+                format!(
+                    r#"<c:valAx><c:axId val="{id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{pos}"/>{grid}<c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="{cross}"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>"#
+                )
+            };
+            format!(
+                r#"<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>{sers}{dlbls}{ids}</c:scatterChart>{}{}"#,
+                axis("500000001", "500000002", "b"),
+                axis("500000002", "500000001", "l")
+            )
         }
     };
     let mut x = format!(
@@ -569,6 +590,7 @@ fn parse_chart(text: &str) -> Result<Option<Chart>, String> {
                         "lineChart" | "line3DChart" => Some(ChartKind::Line),
                         "areaChart" | "area3DChart" => Some(ChartKind::Area),
                         "doughnutChart" => Some(ChartKind::Doughnut),
+                        "scatterChart" => Some(ChartKind::ScatterLine),
                         "pieChart" | "pie3DChart" => Some(ChartKind::Pie),
                         _ => None,
                     };
@@ -583,7 +605,8 @@ fn parse_chart(text: &str) -> Result<Option<Chart>, String> {
                         ref_kind = "tx";
                         in_tx = in_series;
                     }
-                    "cat" | "val" if !empty => ref_kind = if tag == "cat" { "cat" } else { "val" },
+                    "cat" | "val" | "xVal" | "yVal" if !empty => ref_kind = if tag == "cat" || tag == "xVal" { "cat" } else { "val" },
+                    "noFill" if in_series && kind == Some(ChartKind::ScatterLine) => kind = Some(ChartKind::Scatter),
                     "strRef" if in_tx => referenced = true,
                     "v" if in_tx && !referenced && !empty => series_name.push_str(&r.text_until_end("v")?),
                     "barDir" if attr(&a, "val") == Some("bar") => kind = Some(ChartKind::Bar),

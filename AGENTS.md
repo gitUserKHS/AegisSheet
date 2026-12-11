@@ -9,8 +9,9 @@ instead (the MCP server also serves it as the tool `get_guide` and the resource 
 A Windows desktop spreadsheet (Excel-like) plus a command-line tool and an MCP server for AI
 agents, all in Rust. Extras over Excel: exact Decimal128 arithmetic, units, AES-256-GCM
 encrypted columns, Git-like history with branches and merges, AI edit drafts that a person
-approves, a SHA-256 hash-chained audit log, and 62 STEM functions (ODE/PDE, Monte Carlo,
-matrices, optimization, option pricing, regression...). User-facing docs and UI text are Korean;
+approves, a SHA-256 hash-chained audit log, 62 STEM functions (ODE/PDE, Monte Carlo,
+matrices, optimization, option pricing, regression...), and packages for Access-style databases,
+Stata-syntax statistics and MATLAB-syntax matrix scripts. User-facing docs and UI text are Korean;
 code, comments and these agent docs are English.
 
 ## Crate map (`crates/`)
@@ -18,21 +19,32 @@ code, comments and these agent docs are English.
 | Crate | Role | Start reading at |
 |---|---|---|
 | `aegis-stem` | numerical engine: expression parser, ODE/PDE, linear algebra, Monte Carlo, optimization, LP, FEM, statistics | `lib.rs`, `expr.rs` |
-| `aegis-core` | workbook model, formula parser/evaluator, ~230 Excel functions, STEM bridge, SQL, history, lineage, tidy data | `workbook.rs`, `formula/` |
+| `aegis-core` | std-only workbook model, `FunctionRegistry`/`FunctionProvider`, formula parser/evaluator, ~230 Excel functions, SQL, history, lineage, tidy data, WASM sandbox, shared JSON-RPC framing | `workbook.rs`, `formula/registry.rs`, `packages.rs` |
+| `aegis-stem-fns` | built-in STEM `FunctionProvider` (62 functions + examples + STEM template), bridging `aegis-core` and `aegis-stem` | `lib.rs`, `bridge.rs` |
+| `aegis-econ` | built-in Economics `FunctionProvider` (11 `ECON.*` functions: ARIMA, ADF/KPSS, HC/cluster OLS, 1/2-way FE panel, HP filter, lag/diff/ACF/PACF) | `lib.rs`, `engine.rs` |
+| `aegis-db` | built-in database package (Access-style): in-memory SQLite engine (`engine.rs`), Access SQL translation (`compat.rs`), `.accdb/.mdb` and SQLite import/export, PK/FK schema in `Workbook.extensions["db"]`, draft-staged writes, forms and reports, 7 `DB.*` functions | `lib.rs`, `query.rs`, `write.rs` |
+| `aegis-bi` | built-in BI `FunctionProvider` (6 `BI.*` functions), dashboard metadata in `Sheet.extensions["bi"]`, KPI cards, multi-chart slicers, reactive refresh | `lib.rs`, `dashboard.rs` |
+| `aegis-stata` | built-in Stata-syntax statistics: command parser, dataset, estimation, `.dta` files, `STATA.RUN` | `lib.rs`, `run.rs`, `model.rs` |
+| `aegis-matlab` | built-in MATLAB-syntax interpreter: lexer, parser, values, builtins, `.mat` files, `MATLAB.EVAL` | `lib.rs`, `interp.rs`, `builtins/` |
+| `aegis-packages` | third-party package store (`%LOCALAPPDATA%\AegisSheet\packages`), ZIP bundle installer, Ed25519 signature verification & trust store, WASM function provider, external process JSON-RPC host & shared `FormSpec` | `store.rs`, `signing.rs`, `wasm_pkg.rs`, `process_pkg.rs` |
 | `aegis-security` | key store, PII detection, OS crypto (Windows CNG / OpenSSL libcrypto), path guards | `keystore.rs` |
-| `aegis-io` | `.aegis` (v2/v3), `.xlsx/.xlsm`, CSV, JSONL, ZIP/DEFLATE, XML, audit export | `aegis.rs`, `xlsx.rs` |
-| `aegis-mcp` | MCP JSON-RPC server: `gatekeeper.rs` (capability token, redaction, injection scan, drafts, audit), `server.rs` (tool list and dispatch), `help.rs` (guide and function help) | `server.rs` |
-| `aegis-cli` | `aegis` command-line tool | `main.rs` (the `HELP` text lists every command) |
-| `aegis-gui` | Win32 + Direct2D/DirectWrite desktop app | `win/mod.rs` (state `App`, message loop), `win/paint.rs` |
+| `aegis-io` | `.aegis` (v2/v3 with `formula_cache`, `extensions`, `requires`), `.xlsx/.xlsm`, CSV, JSONL, ZIP/DEFLATE, XML, audit export | `aegis.rs`, `xlsx.rs` |
+| `aegis-mcp` | MCP JSON-RPC server: `gatekeeper.rs` (capability token, redaction, injection scan, drafts, audit), `server.rs` (tool list and dispatch), `help.rs` (guide + installed package docs + registry-backed function help) | `server.rs` |
+| `aegis-cli` | `aegis` command-line tool (`eval`, `template stem|db|bi`, `pkg`, `db`, `bi`, ...) | `main.rs`, `pkg_cmd.rs` |
+| `aegis-gui` | Win32 + Direct2D/DirectWrite desktop app (feature profiles, shared `FormSpec` dialogs, BI canvas cards, package manager) | `win/mod.rs`, `win/paint.rs`, `win/packages_ui.rs` |
 
 Formula pipeline: `formula/parser.rs` (text → `Expr`) → `formula/eval.rs` (`Evaluator`) →
-`formula/functions.rs` (Excel functions, `NAMES`) or `formula/stem.rs` (STEM functions,
-`CATALOG`, calling into `aegis-stem`). `formula/guide.rs` holds a tested example per STEM function;
-`formula/signatures.rs` holds the argument hints (Korean parameter names) for the editor.
+`FunctionRegistry` (`formula/registry.rs`, core wins collisions; visibility profile hides UI/help
+without ever blocking calculation) → `CoreProvider` (`formula/functions.rs`, `NAMES`), built-in
+providers (`aegis-stem-fns`, `aegis-econ`, `aegis-db`, `aegis-bi`, `aegis-stata`,
+`aegis-matlab`), or third-party providers
+(`WasmPackageProvider`, `ProcessPackageHost`). `aegis-core` has zero dependency on `aegis-stem`
+(`cargo tree -p aegis-core` must remain std-only).
 
 More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (trust boundaries, file formats),
-[docs/STEM.md](docs/STEM.md) (STEM functions, Korean), [docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md)
-(the C++ → Rust port and the 1.x feature mapping).
+[docs/PACKAGES.md](docs/PACKAGES.md) (feature profiles, file preservation, WASM/process protocols,
+official packages, Korean), [docs/STEM.md](docs/STEM.md) (STEM functions, Korean),
+[docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md) (the C++ → Rust port and the 1.x feature mapping).
 
 ## Build and check (what CI runs)
 
@@ -43,6 +55,9 @@ cargo clippy --workspace --all-targets --locked --target x86_64-unknown-linux-gn
 cargo test --workspace --locked
 cargo build --release --locked
 ```
+
+The bundled SQLite in `aegis-db` is C code, so a C compiler is needed (MSVC Build Tools on
+Windows, gcc/clang elsewhere); cross-clippy for Linux from Windows also needs a Linux C compiler.
 
 Try things without the GUI:
 
@@ -65,10 +80,17 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
 
 ## Rules
 
-- **Dependencies:** the core crates use the Rust standard library only. The single external
-  crate is Microsoft's `windows` (0.58), in `aegis-gui` only. Do not add crates.
-- **Toolchain:** MSRV 1.80 (`rust-version` in `Cargo.toml`): avoid newer std APIs such as
-  `Option::is_none_or` (1.82). rustfmt `max_width = 160`. Files are UTF-8 without BOM, LF.
+- **Dependencies:** `aegis-core`, `aegis-stem`, `aegis-stem-fns`, `aegis-econ`, `aegis-security`,
+  and `aegis-io` use the Rust standard library only (`cargo tree -p aegis-core` has zero crates).
+  Approved external crates: Microsoft's `windows` (`0.58`, `aegis-gui`), `ed25519-dalek`
+  (`=2.1.1`, `aegis-packages`), `rusqlite` (bundled SQLite) and `jetdb` (`aegis-db`), `dta` and
+  `regex` (`aegis-stata`), `rustfft`, `num-complex` and `regex` (`aegis-matlab`). Do not add other
+  crates without approval; when the dependency tree changes, update `THIRD_PARTY_NOTICES.md`.
+- **Scripts and queries:** script engines never mutate a workbook. They return a
+  `aegis_core::changes::ScriptOutcome` and the host applies, saves or drafts it. Only the command
+  line passes `FileAccess::Within`; formulas, the desktop and MCP pass `FileAccess::None`.
+- **Toolchain:** MSRV 1.87 (`rust-version` in `Cargo.toml`, required by the dependencies above).
+  rustfmt `max_width = 160`. Files are UTF-8 without BOM, LF.
 - **Secrets:** passphrases come only from the `AEGIS_PASSPHRASE` environment variable or
   `--pass-env NAME`, never from a command-line argument. Encrypted column values never leave as
   plaintext through MCP, SQL, statistics, export or logs (`****` / `<REDACTED:ENCRYPTED>`).
@@ -83,12 +105,25 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
 
 **Add a STEM function**
 1. Implement the numerics in `aegis-stem` (with unit tests).
-2. In `aegis-core/src/formula/stem.rs`: add `("NAME", "NAME(args, [optional]) short description")`
+2. In `crates/aegis-stem-fns/src/bridge.rs`: add `("NAME", "NAME(args, [optional]) short description")`
    to `CATALOG` and a match arm in `call`. Report bad input with `num_err`/`val_err` and a reason.
-3. In `formula/guide.rs`: add a `StemDoc` with category, a runnable example and the result shape.
-   The test `every_stem_function_has_a_working_example` fails until every catalogued function has
-   one that evaluates without an error cell.
+3. In `crates/aegis-stem-fns/src/lib.rs`: add the function's `StemDoc` (category, runnable example,
+   result shape). `every_stem_function_has_a_working_example` fails until every catalogued function
+   evaluates without an error cell.
 4. Document it in `docs/STEM.md` (Korean) and, if it is a new category, in `docs/AI_GUIDE.md`.
+
+**Add a built-in package / `FunctionProvider`**
+1. Create a crate `crates/aegis-<id>` implementing `aegis_core::formula::registry::FunctionProvider`
+   with `package() -> "<id>"` and dot-prefixed function names (e.g. `ECON.*`, `DB.*`, `BI.*`).
+   Persist any workbook/sheet package data under `Workbook.extensions["<id>"]` or
+   `Sheet.extensions["<id>"]` via `ExtensionSlot` so hosts without the package preserve it verbatim.
+2. Add unit tests verifying every exported `FunctionInfo::example` evaluates without errors AND
+   every function survives odd-arity fuzzing without panicking.
+3. Register the provider at startup in `aegis-mcp/src/help.rs`, `aegis-cli/src/main.rs`, and
+   `aegis-gui/src/main.rs`, and add package metadata to `BUILTIN_PACKAGES` in
+   `aegis-core/src/packages.rs`. Tag GUI menu commands in `win/menus.rs` / `win/packages_ui.rs`
+   so Feature Profiles hide/show them without blocking calculation.
+4. Document the package in `docs/PACKAGES.md` (Korean) and `docs/AI_GUIDE.md`.
 
 **Add an Excel function:** implement it in `formula/functions.rs`, add the name to `NAMES`
 (`aegis-core/tests/arity.rs` calls every function with odd argument counts and must not panic) and the Korean hint to `formula/signatures.rs`.
@@ -102,9 +137,11 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
    the tool list in `README.md`.
 
 **Change the desktop app:** state lives in `App` (`win/mod.rs`, thread-local, reach it with
-`with(|a| ...)`); menus in `win/menus.rs`; commands in `win/extra.rs` and `win/screen.rs`; the
-right-hand inspector panel in `win/inspect.rs`; editor autocomplete in `win/assist.rs`. Extend
-`--smoke-test` (`smoke_screen` in `win/mod.rs`) for new behaviour.
+`with(|a| ...)`); menus in `win/menus.rs`; commands in `win/extra.rs`, `win/screen.rs` and
+`win/packages_ui.rs`; the Stata/MATLAB/SQL command window in `win/console.rs`; database
+commands in `win/database_ui.rs`; shared declarative forms in `win/form.rs::run_form_spec`; the right-hand
+inspector panel in `win/inspect.rs`; editor autocomplete in `win/assist.rs`. Extend
+`--smoke-test` (`smoke_screen` / `smoke_packages` in `win/mod.rs`) for new behaviour.
 
 ## Release
 

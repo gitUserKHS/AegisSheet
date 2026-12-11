@@ -8,11 +8,14 @@
 //! go of the app (see `command`).
 
 mod assist;
+mod console;
+mod database_ui;
 mod extra;
 mod form;
 mod gfx;
 mod inspect;
 mod menus;
+mod packages_ui;
 mod paint;
 mod screen;
 mod sys;
@@ -65,10 +68,13 @@ const ID_SIZEBOX: usize = 906;
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 /// wparam: the column whose filter button was clicked
 const WM_APP_FILTER: u32 = WM_APP + 2;
+/// wparam: the index of the clicked BI slicer card on the active sheet
+const WM_APP_SLICER: u32 = WM_APP + 3;
 const EN_CHANGE: u32 = 0x0300;
 const EM_REPLACESEL: u32 = 0x00C2;
 const EN_SETFOCUS: u32 = 0x0100;
 const TIMER_AUTOSAVE: usize = 73;
+pub(super) const TIMER_BI_REFRESH: usize = 74;
 /// The command that shows the list of a list-validated cell
 const ID_LIST_PICK: usize = ID_DYNAMIC_BASE - 1;
 
@@ -190,6 +196,8 @@ struct App {
     painter: Option<crate::model::Formats>,
     /// the ▾ button beside the last paste or fill
     tag: Option<assist::Tag>,
+    /// the Stata / MATLAB / SQL command window
+    consoles: console::Consoles,
 }
 
 thread_local! {
@@ -409,6 +417,21 @@ impl App {
         sys::set_window_text(self.namebox, &self.view.selection_label());
         if !self.bar_editing && self.mode == Mode::Ready {
             sys::set_window_text(self.bar, &crlf(&self.view.input(self.view.cursor)));
+            let sh = self.view.sheet_name();
+            if let Some(msg) = self.view.wb.missing_package_notice_for_cell(&sh, self.view.cursor) {
+                self.status = msg;
+                self.status_err = false;
+            } else {
+                let hidden = self.view.wb.hidden_packages_for_cell(&sh, self.view.cursor);
+                if !hidden.is_empty() {
+                    let labels: Vec<String> = hidden.iter().map(|id| aegis_core::packages::package_label(id)).collect();
+                    self.status = format!("꺼진 패키지의 함수 ({}) — 계산은 계속 동작합니다 (설정 → 기능 패키지에서 켤 수 있습니다)", labels.join(", "));
+                    self.status_err = false;
+                } else if self.status.starts_with("패키지 필요:") || self.status.starts_with("꺼진 패키지의 함수") {
+                    self.status.clear();
+                    self.status_err = false;
+                }
+            }
         }
         self.update_font_boxes();
         self.place_editor();
@@ -469,7 +492,13 @@ impl App {
         match self.view.set_input(at, &text) {
             Ok(_) => {
                 self.end_edit();
-                self.say("", false);
+                let hidden = self.view.wb.hidden_packages_for_cell(&self.view.sheet_name(), at);
+                if hidden.is_empty() {
+                    self.say("", false);
+                } else {
+                    let labels: Vec<String> = hidden.iter().map(|id| aegis_core::packages::package_label(id)).collect();
+                    self.say(format!("꺼진 패키지의 함수 ({}) — 계산은 계속 동작합니다 (설정 → 기능 패키지에서 켤 수 있습니다)", labels.join(", ")), false);
+                }
                 true
             }
             Err(e) => {
@@ -768,6 +797,15 @@ impl App {
         }
         let in_col_hdr = y < l.cells_y;
         let in_row_hdr = x < l.cells_x;
+        // BI slicer cards float above charts and cells; hit-test them first to match paint Z-order
+        if !in_col_hdr && !in_row_hdr && self.mode == Mode::Ready && !double {
+            if let Some(si) = packages_ui::slicer_hit(self, x, y) {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_APP_SLICER, WPARAM(si), LPARAM(0));
+                }
+                return;
+            }
+        }
         // charts float over the cells
         if !in_col_hdr && !in_row_hdr {
             if let Some((i, resize)) = self.chart_at(x, y) {
@@ -1513,7 +1551,29 @@ impl App {
         self.refresh(true);
     }
 
-    fn open_workbook(&mut self, wb: Workbook, ks: KeyStore, path: Option<PathBuf>) {
+    fn apply_packages(&mut self) {
+        let extra: Vec<String> =
+            self.view.wb.registry.packages().into_iter().filter(|p| p.starts_with("wasm:") || p.starts_with("proc:")).map(str::to_string).collect();
+        let vis = Some(self.settings.packages.to_visible_set(extra));
+        self.view.wb.registry.set_visible_packages(vis.clone());
+        aegis_core::formula::registry::set_default_visible_packages(vis);
+        unsafe {
+            if let Ok((new_bar, new_recent)) = build_menu(&self.settings.packages) {
+                let old = GetMenu(self.hwnd);
+                let _ = SetMenu(self.hwnd, new_bar);
+                if !old.is_invalid() {
+                    let _ = DestroyMenu(old);
+                }
+                self.recent_menu = new_recent;
+                let _ = DrawMenuBar(self.hwnd);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn open_workbook(&mut self, mut wb: Workbook, ks: KeyStore, path: Option<PathBuf>) {
+        let extra: Vec<String> = wb.registry.packages().into_iter().filter(|p| p.starts_with("wasm:") || p.starts_with("proc:")).map(str::to_string).collect();
+        wb.registry.set_visible_packages(Some(self.settings.packages.to_visible_set(extra)));
         let zoom = self.view.zoom;
         self.view = View::new(wb);
         self.view.zoom = zoom;
@@ -1523,6 +1583,15 @@ impl App {
         self.chart_sel = None;
         self.fill_to = None;
         self.drop_recovery();
+        self.consoles.forget();
+        console::reload(self);
+        if let Some(cc) = aegis_bi::load_dashboard(&self.view.wb, &self.view.sheet_name())
+            .and_then(|d| d.slicers.into_iter().find_map(|s| s.control_cell))
+            .and_then(|a1| CellCoord::from_a1(&a1))
+        {
+            self.view.set_cursor(cc, false);
+        }
+        packages_ui::sync_bi_timer(self);
         self.refresh(false);
     }
 
@@ -1635,8 +1704,19 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
             }
         }
     };
+    let pkg_mode = if !with(|a| a.smoke).unwrap_or(true)
+        && matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "xlsx" | "xlsm")
+    {
+        let Some((wb_clone, font, scale)) = with(|a| (a.view.wb.clone(), a.font, a.scale())) else { return false };
+        match packages_ui::choose_xlsx_formula_mode(hwnd, &wb_clone, font, scale) {
+            Some(m) => m,
+            None => return false,
+        }
+    } else {
+        aegis_io::xlsx::PackageFormulaExport::KeepFormula
+    };
     let r = with(|a| {
-        files::save(&a.view.wb, &a.ks, &path, &sheet).map(|note| {
+        files::save_with_options(&a.view.wb, &a.ks, &path, &sheet, pkg_mode).map(|note| {
             a.view.mark_saved(path.clone());
             a.drop_recovery();
             if !a.smoke {
@@ -1667,11 +1747,17 @@ fn open_path(hwnd: HWND, path: &Path) {
     } else {
         files::load(path, &mut ks)
     };
-    let imported = files::is_csv(path) || path.extension().is_some_and(|e| ["xlsx", "xlsm"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let database = files::is_database(path);
+    let imported = database || files::is_csv(path) || path.extension().is_some_and(|e| ["xlsx", "xlsm"].iter().any(|x| e.eq_ignore_ascii_case(x)));
     match loaded {
         Ok((wb, notes)) => {
             with(|a| {
-                a.open_workbook(wb, ks, Some(path.to_path_buf()));
+                // a database is imported into a new, unsaved workbook
+                a.open_workbook(wb, ks, (!database).then(|| path.to_path_buf()));
+                if database {
+                    a.view.touch();
+                    a.update_title();
+                }
                 a.ui.pii = None;
                 if imported {
                     screen::check_pii(a);
@@ -1947,6 +2033,9 @@ fn command(hwnd: HWND, id: usize) {
     if extra::command(hwnd, id, at) {
         return;
     }
+    if packages_ui::command(hwnd, id) {
+        return;
+    }
     match id {
         ID_NEW => {
             if confirm_discard(hwnd) {
@@ -1959,7 +2048,7 @@ fn command(hwnd: HWND, id: usize) {
         ID_STEM => {
             if confirm_discard(hwnd) {
                 with(|a| {
-                    a.open_workbook(Workbook::stem_template(), KeyStore::new(), None);
+                    a.open_workbook(aegis_stem_fns::stem_template(), KeyStore::new(), None);
                     a.say("STEM 모델: 로트카-볼테라 포식자-피식자 (Control, Formula, Buffer, Dashboard)", false);
                 });
             }
@@ -2508,6 +2597,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with(|a| a.autosave());
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == TIMER_BI_REFRESH => {
+            with(|a| {
+                let rep = aegis_bi::refresh_all_dashboards(&mut a.view.wb);
+                if rep.dashboards_refreshed > 0 {
+                    a.refresh(false);
+                }
+            });
+            return LRESULT(0);
+        }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
             let code = ((wp.0 >> 16) & 0xFFFF) as u32;
@@ -2553,6 +2651,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_APP_FILTER => {
             filter_menu(hwnd, wp.0 as u32);
+            return LRESULT(0);
+        }
+        WM_APP_SLICER => {
+            packages_ui::apply_slicer_by_index(hwnd, wp.0);
             return LRESULT(0);
         }
         WM_INITMENUPOPUP => {
@@ -2642,6 +2744,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             });
             let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+            let _ = KillTimer(hwnd, TIMER_BI_REFRESH);
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -2766,7 +2869,7 @@ pub fn run() -> i32 {
 /// a data bar and one chart of each kind.
 fn smoke_scene(a: &mut App) -> Result<(), String> {
     a.ui.pii = None;
-    a.view = View::new(Workbook::stem_template());
+    a.view = View::new(aegis_stem_fns::stem_template());
     a.view.wb.recalc();
     let at = |s: &str| CellCoord::from_a1(s).ok_or("bad address");
     let i = a.view.wb.sheets().len();
@@ -2811,7 +2914,7 @@ fn smoke_scene(a: &mut App) -> Result<(), String> {
     a.view.set_cursor(at("A1")?, false);
     a.view.toggle_filter()?;
     a.view.set_cursor(at("A1")?, false);
-    for (k, (r, c)) in ChartKind::ALL.into_iter().zip([(0, 4), (0, 7), (9, 0), (9, 4), (9, 7), (18, 0), (18, 4)]) {
+    for (k, (r, c)) in ChartKind::ALL.into_iter().zip([(0, 4), (0, 7), (9, 0), (9, 4), (9, 7), (18, 0), (18, 4), (18, 7), (27, 0)]) {
         let i = a.view.add_chart(k)?;
         a.view.update_chart(i, "smoke", |ch| {
             (ch.anchor, ch.width, ch.height, ch.labels) = (CellCoord::new(r, c), 320, 215, true);
@@ -2897,7 +3000,7 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     a.begin_edit(Mode::Enter, false);
     extra::set_editor_text(a, "=SU", 3);
     assist::update(a);
-    if a.suggest.as_ref().map_or(true, |s| !s.items.contains(&"SUM")) {
+    if a.suggest.as_ref().is_none_or(|s| !s.items.iter().any(|n| n == "SUM")) {
         return Err("no completion for =SU".into());
     }
     a.paint().map_err(|e| e.to_string())?;
@@ -2947,15 +3050,163 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     };
     a.view.edit_chart(0, e)?;
     a.view.set_cursor(at("B7")?, false);
+    smoke_packages(a)?;
     Ok(())
+}
+
+/// Verifies feature profile hiding (without blocking evaluation), DB integrity checking, and BI
+/// dashboard rendering + reactive slicer updates in the hidden smoke window.
+/// Stata, MATLAB and SQL through the command window on a small sheet.
+fn smoke_scripts(a: &mut App) -> Result<(), String> {
+    console::smoke(a)?;
+    for (i, row) in [["x", "y"], ["1", "3"], ["2", "5"], ["3", "7"]].iter().enumerate() {
+        for (j, text) in row.iter().enumerate() {
+            a.view.set_input(CellCoord::new(i as u64, j as u32), text)?;
+        }
+    }
+    let sheet = a.view.sheet_name();
+    console::execute(a, console::Lang::Stata, "regress y x", &[], false);
+    a.consoles.lang = console::Lang::Stata;
+    let log = a.consoles.shown();
+    if !log.contains("Number of obs") || log.contains("오류") {
+        return Err(format!("Stata smoke failed: {log}"));
+    }
+    console::execute(a, console::Lang::Matlab, &format!("writematrix(2 * readmatrix('{sheet}!A2:B4'), '{sheet}!D2')"), &[], false);
+    if a.view.wb.value_a1(&sheet, "E4").display() != "14" {
+        return Err("MATLAB smoke did not write its result".into());
+    }
+    a.view.undo()?;
+    if !a.view.wb.value_a1(&sheet, "E4").is_empty() {
+        return Err("a script run was not undone".into());
+    }
+    let def = aegis_db::TableDef {
+        sheet: sheet.clone(),
+        columns: ["x", "y"]
+            .iter()
+            .map(|n| aegis_db::DbColumnDef {
+                name: n.to_string(),
+                ty: aegis_core::StrongType::Any,
+                not_null: false,
+                unique: false,
+                default_value: String::new(),
+            })
+            .collect(),
+        primary_key: vec!["x".into()],
+        foreign_keys: Vec::new(),
+    };
+    aegis_db::define_table(&mut a.view.wb, def)?;
+    console::execute(a, console::Lang::Sql, &format!("SELECT SUM(y) AS total FROM {sheet}"), &[], true);
+    if a.view.wb.value_a1("Query", "A2").display() != "15" {
+        a.consoles.lang = console::Lang::Sql;
+        return Err(format!("SQL smoke failed: {}", a.consoles.shown()));
+    }
+    let file = std::env::temp_dir().join(format!("aegis-smoke-{}.sqlite", std::process::id()));
+    let result = aegis_db::export_sqlite(&a.view.wb, &file).and_then(|_| files::load(&file, &mut KeyStore::new()));
+    let _ = std::fs::remove_file(&file);
+    let (back, _) = result?;
+    if back.value_a1(&sheet, "B4").display() != "7" {
+        return Err("the SQLite round trip lost a value".into());
+    }
+    a.consoles.forget();
+    Ok(())
+}
+
+fn smoke_packages(a: &mut App) -> Result<(), String> {
+    let saved_pkgs = a.settings.packages.clone();
+
+    // 1. Feature profile: Basic hides STEM/Econ from autocomplete, yet evaluation still works
+    a.settings.packages = aegis_core::packages::FeatureProfile::Basic.package_set();
+    a.apply_packages();
+    a.begin_edit(Mode::Enter, false);
+    extra::set_editor_text(a, "=ECON.", 6);
+    assist::update(a);
+    if a.suggest.as_ref().is_some_and(|s| s.items.iter().any(|n| n == "ECON.ARIMA")) {
+        return Err("Basic profile failed to hide ECON.ARIMA from autocomplete".into());
+    }
+    a.cancel_edit();
+    let econ_val = a.view.wb.evaluate(&a.view.sheet_name(), "=ECON.LAG({10;20;30}, 1)")?;
+    if econ_val.is_error() {
+        return Err("Basic profile blocked ECON.LAG evaluation".into());
+    }
+    a.settings.packages = saved_pkgs;
+    a.apply_packages();
+
+    // the command window: built hidden, a script is run through it
+    let saved_view = std::mem::replace(&mut a.view, View::new(Workbook::new()));
+    let scripts = smoke_scripts(a);
+    a.view = saved_view;
+    a.refresh(false);
+    scripts?;
+
+    // 2. DB template integrity check
+    let db_wb = aegis_db::db_template();
+    let db_rep = aegis_db::check_integrity(&db_wb, None);
+    if !db_rep.ok || db_rep.tables_checked != 2 {
+        return Err(format!("DB smoke template failed integrity check: {db_rep:?}"));
+    }
+
+    // 3. BI dashboard template: paint KPI cards & slicers, verify scroll-aware hit-test, then apply slicer filter
+    let mut bi_wb = aegis_bi::bi_template();
+    let before = aegis_bi::load_dashboard(&bi_wb, "Dashboard").and_then(|d| d.kpi_cards.first().map(|c| c.cached_value.clone())).unwrap_or_default();
+    if before != "730,000원" {
+        return Err(format!("BI smoke expected 730,000원, got '{before}'"));
+    }
+    let saved_view = std::mem::replace(&mut a.view, View::new(bi_wb.clone()));
+    let saved_inspector = a.ui.inspector;
+    a.ui.inspector = false;
+    if let Some(i) = a.view.wb.sheet_index("Dashboard") {
+        a.view.select_sheet(i);
+    }
+    a.refresh(false);
+    a.paint().map_err(|e| e.to_string())?;
+    let l = a.lay();
+    let z = a.view.zoom;
+    let hit_at_origin = packages_ui::slicer_hit(a, l.cells_x + 800.0 * z, l.cells_y + 50.0 * z);
+    if hit_at_origin != Some(0) {
+        a.ui.inspector = saved_inspector;
+        a.view = saved_view;
+        return Err(format!("BI slicer hit-test expected Some(0), got {hit_at_origin:?}"));
+    }
+    a.view.top = 20;
+    let hit_scrolled = packages_ui::slicer_hit(a, l.cells_x + 800.0 * z, l.cells_y + 50.0 * z);
+    a.view.top = 0;
+    if hit_scrolled.is_some() {
+        a.ui.inspector = saved_inspector;
+        a.view = saved_view;
+        return Err(format!("BI slicer stayed fixed after vertical scroll: {hit_scrolled:?}"));
+    }
+    aegis_bi::apply_slicer(&mut bi_wb, "Dashboard", "region", vec!["서울".into()])?;
+    let after = aegis_bi::load_dashboard(&bi_wb, "Dashboard").and_then(|d| d.kpi_cards.first().map(|c| c.cached_value.clone())).unwrap_or_default();
+    if after != "320,000원" {
+        a.ui.inspector = saved_inspector;
+        a.view = saved_view;
+        return Err(format!("BI slicer expected 320,000원, got '{after}'"));
+    }
+    a.view = View::new(bi_wb);
+    if let Some(i) = a.view.wb.sheet_index("Dashboard") {
+        a.view.select_sheet(i);
+    }
+    a.refresh(false);
+    let paint_res = a.paint().map_err(|e| e.to_string());
+
+    // Restore original smoke scene for snapshot
+    a.ui.inspector = saved_inspector;
+    a.view = saved_view;
+    a.refresh(false);
+    paint_res
 }
 
 fn run_app() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // --snapshot <file.png>: the smoke-test scene drawn into a picture, no window shown
+    // --snapshot <file.png> [workbook.aegis] [--sheet <name>] [--dark]: offscreen PNG render, no window shown
     let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let snap_sheet = args.iter().position(|a| a == "--sheet").and_then(|i| args.get(i + 1)).cloned();
+    let snap_dark = args.iter().any(|a| a == "--dark");
     let smoke = snapshot.is_some() || args.iter().any(|a| a == "--smoke-test");
-    let file = args.iter().find(|a| !a.starts_with("--") && Some(PathBuf::from(a.as_str())) != snapshot).map(PathBuf::from);
+    let file = args
+        .iter()
+        .find(|a| !a.starts_with("--") && Some(PathBuf::from(a.as_str())) != snapshot && snap_sheet.as_deref() != Some(a.as_str()))
+        .map(PathBuf::from);
     match create(smoke) {
         Ok(hwnd) => {
             if smoke {
@@ -2966,9 +3217,22 @@ fn run_app() -> i32 {
                             let _ = GetClientRect(a.hwnd, &mut rc);
                         }
                         a.gfx.draw_to_bitmap(rc.right as u32, rc.bottom as u32).map_err(|e| e.to_string())?;
-                        smoke_scene(a)?;
-                        // the dark frame was drawn last; draw the light one into the picture
-                        a.set_theme(false);
+                        if let Some(f) = &file {
+                            let mut ks = KeyStore::new();
+                            let (wb, _) = files::load(f, &mut ks)?;
+                            a.open_workbook(wb, ks, Some(f.clone()));
+                            if let Some(sh) = &snap_sheet {
+                                if let Some(idx) = a.view.wb.sheet_index(sh) {
+                                    a.view.select_sheet(idx);
+                                }
+                            }
+                            a.set_theme(snap_dark);
+                            a.refresh(false);
+                        } else {
+                            smoke_scene(a)?;
+                            // the dark frame was drawn last; draw the light one into the picture unless --dark
+                            a.set_theme(snap_dark);
+                        }
                         a.paint().map_err(|e| e.to_string())?;
                         return a.gfx.save_png(png).map_err(|e| e.to_string());
                     }
@@ -3000,6 +3264,9 @@ fn run_app() -> i32 {
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if console::pre_translate(&msg) {
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -3030,7 +3297,8 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let (menu, recent_menu) = build_menu()?;
+        let settings = if smoke { Settings::default() } else { Settings::load() };
+        let (menu, recent_menu) = build_menu(&settings.packages)?;
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class,
@@ -3081,8 +3349,12 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         let _ = SetWindowSubclass(namebox, Some(field_proc), ID_NAMEBOX, 0);
         DragAcceptFiles(hwnd, true);
 
-        let settings = if smoke { Settings::default() } else { Settings::load() };
-        let mut view = View::new(Workbook::new());
+        let mut wb = Workbook::new();
+        let extra = aegis_core::formula::registry::default_third_party_package_ids();
+        let vis = Some(settings.packages.to_visible_set(extra));
+        wb.registry.set_visible_packages(vis.clone());
+        aegis_core::formula::registry::set_default_visible_packages(vis);
+        let mut view = View::new(wb);
         view.zoom = settings.zoom;
         let gfx = Gfx::new(dpi as f32, view.zoom)?;
         let ui = inspect::Ui::new(settings.inspector, settings.inspector_ratio, settings.kpi_bar);
@@ -3125,6 +3397,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             suggest: None,
             painter: None,
             tag: None,
+            consoles: console::Consoles::default(),
         };
         app.make_font();
         APP.with(|a| *a.borrow_mut() = Some(app));

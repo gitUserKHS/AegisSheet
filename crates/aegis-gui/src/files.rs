@@ -16,6 +16,30 @@ pub fn is_csv(path: &Path) -> bool {
     ext(path) == "csv"
 }
 
+/// Access and SQLite files: they are read into a new workbook and never written back.
+pub fn is_database(path: &Path) -> bool {
+    matches!(ext(path).as_str(), "accdb" | "mdb" | "sqlite" | "sqlite3" | "db")
+}
+
+#[cfg(windows)]
+fn load_database(path: &Path) -> Result<(Workbook, Vec<String>), String> {
+    let mut wb = Workbook::empty();
+    let imported = aegis_db::import_database(&wb, path, None).map_err(|e| {
+        if e.contains("password") {
+            format!("{e}\n암호가 있는 파일은 '데이터 → 관계형 데이터베이스 → Access·SQLite 파일 가져오기'로 여세요")
+        } else {
+            e
+        }
+    })?;
+    if imported.changes.new_sheets.is_empty() {
+        return Err("the database has no tables".into());
+    }
+    imported.apply(&mut wb)?;
+    let mut notes = vec![format!("가져왔습니다: {} (원본 파일은 바꾸지 않습니다)", imported.summary())];
+    notes.extend(imported.notes);
+    Ok((wb, notes))
+}
+
 /// The sheet name a file imports into (its name without the extension).
 pub fn sheet_name_for(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Sheet1");
@@ -78,6 +102,11 @@ pub fn load(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), S
             if rep.encrypted_cells > 0 {
                 notes.push(format!("{} encrypted cell(s) stay locked (****): Data > Unlock encrypted columns", rep.encrypted_cells));
             }
+            if !rep.missing_packages.is_empty() {
+                let list: Vec<String> =
+                    rep.missing_packages.iter().map(|r| if r.min.is_empty() { r.id.clone() } else { format!("{} >= {}", r.id, r.min) }).collect();
+                notes.push(format!("필요 패키지 미설치: {} ({}개 수식 셀은 마지막 계산 값을 유지합니다)", list.join(", "), rep.cached_formula_cells));
+            }
             if !rep.formulas_unparsed.is_empty() {
                 notes.push(format!("{} formula(s) this engine cannot run yet are kept as written (#NAME?)", rep.formulas_unparsed.len()));
             }
@@ -104,6 +133,8 @@ pub fn load(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), S
             }
             (wb, notes)
         }
+        #[cfg(windows)]
+        "accdb" | "mdb" | "sqlite" | "sqlite3" | "db" => load_database(path)?,
         e => return Err(format!("AegisSheet cannot open '.{e}' files (use .aegis, .xlsx, .xlsm, .csv, .jsonl or .ndjson)")),
     };
     wb.recalc();
@@ -117,13 +148,18 @@ pub fn is_native(path: &Path) -> bool {
 
 /// Saves by extension; `sheet` is the sheet a CSV gets. Returns a short note.
 pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str) -> Result<String, String> {
+    save_with_options(wb, ks, path, sheet, xlsx::PackageFormulaExport::KeepFormula)
+}
+
+/// Saves by extension with explicit Excel package-formula export policy.
+pub fn save_with_options(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str, package_formulas: xlsx::PackageFormulaExport) -> Result<String, String> {
     match ext(path).as_str() {
         "aegis" => {
             aegis::save(wb, ks, path, aegis::Version::V3)?;
             Ok("saved".into())
         }
         e @ ("xlsx" | "xlsm") => {
-            let (bytes, rep) = xlsx::export(wb, &xlsx::ExportOptions { macro_enabled: e == "xlsm", ..Default::default() })?;
+            let (bytes, rep) = xlsx::export(wb, &xlsx::ExportOptions { macro_enabled: e == "xlsm", package_formulas, ..Default::default() })?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
             Ok(rep.warnings.first().cloned().unwrap_or_else(|| "exported to Excel".into()))
         }

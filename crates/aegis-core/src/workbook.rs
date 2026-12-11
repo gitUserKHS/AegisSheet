@@ -7,7 +7,9 @@
 //! known after evaluation, so the pass repeats until the spill layout is stable.
 
 use crate::formula::eval::{Evaluator, Host};
-use crate::formula::parser::{parse_formula, Expr, RefExpr};
+use crate::formula::parser::{parse_formula, Expr, RefExpr, INVOKE};
+use crate::formula::registry::{FunctionProvider, FunctionRegistry};
+use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::unit::Unit;
 use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -25,6 +27,11 @@ pub struct Cell {
     pub formula: Option<Arc<Expr>>,
     /// Array result of a formula that spilled (anchored at this cell)
     pub spill: Option<Arc<Array>>,
+    /// True when a loaded formula calls a function from an uninstalled package and we kept its
+    /// cached result from the file instead of overwriting it with `#NAME?`.
+    pub cached_preserved: bool,
+    /// Unregistered function names encountered in this cell's formula.
+    pub missing_functions: Vec<String>,
 }
 
 /// AES-256-GCM ciphertext of one cell (12-byte nonce, 16-byte tag).
@@ -95,6 +102,9 @@ pub struct Sheet {
     pub(crate) blobs: BTreeMap<CellCoord, EncryptedBlob>,
     /// Styles, merges, notes, conditional formats, filter, charts ...
     pub look: crate::present::Look,
+    /// Package-owned sheet data (`extensions: { "<pkg>": { "version": "...", "data": ... } }`),
+    /// preserved verbatim even when the package is not installed.
+    pub extensions: ExtensionMap,
 }
 
 impl Sheet {
@@ -105,6 +115,21 @@ impl Sheet {
     /// Schema of a column (None past the defined columns).
     pub fn column(&self, col: u32) -> Option<&ColumnSchema> {
         self.columns.get(col as usize)
+    }
+
+    /// Column names kept only in the column settings, as CSV and JSONL imports leave them: row 0
+    /// is already data then. `None` when there are no such names, or when row 0 repeats them (an
+    /// ordinary header row).
+    pub fn schema_header(&self) -> Option<Vec<String>> {
+        let (rows, cols) = self.used_size();
+        let named = |c: u32| self.column(c).map(|s| s.name.as_str()).filter(|n| !n.is_empty() && *n != crate::value::col_name(c));
+        if rows == 0 || !(0..cols).any(|c| named(c).is_some()) {
+            return None;
+        }
+        let first: Vec<(u32, Value)> = (0..cols).filter(|&c| !self.is_encrypted(c)).map(|c| (c, self.value(CellCoord::new(0, c)))).collect();
+        let repeats = first.iter().any(|(_, v)| !v.is_empty())
+            && first.iter().all(|(c, v)| v.is_empty() || matches!(v, Value::Text(t) if named(*c).is_some_and(|n| n.eq_ignore_ascii_case(t))));
+        (!repeats).then(|| (0..cols).map(|c| named(c).map_or_else(|| crate::value::col_name(c), str::to_string)).collect())
     }
 
     /// Mutable schema of a column, defining default columns up to it.
@@ -140,7 +165,7 @@ impl Sheet {
     /// Stores a literal cell exactly as given (loaders and the key store use this; it does not
     /// check types or encryption).
     pub fn put_value(&mut self, at: CellCoord, input: String, value: Value) {
-        self.cells.insert(at, Cell { input, value, formula: None, spill: None });
+        self.cells.insert(at, Cell { input, value, formula: None, spill: None, cached_preserved: false, missing_functions: Vec::new() });
     }
 
     /// Stores a formula; text that does not parse is kept as written and shows `#NAME?`.
@@ -151,14 +176,35 @@ impl Sheet {
 
     /// `put_formula`, showing `cached` (e.g. Excel's last result) when the text does not parse.
     pub fn put_formula_cached(&mut self, at: CellCoord, text: &str, cached: Value) -> bool {
+        self.put_formula_with_cache(at, text, cached, None)
+    }
+
+    /// Stores a formula together with its last cached value and optional spilled array from file.
+    /// If a called function is not installed on this machine, `recalc` keeps this cached result
+    /// intact instead of clobbering it with `#NAME?`.
+    pub fn put_formula_with_cache(&mut self, at: CellCoord, text: &str, cached: Value, cached_spill: Option<Arc<Array>>) -> bool {
         let text = if text.starts_with('=') { text.to_string() } else { format!("={text}") };
+        let has_cache = !cached.is_empty() || cached_spill.is_some();
         match parse_formula(&text) {
             Ok(expr) => {
-                self.cells.insert(at, Cell { input: text, value: Value::Empty, formula: Some(Arc::new(expr)), spill: None });
+                self.cells.insert(
+                    at,
+                    Cell {
+                        input: text,
+                        value: cached,
+                        formula: Some(Arc::new(expr)),
+                        spill: cached_spill,
+                        cached_preserved: has_cache,
+                        missing_functions: Vec::new(),
+                    },
+                );
                 true
             }
             Err(_) => {
-                self.cells.insert(at, Cell { input: text, value: cached, formula: None, spill: None });
+                self.cells.insert(
+                    at,
+                    Cell { input: text, value: cached, formula: None, spill: cached_spill, cached_preserved: has_cache, missing_functions: Vec::new() },
+                );
                 false
             }
         }
@@ -225,6 +271,14 @@ pub struct Workbook {
     pub(crate) eval_us: HashMap<(usize, CellCoord), f64>,
     /// Exchange rates `CONVERT_FX` uses
     pub fx: crate::fx::FxTable,
+    /// Extensible function provider registry (core + optional packages)
+    pub registry: FunctionRegistry,
+    /// Package-owned workbook data (`extensions: { "<pkg>": { "version": "...", "data": ... } }`),
+    /// preserved verbatim even when the package is not installed.
+    pub extensions: ExtensionMap,
+    /// Packages required by this workbook (`requires: [{"id":"stem","min":"2.1"}]`),
+    /// preserved even when saved on a machine without those packages.
+    pub requires: Vec<PackageRequirement>,
 }
 
 /// Formula node identity in the dependency graph.
@@ -239,6 +293,164 @@ impl Workbook {
 
     pub fn empty() -> Workbook {
         Workbook::default()
+    }
+
+    /// Creates a workbook with a single `Sheet1` using an explicit `FunctionRegistry`.
+    pub fn with_registry(registry: FunctionRegistry) -> Workbook {
+        let mut wb = Workbook { registry, ..Default::default() };
+        wb.add_sheet("Sheet1").ok();
+        wb
+    }
+
+    /// Creates an empty workbook using an explicit `FunctionRegistry`.
+    pub fn empty_with_registry(registry: FunctionRegistry) -> Workbook {
+        Workbook { registry, ..Default::default() }
+    }
+
+    /// Registers a function provider on this workbook.
+    pub fn register_provider(&mut self, provider: Arc<dyn FunctionProvider>) {
+        self.registry.register(provider);
+    }
+
+    /// Returns packages of any functions referenced by a cell's formula that are currently hidden
+    /// by the active profile (empty if none or not a formula).
+    pub fn hidden_packages_for_cell(&self, sheet: &str, at: CellCoord) -> Vec<String> {
+        let Some(expr) = self.sheet(sheet).and_then(|s| s.cell(at)).and_then(|c| c.formula.as_ref()) else {
+            return Vec::new();
+        };
+        let mut pkgs = Vec::new();
+        expr.visit_calls(&mut |name| {
+            if let Some(pkg) = self.registry.package_of(name) {
+                if !self.registry.is_package_visible(pkg) && !pkgs.iter().any(|p| p == pkg) {
+                    pkgs.push(pkg.to_string());
+                }
+            }
+        });
+        pkgs
+    }
+
+    /// Returns unregistered function names referenced by `expr` (excluding LAMBDA/LET locals,
+    /// defined-name lambdas, WASM.* calls, and registered core/package functions).
+    pub fn unknown_functions_in(&self, expr: &Expr) -> Vec<String> {
+        let mut locals: HashSet<String> = HashSet::new();
+        expr.visit(&mut |node| {
+            if let Expr::Call(name, args) = node {
+                if name.eq_ignore_ascii_case("LET") {
+                    for pair in args.chunks_exact(2) {
+                        if let Expr::Name(n) = &pair[0] {
+                            locals.insert(n.to_ascii_uppercase());
+                        }
+                    }
+                } else if name.eq_ignore_ascii_case("LAMBDA") && args.len() >= 2 {
+                    for p in &args[..args.len() - 1] {
+                        if let Expr::Name(n) = p {
+                            locals.insert(n.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+        });
+        let mut unknown = Vec::new();
+        expr.visit_calls(&mut |name| {
+            let up = name.to_ascii_uppercase();
+            if up == "LAMBDA" || up == INVOKE || up == "WASM" || up.starts_with("WASM.") {
+                return;
+            }
+            if locals.contains(&up) || self.names.contains_key(&up) {
+                return;
+            }
+            if self.registry.info(&up).is_some() {
+                return;
+            }
+            // Legacy core aliases (NORMDIST, etc.) not listed in NAMES
+            if matches!(up.as_str(), "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV" | "AVG" | "CONVERT_FX") {
+                return;
+            }
+            if !unknown.iter().any(|u| u == &up) {
+                unknown.push(up);
+            }
+        });
+        unknown
+    }
+
+    /// Non-core package IDs used by a cell's formula (including `"unknown"` if the cell uses an
+    /// uninstalled package function).
+    pub fn packages_for_cell(&self, sheet: &str, at: CellCoord) -> Vec<String> {
+        let Some(cell) = self.sheet(sheet).and_then(|s| s.cell(at)) else {
+            return Vec::new();
+        };
+        let Some(expr) = cell.formula.as_ref() else {
+            return Vec::new();
+        };
+        let mut pkgs = Vec::new();
+        expr.visit_calls(&mut |name| {
+            if let Some(pkg) = self.registry.package_of(name) {
+                if pkg != "core" && !pkgs.iter().any(|p| p == pkg) {
+                    pkgs.push(pkg.to_string());
+                }
+            }
+        });
+        if !cell.missing_functions.is_empty() && pkgs.is_empty() {
+            if let Some(req) = self.requires.first() {
+                pkgs.push(req.id.clone());
+            } else {
+                pkgs.push("external".to_string());
+            }
+        }
+        pkgs
+    }
+
+    /// Merges existing `self.requires` with any non-core packages used in formulas or `extensions`.
+    pub fn effective_requires(&self) -> Vec<PackageRequirement> {
+        let mut out: Vec<PackageRequirement> = self.requires.clone();
+        let mut add = |id: &str| {
+            if id.is_empty() || id == "core" {
+                return;
+            }
+            if !out.iter().any(|r| r.id.eq_ignore_ascii_case(id)) {
+                out.push(PackageRequirement::new(id, env!("CARGO_PKG_VERSION")));
+            }
+        };
+        for sh in &self.sheets {
+            for (_, cell) in sh.cells() {
+                if let Some(expr) = &cell.formula {
+                    expr.visit_calls(&mut |name| {
+                        if let Some(pkg) = self.registry.package_of(name) {
+                            add(pkg);
+                        }
+                    });
+                }
+            }
+            for k in sh.extensions.keys() {
+                add(k);
+            }
+        }
+        for k in self.extensions.keys() {
+            add(k);
+        }
+        out
+    }
+
+    /// Packages listed in `requires` that are not currently registered in `self.registry`.
+    /// Note: built-in non-function packages (`db`, `bi`) are considered available only if
+    /// registered or explicitly checked; this checks `self.registry.has_package(&r.id)`.
+    pub fn missing_packages(&self) -> Vec<PackageRequirement> {
+        self.requires.iter().filter(|r| r.id != "core" && !self.registry.has_package(&r.id)).cloned().collect()
+    }
+
+    /// Human-readable Korean notice when a cell shows a preserved cached value for a missing package.
+    pub fn missing_package_notice_for_cell(&self, sheet: &str, at: CellCoord) -> Option<String> {
+        let cell = self.sheet(sheet)?.cell(at)?;
+        if !cell.cached_preserved || cell.missing_functions.is_empty() {
+            return None;
+        }
+        let missing = self.missing_packages();
+        let pkg_text = if missing.is_empty() {
+            cell.missing_functions.join(", ")
+        } else {
+            missing.iter().map(|r| format!("{} ≥ {}", r.id, r.min)).collect::<Vec<_>>().join(", ")
+        };
+        Some(format!("패키지 필요: {pkg_text} — 마지막 저장 값 표시 ({})", cell.missing_functions.join(", ")))
     }
 
     pub fn sheets(&self) -> &[Sheet] {
@@ -393,7 +605,14 @@ impl Workbook {
         }
         let cell = if text.starts_with('=') && text.len() > 1 {
             let expr = parse_formula(text).map_err(|e| format!("{}: {e}", at.to_a1()))?;
-            Cell { input: text.to_string(), value: Value::Empty, formula: Some(Arc::new(expr)), spill: None }
+            Cell {
+                input: text.to_string(),
+                value: Value::Empty,
+                formula: Some(Arc::new(expr)),
+                spill: None,
+                cached_preserved: false,
+                missing_functions: Vec::new(),
+            }
         } else {
             let (ty, unit) = schema.as_ref().map_or((StrongType::Any, None), |c| (c.ty, c.unit.as_ref()));
             let value = match parse_typed(text, ty, unit) {
@@ -401,7 +620,7 @@ impl Workbook {
                 Err(e) if ty != StrongType::Any => return Err(format!("{}: {e}", at.to_a1())),
                 Err(_) => Value::text(text),
             };
-            Cell { input: text.to_string(), value, formula: None, spill: None }
+            Cell { input: text.to_string(), value, formula: None, spill: None, cached_preserved: false, missing_functions: Vec::new() }
         };
         s.cells.insert(at, cell);
         // new plaintext in an encrypted column is encrypted again on save
@@ -449,20 +668,46 @@ impl Workbook {
         let mut layout = self.spill_layout();
         for _ in 0..MAX_PASSES {
             let (order, cyclic) = self.order(&nodes);
-            // clear previous results
+            // clear previous results, keeping cached spills for cells awaiting an uninstalled package
             for s in &mut self.sheets {
                 s.ghosts.clear();
                 for c in s.cells.values_mut() {
-                    c.spill = None;
+                    if !c.cached_preserved {
+                        c.spill = None;
+                    }
                 }
             }
             for &(si, at) in &cyclic {
                 if let Some(c) = self.sheets[si].cells.get_mut(&at) {
-                    c.value = Value::err(ErrorCode::Cycle);
+                    if !c.cached_preserved {
+                        c.value = Value::err(ErrorCode::Cycle);
+                    }
                 }
             }
             for &(si, at) in &order {
                 let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.clone()) else { continue };
+                let missing = self.unknown_functions_in(&expr);
+                let preserved = self.sheets[si].cells.get(&at).is_some_and(|c| c.cached_preserved);
+                if !missing.is_empty() && preserved {
+                    // Keep the cached value & spilled array from file instead of clobbering with #NAME?
+                    let cached_val = self.sheets[si].cells.get(&at).map(|c| c.value.clone()).unwrap_or(Value::Empty);
+                    let cached_spill = self.sheets[si].cells.get(&at).and_then(|c| c.spill.clone());
+                    if let Some(c) = self.sheets[si].cells.get_mut(&at) {
+                        c.missing_functions = missing;
+                        c.cached_preserved = true;
+                        c.spill = None;
+                    }
+                    match cached_spill {
+                        Some(arr) => self.store(si, at, Value::Array(arr)),
+                        None => self.store(si, at, cached_val),
+                    }
+                    continue;
+                }
+                if let Some(c) = self.sheets[si].cells.get_mut(&at) {
+                    c.cached_preserved = false;
+                    c.missing_functions = missing;
+                    c.spill = None;
+                }
                 let name = self.sheets[si].name.clone();
                 let started = std::time::Instant::now();
                 let v = {
@@ -715,86 +960,6 @@ impl Workbook {
         }
         out
     }
-
-    // ---- templates -------------------------------------------------------------------------
-
-    /// The four-sheet STEM model template: 01_Control (parameters), 02_Formula (equations),
-    /// 03_Data_Buffer (simulation output) and 04_Dashboard (analysis). The example is the
-    /// Lotka–Volterra predator–prey system; edit the control values and recalculate.
-    pub fn stem_template() -> Workbook {
-        let mut wb = Workbook::empty();
-        for s in ["01_Control", "02_Formula", "03_Data_Buffer", "04_Dashboard"] {
-            wb.add_sheet(s).expect("template sheet");
-        }
-        let c = "01_Control";
-        let rows: &[(&str, &str, &str)] = &[
-            ("A1", "parameter", ""),
-            ("A2", "alpha", "1.1"),
-            ("A3", "beta", "0.4"),
-            ("A4", "delta", "0.1"),
-            ("A5", "gamma", "0.4"),
-            ("A6", "initial", ""),
-            ("A7", "x", "10"),
-            ("A8", "y", "10"),
-            ("A9", "t_end", "50"),
-            ("A10", "dt", "0.05"),
-            ("A11", "method", "RK45"),
-        ];
-        for (a1, label, val) in rows {
-            wb.set_a1(c, a1, label).expect("template");
-            if !val.is_empty() {
-                let b = a1.replacen('A', "B", 1);
-                wb.set_a1(c, &b, val).expect("template");
-            }
-        }
-        wb.set_a1(c, "B1", "value").expect("template");
-        wb.set_a1(c, "C1", "meaning").expect("template");
-        for (a1, text) in [
-            ("C2", "prey growth rate"),
-            ("C3", "predation rate"),
-            ("C4", "predator growth per prey eaten"),
-            ("C5", "predator death rate"),
-            ("C7", "initial prey"),
-            ("C8", "initial predators"),
-        ] {
-            wb.set_a1(c, a1, text).expect("template");
-        }
-        let f = "02_Formula";
-        wb.set_a1(f, "A1", "system").expect("template");
-        wb.set_a1(f, "B1", "dx/dt = alpha*x - beta*x*y; dy/dt = delta*x*y - gamma*y").expect("template");
-        wb.set_a1(f, "A2", "prey equilibrium").expect("template");
-        wb.set_a1(f, "B2", "gamma/delta").expect("template");
-        wb.set_a1(f, "A3", "predator equilibrium").expect("template");
-        wb.set_a1(f, "B3", "alpha/beta").expect("template");
-        wb.set_a1(
-            "03_Data_Buffer",
-            "A1",
-            "=ODE.SOLVE('02_Formula'!B1, '01_Control'!A7:B8, '01_Control'!B9, '01_Control'!B10, '01_Control'!B11, '01_Control'!A2:B5)",
-        )
-        .expect("template");
-        let d = "04_Dashboard";
-        let dash: &[(&str, &str)] = &[
-            ("A1", "peak prey"),
-            ("B1", "=MAX('03_Data_Buffer'!B:B)"),
-            ("A2", "peak predators"),
-            ("B2", "=MAX('03_Data_Buffer'!C:C)"),
-            ("A3", "mean prey"),
-            ("B3", "=AVERAGE('03_Data_Buffer'!B:B)"),
-            ("A4", "prey equilibrium"),
-            ("B4", "=EQ.EVAL('02_Formula'!B2, '01_Control'!A2:B5)"),
-            ("A5", "predator equilibrium"),
-            ("B5", "=EQ.EVAL('02_Formula'!B3, '01_Control'!A2:B5)"),
-            ("A7", "fixed point and stability"),
-            ("A8", "=ODE.EQUILIBRIUM('02_Formula'!B1, B4:B5, '01_Control'!A2:B5)"),
-            ("A13", "tornado: prey equilibrium (±10 %)"),
-            ("A14", "=SENSITIVITY('02_Formula'!B2, '01_Control'!A2:B5, 0.1)"),
-        ];
-        for (a1, text) in dash {
-            wb.set_a1(d, a1, text).expect("template");
-        }
-        wb.recalc();
-        wb
-    }
 }
 
 fn spill_scalar(v: Value) -> Value {
@@ -844,6 +1009,14 @@ impl Host for Workbook {
 
     fn column_index(&self, sheet: &str, name: &str) -> Option<u32> {
         self.sheet(sheet)?.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|i| i as u32)
+    }
+
+    fn is_encrypted(&self, sheet: &str, col: u32) -> bool {
+        self.sheet(sheet).is_some_and(|s| s.is_encrypted(col))
+    }
+
+    fn registry(&self) -> Option<&FunctionRegistry> {
+        Some(&self.registry)
     }
 }
 
@@ -973,49 +1146,5 @@ mod tests {
         assert_eq!(v(&wb, "C10"), "서울-부산");
         let pmt: f64 = v(&wb, "C11").parse().unwrap();
         assert!((pmt + 1610.46).abs() < 0.01, "{pmt}");
-    }
-
-    #[test]
-    fn stem_functions_in_cells() {
-        let wb = book(&[
-            ("A1", "=MDETERM({4,3;6,3})"),
-            ("A2", "=INDEX(LINSOLVE({2,1;1,3},{3;5}),2)"),
-            ("A3", "=ROOT(\"x^2 - 2\", 1)"),
-            ("A4", "=INTEGRATE(\"exp(-x^2)\", \"x\", \"-inf\", \"inf\")"),
-            ("A5", "=BS.PRICE(\"call\",100,100,1,0.05,0.2)"),
-            ("A6", "=INDEX(OPTIMIZE(\"(x-3)^2 + (y+1)^2\", \"x=0, y=0\"),1,2)"),
-            ("A7", "=D.SYMBOLIC(\"x^3\", \"x\")"),
-            ("A8", "=INDEX(ODE.FINAL(\"dy/dt = -k*y\", \"y=1\", 1, 0.01, \"RK4\", \"k=2\"),2,2)"),
-            ("A9", "=INDEX(LP.SOLVE({3,5},{1,0;0,2;3,2},{\"<=\";\"<=\";\"<=\"},{4;12;18}),4,2)"),
-            ("A10", "=EQ.EVAL(\"sqrt(a^2+b^2)\", \"a=3, b=4\")"),
-        ]);
-        let num = |a: &str| -> f64 { wb.value_a1("Sheet1", a).as_f64().unwrap_or(f64::NAN) };
-        assert!((num("A1") + 6.0).abs() < 1e-9);
-        assert!((num("A2") - 1.4).abs() < 1e-9);
-        assert!((num("A3") - 2f64.sqrt()).abs() < 1e-10);
-        assert!((num("A4") - std::f64::consts::PI.sqrt()).abs() < 1e-8);
-        assert!((num("A5") - 10.4506).abs() < 1e-3);
-        assert!((num("A6") - 3.0).abs() < 1e-4);
-        assert_eq!(v(&wb, "A7"), "3*x^2");
-        assert!((num("A8") - (-2f64).exp()).abs() < 1e-8);
-        assert!((num("A9") - 36.0).abs() < 1e-9);
-        assert_eq!(v(&wb, "A10"), "5");
-    }
-
-    #[test]
-    fn stem_template_runs() {
-        let wb = Workbook::stem_template();
-        let data = wb.sheet("03_Data_Buffer").unwrap();
-        assert_eq!(data.value(CellCoord::new(0, 0)).display(), "t");
-        let (rows, cols) = data.used_size();
-        assert!(rows > 500 && cols == 3, "{rows}x{cols}");
-        let eq = wb.value_a1("04_Dashboard", "B4").as_f64().unwrap();
-        assert!((eq - 4.0).abs() < 1e-12);
-        assert_eq!(wb.value_a1("04_Dashboard", "B8").display(), "4");
-        let peak = wb.value_a1("04_Dashboard", "B1").as_f64().unwrap();
-        assert!(peak > 10.0 && peak < 100.0, "{peak}");
-        // ±10 % on delta swings gamma/delta slightly more than ±10 % on gamma
-        assert_eq!(wb.value_a1("04_Dashboard", "A15").display(), "delta");
-        assert_eq!(wb.value_a1("04_Dashboard", "A16").display(), "gamma");
     }
 }

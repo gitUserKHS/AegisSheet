@@ -1,0 +1,374 @@
+use aegis_core::changes::FileAccess;
+use aegis_core::value::CellCoord;
+use aegis_core::workbook::Workbook;
+use aegis_matlab::{run, Session};
+
+/// Runs a script that checks itself with `assert`.
+fn ok(code: &str) -> String {
+    let r = run(code, None, "", FileAccess::None);
+    assert_eq!(r.error, None, "script failed:\n{code}\noutput:\n{}", r.output);
+    r.output
+}
+
+fn err(code: &str) -> String {
+    run(code, None, "", FileAccess::None).error.unwrap_or_else(|| panic!("expected an error:\n{code}"))
+}
+
+#[test]
+fn matrices_and_indexing() {
+    ok(r#"
+        A = [1 2 3; 4 5 6; 7 8 10];
+        assert(isequal(size(A), [3 3]))
+        assert(A(2,3) == 6 && A(4) == 2 && A(end) == 10 && A(end,1) == 7)
+        assert(isequal(A(:,2)', [2 5 8]))
+        assert(isequal(A(2,:), [4 5 6]))
+        assert(isequal(A(A > 5)', [7 8 6 10]))
+        B = A; B(2,:) = [];
+        assert(isequal(B, [1 2 3; 7 8 10]))
+        v = 1:5; v(7) = 9;
+        assert(isequal(v, [1 2 3 4 5 0 9]))
+        v(v == 0) = [];
+        assert(numel(v) == 6)
+        C = zeros(2); C(:) = 1:4;
+        assert(isequal(C, [1 3; 2 4]))
+        assert(isequal([1 -2], [1, -2]) && isequal([1 - 2], -1))
+        assert(isequal(A', [1 4 7; 2 5 8; 3 6 10]))
+        assert(isequal([1 2; 3 4] * [5; 6], [17; 39]))
+        assert(isequal([1 2; 3 4] .^ 2, [1 4; 9 16]))
+        assert(isequal([1 2 3] + [10; 20], [11 12 13; 21 22 23]))
+        assert(2^-1 == 0.5 && -2^2 == -4)
+    "#);
+    assert!(err("x = [1 2 3]; x(4)").contains("out of bounds"));
+    assert!(err("[1 2] * [3 4]").contains("inner matrix dimensions"));
+    assert!(err("y = undefined_thing + 1").contains("undefined_thing"));
+}
+
+#[test]
+fn control_flow_functions_cells_structs() {
+    let out = ok(r#"
+        total = 0;
+        for k = 1:100
+            if mod(k, 2) == 0, continue, end
+            total = total + k;
+        end
+        assert(total == 2500)
+        n = 0;
+        while true
+            n = n + 1;
+            if n >= 10, break; end
+        end
+        switch 'abc'
+            case {'x', 'abc'}
+                hit = 1;
+            otherwise
+                hit = 0;
+        end
+        assert(hit == 1)
+        try
+            error('my:id', 'bad %d', 7)
+        catch e
+            assert(strcmp(e.message, 'bad 7') && strcmp(e.identifier, 'my:id'))
+        end
+        [q, r] = divide(17, 5);
+        assert(q == 3 && r == 2)
+        assert(fact(5) == 120)
+        f = @(x) x.^2 + n;
+        assert(f(3) == 19)
+        c = {1, 'two', [3 4]};
+        assert(strcmp(c{2}, 'two') && numel(c{3}) == 2)
+        c{end+1} = 4;
+        assert(numel(c) == 4)
+        s = struct('name', 'kim', 'score', 90);
+        s.extra.level = 2;
+        s.score = s.score + 5;
+        assert(s.score == 95 && s.extra.level == 2 && isfield(s, 'name'))
+        assert(isequal(cellfun(@length, {'a', 'bcd'}), [1 3]))
+        sq = arrayfun(@(k) k^2, 1:4);
+        assert(isequal(sq, [1 4 9 16]))
+        names = cellfun(@(x) upper(x), {'a','b'}, 'UniformOutput', false);
+        assert(strcmp(names{2}, 'B'))
+        x = 5
+        fprintf('%d squared is %d\n', 3, 9);
+        function [q, r] = divide(a, b)
+            q = floor(a / b);
+            r = a - q * b;
+        end
+        function y = fact(k)
+            if k <= 1
+                y = 1;
+            else
+                y = k * fact(k - 1);
+            end
+        end
+    "#);
+    assert!(out.contains("x = 5") && out.contains("3 squared is 9"), "{out}");
+}
+
+#[test]
+fn linear_algebra_and_numerics() {
+    ok(r#"
+        close_to = @(a, b) max(abs(a(:) - b(:))) < 1e-6;
+        A = [4 1; 2 3];
+        assert(close_to(A \ [1; 2], [0.1; 0.6]))
+        assert(close_to(inv(A) * A, eye(2)))
+        assert(abs(det(A) - 10) < 1e-12)
+        assert(close_to(sort(eig(A)), [2; 5]))
+        [V, D] = eig(A);
+        assert(close_to(A * V, V * D))
+        [V, D] = eig([2 1; 1 2]);
+        assert(close_to(diag(D), [1; 3]) && close_to([2 1; 1 2] * V, V * D))
+        z = eig([0 -1; 1 0]);
+        assert(close_to(abs(z), [1; 1]) && ~isreal(z))
+        [U, S, W] = svd([1 2; 3 4; 5 6]);
+        assert(close_to(U * S * W', [1 2; 3 4; 5 6]) && close_to(U' * U, eye(3)))
+        [Q, R] = qr([1 2; 3 4; 5 6]);
+        assert(close_to(Q * R, [1 2; 3 4; 5 6]))
+        [L, U] = lu([1 2; 3 4]);
+        assert(close_to(L * U, [1 2; 3 4]))
+        R = chol([4 2; 2 3]);
+        assert(close_to(R' * R, [4 2; 2 3]))
+        % least squares
+        c = [ones(4,1) (1:4)'] \ [3; 5; 7; 9];
+        assert(close_to(c, [1; 2]))
+        p = polyfit(0:3, [1 4 9 16], 2);
+        assert(close_to(p, [1 2 1]) && abs(polyval(p, 4) - 25) < 1e-9)
+        assert(close_to(sort(roots([1 -5 6])), [2; 3]))
+        assert(isequal(conv([1 1], [1 -1]), [1 0 -1]))
+        assert(close_to(interp1([1 2 3], [10 20 30], 2.5), 25))
+        x = 0:5; assert(close_to(spline(x, x.^3, 2.5), 2.5^3))
+        assert(abs(trapz(0:0.001:1, (0:0.001:1).^2) - 1/3) < 1e-6)
+        assert(abs(integral(@(t) exp(-t.^2/2), -Inf, Inf) - sqrt(2*pi)) < 1e-8)
+        assert(abs(fzero(@(t) t^2 - 2, 1) - sqrt(2)) < 1e-10)
+        m = fminsearch(@(p) (p(1)-1)^2 + (p(2)+2)^2, [0 0]);
+        assert(max(abs(m - [1 -2])) < 1e-4)
+        assert(abs(fminbnd(@cos, 3, 4) - pi) < 1e-5)
+        [t, y] = ode45(@(t, y) -2*y, [0 1], 1);
+        assert(abs(y(end) - exp(-2)) < 1e-6 && t(end) == 1)
+        [t, y] = ode45(@(t, y) [y(2); -y(1)], [0 pi/2 pi], [0; 1]);
+        assert(isequal(size(y), [3 2]) && close_to(y(2,:), [1 0]))
+        f = fft([1 0 0 0]);
+        assert(close_to(abs(f), [1 1 1 1]))
+        sig = [1 2 3 4];
+        assert(close_to(real(ifft(fft(sig))), sig) && isreal(ifft(fft(sig))))
+        assert(sqrt(-4) == 2i && abs(3 + 4i) == 5)
+    "#);
+}
+
+#[test]
+fn statistics_and_sets() {
+    ok(r#"
+        x = [2 4 4 4 5 5 7 9];
+        assert(mean(x) == 5 && median(x) == 4.5 && mode(x) == 4)
+        assert(abs(std(x, 1) - 2) < 1e-12 && abs(var(x) - 32/7) < 1e-12)
+        assert(sum(x) == 40 && prod([1 2 3 4]) == 24)
+        assert(isequal(cumsum([1 2 3]), [1 3 6]) && isequal(diff([1 4 9 16]), [3 5 7]))
+        [m, i] = max([3 9 1]); assert(m == 9 && i == 2)
+        assert(isequal(min([1 5; 3 2]), [1 2]) && isequal(max([1 5], 3), [3 5]))
+        assert(isequal(sum([1 2; 3 4], 2), [3; 7]))
+        assert(sum([]) == 0 && mean([1 NaN 3], 'omitnan') == 2)
+        [s, idx] = sort([3 1 2], 'descend'); assert(isequal(s, [3 2 1]) && isequal(idx, [1 3 2]))
+        [u, ia, ic] = unique([3 1 3 2]);
+        assert(isequal(u, [1 2 3]) && isequal(ic', [3 1 3 2]))
+        assert(isequal(intersect([1 2 3], [3 4 1]), [1 3]) && isequal(setdiff([5 1 2], [1]), [2 5]))
+        [tf, loc] = ismember([2 9], [1 2 3]); assert(isequal(tf, [true false]) && isequal(loc, [2 0]))
+        assert(isequal(find([0 1 0 1]), [2 4]))
+        assert(isequal(accumarray([1; 2; 1], [10; 20; 30]), [40; 20]))
+        C = corrcoef([1 2 3 4], [2 4 6 8]); assert(abs(C(1,2) - 1) < 1e-12)
+        assert(isequal(histcounts([1 2 2 3 3 3], [1 2 3 4]), [1 2 3]))
+        assert(prctile([1 2 3 4 5], 50) == 3)
+    "#);
+}
+
+#[test]
+fn text_functions() {
+    ok(r#"
+        assert(strcmp(num2str(pi), '3.1416'))
+        assert(strcmp(sprintf('%.2f|%5s|%-3d|', 3.14159, 'ab', 7), '3.14|   ab|7  |'))
+        assert(str2double('2.5') == 2.5 && isnan(str2double('abc')))
+        parts = strsplit('a,b,c', ',');
+        assert(numel(parts) == 3 && strcmp(strjoin(parts, '-'), 'a-b-c'))
+        assert(strcmp(upper('abc'), 'ABC') && strcmp(strtrim('  x '), 'x'))
+        assert(strcmp(strrep('aaa', 'a', 'bb'), 'bbbbbb'))
+        assert(strcmp(['ab' 'cd'], 'abcd') && strcmp(strcat('ab ', 'cd'), 'abcd'))
+        assert(strcmp(regexprep('2026-01-31', '(\d+)-(\d+)-(\d+)', '$3/$2/$1'), '31/01/2026'))
+        t = regexp('id=42; id=7', 'id=(\d+)', 'tokens');
+        assert(strcmp(t{2}{1}, '7'))
+        n = regexp('key: value', '(?<k>\w+): (?<v>\w+)', 'names');
+        assert(strcmp(n.k, 'key') && strcmp(n.v, 'value'))
+        assert(contains('hello', 'ell') && startsWith('hello', 'he') && endsWith('hello', 'lo'))
+        assert(strcmp(mat2str([1 2; 3 4]), '[1 2;3 4]'))
+        assert(strcmp(['총 ' num2str(3) '개'], '총 3개'))
+    "#);
+}
+
+#[test]
+fn limits_stop_runaway_scripts() {
+    assert!(err("while true, end").contains("stopped"));
+    assert!(err("a = f(1);\nfunction y = f(x)\n y = f(x);\nend").contains("too deeply"));
+    assert!(err("x = zeros(1e5, 1e5);").contains("too large"));
+    assert!(err("try, while true, end, catch, end").contains("stopped"), "limits cannot be caught");
+    assert!(err("readmatrix('data.csv')").contains("not allowed"));
+    assert!(err("x = 1; save out.mat x").contains("not allowed"));
+}
+
+#[test]
+fn sheets_charts_and_session() {
+    let mut wb = Workbook::new();
+    let sheet = wb.sheets()[0].name.clone();
+    for (a1, v) in [("A1", "x"), ("B1", "y"), ("A2", "1"), ("B2", "2"), ("A3", "2"), ("B3", "4"), ("A4", "3"), ("B4", "6")] {
+        wb.set(&sheet, CellCoord::from_a1(a1).unwrap(), v).unwrap();
+    }
+    wb.recalc();
+    let mut session = Session::new();
+    let r = session.run(
+        &format!("M = readmatrix('{sheet}'); T = readtable('A1:B4'); s = sum(T.y); writematrix(M * 10, 'Out!A1');"),
+        Some(&wb),
+        &sheet,
+        FileAccess::None,
+    );
+    assert_eq!(r.error, None);
+    r.changes.apply(&mut wb).unwrap();
+    assert_eq!(wb.value_a1("Out", "B3").display(), "60");
+    // variables stay for the next run
+    let r = session.run("disp(s); plot(M(:,1), M(:,2)); title('line'); hold on; scatter(M(:,1), M(:,2) + 1); bar(M(:,2))", Some(&wb), &sheet, FileAccess::None);
+    assert_eq!(r.error, None);
+    assert_eq!(r.output.trim(), "12");
+    assert_eq!(r.changes.charts.len(), 1, "hold on keeps one figure");
+    assert!(session.variables().iter().any(|v| v.0 == "M" && v.1 == "[3x2 double]"));
+    r.changes.apply(&mut wb).unwrap();
+    assert_eq!(wb.sheet("Figure1").unwrap().look.charts.len(), 1);
+
+    wb.sheet_mut(&sheet).unwrap().column_mut(1).encrypted = true;
+    let r = session.run("M2 = readmatrix(); c = readcell('B2'); disp(c)", Some(&wb), &sheet, FileAccess::None);
+    assert_eq!(r.error, None);
+    assert!(r.output.contains("encrypted") && r.output.contains("****"), "{}", r.output);
+    let r = session.run(&format!("writematrix(1, '{sheet}!B2')"), Some(&wb), &sheet, FileAccess::None);
+    assert!(r.error.is_none());
+    assert!(r.changes.apply(&mut wb).unwrap_err().contains("encrypted"));
+}
+
+#[test]
+fn files_inside_the_script_folder() {
+    let dir = std::env::temp_dir().join(format!("aegis-matlab-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = FileAccess::Within(dir.clone());
+    let r = run(
+        "A = magic3(); writematrix(A, 'a.csv'); B = readmatrix('a.csv'); assert(isequal(A, B)); save vars.mat A; clear; load vars.mat; assert(A(1) == 8)\nfunction M = magic3()\n M = [8 1 6; 3 5 7; 4 9 2];\nend",
+        None,
+        "",
+        files.clone(),
+    );
+    assert_eq!(r.error, None, "{}", r.output);
+    let r = run("readmatrix('../secret.csv')", None, "", files);
+    assert!(r.error.unwrap().contains("relative paths"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn formula_function() {
+    let mut wb = Workbook::with_registry(aegis_matlab::registry());
+    let sheet = wb.sheets()[0].name.clone();
+    for (a1, v) in [("A1", "1"), ("A2", "2"), ("A3", "3")] {
+        wb.set(&sheet, CellCoord::from_a1(a1).unwrap(), v).unwrap();
+    }
+    for (a1, f) in [
+        ("C1", "=MATLAB.EVAL(\"sum(x.^2)\", A1:A3)"),
+        ("C2", "=MATLAB.EVAL(\"@(a,b) a'*b\", A1:A3, A1:A3)"),
+        ("C3", "=MATLAB.EVAL(\"sum((1:x).^2)\", 10)"),
+        ("E1", "=MATLAB.EVAL(\"[x1 x1*2]\", A1:A3)"),
+        ("H1", "=MATLAB.EVAL(\"plot(x)\", A1:A3)"),
+        ("H2", "=MATLAB.EVAL(\"readmatrix('A1')\")"),
+    ] {
+        wb.set(&sheet, CellCoord::from_a1(a1).unwrap(), f).unwrap();
+    }
+    wb.recalc();
+    assert_eq!(wb.value_a1(&sheet, "C1").display(), "14");
+    assert_eq!(wb.value_a1(&sheet, "C2").display(), "14");
+    assert_eq!(wb.value_a1(&sheet, "C3").display(), "385");
+    assert_eq!(wb.value_a1(&sheet, "F3").display(), "6");
+    assert!(wb.value_a1(&sheet, "H1").display().starts_with('#'));
+    assert!(wb.value_a1(&sheet, "H2").display().starts_with('#'));
+    // the formula follows its inputs
+    wb.set(&sheet, CellCoord::from_a1("A1").unwrap(), "10").unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1(&sheet, "C1").display(), "113");
+}
+
+#[test]
+fn odd_input_never_panics() {
+    let snippets = [
+        "[",
+        "]",
+        "(",
+        "x = ",
+        "for",
+        "if 1",
+        "end",
+        "'",
+        "a(1,2,3) = 1",
+        "zeros(-1)",
+        "ones(2)(3,3)",
+        "x = []; x(0)",
+        "reshape(1:4, 3, [])",
+        "inv([])",
+        "det([1 2])",
+        "eig([])",
+        "mean()",
+        "sum('a')",
+        "cell2mat({})",
+        "strsplit(1)",
+        "@",
+        "a.b.c = 1; a.b(2)",
+        "fzero(1, 2)",
+        "ode45(@(t,y) [1;2], [0 1], 1)",
+        "linspace(0,1,0)",
+        "polyfit([], [], 1)",
+        "roots([])",
+        "fft([])",
+        "diff([])",
+        "max([])",
+        "x = 1:3; x{2}",
+        "c = {}; c{3}.a = 2",
+        "struct('a')",
+        "num2str({1})",
+        "sprintf()",
+        "error()",
+        "repmat([1], -1, 2)",
+        "interp1([1],[1],2)",
+        "unique({1 2})",
+        "norm([1 2;3 4], 3)",
+        "kron(ones(3000), ones(3000))",
+        "[1:3]'*[1:3] \\ 1",
+        "[V,D]=eig([1 1;0 1])",
+        "a = 1; a(2,2,2) = 1",
+        "histogram([])",
+        "pie([])",
+        "bar([])",
+        "plot()",
+        "trapz([])",
+        "median([])",
+        "mode([])",
+        "std([])",
+        "chol([1 2;3 -4])",
+    ];
+    for s in snippets {
+        let _ = run(s, Some(&Workbook::new()), "Sheet1", FileAccess::None);
+        let _ = run(s, None, "", FileAccess::None);
+    }
+}
+
+#[test]
+fn readtable_uses_names_from_the_column_settings() {
+    let mut wb = aegis_core::workbook::Workbook::new();
+    let sheet = wb.sheets()[0].name.clone();
+    for (a1, v) in [("A1", "1"), ("A2", "2"), ("B1", "10"), ("B2", "20")] {
+        wb.set_a1(&sheet, a1, v).unwrap();
+    }
+    for (c, name) in ["x", "y"].iter().enumerate() {
+        wb.sheet_mut(&sheet).unwrap().column_mut(c as u32).name = name.to_string();
+    }
+    let code = format!("t = readtable('{sheet}'); disp(sum(t.y) + numel(t.x))");
+    let out = aegis_matlab::run(&code, Some(&wb), &sheet, aegis_core::changes::FileAccess::None);
+    assert_eq!(out.error, None);
+    assert_eq!(out.output.trim(), "32");
+}

@@ -9,7 +9,8 @@
 //! aegis encrypt data.aegis --sheet Sheet1 --col B --key hr
 //! ```
 
-use aegis_core::formula::{functions, guide, stem};
+use aegis_core::formula::{guide, registry};
+use aegis_core::packages::PackageSet;
 use aegis_core::{CellCoord, Value, Workbook};
 use aegis_io::{aegis, audit, csv, jsonl, xlsx};
 use aegis_security::{keystore, pii, KeyStore};
@@ -24,11 +25,13 @@ AegisSheet 2 (Rust) — spreadsheet engine with a STEM toolkit
 USAGE:
   aegis eval <formula> [--csv] [--rows N]   evaluate one formula (arrays print as a table)
   aegis book <script> [--csv DIR] [--rows N] run a workbook script and print every sheet
-  aegis template stem [--csv DIR] [--rows N] build the 4-sheet STEM model (Lotka-Volterra)
-  aegis functions [STEM|EXCEL]               list the available functions
+  aegis template [stem|db|bi] [--output F] [--csv DIR] [--rows N]
+                                             build a STEM, DB or BI template workbook
+  aegis functions [STEM|ECON|DB|BI|STATA|MATLAB|EXCEL]
+                                             list the available functions (--packages/--profile filters)
   aegis function <NAME>                      signature, category and a worked example with its result
 
-FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .txt script):
+FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .accdb/.mdb, .sqlite/.db, .txt script):
   aegis open <file> [--sheet S] [--rows N]   load a file and print its sheets
   aegis convert <in> <out> [--sheet S] [--v2] [--include-decrypted] [--fail-on-formula-loss]
                                              convert between formats (by extension); .aegis is
@@ -73,6 +76,27 @@ VERSIONS AND ANALYSIS:
                                              formula lineage, cycles and an evaluation trace
   aegis wasm <file.aegis> [list | add <name> <f.wasm> | udf <NAME> <module> <func> [--abi f64|decimal]
              | remove <name>]                sandboxed WebAssembly functions (=WASM.NAME(...))
+  aegis pkg [list | install <bundle.zip> [--allow-untrusted] [--consent-all] | uninstall <id>
+             | keygen | trust <publisher> <pubkey>]
+                                             manage third-party WASM and process packages
+  aegis db <sub> <file.aegis> ...            Access-style database (package db):
+             check | tables                  integrity of keys and types; list tables and saved queries
+             query <name-or-sql> [--param n=v]...
+                                             select / crosstab (TRANSFORM...PIVOT) queries, Access syntax
+             write \"<SQL>\" [--param n=v]...  INSERT / UPDATE / DELETE, checked and staged on a draft branch
+             make-table \"SELECT .. INTO T ..\" a query result as a new sheet
+             report --sheet S --group C --value C            pivot and chart
+             group-report --source T --group col --total a,b records grouped with subtotals
+             import <db.accdb|.mdb|.sqlite>  add the tables, keys, relations and queries of a database
+                                             (password: AEGIS_DB_PASSWORD or --db-pass-env NAME)
+             export <out.sqlite> [--force]   write the tables to SQLite
+  aegis stata (<script.do> | --code \"...\") [--book F] [--sheet S] [--save | --output F]
+                                             Stata-style statistics (package stata)
+  aegis matlab (<script.m> | --code \"...\") [--book F] [--sheet S] [--save | --output F]
+                                             MATLAB-style matrix language (package matlab); scripts
+                                             may read and write files only in their own folder
+  aegis bi refresh <file.aegis> [--sheet S] [--slicer ID --select a,b] [--output F]
+                                             apply BI slicers and refresh KPI cards / charts / pivots
 
   Passphrases are read from the environment variable AEGIS_PASSPHRASE (or --pass-env NAME),
   never from the command line.
@@ -87,9 +111,25 @@ SCRIPT FORMAT (aegis book):
 ";
 
 mod more;
+mod pkg_cmd;
+mod script_cmd;
 mod tools;
 
+fn register_all_providers() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        aegis_stem_fns::register_default();
+        aegis_econ::register_default();
+        aegis_db::register_default();
+        aegis_bi::register_default();
+        aegis_stata::register_default();
+        aegis_matlab::register_default();
+        let _ = aegis_packages::PackageStore::default_store().register_installed_wasm_default(aegis_core::wasm::WasmPolicy::default());
+    });
+}
+
 fn main() -> ExitCode {
+    register_all_providers();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(out) => {
@@ -139,6 +179,10 @@ fn dispatch(args: &[String]) -> Result<String, Fail> {
         Some("optimize") => tools::optimize(&o),
         Some("import-jsonl") => tools::import_jsonl(&o),
         Some("bench") => tools::bench(&o),
+        Some("pkg") => pkg_cmd::pkg(&o),
+        Some("db") => pkg_cmd::db(&o),
+        Some("bi") => pkg_cmd::bi(&o),
+        Some("stata" | "matlab") => script_cmd::script(&o),
         _ => Ok(run(args)?),
     }
 }
@@ -150,6 +194,8 @@ struct Opts {
     positional: Vec<String>,
     /// `--name value` options and `--switch` flags (value "1")
     named: HashMap<String, String>,
+    /// every `--param name=value`
+    params: Vec<String>,
 }
 
 impl Opts {
@@ -162,10 +208,10 @@ impl Opts {
     }
 }
 
-const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss"];
+const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force"];
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new() };
+    let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new(), params: Vec::new() };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -179,6 +225,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--rows" => {
                 let n = args.get(i + 1).ok_or("--rows needs a number")?;
                 o.rows = n.parse().map_err(|_| format!("--rows: '{n}' is not a number"))?;
+                i += 1;
+            }
+            "--param" => {
+                o.params.push(args.get(i + 1).ok_or("--param needs name=value")?.clone());
                 i += 1;
             }
             a if a.starts_with("--") && a.len() > 2 => {
@@ -199,17 +249,33 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
 }
 
 fn run(args: &[String]) -> Result<String, String> {
+    register_all_providers();
     let o = parse_opts(args)?;
+    let prev_vis = if let Some(spec) = o.get("packages").or_else(|| o.get("profile")) {
+        let pkgs = PackageSet::parse(spec);
+        registry::set_default_visible_packages(Some(pkgs.to_visible_set(registry::default_third_party_package_ids())));
+        true
+    } else {
+        false
+    };
+    let result = run_inner(&o);
+    if prev_vis {
+        registry::set_default_visible_packages(None);
+    }
+    result
+}
+
+fn run_inner(o: &Opts) -> Result<String, String> {
     let cmd = o.positional.first().map(String::as_str).unwrap_or("help");
     match cmd {
         "eval" => {
             let formula = o.positional.get(1).ok_or("eval needs a formula")?;
             let wb = Workbook::new();
-            stem::clear_message();
+            registry::clear_message();
             let v = wb.evaluate("Sheet1", formula)?;
             let mut out = if o.csv_stdout { csv_of(&v) } else { render_value(&v, o.rows) };
             if v.is_error() {
-                if let Some(m) = stem::last_message() {
+                if let Some(m) = registry::last_message() {
                     let _ = writeln!(out, "  reason: {m}");
                 }
             }
@@ -220,27 +286,51 @@ fn run(args: &[String]) -> Result<String, String> {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
             let mut wb = load_script(&text)?;
             wb.recalc();
-            report(&wb, &o)
+            report(&wb, o)
         }
         "template" => {
-            match o.positional.get(1).map(String::as_str) {
-                Some("stem") | None => {}
-                Some(t) => return Err(format!("unknown template '{t}' (available: stem)")),
+            let wb = match o.positional.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("stem") | None => aegis_stem_fns::stem_template(),
+                Some("db") => aegis_db::db_template(),
+                Some("bi") => aegis_bi::bi_template(),
+                Some(t) => return Err(format!("unknown template '{t}' (available: stem, db, bi)")),
+            };
+            if let Some(out_path) = o.get("output") {
+                let ks = KeyStore::new();
+                save_any(&wb, &ks, Path::new(out_path), o)
+            } else {
+                report(&wb, o)
             }
-            report(&Workbook::stem_template(), &o)
         }
         "functions" => {
             let which = o.positional.get(1).map(|s| s.to_ascii_uppercase());
+            let reg = registry::default_registry();
             let mut out = String::new();
-            if which.as_deref() != Some("EXCEL") {
-                out.push_str("STEM functions:\n");
-                for (_, sig) in stem::CATALOG {
-                    let _ = writeln!(out, "  {sig}");
+            let visible = reg.visible_functions();
+            let pkg_pkgs: Vec<&str> = reg.packages().into_iter().filter(|p| *p != "core" && reg.is_package_visible(p)).collect();
+            for pkg in pkg_pkgs {
+                if let Some(w) = &which {
+                    if w == "EXCEL" || w == "CORE" || (w != "ALL" && !pkg.eq_ignore_ascii_case(w)) {
+                        continue;
+                    }
+                }
+                let fns: Vec<_> = visible.iter().filter(|f| f.package == pkg).collect();
+                if fns.is_empty() {
+                    continue;
+                }
+                let _ = writeln!(out, "{} functions ({}):", pkg.to_uppercase(), fns.len());
+                for f in fns {
+                    let _ = writeln!(out, "  {}", f.catalog_line());
                 }
             }
-            if which.as_deref() != Some("STEM") {
-                let _ = writeln!(out, "\nSpreadsheet functions ({}):", functions::NAMES.len());
-                for chunk in functions::NAMES.chunks(8) {
+            let show_core = match which.as_deref() {
+                None | Some("EXCEL") | Some("CORE") | Some("ALL") => true,
+                Some(_) => false,
+            };
+            if show_core {
+                let core_names: Vec<&str> = visible.iter().filter(|f| f.package == "core").map(|f| f.name.as_ref()).collect();
+                let _ = writeln!(out, "\nSpreadsheet functions ({}):", core_names.len());
+                for chunk in core_names.chunks(8) {
                     let _ = writeln!(out, "  {}", chunk.join(", "));
                 }
             }
@@ -249,14 +339,14 @@ fn run(args: &[String]) -> Result<String, String> {
         "function" => {
             let name = o.positional.get(1).ok_or("function needs a name, e.g. aegis function ODE.SOLVE")?;
             let d = guide::describe(name).ok_or_else(|| format!("unknown function '{name}' (see aegis functions)"))?;
-            let mut out = format!("{}\n  {} function, {}\n", d.signature, d.kind, d.category);
+            let mut out = format!("{}\n  {} function (package: {}), {}\n", d.signature, d.kind, d.package, d.category);
             if !d.summary.is_empty() {
                 let _ = writeln!(out, "  {}", d.summary);
             }
-            if let Some(r) = d.returns {
+            if let Some(r) = &d.returns {
                 let _ = writeln!(out, "  returns: {r}");
             }
-            if let Some(ex) = d.example {
+            if let Some(ex) = &d.example {
                 let _ = writeln!(out, "\nexample:\n  {ex}\n");
                 let v = Workbook::new().evaluate("Sheet1", ex)?;
                 out.push_str(&render_value(&v, o.rows.min(12)));
@@ -274,7 +364,7 @@ fn run(args: &[String]) -> Result<String, String> {
                     let _ = writeln!(out, "== {} ==", sh.name);
                     out.push_str(&render_grid(&wb.grid(&sh.name), o.rows, true));
                 }
-                None => out.push_str(&report(&wb, &o)?),
+                None => out.push_str(&report(&wb, o)?),
             }
             Ok(out)
         }
@@ -293,11 +383,11 @@ fn run(args: &[String]) -> Result<String, String> {
             }
             let (mut wb, mut notes) = load_any(Path::new(src), &mut ks)?;
             if o.get("include-decrypted").is_some() {
-                unlock_all(&mut ks, &mut wb, &o)?;
+                unlock_all(&mut ks, &mut wb, o)?;
                 notes.retain(|n| !n.ends_with("stay locked (****)"));
             }
             let mut out = notes.iter().map(|n| format!("note: {n}\n")).collect::<String>();
-            out.push_str(&save_any(&wb, &ks, Path::new(dst), &o)?);
+            out.push_str(&save_any(&wb, &ks, Path::new(dst), o)?);
             Ok(out)
         }
         "encrypt" | "decrypt" => {
@@ -306,7 +396,7 @@ fn run(args: &[String]) -> Result<String, String> {
             let col = column_arg(o.need("col")?)?;
             let mut ks = KeyStore::new();
             let (mut wb, _) = aegis::load(Path::new(path), &mut ks)?;
-            let pass = passphrase(&o)?;
+            let pass = passphrase(o)?;
             let msg = if cmd == "encrypt" {
                 let key = o.need("key")?;
                 if ks.metadata().contains_key(key) {
@@ -460,9 +550,9 @@ fn report(wb: &Workbook, o: &Opts) -> Result<String, String> {
     for s in wb.sheets() {
         for (at, c) in s.cells() {
             if c.formula.is_some() && c.value.is_error() {
-                stem::clear_message();
+                registry::clear_message();
                 let _ = wb.evaluate(&s.name, &c.input);
-                if let Some(m) = stem::last_message() {
+                if let Some(m) = registry::last_message() {
                     let _ = writeln!(notes, "  {}!{} {}: {m}", s.name, at.to_a1(), c.value.display());
                 }
             }
@@ -477,6 +567,11 @@ fn report(wb: &Workbook, o: &Opts) -> Result<String, String> {
 
 fn ext(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// The environment variable holding the password of an encrypted Access file.
+fn aegis_db_password_var() -> &'static str {
+    "AEGIS_DB_PASSWORD"
 }
 
 /// Loads any supported file; the notes list conversion warnings.
@@ -526,7 +621,16 @@ fn load_any(path: &Path, ks: &mut KeyStore) -> Result<(Workbook, Vec<String>), S
             wb.recalc();
             Ok((wb, Vec::new()))
         }
-        e => Err(format!("unsupported file type '.{e}' (use .aegis, .xlsx, .xlsm, .csv, .jsonl, .ndjson or a .txt script)")),
+        "accdb" | "mdb" | "sqlite" | "sqlite3" | "db" => {
+            let mut wb = Workbook::empty();
+            let password = std::env::var(aegis_db_password_var()).ok();
+            let imported = aegis_db::import_database(&wb, path, password.as_deref())?;
+            imported.apply(&mut wb)?;
+            let mut notes = imported.notes.clone();
+            notes.insert(0, imported.summary());
+            Ok((wb, notes))
+        }
+        e => Err(format!("unsupported file type '.{e}' (use .aegis, .xlsx, .xlsm, .csv, .jsonl, .ndjson, .accdb, .mdb, .sqlite or a .txt script)")),
     }
 }
 
@@ -538,7 +642,18 @@ fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<Strin
             Ok(format!("wrote {} ({})\n", path.display(), if v == aegis::Version::V2 { "v2" } else { "v3" }))
         }
         e @ ("xlsx" | "xlsm") => {
-            let opts = xlsx::ExportOptions { include_decrypted: o.get("include-decrypted").is_some(), macro_enabled: e == "xlsm", ..Default::default() };
+            let package_formulas = match o.get("package-formulas").unwrap_or("keep").to_ascii_lowercase().as_str() {
+                "notes" | "values-notes" => xlsx::PackageFormulaExport::ValuesWithNotes,
+                "sheet" | "values-sheet" | "hidden-sheet" => xlsx::PackageFormulaExport::ValuesWithHiddenSheet,
+                "keep" => xlsx::PackageFormulaExport::KeepFormula,
+                other => return Err(format!("--package-formulas must be keep, notes or sheet (got '{other}')")),
+            };
+            let opts = xlsx::ExportOptions {
+                include_decrypted: o.get("include-decrypted").is_some(),
+                macro_enabled: e == "xlsm",
+                package_formulas,
+                ..Default::default()
+            };
             let (bytes, rep) = xlsx::export(wb, &opts)?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
             let mut out = rep.warnings.iter().map(|w| format!("note: {w}\n")).collect::<String>();

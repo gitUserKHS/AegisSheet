@@ -1,0 +1,15 @@
+[package]
+name = "aegis-matlab"
+description = "AegisSheet MATLAB-compatible package: matrix script interpreter, linear algebra, FFT, ODE, plots to sheet charts, .mat files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-stem = { path = "../aegis-stem" }
+aegis-io = { path = "../aegis-io" }
+num-complex = "0.4"
+rustfft = "6"
+regex = "1"

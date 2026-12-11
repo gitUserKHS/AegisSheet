@@ -28,6 +28,7 @@ aegis-mcp --connect-live [gui-pid]   relay stdio to a running AegisSheet window
   --allow-wasm     the agent may run WASM UDFs and write formulas that call them
   --session <id>   agent session id recorded in the audit log (default mcp-agent-1)
   --sheets A,B     sheets the agent may see (default all)
+  --packages SPEC  visible package profile or list (basic, research, office, all, or core,stem)
 ";
 
 enum Source {
@@ -53,6 +54,7 @@ fn ext(p: &Path) -> String {
 }
 
 fn run() -> Result<(), (i32, String)> {
+    aegis_mcp::help::ensure_builtin_providers();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut token = CapabilityToken { session_id: "mcp-agent-1".into(), ..Default::default() };
     let mut pipe: Option<String> = None;
@@ -101,6 +103,11 @@ fn run() -> Result<(), (i32, String)> {
             }
             "--session" => token.session_id = value()?,
             "--sheets" => token.allowed_sheets = value()?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            "--packages" | "--profile" => {
+                let pkgs = aegis_core::packages::PackageSet::parse(&value()?);
+                let extra = aegis_core::formula::registry::default_third_party_package_ids();
+                aegis_core::formula::registry::set_default_visible_packages(Some(pkgs.to_visible_set(extra)));
+            }
             other => return Err(usage(format!("Unknown or incomplete option: {other}"))),
         }
         i += 1;
@@ -113,7 +120,7 @@ fn run() -> Result<(), (i32, String)> {
         _ => None,
     };
     let mut wb = match &source {
-        Source::Demo => Workbook::stem_template(),
+        Source::Demo => aegis_stem_fns::stem_template(),
         Source::Empty => Workbook::new(),
         Source::File(p) if matches!(ext(p).as_str(), "xlsx" | "xlsm") => {
             let bytes = aegis_security::fs::read_limited(p, 1 << 30).map_err(|e| (1, format!("[AegisMCP] Failed to load Excel file: {e}")))?;
