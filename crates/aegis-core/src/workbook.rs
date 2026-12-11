@@ -995,6 +995,17 @@ impl Host for Workbook {
         self.sheet_index(sheet).is_some()
     }
 
+    fn is_aggregate_cell(&self, sheet: &str, at: CellCoord) -> bool {
+        let formula = self.sheet(sheet).and_then(|s| s.cell(at)).and_then(|c| c.formula.as_deref());
+        matches!(formula, Some(Expr::Call(name, _)) if matches!(name.as_str(), "SUBTOTAL" | "AGGREGATE"))
+    }
+
+    fn row_hidden(&self, sheet: &str, row: u64, include_manual: bool) -> bool {
+        self.sheet(sheet).is_some_and(|s| {
+            (include_manual && s.look.hidden_rows.contains(&row)) || s.look.filter.as_ref().is_some_and(|f| f.hides_row(row, &|at| s.value(at)))
+        })
+    }
+
     fn name_formula(&self, name: &str) -> Option<String> {
         self.names.get(&name.to_uppercase()).map(|d| d.formula.clone())
     }
@@ -1081,6 +1092,32 @@ mod tests {
         assert_eq!(v(&wb, "B1"), "123.5 kg");
         assert_eq!(v(&wb, "B2"), "123 kg");
         assert_eq!(v(&wb, "B3"), "0");
+    }
+
+    #[test]
+    fn conditional_counts_and_visible_aggregates() {
+        let mut wb = book(&[
+            ("A1", "1"),
+            ("A2", "2"),
+            ("A3", "=SUBTOTAL(9,A1:A2)"),
+            ("A4", "=1/0"),
+            ("A5", "=\"\""),
+            ("B1", "=SUBTOTAL(9,A1:A3)"),
+            ("B2", "=AGGREGATE(9,6,A1:A4)"),
+            ("B3", "=AGGREGATE(9,2,A1:A4)"),
+            ("B4", "=AGGREGATE(9,4,A1:A4)"),
+            ("B5", "=AGGREGATE(14,6,A1:A4,2)"),
+            ("B6", "=COUNTIF(A1:A6,\"\")"),
+            ("B7", "=COUNTIF(A1:A6,\"<>\")"),
+            ("B8", "=SUBTOTAL(109,A1:A3)"),
+        ]);
+        for (at, expected) in [("B1", "3"), ("B2", "6"), ("B3", "3"), ("B4", "#DIV/0!"), ("B5", "2"), ("B6", "2"), ("B7", "4")] {
+            assert_eq!(v(&wb, at), expected, "{at}");
+        }
+        wb.sheet_mut("Sheet1").unwrap().look.hidden_rows.insert(1);
+        wb.recalc();
+        assert_eq!(v(&wb, "B1"), "3");
+        assert_eq!(v(&wb, "B8"), "1");
     }
 
     #[test]

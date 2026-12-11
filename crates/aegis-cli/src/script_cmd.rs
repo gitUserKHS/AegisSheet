@@ -71,6 +71,10 @@ pub fn script(o: &Opts) -> Result<String, Fail> {
         return Err(Fail { code: 2, out, msg: error });
     }
     if outcome.changes.is_empty() {
+        if let (Some(_), Some(path)) = (book, o.get("output")) {
+            let saved = save_any(&wb, &ks, Path::new(path), o)?;
+            let _ = writeln!(out, "{saved}");
+        }
         return Ok(out);
     }
     let destination = o.get("output").or_else(|| if o.get("save").is_some() { book } else { None });

@@ -341,6 +341,22 @@ fn saving_writes_only_what_changed() {
 }
 
 #[test]
+fn repeated_saves_replace_the_previous_plan() {
+    let (mut wb, s) = book(&["x,y", "1,15", "5,25"]);
+    let code = format!(
+        "use {s}!A1:A3, clear\nreplace x = 2 in 1\ngen temporary = 99\nsave, replace\nreplace x = 1 in 1\ndrop temporary\ndrop in 2\nsave, replace\nsave, replace"
+    );
+    let out = Session::new().run(&code, Some(&wb), &s, FileAccess::None);
+    assert_eq!(out.error, None, "{}", out.output);
+    assert_eq!(out.changes.cells.len(), 1, "{:?}", out.changes.cells);
+    out.changes.apply(&mut wb).unwrap();
+    assert_eq!(wb.value_a1(&s, "A2").display(), "1");
+    assert!(wb.value_a1(&s, "A3").is_empty());
+    assert_eq!(wb.value_a1(&s, "B3").display(), "25");
+    assert!(wb.value_a1(&s, "C1").is_empty());
+}
+
+#[test]
 fn encrypted_columns_stay_hidden() {
     let (mut wb, s) = book(&["id,secret", "1,111", "2,222"]);
     wb.sheet_mut(&s).unwrap().column_mut(1).encrypted = true;

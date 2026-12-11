@@ -14,12 +14,17 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Cells one session may load, and rows a query may return.
 const MAX_CELLS: u64 = 3_000_000;
 const MAX_RESULT_CELLS: usize = 2_000_000;
+
+const DECIMAL_TEXT: &str = "AEGIS_DECIMAL_TEXT";
+const DECIMAL_COLLATION: &str = "AEGIS_DECIMAL";
+const DECIMAL_TAG: &[u8] = b"\0AegisDecimal";
 
 #[derive(Clone, Debug)]
 pub struct EngineColumn {
@@ -109,6 +114,7 @@ pub fn sql_value(v: &Value) -> Sql {
         Value::Text(s) => Sql::Text(s.to_string()),
         Value::Date(d) => Sql::Text(d.to_string()),
         Value::Array(a) => a.data.first().map_or(Sql::Null, sql_value),
+        Value::Decimal(d, _) => d.to_i64_exact().map_or_else(|| Sql::Real(d.to_string().parse().unwrap_or_else(|_| d.to_f64())), Sql::Integer),
         other => {
             let text = other.storage_string();
             match text.parse::<i64>() {
@@ -134,7 +140,7 @@ pub fn cell_value(v: &Sql) -> Value {
             }
             Value::text(s.clone())
         }
-        Sql::Blob(b) => Value::text(format!("<{} bytes>", b.len())),
+        Sql::Blob(b) => tagged_decimal(b).map_or_else(|| Value::text(format!("<{} bytes>", b.len())), Value::dec),
     }
 }
 
@@ -166,6 +172,69 @@ fn affinity(ty: StrongType, values: &mut dyn Iterator<Item = Value>) -> &'static
     }
 }
 
+fn decimal_round_trips(decimal: &Decimal128) -> bool {
+    decimal.to_i64_exact().is_some() || decimal_as_real(decimal).is_some()
+}
+
+fn decimal_as_real(decimal: &Decimal128) -> Option<f64> {
+    let text = decimal.to_string();
+    let real = text.parse::<f64>().ok()?;
+    (Decimal128::parse(&real.to_string()) == Some(*decimal)).then_some(real)
+}
+
+pub(crate) fn tagged_decimal(bytes: &[u8]) -> Option<Decimal128> {
+    Decimal128::parse(std::str::from_utf8(bytes.strip_suffix(DECIMAL_TAG)?).ok()?)
+}
+
+fn decimal_blob(decimal: &Decimal128) -> Sql {
+    // SQLite numeric casts still read the decimal prefix. The tag distinguishes these values
+    // from user strings and survives subqueries where SQLite discards expression subtypes.
+    let mut bytes = decimal.to_string().into_bytes();
+    bytes.extend_from_slice(DECIMAL_TAG);
+    Sql::Blob(bytes)
+}
+
+/// Keep normal SQLite affinity for ordinary columns. Use decimal text and numeric collation
+/// for numeric columns that SQLite would round before an aggregate can see the original value.
+fn query_affinity(ty: StrongType, mut values: impl Iterator<Item = Value> + Clone) -> &'static str {
+    let ordinary = affinity(ty, &mut values.clone());
+    if ordinary == "NUMERIC" && values.any(|v| matches!(v, Value::Decimal(d, _) if !decimal_round_trips(&d))) {
+        DECIMAL_TEXT
+    } else {
+        ordinary
+    }
+}
+
+fn declaration(affinity: &str) -> String {
+    if affinity == DECIMAL_TEXT {
+        format!("{DECIMAL_TEXT} COLLATE {DECIMAL_COLLATION}")
+    } else {
+        affinity.to_string()
+    }
+}
+
+fn query_input(v: &Value, affinity: &str) -> Sql {
+    if affinity == DECIMAL_TEXT && v.is_numeric() {
+        return Sql::Text(v.storage_string());
+    }
+    if let Value::Decimal(d, _) = v {
+        if !decimal_round_trips(d) {
+            return decimal_blob(d);
+        }
+    }
+    sql_value(v)
+}
+
+fn compare_decimal_text(a: &str, b: &str) -> Ordering {
+    let parse = |s: &str| Decimal128::parse(s).or_else(|| Decimal128::parse(&s.parse::<f64>().ok()?.to_string()));
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 // ---- exact sums ---------------------------------------------------------------------------------
 
 /// SUM and AVG that add decimals exactly: 0.1 + 0.2 is 0.3.
@@ -194,7 +263,10 @@ impl Total {
                 let x: f64 = t.parse().unwrap_or(0.0);
                 (Decimal128::parse(t), x, true)
             }
-            ValueRef::Blob(_) => (None, 0.0, true),
+            ValueRef::Blob(b) => {
+                let decimal = tagged_decimal(b);
+                (decimal, decimal.map_or(0.0, |d| d.to_f64()), true)
+            }
         };
         self.count += sign;
         self.reals += sign * i64::from(real);
@@ -211,16 +283,21 @@ impl Total {
         if self.count == 0 {
             return Sql::Null;
         }
-        let exact = self.exact.filter(|_| !self.inexact);
+        let mut exact = self.exact.filter(|_| !self.inexact);
+        let mut approximate = self.approximate;
         if average {
-            let value = exact.and_then(|e| e.checked_div(&Decimal128::from_i64(self.count))).and_then(|d| d.to_string().parse().ok());
-            return Sql::Real(value.unwrap_or(self.approximate / self.count as f64));
+            exact = exact.and_then(|d| d.checked_div(&Decimal128::from_i64(self.count)));
+            approximate /= self.count as f64;
         }
-        match exact {
-            Some(e) if self.reals == 0 => e.to_i64_exact().map_or(Sql::Real(self.approximate), Sql::Integer),
-            Some(e) => Sql::Real(e.to_string().parse().unwrap_or(self.approximate)),
-            None => Sql::Real(self.approximate),
+        if let Some(d) = exact {
+            if !average && self.reals == 0 {
+                if let Some(i) = d.to_i64_exact() {
+                    return Sql::Integer(i);
+                }
+            }
+            return decimal_as_real(&d).map_or_else(|| decimal_blob(&d), Sql::Real);
         }
+        Sql::Real(approximate)
     }
 }
 
@@ -305,16 +382,18 @@ fn number_of(v: &Sql) -> Option<f64> {
         Sql::Integer(i) => Some(*i as f64),
         Sql::Real(x) => Some(*x),
         Sql::Text(t) => t.trim().parse().ok().filter(|x: &f64| x.is_finite()),
+        Sql::Blob(b) => tagged_decimal(b).map(|d| d.to_f64()),
         _ => None,
     }
 }
 
 fn text_of(v: &Sql) -> String {
     match v {
-        Sql::Null | Sql::Blob(_) => String::new(),
+        Sql::Null => String::new(),
         Sql::Integer(i) => i.to_string(),
         Sql::Real(x) => x.to_string(),
         Sql::Text(s) => s.clone(),
+        Sql::Blob(b) => tagged_decimal(b).map_or_else(String::new, |d| d.to_string()),
     }
 }
 
@@ -369,6 +448,7 @@ fn format_value(v: &Sql, pattern: &str) -> Sql {
 }
 
 fn register_functions(c: &Connection) -> rusqlite::Result<()> {
+    c.create_collation(DECIMAL_COLLATION, compare_decimal_text)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     c.create_window_function("sum", 1, flags, ExactSum { average: false })?;
     c.create_window_function("avg", 1, flags, ExactSum { average: true })?;
@@ -494,14 +574,23 @@ impl Engine {
             }
         }
         let mut declarations = Vec::new();
+        let mut affinities = Vec::new();
         for c in &layout.columns {
-            let ty = if c.encrypted { "TEXT" } else { affinity(c.ty, &mut (layout.first_row..rows).map(|r| sheet.value(CellCoord::new(r, c.col)))) };
+            let mut values = (layout.first_row..rows).map(|r| sheet.value(CellCoord::new(r, c.col)));
+            let ty = if c.encrypted {
+                "TEXT"
+            } else if for_write {
+                affinity(c.ty, &mut values)
+            } else {
+                query_affinity(c.ty, values)
+            };
+            affinities.push(ty);
             // defaults apply to inserts that leave the column out
             let default = def
                 .and_then(|d| d.columns.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)))
                 .filter(|x| !x.default_value.is_empty())
                 .map_or(String::new(), |x| format!(" DEFAULT '{}'", x.default_value.replace('\'', "''")));
-            declarations.push(format!("{} {ty}{default}", quote(&c.name)));
+            declarations.push(format!("{} {}{default}", quote(&c.name), declaration(ty)));
         }
         self.conn.execute_batch(&format!("CREATE TABLE {} ({})", quote(&layout.name), declarations.join(", "))).map_err(err)?;
         let names: Vec<String> = layout.columns.iter().map(|c| quote(&c.name)).collect();
@@ -526,7 +615,8 @@ impl Engine {
                 if values.iter().all(Value::is_empty) {
                     continue;
                 }
-                let row = std::iter::once(Sql::Integer(r as i64)).chain(values.iter().map(sql_value));
+                let data = values.iter().zip(&affinities).map(|(v, ty)| if for_write { sql_value(v) } else { query_input(v, ty) });
+                let row = std::iter::once(Sql::Integer(r as i64)).chain(data);
                 statement.execute(rusqlite::params_from_iter(row)).map_err(err)?;
             }
         }
@@ -550,11 +640,8 @@ impl Engine {
                 n
             })
             .collect();
-        let declarations: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, n)| format!("{} {}", quote(n), affinity(StrongType::Any, &mut rows[1..].iter().map(|r| r[i].clone()))))
-            .collect();
+        let affinities: Vec<_> = (0..columns.len()).map(|i| query_affinity(StrongType::Any, rows[1..].iter().map(|r| r[i].clone()))).collect();
+        let declarations: Vec<_> = columns.iter().zip(&affinities).map(|(n, ty)| format!("{} {}", quote(n), declaration(ty))).collect();
         self.conn.execute_batch(&format!("CREATE TABLE {} ({})", quote(name), declarations.join(", "))).map_err(err)?;
         let marks = vec!["?"; columns.len()].join(", ");
         let mut statement = self.conn.prepare(&format!("INSERT INTO {} VALUES ({marks})", quote(name))).map_err(err)?;
@@ -562,7 +649,7 @@ impl Engine {
             if row.iter().all(Value::is_empty) {
                 continue;
             }
-            statement.execute(rusqlite::params_from_iter(row.iter().map(sql_value))).map_err(err)?;
+            statement.execute(rusqlite::params_from_iter(row.iter().zip(&affinities).map(|(v, ty)| query_input(v, ty)))).map_err(err)?;
         }
         Ok(())
     }
@@ -587,12 +674,16 @@ impl Engine {
         self.conn.progress_handler(10_000, Some(move || started.elapsed() > Duration::from_secs(20)));
     }
 
-    fn bind(statement: &mut rusqlite::Statement<'_>, parameters: &[(String, Value)]) -> Result<(), String> {
+    fn bind(statement: &mut rusqlite::Statement<'_>, parameters: &[(String, Value)], for_query: bool) -> Result<(), String> {
         for i in 1..=statement.parameter_count() {
             let name = statement.parameter_name(i).map(|n| n[1..].to_string()).unwrap_or_else(|| i.to_string());
             let value =
                 parameters.iter().find(|p| p.0.eq_ignore_ascii_case(&name)).ok_or_else(|| format!("the query needs a value for the parameter '{name}'"))?;
-            statement.raw_bind_parameter(i, sql_value(&value.1)).map_err(err)?;
+            let bound = match &value.1 {
+                Value::Decimal(d, _) if for_query && !decimal_round_trips(d) => Sql::Text(d.to_string()),
+                v => sql_value(v),
+            };
+            statement.raw_bind_parameter(i, bound).map_err(err)?;
         }
         Ok(())
     }
@@ -604,12 +695,26 @@ impl Engine {
         if !statement.readonly() {
             return Err("this query changes data: run it as an action query".into());
         }
-        let columns: Vec<String> = statement.column_names().iter().map(|s| s.to_string()).collect();
-        Engine::bind(&mut statement, parameters)?;
+        let (columns, decimal_columns): (Vec<_>, Vec<_>) =
+            statement.columns().iter().map(|c| (c.name().to_string(), c.decl_type() == Some(DECIMAL_TEXT))).unzip();
+        Engine::bind(&mut statement, parameters, true)?;
         let mut rows = Vec::new();
         let mut found = statement.raw_query();
         while let Some(row) = found.next().map_err(err)? {
-            let values = (0..columns.len()).map(|i| row.get::<_, Sql>(i).map(|v| cell_value(&v))).collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+            let values = decimal_columns
+                .iter()
+                .enumerate()
+                .map(|(i, &decimal)| {
+                    let v: Sql = row.get(i)?;
+                    if let Sql::Text(text) = &v {
+                        if let Some(d) = decimal.then(|| Decimal128::parse(text)).flatten() {
+                            return Ok(Value::dec(d));
+                        }
+                    }
+                    Ok(cell_value(&v))
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
             rows.push(values);
             if rows.len().saturating_mul(columns.len()) > MAX_RESULT_CELLS {
                 return Err("the result is too large".into());
@@ -622,7 +727,7 @@ impl Engine {
     pub fn execute(&self, translated: &Translated, parameters: &[(String, Value)]) -> Result<usize, String> {
         let sql = translated.sql.trim().trim_end_matches(';');
         let mut statement = self.conn.prepare(sql).map_err(err)?;
-        Engine::bind(&mut statement, parameters)?;
+        Engine::bind(&mut statement, parameters, false)?;
         statement.raw_execute().map_err(err)
     }
 

@@ -69,6 +69,27 @@ fn sums_are_exact_and_dates_compare() {
 }
 
 #[test]
+fn sums_and_averages_preserve_high_precision_decimals() {
+    let mut wb = Workbook::new();
+    wb.register_provider(provider());
+    for (at, text) in [("A1", "amount"), ("A2", "123456789012345.01"), ("A3", "-123456789012345.00")] {
+        wb.set_a1("Sheet1", at, text).unwrap();
+    }
+    assert_eq!(query(&wb, "SELECT SUM(amount), AVG(amount) FROM Sheet1"), [["0.01", "0.005"]]);
+    assert_eq!(
+        query(&wb, "SELECT amount, SUM(amount) OVER (ORDER BY amount) FROM Sheet1"),
+        [["-123456789012345", "-123456789012345"], ["123456789012345.01", "0.01"]]
+    );
+    assert_eq!(query(&wb, "SELECT SUM(amount), AVG(amount) FROM Sheet1 WHERE amount > 0"), [["123456789012345.01", "123456789012345.01"]]);
+    let bound = run_query(&wb, "SELECT amount FROM Sheet1 WHERE amount = :amount", &[("amount".into(), wb.value_a1("Sheet1", "A2"))]).unwrap();
+    assert_eq!(grid(&bound), [["123456789012345.01"]]);
+    wb.set_a1("Sheet1", "C1", "=DB.SQL(\"SELECT SUM(amount), AVG(amount) FROM t\",A1:A3)").unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Sheet1", "C2").display(), "0.01");
+    assert_eq!(wb.value_a1("Sheet1", "D2").display(), "0.005");
+}
+
+#[test]
 fn crosstab_queries_and_formulas() {
     let wb = book();
     let r = run_query(&wb, "TRANSFORM Sum(o.Amount) SELECT c.Name, Count(*) AS n FROM Customers c INNER JOIN Orders o ON c.CustomerID = o.CustomerID GROUP BY c.Name ORDER BY c.Name PIVOT o.OrderID", &[])
@@ -192,6 +213,30 @@ fn sqlite_files_round_trip() {
     // importing again must not overwrite the sheets
     let again = import_database(&other, &path, None).unwrap();
     assert!(again.changes.new_sheets.iter().all(|s| s.ends_with("_2")), "{:?}", again.changes.new_sheets);
+}
+
+#[test]
+fn sqlite_implicit_foreign_key_uses_parent_primary_key_order() {
+    let path = temp("implicit-foreign-key.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, FOREIGN KEY(a,b) REFERENCES PARENT ON DELETE CASCADE);
+         CREATE TABLE parent(x INTEGER, y INTEGER, PRIMARY KEY(y,x));
+         INSERT INTO parent VALUES(11,22);
+         INSERT INTO child VALUES(1,22,11);",
+    )
+    .unwrap();
+    drop(db);
+    let mut wb = Workbook::empty();
+    import_database(&wb, &path, None).unwrap().apply(&mut wb).unwrap();
+    let schema = load_schema(&wb);
+    let fk = &schema.table("child").unwrap().foreign_keys[0];
+    assert_eq!(fk.ref_columns, ["y", "x"]);
+    assert_eq!(fk.on_delete, FkAction::Cascade);
+    assert!(check_integrity(&wb, None).ok);
+    assert!(stage_sql_write(&mut wb, "INSERT INTO child VALUES(2,99,99)", "tester").is_err());
+    approve(&mut wb, "DELETE FROM parent");
+    assert!(wb.value_a1("child", "A2").is_empty());
 }
 
 #[test]

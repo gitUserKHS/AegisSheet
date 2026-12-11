@@ -440,6 +440,10 @@ pub struct AutoFilter {
 }
 
 impl AutoFilter {
+    pub(crate) fn hides_row(&self, row: u64, value: &dyn Fn(CellCoord) -> Value) -> bool {
+        row > self.header_row && self.criteria.keys().chain(self.values.keys()).any(|&c| !self.keeps(c, &value(CellCoord::new(row, c))))
+    }
+
     fn keeps(&self, col: u32, v: &Value) -> bool {
         if let Some(set) = self.values.get(&col) {
             return set.contains(&v.display());
@@ -679,9 +683,8 @@ impl Look {
         if f.criteria.is_empty() && f.values.is_empty() {
             return out;
         }
-        let cols: BTreeSet<u32> = f.criteria.keys().chain(f.values.keys()).copied().collect();
         for r in f.header_row + 1..=last_row {
-            if !cols.iter().all(|&c| f.keeps(c, &value(CellCoord::new(r, c)))) {
+            if f.hides_row(r, value) {
                 out.insert(r);
             }
         }

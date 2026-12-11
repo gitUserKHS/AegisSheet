@@ -136,10 +136,8 @@ pub fn import_sqlite(wb: &Workbook, path: &Path) -> Result<Imported, String> {
         for id in ids {
             let parts: Vec<_> = foreign.iter().filter(|f| f.0 == id).collect();
             let (parent, on_update, on_delete) = (parts[0].1.clone(), action(&parts[0].4), action(&parts[0].5));
-            let Some(ref_columns) = parts.iter().map(|p| p.3.clone()).collect::<Option<Vec<_>>>() else {
-                out.notes.push(format!("a foreign key of '{name}' to the primary key of '{parent}' was not imported (name the columns)"));
-                continue;
-            };
+            // SQLite returns NULL for each target column when REFERENCES omits the primary key.
+            let ref_columns = parts.iter().map(|p| p.3.clone()).collect::<Option<Vec<_>>>().unwrap_or_default();
             let columns = parts.iter().map(|p| p.2.clone()).collect();
             links.push(Link { name: format!("fk_{name}_{id}"), child: name.clone(), columns, parent, ref_columns, on_delete, on_update });
         }
@@ -175,6 +173,19 @@ pub fn import_sqlite(wb: &Workbook, path: &Path) -> Result<Imported, String> {
         }
         sources.push(Source { name: name.clone(), columns, primary_key, rows });
     }
+    links.retain_mut(|link| {
+        if !link.ref_columns.is_empty() {
+            return true;
+        }
+        let key = sources.iter().find(|s| s.name.eq_ignore_ascii_case(&link.parent)).map(|s| &s.primary_key);
+        if let Some(key) = key.filter(|key| key.len() == link.columns.len()) {
+            link.ref_columns.clone_from(key);
+            true
+        } else {
+            out.notes.push(format!("a foreign key of '{}' to the primary key of '{}' could not be resolved", link.child, link.parent));
+            false
+        }
+    });
     assemble(wb, sources, links, out)
 }
 
