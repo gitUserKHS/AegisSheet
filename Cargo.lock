@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aegis-bi"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-packages",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-cli"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-bi",
  "aegis-core",
@@ -35,11 +35,11 @@ dependencies = [
 
 [[package]]
 name = "aegis-core"
-version = "2.0.2"
+version = "2.1.0"
 
 [[package]]
 name = "aegis-db"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-econ"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-stem",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-gui"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-bi",
  "aegis-core",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-io"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-security",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-matlab"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-mcp"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-bi",
  "aegis-core",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-packages"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-io",
@@ -123,14 +123,14 @@ dependencies = [
 
 [[package]]
 name = "aegis-security"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
 ]
 
 [[package]]
 name = "aegis-stata"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-econ",
@@ -142,11 +142,11 @@ dependencies = [
 
 [[package]]
 name = "aegis-stem"
-version = "2.0.2"
+version = "2.1.0"
 
 [[package]]
 name = "aegis-stem-fns"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "aegis-core",
  "aegis-stem",
