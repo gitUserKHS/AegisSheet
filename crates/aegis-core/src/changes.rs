@@ -220,8 +220,10 @@ impl FileAccess {
         let FileAccess::Within(base) = self else {
             return Err("file access is not allowed here (run the script with the aegis command line to read or write files)".into());
         };
-        let p = Path::new(path.trim());
-        let inside = !path.trim().is_empty() && !path.contains(':') && p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        // scripts use either separator, and a path must mean the same on every system
+        let unified = path.trim().replace('\\', "/");
+        let p = Path::new(&unified);
+        let inside = !unified.is_empty() && !unified.contains(':') && p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
         if !inside {
             return Err(format!("only relative paths inside the script folder are allowed, not '{path}'"));
         }
@@ -275,7 +277,8 @@ mod tests {
         assert!(FileAccess::None.resolve("a.csv").is_err());
         let f = FileAccess::Within(PathBuf::from("base"));
         assert_eq!(f.resolve("data/a.csv").unwrap(), PathBuf::from("base").join("data/a.csv"));
-        for bad in ["../a", "/etc/passwd", "C:\\x", "\\\\server\\share", "a/../../b", ""] {
+        assert_eq!(f.resolve("data\\a.csv").unwrap(), PathBuf::from("base").join("data").join("a.csv"));
+        for bad in ["../a", "..\\a", "/etc/passwd", "\\x", "C:\\x", "\\\\server\\share", "a/../../b", "a\\..\\..\\b", ""] {
             assert!(f.resolve(bad).is_err(), "{bad}");
         }
     }
