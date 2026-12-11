@@ -19,6 +19,12 @@ pub trait Host {
     /// Number of used rows (for whole-column references).
     fn used_rows(&self, sheet: &str) -> u64;
     fn has_sheet(&self, sheet: &str) -> bool;
+    fn is_aggregate_cell(&self, _sheet: &str, _at: CellCoord) -> bool {
+        false
+    }
+    fn row_hidden(&self, _sheet: &str, _row: u64, _include_manual: bool) -> bool {
+        false
+    }
     /// Formula text of a defined name (case-insensitive lookup).
     fn name_formula(&self, _name: &str) -> Option<String> {
         None

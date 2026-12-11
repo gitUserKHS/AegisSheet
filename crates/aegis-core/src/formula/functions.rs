@@ -1,13 +1,13 @@
 //! The spreadsheet function library (Excel-compatible names and semantics).
 
-use super::eval::{lift_values, to_date, to_number, Evaluator, R};
+use super::eval::{lift_values, to_date, to_number, Evaluator, MAX_RANGE_CELLS, R};
 use super::math as special;
 use super::math::percentile_sorted;
 use super::ops::{self, cmp_text, compare};
 use super::parser::Expr;
 use crate::date::{days_in_month, IsoDate};
 use crate::decimal::Decimal128;
-use crate::value::{format_general, Array, ErrorCode, Value};
+use crate::value::{format_general, Array, CellCoord, ErrorCode, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -417,7 +417,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" => w(percentile(ev, a, name)),
         "RANK" | "RANK.EQ" => w(rank(ev, a)),
         "SUMPRODUCT" => w(sumproduct(ev, a)),
-        "SUBTOTAL" | "AGGREGATE" => w(subtotal(ev, a)),
+        "SUBTOTAL" | "AGGREGATE" => w(subtotal(ev, a, name == "AGGREGATE")),
         "CORREL" | "RSQ" | "COVARIANCE.S" | "COVARIANCE.P" | "SLOPE" | "INTERCEPT" => w(paired(ev, a, name)),
         "FORECAST" | "FORECAST.LINEAR" => w(forecast(ev, a)),
         "STANDARDIZE" => ev.lift(a, &|v| {
@@ -1629,12 +1629,21 @@ fn sumproduct(ev: &mut Evaluator, a: &[Expr]) -> R {
     Ok(total)
 }
 
-fn subtotal(ev: &mut Evaluator, a: &[Expr]) -> R {
-    if a.len() < 2 {
-        return Err(ErrorCode::Value);
-    }
-    let code = ev.int_arg(&a[0])? % 100;
-    let rest = &a[1..];
+fn subtotal(ev: &mut Evaluator, a: &[Expr], aggregate: bool) -> R {
+    arity(a, if aggregate { 3 } else { 2 }, usize::MAX)?;
+    let code = ev.int_arg(&a[0])?;
+    let (code, skip_hidden, skip_errors, skip_nested, args) = if aggregate {
+        let option = ev.int_arg(&a[1])?;
+        if !(1..=19).contains(&code) || !(0..=7).contains(&option) {
+            return Err(ErrorCode::Value);
+        }
+        (code, option & 1 != 0, option & 2 != 0, option < 4, &a[2..])
+    } else {
+        if !(1..=11).contains(&code) && !(101..=111).contains(&code) {
+            return Err(ErrorCode::Value);
+        }
+        (code % 100, code > 100, false, true, &a[1..])
+    };
     let name = match code {
         1 => "AVERAGE",
         2 => "COUNT",
@@ -1648,13 +1657,66 @@ fn subtotal(ev: &mut Evaluator, a: &[Expr]) -> R {
         10 => "VAR.S",
         11 => "VAR.P",
         12 => "MEDIAN",
+        13 => "MODE.SNGL",
         14 => "LARGE",
         15 => "SMALL",
+        16 => "PERCENTILE.INC",
+        17 => "QUARTILE.INC",
+        18 => "PERCENTILE.EXC",
+        19 => "QUARTILE.EXC",
         _ => return Err(ErrorCode::Value),
     };
-    // AGGREGATE(function, options, ref, [k]) has an options argument
-    let args: &[Expr] = if a.len() >= 3 && matches!(a[1], Expr::Lit(_)) && !matches!(name, "LARGE" | "SMALL") { &a[2..] } else { rest };
-    call(ev, name, args).ok_or(ErrorCode::Value).and_then(|v| if let Value::Error(e) = v { Err(e) } else { Ok(v) })
+    let (inputs, parameter) = if aggregate && code >= 14 {
+        arity(args, 2, 2)?;
+        args.split_at(1)
+    } else {
+        (args, &[][..])
+    };
+    let mut filtered = Vec::with_capacity(args.len());
+    for input in inputs {
+        let rect = match input {
+            Expr::Ref(r) => Some(ev.rect(r)?),
+            Expr::Struct(s) => Some(ev.rect(&ev.struct_ref(s)?)?),
+            Expr::Spill(r) => Some(ev.spill_rect(r)?),
+            _ => None,
+        };
+        let include = |v: &Value| !skip_errors || !matches!(v, Value::Error(_));
+        if let Some(rect) = rect {
+            if rect.rows() * u64::from(rect.cols()) > MAX_RANGE_CELLS {
+                return Err(ErrorCode::Num);
+            }
+            let mut values = Vec::new();
+            for row in rect.r0..=rect.r1 {
+                if ev.host.row_hidden(&rect.sheet, row, skip_hidden) {
+                    continue;
+                }
+                for col in rect.c0..=rect.c1 {
+                    let at = CellCoord::new(row, col);
+                    if skip_nested && ev.host.is_aggregate_cell(&rect.sheet, at) {
+                        continue;
+                    }
+                    let value = ev.host.cell(&rect.sheet, at);
+                    if include(&value) {
+                        values.push(value);
+                    }
+                }
+            }
+            filtered.push(Expr::Lit(Value::array(Array::column(values))));
+        } else if skip_errors && !matches!(input, Expr::Missing) {
+            match ev.eval(input) {
+                Value::Array(arr) => filtered.push(Expr::Lit(Value::array(Array::column(arr.data.iter().filter(|v| include(v)).cloned().collect())))),
+                value if include(&value) => filtered.push(Expr::Lit(value)),
+                _ => {}
+            }
+        } else {
+            filtered.push(input.clone());
+        }
+    }
+    if filtered.is_empty() {
+        filtered.push(Expr::Lit(Value::array(Array::column(Vec::new()))));
+    }
+    filtered.extend_from_slice(parameter);
+    call(ev, name, &filtered).ok_or(ErrorCode::Value).and_then(|v| if let Value::Error(e) = v { Err(e) } else { Ok(v) })
 }
 
 fn two_series(ev: &mut Evaluator, a: &[Expr]) -> Result<(Vec<f64>, Vec<f64>), ErrorCode> {
@@ -1756,7 +1818,7 @@ impl Criterion {
         for p in parts {
             let (op, rest) = ["<=", ">=", "<>", "<", ">", "="].iter().find_map(|o| p.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("=", p));
             let operand = match crate::value::parse_input(rest) {
-                Value::Text(_) => Value::text(rest),
+                Value::Text(_) | Value::Empty => Value::text(rest),
                 other => other,
             };
             alts.push((Ordering::Equal, false, operand));

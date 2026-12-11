@@ -131,7 +131,7 @@ aegis_cli.exe template stem                          # 4시트 STEM 모형 (db, 
 aegis_cli.exe eval "=EIGEN({2,1;1,3})"               # 수식 하나 계산
 aegis_cli.exe eval "=ECON.HPFILTER({10;12;15;14;18;22}, 100)"
 aegis_cli.exe convert data.xlsx data.aegis           # 형식 변환 (.aegis .xlsx .xlsm .csv .jsonl)
-aegis_cli.exe db import shop.accdb --output shop.aegis   # Access·SQLite 파일 가져오기
+aegis_cli.exe db import shop.aegis shop.accdb         # Access·SQLite 파일 가져오기
 aegis_cli.exe db query shop.aegis "SELECT TOP 5 * FROM Orders ORDER BY amount DESC"
 aegis_cli.exe db check db.aegis                      # DB 관계 무결성 검사 (write, make-table, group-report, export 지원)
 aegis_cli.exe stata analysis.do --book data.xlsx     # Stata 문법 do 파일 실행

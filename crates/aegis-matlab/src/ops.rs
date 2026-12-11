@@ -207,14 +207,19 @@ pub fn left_divide(a: &Matrix, b: &Matrix) -> Result<Matrix, String> {
         let (x, _) = gauss(a, b)?;
         return Ok(Matrix::from_complex(a.cols, b.cols, x));
     }
-    let qr = stem_matrix(a)?.qr();
+    let matrix = stem_matrix(a)?;
+    let qr = (a.rows > a.cols).then(|| matrix.qr());
     let mut out = Vec::with_capacity(a.cols * b.cols);
     if b.is_complex() {
         return Err("complex least squares is not supported".into());
     }
     for c in 0..b.cols {
         let column = &b.re[c * b.rows..(c + 1) * b.rows];
-        out.extend(qr.least_squares(column).map_err(|e| e.to_string())?);
+        let solved = match &qr {
+            Some(qr) => qr.least_squares(column),
+            None => matrix.solve(column),
+        };
+        out.extend(solved.map_err(|e| e.to_string())?);
     }
     Ok(Matrix::new(a.cols, b.cols, out))
 }

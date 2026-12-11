@@ -130,6 +130,10 @@ fn linear_algebra_and_numerics() {
         % least squares
         c = [ones(4,1) (1:4)'] \ [3; 5; 7; 9];
         assert(close_to(c, [1; 2]))
+        A = [1 0 0; 0 1 0];
+        B = [2 4; 3 5];
+        assert(isequal(A \ B, [2 4; 3 5; 0 0]))
+        assert(isequal(B' / A', [2 3 0; 4 5 0]))
         p = polyfit(0:3, [1 4 9 16], 2);
         assert(close_to(p, [1 2 1]) && abs(polyval(p, 4) - 25) < 1e-9)
         assert(close_to(sort(roots([1 -5 6])), [2; 3]))

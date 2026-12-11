@@ -62,6 +62,7 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 - **파일 가져오기·내보내기**: Access(`.accdb`/`.mdb`, 암호 파일 포함)와 SQLite 파일의 표·열 형식·기본 키·관계·저장 쿼리를 가져옵니다. SQLite 파일로 내보낼 수 있습니다. 원본 데이터베이스 파일은 바꾸지 않습니다. `.accdb` 쓰기는 지원하지 않습니다(`.xlsx`로 저장하면 Access에서 가져올 수 있습니다).
 - **스키마 & 무결성**: 열 형식·`NOT NULL`·`UNIQUE`·복합 `PRIMARY KEY`·복합 `FOREIGN KEY`(`ON DELETE`/`ON UPDATE` 제한·연쇄·NULL)를 검사합니다(`Workbook.extensions["db"]`).
 - **조회 쿼리**: 조인·하위 쿼리·그룹·창 함수를 포함한 `SELECT`, 저장 쿼리, `:이름` 또는 `PARAMETERS` 매개 변수 쿼리, `TRANSFORM … PIVOT` 크로스탭. `SUM`/`AVG`는 10진수로 정확히 더합니다.
+- SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
 - **Access SQL 호환**: `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
 - **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
 - **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산), 피벗 + 차트 보고서.
@@ -70,12 +71,12 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 - **CLI**:
 
 ```text
-aegis db import shop.accdb --output shop.aegis        (암호는 AEGIS_DB_PASSWORD 또는 --db-pass-env 이름)
+aegis db import shop.aegis shop.accdb               (암호는 AEGIS_DB_PASSWORD 또는 --db-pass-env 이름)
 aegis db tables shop.aegis
 aegis db query shop.aegis "SELECT TOP 5 * FROM Orders WHERE amount > :min" --param min=1000
 aegis db write shop.aegis "UPDATE Orders SET amount = amount * 2 WHERE id = 1"
 aegis db make-table shop.aegis "SELECT region, SUM(amount) AS total INTO ByRegion FROM Orders GROUP BY region"
-aegis db group-report shop.aegis Orders region amount Report
+aegis db group-report shop.aegis --source Orders --group region --total amount --out-sheet Report
 aegis db export shop.aegis shop.sqlite
 aegis db check shop.aegis
 ```

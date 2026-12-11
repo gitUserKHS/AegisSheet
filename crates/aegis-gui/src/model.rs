@@ -908,6 +908,9 @@ impl View {
             return Err(e);
         }
         let after = sh.look.clone();
+        if before.filter != after.filter || before.hidden_rows != after.hidden_rows {
+            self.wb.recalc();
+        }
         let look = Some(Box::new((before, after)));
         self.push(Step { label: label.to_string(), sheet: name, cells: Vec::new(), look, layout: None, data: None, written: Vec::new(), sel: Some(sel) });
         self.refilter();
@@ -1122,6 +1125,9 @@ impl View {
             if let Some(lk) = &st.look {
                 if let Some(sh) = self.wb.sheet_mut(&st.sheet) {
                     sh.look = if back { lk.0.clone() } else { lk.1.clone() };
+                    if lk.0.filter != lk.1.filter || lk.0.hidden_rows != lk.1.hidden_rows {
+                        self.wb.recalc();
+                    }
                 }
             }
         }

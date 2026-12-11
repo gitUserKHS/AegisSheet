@@ -7,7 +7,7 @@ use crate::script::{self, Command};
 use crate::table::{self, pad_left, pad_right};
 use aegis_core::value::{CellCoord, Value};
 use aegis_core::workbook::Sheet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The sheet area the data was read from.
 #[derive(Clone, Debug)]
@@ -18,6 +18,7 @@ pub struct Source {
     /// rows including the header, and columns
     pub rows: u64,
     pub cols: u32,
+    added_cols: BTreeSet<u32>,
     pub encrypted: bool,
     /// false when the column names live in the column settings and row `top` is already data
     pub header: bool,
@@ -65,7 +66,8 @@ fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec
         v.column = v.column.map(|c| c + left);
     }
     let hidden: Vec<String> = (0..cols).filter(|&c| skip[c as usize]).map(|c| aegis_core::value::col_name(left + c)).collect();
-    let source = Source { sheet: sheet.name.clone(), top, left, rows, cols, encrypted: !hidden.is_empty(), header: names.is_none() };
+    let source =
+        Source { sheet: sheet.name.clone(), top, left, rows, cols, added_cols: BTreeSet::new(), encrypted: !hidden.is_empty(), header: names.is_none() };
     Ok((data, source, hidden))
 }
 
@@ -311,14 +313,15 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     let wb = ctx.wb.ok_or("no workbook is open")?;
     let sheet = wb.sheet(&source.sheet).ok_or_else(|| format!("sheet {} no longer exists", source.sheet))?;
     let right = source.left + source.cols;
-    let mut next = right.max(sheet.used_size().1);
+    let mut next = right.max(sheet.used_size().1).max(source.added_cols.last().map_or(0, |col| col + 1));
+    let previously_owned: BTreeSet<_> = (source.left..right).chain(source.added_cols.iter().copied()).collect();
     let mut taken = std::collections::HashSet::new();
     let columns: Vec<u32> = ctx
         .s
         .data
         .vars
         .iter()
-        .map(|v| match v.column.filter(|c| *c >= source.left && *c < right && taken.insert(*c)) {
+        .map(|v| match v.column.filter(|c| previously_owned.contains(c) && taken.insert(*c)) {
             Some(c) => c,
             None => {
                 next += 1;
@@ -330,6 +333,16 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     // without a header row the records start at `top` and names go to the column settings
     let shift = u64::from(!source.header);
     let kept_rows = table.len() as u64 - shift;
+    let covered_rows = source.rows.max(kept_rows);
+    let covered_cols: BTreeSet<_> = previously_owned.iter().chain(&columns).copied().collect();
+    // Each save diffs against the original workbook. Replace earlier writes for this area,
+    // including edits that the current dataset has reverted back to the original value.
+    ctx.changes.cells.retain(|w| {
+        !w.sheet.eq_ignore_ascii_case(&source.sheet) || !(source.top..source.top + covered_rows).contains(&w.at.row) || !covered_cols.contains(&w.at.col)
+    });
+    if !source.header {
+        ctx.changes.column_names.retain(|(sheet, col, _)| !sheet.eq_ignore_ascii_case(&source.sheet) || !covered_cols.contains(col));
+    }
     let mut written = 0usize;
     for (i, &col) in columns.iter().enumerate() {
         let at = CellCoord::new(source.top, col);
@@ -353,7 +366,7 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
         }
     }
     // clear what is left over: dropped observations and dropped variables
-    for col in source.left..right {
+    for col in previously_owned {
         let kept = columns.contains(&col);
         let from = if kept { kept_rows } else { 0 };
         if !kept && !source.header {
@@ -370,7 +383,8 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     for (v, col) in ctx.s.data.vars.iter_mut().zip(columns) {
         v.column = Some(col);
     }
-    ctx.s.source = Some(Source { rows: kept_rows, cols: next - source.left, ..source.clone() });
+    let added_cols = covered_cols.range(right..).copied().collect();
+    ctx.s.source = Some(Source { rows: covered_rows, added_cols, ..source.clone() });
     ctx.print(&format!("data written back to sheet {} ({written} cells changed)", source.sheet));
     Ok(())
 }

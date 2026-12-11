@@ -39,7 +39,7 @@ fn write_text(v: &Sql, ty: StrongType) -> Result<String, String> {
         Sql::Real(x) => aegis_core::value::format_roundtrip(format!("{x:.14e}").parse().unwrap_or(*x)),
         Sql::Text(s) if ty == StrongType::String || s.starts_with('=') || s.starts_with('\'') => input_text(&Value::text(s.clone())),
         Sql::Text(s) => s.clone(),
-        Sql::Blob(_) => return Err("binary values cannot be stored in cells".into()),
+        Sql::Blob(b) => engine::tagged_decimal(b).ok_or("binary values cannot be stored in cells")?.to_string(),
     })
 }
 

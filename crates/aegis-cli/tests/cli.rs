@@ -51,6 +51,16 @@ fn book(d: &Dir, name: &str, script: &str) -> String {
 const BASE: &str = "[Data]\nA1: Item\nB1: Qty\nA2: pen\nB2: 3\nA3: ink\nB3: 5\nC2: =B2*10\n";
 
 #[test]
+fn stata_output_after_reverting_a_saved_edit() {
+    let d = Dir::new("stata-save");
+    let input = book(&d, "input", "[Data]\nA1: x\nA2: 1\n");
+    let script = d.file("edit.do", "replace x = 2\nsave, replace\nreplace x = 1\nsave, replace\n");
+    let output = d.path("output.aegis");
+    ok(&["stata", &script, "--book", &input, "--output", &output]);
+    assert!(ok(&["diff", &input, &output]).contains("changed cells: 0"));
+}
+
+#[test]
 fn diff_merge_and_conflicts() {
     let d = Dir::new("merge");
     let base = book(&d, "base", BASE);
