@@ -15,6 +15,7 @@ mod form;
 mod gfx;
 mod inspect;
 mod menus;
+mod notice;
 mod packages_ui;
 mod paint;
 mod screen;
@@ -3239,7 +3240,7 @@ fn run_app() -> i32 {
                     smoke_scene(a)
                 });
                 let r = match r {
-                    Some(Ok(())) if snapshot.is_none() => Some(extra::smoke_live(hwnd)),
+                    Some(Ok(())) if snapshot.is_none() => Some(notice::smoke(hwnd).and_then(|()| extra::smoke_live(hwnd))),
                     r => r,
                 };
                 unsafe {
