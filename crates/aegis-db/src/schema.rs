@@ -245,6 +245,49 @@ pub fn define_table(wb: &mut Workbook, def: TableDef) -> Result<(), String> {
     Ok(())
 }
 
+/// Follow a sheet rename without reapplying the table header to existing data.
+pub fn rename_table_references(wb: &mut Workbook, old: &str, new: &str) {
+    let mut schema = load_schema(wb);
+    let mut changed = false;
+    for table in &mut schema.tables {
+        if table.sheet.eq_ignore_ascii_case(old) {
+            table.sheet = new.into();
+            changed = true;
+        }
+        for fk in &mut table.foreign_keys {
+            if fk.ref_sheet.eq_ignore_ascii_case(old) {
+                fk.ref_sheet = new.into();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_schema(wb, &schema);
+        wb.recalc();
+    }
+}
+
+/// Drop only the table definition. Keep the sheet, headers and saved queries.
+pub fn unregister_table(wb: &mut Workbook, sheet: &str) -> Result<(), String> {
+    let mut schema = load_schema(wb);
+    if schema.table(sheet).is_none() {
+        return Err("현재 시트는 DB 표가 아닙니다.".into());
+    }
+    if let Some(dependent) =
+        schema.tables.iter().find(|t| !t.sheet.eq_ignore_ascii_case(sheet) && t.foreign_keys.iter().any(|fk| fk.ref_sheet.eq_ignore_ascii_case(sheet)))
+    {
+        return Err(format!("'{}' 표에서 이 시트를 참조합니다. 해당 표의 외래 키 관계를 먼저 해제하세요.", dependent.sheet));
+    }
+    schema.tables.retain(|t| !t.sheet.eq_ignore_ascii_case(sheet));
+    if schema.tables.is_empty() && schema.queries.is_empty() {
+        wb.extensions.remove(DB_EXT_KEY);
+    } else {
+        save_schema(wb, &schema);
+    }
+    wb.recalc();
+    Ok(())
+}
+
 /// Saves or updates a named SQL query in `extensions["db"]`.
 pub fn save_query(wb: &mut Workbook, query: SavedQuery) -> Result<(), String> {
     if query.name.trim().is_empty() || query.sql.trim().is_empty() {

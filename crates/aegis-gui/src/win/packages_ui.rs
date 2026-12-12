@@ -45,6 +45,11 @@ pub const ID_BI_REFRESH: usize = 1114;
 pub const ID_BI_AUTO_REFRESH: usize = 1115;
 pub const ID_BI_TEMPLATE: usize = 1116;
 
+pub const ID_BI_REMOVE: usize = 1117;
+pub const ID_BI_REMOVE_ITEM: usize = 1118;
+pub const ID_BI_RESET_SLICERS: usize = 1119;
+pub const ID_DB_UNREGISTER: usize = 1124;
+
 pub const ID_ECON_GUIDE: usize = 1120;
 
 pub const ID_STATA_CONSOLE: usize = 1130;
@@ -53,11 +58,12 @@ pub const ID_MATLAB_CONSOLE: usize = 1131;
 /// Maps package-specific command IDs to their owning package ID (for menu profile filtering).
 pub fn command_package(id: usize) -> Option<&'static str> {
     match id {
-        ID_DB_DEFINE_TABLE | ID_DB_CHECK | ID_DB_INPUT_FORM | ID_DB_SQL_WRITE | ID_DB_REPORT | ID_DB_TEMPLATE => Some("db"),
+        ID_DB_DEFINE_TABLE | ID_DB_UNREGISTER | ID_DB_CHECK | ID_DB_INPUT_FORM | ID_DB_SQL_WRITE | ID_DB_REPORT | ID_DB_TEMPLATE => Some("db"),
         ID_DB_IMPORT | ID_DB_EXPORT | ID_DB_EDIT_RECORD | ID_DB_DELETE_RECORD | ID_DB_GROUP_REPORT | ID_DB_QUERY => Some("db"),
         ID_STATA_CONSOLE => Some("stata"),
         ID_MATLAB_CONSOLE => Some("matlab"),
         ID_BI_NEW_DASHBOARD | ID_BI_ADD_KPI | ID_BI_ADD_SLICER | ID_BI_APPLY_SLICER | ID_BI_REFRESH | ID_BI_AUTO_REFRESH | ID_BI_TEMPLATE => Some("bi"),
+        ID_BI_REMOVE | ID_BI_REMOVE_ITEM | ID_BI_RESET_SLICERS => Some("bi"),
         ID_ECON_GUIDE => Some("econ"),
         _ => None,
     }
@@ -79,6 +85,7 @@ pub fn data_items() -> Vec<Item> {
                 cmd(ID_DB_EXPORT, "SQLite 파일로 내보내기..."),
                 Item::Sep,
                 cmd(ID_DB_DEFINE_TABLE, "현재 시트를 DB 표로 지정..."),
+                cmd(ID_DB_UNREGISTER, "현재 시트의 DB 표 지정 해제..."),
                 cmd(ID_DB_CHECK, "관계 무결성 검사 (PK/FK/형식)"),
                 cmd(ID_DB_QUERY, "SQL 쿼리 창..."),
                 Item::Sep,
@@ -95,11 +102,16 @@ pub fn data_items() -> Vec<Item> {
             "BI 대시보드".into(),
             vec![
                 cmd(ID_BI_NEW_DASHBOARD, "현재 시트를 BI 대시보드로 지정"),
+                cmd(ID_BI_REMOVE, "BI 지정 해제 및 일반 시트로 전환..."),
+                Item::Sep,
                 cmd(ID_BI_ADD_KPI, "KPI 카드 추가..."),
                 cmd(ID_BI_ADD_SLICER, "슬라이서 추가..."),
-                cmd(ID_BI_APPLY_SLICER, "슬라이서 필터 적용..."),
+                cmd(ID_BI_REMOVE_ITEM, "KPI 카드 또는 슬라이서 삭제..."),
                 Item::Sep,
-                cmd(ID_BI_REFRESH, "대시보드 지금 새로 고침"),
+                cmd(ID_BI_APPLY_SLICER, "슬라이서 필터 적용..."),
+                cmd(ID_BI_RESET_SLICERS, "현재 시트의 슬라이서 필터 모두 해제"),
+                Item::Sep,
+                cmd(ID_BI_REFRESH, "모든 대시보드 지금 새로 고침"),
                 cmd(ID_BI_AUTO_REFRESH, "자동 새로 고침 간격 설정..."),
             ],
         ),
@@ -107,6 +119,30 @@ pub fn data_items() -> Vec<Item> {
         cmd(ID_STATA_CONSOLE, "Stata 명령 창..."),
         cmd(ID_MATLAB_CONSOLE, "MATLAB 명령 창..."),
     ]
+}
+
+pub fn sheet_menu_items(a: &App) -> Vec<Item> {
+    let mut items = Vec::new();
+    if a.settings.packages.is_enabled("bi") && a.view.sheet().extensions.contains_key(aegis_bi::BI_EXT_KEY) {
+        items.push(cmd(ID_BI_REMOVE, "BI 지정 해제 및 일반 시트로 전환..."));
+    }
+    if a.settings.packages.is_enabled("db") && aegis_db::load_schema(&a.view.wb).table(&a.view.sheet_name()).is_some() {
+        items.push(cmd(ID_DB_UNREGISTER, "DB 표 지정 해제..."));
+    }
+    items
+}
+
+pub fn enable_sheet_commands(a: &App, enable: impl Fn(usize, bool)) {
+    let sheet = a.view.sheet_name();
+    let spec = aegis_bi::load_dashboard(&a.view.wb, &sheet);
+    enable(ID_BI_NEW_DASHBOARD, !a.view.sheet().extensions.contains_key(aegis_bi::BI_EXT_KEY));
+    enable(ID_BI_REMOVE, spec.is_some());
+    enable(ID_BI_AUTO_REFRESH, spec.is_some());
+    enable(ID_BI_APPLY_SLICER, spec.as_ref().is_some_and(|d| !d.slicers.is_empty()));
+    enable(ID_BI_REMOVE_ITEM, spec.as_ref().is_some_and(|d| !d.slicers.is_empty() || !d.kpi_cards.is_empty()));
+    enable(ID_BI_RESET_SLICERS, spec.is_some_and(|d| d.slicers.iter().any(|s| !s.selected.is_empty())));
+    enable(ID_BI_REFRESH, a.view.wb.sheets().iter().any(|s| s.extensions.contains_key(aegis_bi::BI_EXT_KEY)));
+    enable(ID_DB_UNREGISTER, aegis_db::load_schema(&a.view.wb).table(&sheet).is_some());
 }
 
 /// Dispatches package manager, DB, BI and Economics commands. Returns `true` if handled.
@@ -126,7 +162,14 @@ pub fn command(hwnd: HWND, id: usize) -> bool {
                 });
             }
         }
-        ID_BI_NEW_DASHBOARD => bi_init_dashboard(hwnd),
+        ID_BI_NEW_DASHBOARD => {
+            with(init_dashboard);
+        }
+        ID_BI_REMOVE | ID_DB_UNREGISTER => remove_designation(hwnd, id),
+        ID_BI_REMOVE_ITEM => remove_item(hwnd),
+        ID_BI_RESET_SLICERS => {
+            with(|a| edit_sheet(a, "슬라이서 필터 모두 해제", aegis_bi::reset_slicers));
+        }
         ID_BI_ADD_KPI => bi_add_kpi(hwnd),
         ID_BI_ADD_SLICER => bi_add_slicer(hwnd),
         ID_BI_APPLY_SLICER => bi_pick_and_apply_slicer(hwnd),
@@ -246,11 +289,15 @@ pub fn apply_slicer_by_index(hwnd: HWND, slicer_idx: usize) {
         let sheet = a.view.sheet_name();
         let dash = aegis_bi::load_dashboard(&a.view.wb, &sheet)?;
         let sl = dash.slicers.get(slicer_idx)?;
-        let fspec = aegis_bi::slicer_form(&a.view.wb, &sheet, &sl.id).ok()?;
+        let fspec = aegis_bi::slicer_form(&a.view.wb, &sheet, &sl.id);
         Some((sheet, sl.id.clone(), fspec, a.font, a.scale()))
     })
     .flatten() else {
         return;
+    };
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(e) => return sys::error(hwnd, &format!("슬라이서 원본을 확인하세요.\n{e}")),
     };
     let Some(sub) = run_form_spec(hwnd, &spec, font, scale) else { return };
     let chosen: Vec<String> =
@@ -265,34 +312,56 @@ pub fn apply_slicer_by_index(hwnd: HWND, slicer_idx: usize) {
     })
     .unwrap_or(0);
     let normalized = if chosen.is_empty() || (total_opts > 0 && chosen.len() >= total_opts) { Vec::new() } else { chosen };
-    with(|a| match aegis_bi::apply_slicer(&mut a.view.wb, &sheet, &slicer_id, normalized.clone()) {
-        Ok(rep) => {
-            a.view.refilter();
-            a.view.touch();
-            let desc = if normalized.is_empty() { "전체".to_string() } else { normalized.join(", ") };
-            a.say(format!("슬라이서 적용: {desc} (KPI {}개 갱신)", rep.kpis_updated), false);
-            a.refresh(false);
+    with(|a| {
+        let current = aegis_bi::load_dashboard(&a.view.wb, &sheet);
+        if current.as_ref().and_then(|d| d.slicers.get(slicer_idx)).is_some_and(|s| s.selected == normalized) {
+            return;
         }
-        Err(e) => a.say(format!("슬라이서 적용 실패: {e}"), true),
+        let desc = if normalized.is_empty() { "전체".to_string() } else { normalized.join(", ") };
+        edit_sheet(a, &format!("슬라이서 적용 · {desc}"), |wb, sheet| aegis_bi::apply_slicer(wb, sheet, &slicer_id, normalized).map(|_| ()));
     });
 }
 
-/// Arms or disarms `TIMER_BI_REFRESH` based on the shortest non-zero `auto_refresh_secs` in `wb`.
-pub fn sync_bi_timer(a: &App) {
+/// Keep an independent deadline per dashboard. A manual sheet never joins a timer refresh.
+pub fn sync_bi_timer(a: &mut App) {
+    let now = std::time::Instant::now();
+    let mut previous = std::mem::take(&mut a.bi_schedule);
+    for name in aegis_bi::dashboard_sheets(&a.view.wb) {
+        let Some(spec) = aegis_bi::load_dashboard(&a.view.wb, &name) else { continue };
+        let secs = spec.auto_refresh_secs;
+        if secs > 0 {
+            let deadline = previous
+                .remove(&name)
+                .filter(|(interval, _)| *interval == secs)
+                .map_or_else(|| now + std::time::Duration::from_secs(secs.into()), |(_, deadline)| deadline);
+            a.bi_schedule.insert(name, (secs, deadline));
+        }
+    }
     if a.smoke || a.hwnd.is_invalid() {
         return;
     }
-    let min_secs = aegis_bi::dashboard_sheets(&a.view.wb)
-        .into_iter()
-        .filter_map(|s| aegis_bi::load_dashboard(&a.view.wb, &s))
-        .map(|d| d.auto_refresh_secs)
-        .filter(|&s| s > 0)
-        .min();
     unsafe {
         let _ = KillTimer(a.hwnd, TIMER_BI_REFRESH);
-        if let Some(secs) = min_secs {
-            SetTimer(a.hwnd, TIMER_BI_REFRESH, secs.saturating_mul(1000).max(1000), None);
+        if let Some(next) = a.bi_schedule.values().map(|(_, deadline)| deadline).min() {
+            let ms = next.saturating_duration_since(now).as_millis().clamp(10, u32::MAX as u128);
+            SetTimer(a.hwnd, TIMER_BI_REFRESH, ms as u32, None);
         }
+    }
+}
+
+pub fn refresh_due(a: &mut App) {
+    let now = std::time::Instant::now();
+    let mut changed = false;
+    for (name, (secs, deadline)) in &mut a.bi_schedule {
+        if now >= *deadline {
+            *deadline = now + std::time::Duration::from_secs((*secs).into());
+            changed |= aegis_bi::refresh_dashboard(&mut a.view.wb, name).is_ok();
+        }
+    }
+    sync_bi_timer(a);
+    if changed {
+        a.view.refilter();
+        a.refresh(false);
     }
 }
 
@@ -524,14 +593,7 @@ fn db_define_table(hwnd: HWND) {
         })
         .collect();
     let def = TableDef { sheet: sheet.clone(), columns, primary_key: pk, foreign_keys: fks };
-    with(|a| match aegis_db::define_table(&mut a.view.wb, def) {
-        Ok(()) => {
-            a.view.touch();
-            a.say(format!("'{sheet}' 시트를 DB 표로 지정했습니다"), false);
-            a.refresh(false);
-        }
-        Err(e) => a.say(format!("DB 표 지정 실패: {e}"), true),
-    });
+    with(|a| edit_sheet(a, "DB 표 지정", |wb, _| aegis_db::define_table(wb, def)));
 }
 
 fn db_check_integrity(hwnd: HWND) {
@@ -649,25 +711,116 @@ fn db_create_report(hwnd: HWND) {
 
 // ---- BI Commands ---------------------------------------------------------------------------------
 
-fn bi_init_dashboard(hwnd: HWND) {
-    let Some(sheet) = with(|a| a.view.sheet_name()) else { return };
-    with(|a| {
-        let spec =
-            aegis_bi::load_dashboard(&a.view.wb, &sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
-        match aegis_bi::save_dashboard(&mut a.view.wb, &sheet, &spec) {
-            Ok(()) => {
-                a.view.touch();
-                a.say(format!("'{sheet}' 시트를 BI 대시보드로 설정했습니다"), false);
-                a.refresh(false);
+/// Package changes, including their side effects on other sheets, form one undo step.
+fn edit_sheet(a: &mut App, label: &str, edit: impl FnOnce(&mut Workbook, &str) -> Result<(), String>) {
+    let sheet = a.view.sheet_name();
+    let result = a.view.change_layout(label, |wb| edit(wb, &sheet));
+    if result.is_ok() {
+        sync_bi_timer(a);
+    }
+    a.done(result, &format!("{label} 완료 · Ctrl+Z로 실행 취소"));
+}
+
+fn init_dashboard(a: &mut App) {
+    if a.view.sheet().extensions.contains_key(aegis_bi::BI_EXT_KEY) {
+        a.say("이미 BI 대시보드로 지정된 시트입니다.", false);
+        return;
+    }
+    edit_sheet(a, "BI 대시보드 지정", |wb, sheet| {
+        aegis_bi::save_dashboard(wb, sheet, &DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() })
+    });
+}
+
+fn remove_designation(hwnd: HWND, id: usize) {
+    let Some((sheet, dash)) = with(|a| {
+        let sheet = a.view.sheet_name();
+        let dash = aegis_bi::load_dashboard(&a.view.wb, &sheet);
+        (sheet, dash)
+    }) else {
+        return;
+    };
+    let (title, question) = if id == ID_BI_REMOVE {
+        let Some(d) = dash else { return };
+        ("BI 대시보드 지정 해제", format!("'{sheet}' 시트를 일반 시트로 전환할까요?\n\nKPI 카드 {}개와 슬라이서 {}개를 제거하고 자동 새로 고침을 끕니다. 슬라이서 필터는 전체 보기로 돌아갑니다.\n셀, 수식, 서식과 일반 차트는 유지합니다.", d.kpi_cards.len(), d.slicers.len()))
+    } else {
+        (
+            "DB 표 지정 해제",
+            format!(
+                "'{sheet}' 시트의 DB 표 지정을 해제할까요?\n\n기본 키와 외래 키 등 이 표의 정의를 제거합니다. 시트와 머리글, 데이터, 저장 쿼리는 유지합니다."
+            ),
+        )
+    };
+    if sys::message(hwnd, &question, title, MB_YESNO | MB_ICONWARNING) == IDYES {
+        with(|a| {
+            if id == ID_BI_REMOVE {
+                edit_sheet(a, title, aegis_bi::remove_dashboard);
+            } else {
+                edit_sheet(a, title, aegis_db::unregister_table);
             }
-            Err(e) => a.say(format!("BI 대시보드 설정 실패: {e}"), true),
+        });
+    }
+}
+
+fn remove_item(hwnd: HWND) {
+    let Some((Some(spec), font, scale)) = with(|a| (aegis_bi::load_dashboard(&a.view.wb, &a.view.sheet_name()), a.font, a.scale())) else { return };
+    let items: Vec<_> = spec
+        .kpi_cards
+        .iter()
+        .map(|c| format!("KPI · {} ({})", c.title, c.id))
+        .chain(spec.slicers.iter().map(|s| format!("슬라이서 · {} ({}!{})", s.title, s.source_sheet, aegis_core::value::col_name(s.source_col))))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let mut fields = vec![
+        Field::Choice { label: "삭제할 항목".into(), items, sel: 0 },
+        Field::Info("슬라이서를 삭제하면 해당 필터가 해제됩니다. Ctrl+Z로 되돌릴 수 있습니다.".into()),
+    ];
+    if !form(hwnd, "대시보드 항목 삭제", &mut fields, "삭제", font, scale) {
+        return;
+    }
+    let idx = fields[0].choice();
+    with(|a| {
+        if idx < spec.kpi_cards.len() {
+            edit_sheet(a, "KPI 카드 삭제", |wb, sheet| {
+                let mut current = aegis_bi::load_dashboard(wb, sheet).ok_or("대시보드를 찾을 수 없습니다.")?;
+                if idx >= current.kpi_cards.len() {
+                    return Err("카드를 찾을 수 없습니다.".into());
+                }
+                current.kpi_cards.remove(idx);
+                aegis_bi::save_dashboard(wb, sheet, &current)
+            });
+        } else {
+            edit_sheet(a, "슬라이서 삭제", |wb, sheet| aegis_bi::remove_slicer(wb, sheet, idx - spec.kpi_cards.len()));
         }
     });
-    let _ = hwnd;
+}
+
+// Choose an unused ID and a vacant slot even after deletion or loading a template.
+fn card_slot(spec: &DashboardSpec, slicer: bool) -> Result<(String, f32, f32), String> {
+    let prefix = if slicer { "slicer" } else { "kpi" };
+    let width = if slicer { 260.0 } else { 232.0 };
+    let mut number = 1;
+    let id = loop {
+        let id = format!("{prefix}_{number}");
+        if !spec.kpi_cards.iter().any(|c| c.id == id) && !spec.slicers.iter().any(|s| s.id == id) {
+            break id;
+        }
+        number += 1;
+    };
+    for slot in 0..=4 * (spec.kpi_cards.len() + spec.slicers.len() + 1) {
+        let x = 16.0 + (slot % 4) as f32 * (width + 14.0);
+        let y = 10.0 + (slot / 4) as f32 * 114.0;
+        let occupied = |cx, cy, w: f32, h: f32| x < cx + w && x + width > cx && y < cy + h && y + 100.0 > cy;
+        if !spec.kpi_cards.iter().any(|c| occupied(c.x, c.y, c.w, c.h)) && !spec.slicers.iter().any(|s| occupied(s.x, s.y, s.w, s.h)) {
+            return Ok((id, x, y));
+        }
+    }
+    Err("빈자리가 없습니다. 기존 카드를 정리한 뒤 다시 시도하세요.".into())
 }
 
 fn bi_add_kpi(hwnd: HWND) {
-    let Some((sheet, font, scale)) = with(|a| (a.view.sheet_name(), a.font, a.scale())) else { return };
+    let Some((font, scale)) = with(|a| (a.font, a.scale())) else { return };
     let mut fields = vec![
         Field::Text { label: "KPI 카드 제목".into(), text: "총 매출".into(), password: false },
         Field::Text { label: "수식 (예: =SUM(SalesData!D2:D10))".into(), text: "=SUM(A1:A10)".into(), password: false },
@@ -681,25 +834,31 @@ fn bi_add_kpi(hwnd: HWND) {
     let formula = fields[1].text().trim().to_string();
     let target = fields[2].text().trim().to_string();
     let suffix = fields[3].text().trim().to_string();
+    if formula.is_empty() {
+        return sys::error(hwnd, "KPI 수식을 입력하세요.");
+    }
     with(|a| {
-        let mut spec =
-            aegis_bi::load_dashboard(&a.view.wb, &sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
-        let n = spec.kpi_cards.len();
-        let mut card = KpiCard::new(format!("kpi_{}", n + 1), if title.is_empty() { "KPI".into() } else { title }, formula);
-        if !target.is_empty() {
-            card.target_formula = Some(target);
-        }
-        card.suffix = suffix;
-        card.x = 16.0 + ((n % 4) as f32) * 246.0;
-        card.y = 10.0 + ((n / 4) as f32) * 114.0;
-        card.w = 232.0;
-        card.h = 100.0;
-        spec.kpi_cards.push(card);
-        let _ = aegis_bi::save_dashboard(&mut a.view.wb, &sheet, &spec);
-        let _ = aegis_bi::refresh_dashboard(&mut a.view.wb, &sheet);
-        a.view.touch();
-        a.say("KPI 카드를 추가하고 대시보드를 새로 고쳤습니다", false);
-        a.refresh(false);
+        edit_sheet(a, "KPI 카드 추가", |wb, sheet| {
+            wb.evaluate(sheet, &formula).map_err(|e| format!("KPI 수식 오류 · {e}"))?;
+            if !target.is_empty() {
+                wb.evaluate(sheet, &target).map_err(|e| format!("목표 수식 오류 · {e}"))?;
+            }
+            let mut spec =
+                aegis_bi::load_dashboard(wb, sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
+            let (id, x, y) = card_slot(&spec, false)?;
+            let mut card = KpiCard::new(id, if title.is_empty() { "KPI".into() } else { title }, formula);
+            if !target.is_empty() {
+                card.target_formula = Some(target);
+            }
+            card.suffix = suffix;
+            card.x = x;
+            card.y = y;
+            card.w = 232.0;
+            card.h = 100.0;
+            spec.kpi_cards.push(card);
+            aegis_bi::save_dashboard(wb, sheet, &spec)?;
+            aegis_bi::refresh_dashboard(wb, sheet).map(|_| ())
+        })
     });
 }
 
@@ -714,40 +873,65 @@ fn bi_add_slicer(hwnd: HWND) {
         Field::Text { label: "슬라이서 제목".into(), text: "지역 필터".into(), password: false },
         Field::Choice { label: "원본 데이터 시트".into(), items: sheets.clone(), sel: 0 },
         Field::Text { label: "원본 열 (예: A)".into(), text: "A".into(), password: false },
-        Field::Text { label: "제어 셀 (대시보드 시트, 예: A1)".into(), text: "A1".into(), password: false },
+        Field::Text { label: "제어 셀 (선택, 현재 시트의 빈 셀 주소)".into(), text: String::new(), password: false },
     ];
     if !form(hwnd, "BI 슬라이서 추가", &mut fields, "추가", font, scale) {
         return;
     }
     let src_sheet = sheets.get(fields[1].choice()).cloned().unwrap_or_else(|| sheet.clone());
-    let Some(col) = CellCoord::from_a1(&format!("{}1", fields[2].text().trim())).map(|c| c.col) else {
+    let Some(col) = aegis_core::value::col_index(fields[2].text().trim()).filter(|&c| c < super::MAX_COLS) else {
         sys::error(hwnd, "유효한 열 이름(A, B, ...)을 입력하세요.");
         return;
     };
-    let cc = fields[3].text().trim().to_string();
+    let cc = fields[3].text().trim();
     with(|a| {
-        let mut spec =
-            aegis_bi::load_dashboard(&a.view.wb, &sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
-        let n = spec.slicers.len();
-        spec.slicers.push(Slicer {
-            id: format!("slicer_{}", n + 1),
-            title: fields[0].text().trim().to_string(),
-            source_sheet: src_sheet,
-            source_col: col,
-            selected: Vec::new(),
-            control_cell: (!cc.is_empty()).then_some(cc),
-            target_charts: Vec::new(),
-            x: 16.0 + ((n % 4) as f32) * 274.0,
-            y: 124.0 + ((n / 4) as f32) * 114.0,
-            w: 260.0,
-            h: 100.0,
-        });
-        let _ = aegis_bi::save_dashboard(&mut a.view.wb, &sheet, &spec);
-        let _ = aegis_bi::refresh_dashboard(&mut a.view.wb, &sheet);
-        a.view.touch();
-        a.say("슬라이서를 추가했습니다 (카드를 클릭해 필터를 변경하세요)", false);
-        a.refresh(false);
+        edit_sheet(a, "슬라이서 추가", |wb, sheet| {
+            let mut spec =
+                aegis_bi::load_dashboard(wb, sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
+            let control_cell = validate_control(wb, sheet, cc)?;
+            if spec.slicers.iter().any(|s| s.source_sheet.eq_ignore_ascii_case(&src_sheet) && s.source_col == col) {
+                return Err("이 원본 열에 연결된 슬라이서가 이미 있습니다.".into());
+            }
+            let (id, x, y) = card_slot(&spec, true)?;
+            let title = fields[0].text().trim();
+            let slicer = Slicer {
+                id,
+                title: if title.is_empty() { format!("{} 열 필터", aegis_core::value::col_name(col)) } else { title.to_string() },
+                source_sheet: src_sheet,
+                source_col: col,
+                selected: Vec::new(),
+                control_cell,
+                target_charts: Vec::new(),
+                x,
+                y,
+                w: 260.0,
+                h: 100.0,
+            };
+            let options = aegis_bi::slicer_options(wb, &slicer).map_err(|_| "일반 데이터 열을 선택하세요. 암호화 열은 사용할 수 없습니다.")?;
+            if options.is_empty() {
+                return Err("원본 열의 첫 행은 머리글입니다. 두 번째 행부터 값이 있는 열을 선택하세요.".into());
+            }
+            spec.slicers.push(slicer);
+            aegis_bi::save_dashboard(wb, sheet, &spec)?;
+            aegis_bi::refresh_dashboard(wb, sheet).map(|_| ())
+        })
     });
+}
+
+fn validate_control(wb: &Workbook, sheet: &str, text: &str) -> Result<Option<String>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let at =
+        CellCoord::from_a1(text).filter(|at| at.col < super::MAX_COLS && at.row < super::MAX_ROWS).ok_or("제어 셀 주소는 A1부터 XFD1048576까지 입력하세요.")?;
+    let sh = wb.sheet(sheet).ok_or("대시보드 시트를 찾을 수 없습니다.")?;
+    if sh.is_encrypted(at.col) || sh.cell(at).is_some() || !sh.value(at).is_empty() {
+        return Err("제어 셀은 암호화되지 않은 빈 셀을 선택하세요.".into());
+    }
+    if sh.column(at.col).is_some_and(|c| !matches!(c.ty, StrongType::Any | StrongType::String)) {
+        return Err("제어 셀은 일반 또는 텍스트 열에 지정하세요.".into());
+    }
+    Ok(Some(at.to_a1()))
 }
 
 fn bi_pick_and_apply_slicer(hwnd: HWND) {
@@ -790,34 +974,85 @@ fn bi_refresh_all(hwnd: HWND) {
 }
 
 fn bi_set_auto_refresh(hwnd: HWND) {
-    let Some((sheet, cur_secs, font, scale)) = with(|a| {
-        let sheet = a.view.sheet_name();
-        let secs = aegis_bi::load_dashboard(&a.view.wb, &sheet).map(|d| d.auto_refresh_secs).unwrap_or(0);
-        (sheet, secs, a.font, a.scale())
+    let Some((Some(cur_secs), font, scale)) = with(|a| {
+        let secs = aegis_bi::load_dashboard(&a.view.wb, &a.view.sheet_name()).map(|d| d.auto_refresh_secs);
+        (secs, a.font, a.scale())
     }) else {
         return;
     };
     let mut fields = vec![
-        Field::Info("BI 대시보드 자동 새로 고침 간격(초)을 입력합니다. 0이면 수동 새로 고침만 사용합니다.".into()),
+        Field::Info("0은 수동 새로 고침입니다. 자동 간격은 1~86,400초로 설정하세요.".into()),
         Field::Text { label: "자동 새로 고침 간격 (초)".into(), text: cur_secs.to_string(), password: false },
     ];
     if !form(hwnd, "BI 자동 새로 고침 설정", &mut fields, "적용", font, scale) {
         return;
     }
-    let Ok(secs) = fields[1].text().trim().parse::<u32>() else {
-        sys::error(hwnd, "0 이상의 정수를 입력하세요.");
-        return;
+    let Some(secs) = fields[1].text().trim().parse::<u32>().ok().filter(|&n| n <= 86_400) else {
+        return sys::error(hwnd, "0부터 86,400까지 정수로 입력하세요.");
     };
+    if secs == cur_secs {
+        return;
+    }
+    let label = if secs == 0 { "자동 새로 고침 끄기".into() } else { format!("자동 새로 고침 간격 {secs}초로 설정") };
     with(|a| {
-        let mut spec =
-            aegis_bi::load_dashboard(&a.view.wb, &sheet).unwrap_or_else(|| DashboardSpec { title: format!("{sheet} 대시보드"), ..Default::default() });
-        spec.auto_refresh_secs = secs.min(86_400);
-        let _ = aegis_bi::save_dashboard(&mut a.view.wb, &sheet, &spec);
-        sync_bi_timer(a);
-        a.view.touch();
-        let label = if secs == 0 { "자동 새로 고침 꺼짐".into() } else { format!("{secs}초마다 자동 새로 고침") };
-        a.say(format!("BI 설정 적용: {label}"), false);
+        edit_sheet(a, &label, |wb, sheet| {
+            let mut spec = aegis_bi::load_dashboard(wb, sheet).ok_or("BI 대시보드를 먼저 지정하세요.")?;
+            spec.auto_refresh_secs = secs;
+            aegis_bi::save_dashboard(wb, sheet, &spec)
+        })
     });
+}
+
+/// Exercise the same mutations as the BI and DB menus in the hidden window.
+pub fn smoke_sheet_commands(a: &mut App) -> Result<(), String> {
+    use super::menus::{ID_REDO, ID_UNDO};
+    use aegis_io::aegis::{load_bytes, to_bytes, Version};
+    let sheet = a.view.sheet_name();
+    let spec = aegis_bi::load_dashboard(&a.view.wb, &sheet).ok_or("missing smoke dashboard")?;
+    let (_, _, y) = card_slot(&spec, false)?;
+    if y < 110.0 || validate_control(&a.view.wb, &sheet, "B6").is_ok() || validate_control(&a.view.wb, &sheet, "XFE1").is_ok() {
+        return Err("dashboard layout or control cell validation failed".into());
+    }
+    sync_bi_timer(a);
+    if !a.bi_schedule.contains_key(&sheet) {
+        return Err("missing automatic BI refresh".into());
+    }
+    edit_sheet(a, "BI 대시보드 지정 해제", aegis_bi::remove_dashboard);
+    if a.status_err || !a.bi_schedule.is_empty() || a.view.sheet().look.charts.len() != 2 || a.view.wb.value_a1(&sheet, "B9").display() != "395000" {
+        return Err(format!("BI unassignment did not preserve the ordinary sheet: {}", a.status));
+    }
+    a.command_inline(ID_UNDO);
+    if !a.bi_schedule.contains_key(&sheet)
+        || aegis_bi::load_dashboard(&a.view.wb, &sheet) != Some(spec)
+        || a.view.wb.value_a1(&sheet, "B9").display() != "180000"
+    {
+        return Err("undo did not restore the dashboard and its selected region".into());
+    }
+    a.command_inline(ID_REDO);
+    let mut ks = KeyStore::new();
+    let bytes = to_bytes(&a.view.wb, &ks, Version::V3)?;
+    let (saved, _) = load_bytes(&bytes, &mut ks)?;
+    if !aegis_bi::dashboard_sheets(&saved).is_empty() || saved.sheet("SalesData").is_none_or(|s| s.look.filter.is_some()) {
+        return Err("removed BI state returned on reload".into());
+    }
+    init_dashboard(a);
+    init_dashboard(a);
+    a.command_inline(ID_UNDO);
+    if !aegis_bi::dashboard_sheets(&a.view.wb).is_empty() {
+        return Err("BI assignment was not a single undoable action".into());
+    }
+    a.view = super::View::new(aegis_db::db_template());
+    let index = a.view.wb.sheet_index("Orders").ok_or("missing orders sheet")?;
+    a.view.select_sheet(index);
+    edit_sheet(a, "DB 표 지정 해제", aegis_db::unregister_table);
+    if a.status_err || aegis_db::load_schema(&a.view.wb).table("Orders").is_some() {
+        return Err("DB unassignment failed".into());
+    }
+    a.command_inline(ID_UNDO);
+    if aegis_db::load_schema(&a.view.wb).table("Orders").is_none() || !aegis_db::check_integrity(&a.view.wb, None).ok {
+        return Err("undo did not restore DB relationships".into());
+    }
+    Ok(())
 }
 
 // ---- Econometrics Guide --------------------------------------------------------------------------

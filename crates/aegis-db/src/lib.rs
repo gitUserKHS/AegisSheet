@@ -25,7 +25,8 @@ pub use query::{make_table, query_parameters, query_ranges, referenced_sheets, r
 pub use report::grouped_report;
 pub use schema::{
     check_integrity, create_report, db_template, define_table, load_schema, record_edit_form, record_input_form, save_query, save_schema, stage_form_insert,
-    stage_form_update, stage_record_delete, DbColumnDef, DbSchema, FkAction, ForeignKey, IntegrityReport, IntegrityViolation, SavedQuery, TableDef, DB_EXT_KEY,
+    stage_form_update, stage_record_delete, unregister_table, DbColumnDef, DbSchema, FkAction, ForeignKey, IntegrityReport, IntegrityViolation, SavedQuery,
+    TableDef, DB_EXT_KEY,
 };
 pub use sqlite_file::{export_sqlite, import_sqlite};
 pub use write::{plan_write, stage_sql_write, stage_sql_write_with, StagedWriteOutcome, WritePlan};

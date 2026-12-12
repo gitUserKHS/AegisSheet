@@ -326,7 +326,15 @@ impl View {
 
     pub fn rename_sheet(&mut self, i: usize, name: &str) -> Result<(), String> {
         let old = self.wb.sheets().get(i).map(|s| s.name.clone()).ok_or("No such sheet")?;
-        self.change_layout(&format!("Rename sheet {old}"), |wb| wb.rename_sheet(&old, name))?;
+        self.change_layout(&format!("Rename sheet {old}"), |wb| {
+            wb.rename_sheet(&old, name)?;
+            #[cfg(windows)]
+            {
+                aegis_bi::rename_sheet_references(wb, &old, name.trim())?;
+                aegis_db::schema::rename_table_references(wb, &old, name.trim());
+            }
+            Ok(())
+        })?;
         if let Some(p) = self.positions.remove(&old) {
             self.positions.insert(name.trim().to_string(), p);
         }
@@ -336,7 +344,18 @@ impl View {
 
     pub fn delete_sheet(&mut self, i: usize) -> Result<(), String> {
         let name = self.wb.sheets().get(i).map(|s| s.name.clone()).ok_or("No such sheet")?;
-        self.change_layout(&format!("Delete sheet {name}"), |wb| wb.delete_sheet(&name))?;
+        self.change_layout(&format!("Delete sheet {name}"), |wb| {
+            #[cfg(windows)]
+            {
+                if aegis_bi::load_dashboard(wb, &name).is_some() {
+                    aegis_bi::remove_dashboard(wb, &name)?;
+                }
+                if aegis_db::load_schema(wb).table(&name).is_some() {
+                    aegis_db::unregister_table(wb, &name)?;
+                }
+            }
+            wb.delete_sheet(&name)
+        })?;
         self.sheet = self.sheet.min(self.wb.sheets().len() - 1);
         let keep = self.sheet;
         self.sheet = usize::MAX;
@@ -1700,6 +1719,21 @@ impl View {
         Ok(true)
     }
 
+    /// Clear every criterion in a single undo step, keeping the filter buttons.
+    pub fn clear_filters(&mut self) -> Result<(), String> {
+        if self.look().filter.as_ref().is_none_or(|f| f.criteria.is_empty() && f.values.is_empty() && f.second.is_empty()) {
+            return Ok(());
+        }
+        self.change_look("모든 필터 해제", |look| {
+            if let Some(f) = &mut look.filter {
+                f.criteria.clear();
+                f.second.clear();
+                f.values.clear();
+            }
+            Ok(())
+        })
+    }
+
     /// Filters a column by a COUNTIF criterion (None clears the column's filter).
     pub fn filter_column(&mut self, col: u32, criterion: Option<&str>, values: Option<BTreeSet<String>>) -> Result<(), String> {
         let crit = criterion.map(str::to_string);
@@ -2801,6 +2835,15 @@ mod tests {
         assert_eq!(t.filtered_count(), 2);
         assert!(t.row_hidden(3) || t.row_hidden(2));
         assert_eq!(t.filter_values(0), vec!["East", "North", "South"]);
+        t.filter_column(1, Some(">8"), None).unwrap();
+        let prior = t.look().filter.clone();
+        t.clear_filters().unwrap();
+        assert_eq!(t.filtered_count(), 0);
+        t.undo().unwrap();
+        assert_eq!(t.look().filter, prior);
+        assert_eq!(t.filtered_count(), 3);
+        t.redo().unwrap();
+        assert_eq!(t.filtered_count(), 0);
         t.filter_column(0, None, None).unwrap();
         assert_eq!(t.filtered_count(), 0);
 
