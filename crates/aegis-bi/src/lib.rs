@@ -13,8 +13,8 @@ use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 
 pub use dashboard::{
-    apply_slicer, bi_template, dashboard_sheets, load_dashboard, refresh_all_dashboards, refresh_dashboard, save_dashboard, slicer_form, slicer_options,
-    DashboardSpec, KpiCard, RefreshReport, Slicer, BI_EXT_KEY,
+    apply_slicer, bi_template, dashboard_sheets, load_dashboard, refresh_all_dashboards, refresh_dashboard, remove_dashboard, remove_slicer,
+    rename_sheet_references, reset_slicers, save_dashboard, slicer_form, slicer_options, DashboardSpec, KpiCard, RefreshReport, Slicer, BI_EXT_KEY,
 };
 
 fn val_err(msg: impl Display) -> ErrorCode {
@@ -352,6 +352,62 @@ mod tests {
         assert_eq!(filter.criteria[&other], ">100000");
         assert!(filter.values.is_empty());
         assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "730,000원");
+    }
+
+    #[test]
+    fn removing_a_dashboard_preserves_sheet_contents_and_releases_its_filter() {
+        let mut wb = bi_template();
+        let original = wb.sheet("Dashboard").unwrap().look.to_json_keys();
+        wb.set_a1("Dashboard", "N1", "=1+2").unwrap();
+        wb.sheet_mut("SalesData").unwrap().look.hidden_rows.insert(3);
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into()]).unwrap();
+        let filter = wb.sheet_mut("SalesData").unwrap().look.filter.as_mut().unwrap();
+        filter.criteria.insert(3, ">100000".into());
+        remove_dashboard(&mut wb, "Dashboard").unwrap();
+        assert!(dashboard_sheets(&wb).is_empty());
+        assert_eq!(wb.sheet("Dashboard").unwrap().look.to_json_keys(), original);
+        assert_eq!(wb.value_a1("Dashboard", "N1").display(), "3");
+        assert_eq!(wb.value_a1("Dashboard", "B6").display(), "*");
+        assert_eq!(wb.value_a1("Dashboard", "B9").display(), "395000");
+        let look = &wb.sheet("SalesData").unwrap().look;
+        assert!(look.hidden_rows.contains(&3));
+        let filter = look.filter.as_ref().unwrap();
+        assert!(filter.values.is_empty());
+        assert_eq!(filter.criteria[&3], ">100000");
+        assert!(remove_dashboard(&mut wb, "Dashboard").is_err());
+    }
+
+    #[test]
+    fn reset_and_delete_slicers_keep_other_cards_and_manual_user_edits() {
+        let mut wb = bi_template();
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into()]).unwrap();
+        reset_slicers(&mut wb, "Dashboard").unwrap();
+        assert!(wb.sheet("SalesData").unwrap().look.filter.is_none());
+        let spec = load_dashboard(&wb, "Dashboard").unwrap();
+        assert_eq!(spec.kpi_cards[0].cached_value, "730,000원");
+        assert!(spec.slicers[0].selected.is_empty());
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["부산".into()]).unwrap();
+        wb.set_a1("Dashboard", "B6", "=1+2").unwrap();
+        let filter = wb.sheet_mut("SalesData").unwrap().look.filter.as_mut().unwrap();
+        filter.values.insert(0, ["서울".to_string()].into());
+        remove_slicer(&mut wb, "Dashboard", 0).unwrap();
+        assert_eq!(wb.value_a1("Dashboard", "B6").display(), "3");
+        let spec = load_dashboard(&wb, "Dashboard").unwrap();
+        assert_eq!(spec.kpi_cards.len(), 3);
+        assert!(spec.slicers.is_empty());
+        assert!(wb.sheet("SalesData").unwrap().look.filter.as_ref().unwrap().values[&0].contains("서울"));
+    }
+
+    #[test]
+    fn renaming_a_source_updates_kpis_and_slicers() {
+        let mut wb = bi_template();
+        wb.rename_sheet("SalesData", "Sales Data").unwrap();
+        rename_sheet_references(&mut wb, "SalesData", "Sales Data").unwrap();
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into()]).unwrap();
+        let spec = load_dashboard(&wb, "Dashboard").unwrap();
+        assert_eq!(spec.slicers[0].source_sheet, "Sales Data");
+        assert_eq!(spec.kpi_cards[0].cached_value, "320,000원");
+        assert!(wb.sheet("Sales Data").unwrap().look.filter.is_some());
     }
 
     #[test]

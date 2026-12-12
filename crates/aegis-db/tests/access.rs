@@ -34,6 +34,26 @@ fn temp(name: &str) -> PathBuf {
 }
 
 #[test]
+fn unregister_keeps_rows_and_queries_and_protects_incoming_keys() {
+    let mut wb = book();
+    let schema = load_schema(&wb);
+    assert!(unregister_table(&mut wb, "Customers").is_err());
+    assert_eq!(load_schema(&wb), schema);
+    wb.rename_sheet("Customers", "Clients").unwrap();
+    aegis_db::schema::rename_table_references(&mut wb, "Customers", "Clients");
+    assert!(check_integrity(&wb, None).ok);
+    assert!(unregister_table(&mut wb, "Clients").is_err());
+    let before = wb.value_a1("Orders", "A2");
+    unregister_table(&mut wb, "Orders").unwrap();
+    unregister_table(&mut wb, "Clients").unwrap();
+    let after = load_schema(&wb);
+    assert!(after.tables.is_empty());
+    assert_eq!(after.queries, schema.queries);
+    assert_eq!(wb.value_a1("Orders", "A2"), before);
+    assert!(!wb.value_a1("Orders", "A1").is_empty());
+}
+
+#[test]
 fn access_concat_obeys_precedence_and_null_rules() {
     let wb = book();
     assert_eq!(query(&wb, "SELECT 1+2 & '원' AS price, 'A' & 1+2 label, '가' & NULL & '나', IsNull(NULL & NULL)"), [["3원", "A3", "가나", "1"]]);

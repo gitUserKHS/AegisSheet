@@ -204,6 +204,7 @@ struct App {
     tag: Option<assist::Tag>,
     /// the Stata / MATLAB / SQL command window
     consoles: console::Consoles,
+    bi_schedule: std::collections::BTreeMap<String, (u32, std::time::Instant)>,
 }
 
 thread_local! {
@@ -1305,6 +1306,7 @@ impl App {
                     self.cancel_edit();
                 }
                 let r = if id == ID_UNDO { self.view.undo() } else { self.view.redo() };
+                packages_ui::sync_bi_timer(self);
                 match r {
                     Ok(Some(label)) => self.say(format!("{}: {label}", if id == ID_UNDO { "실행 취소" } else { "다시 실행" }), false),
                     Ok(None) => self.say(if id == ID_UNDO { "실행 취소할 작업이 없습니다" } else { "다시 실행할 작업이 없습니다" }, false),
@@ -1494,14 +1496,7 @@ impl App {
             ID_FILTER => v
                 .toggle_filter()
                 .map(|on| self.status = if on { "필터를 켰습니다: 제목 칸의 ▾를 누르세요".into() } else { "필터를 껐습니다".into() }),
-            ID_FILTER_CLEAR => {
-                let cols: Vec<u32> = v.look().filter.as_ref().map(|f| f.criteria.keys().chain(f.values.keys()).copied().collect()).unwrap_or_default();
-                let mut r = Ok(());
-                for c in cols.into_iter().collect::<BTreeSet<_>>() {
-                    r = r.and(v.filter_column(c, None, None));
-                }
-                r
-            }
+            ID_FILTER_CLEAR => v.clear_filters(),
             ID_FILL_DOWN | ID_FILL_RIGHT => v.fill_down_right(id == ID_FILL_DOWN).map(|_| ()),
             ID_FIND_NEXT | ID_FIND_PREV if !self.find_text.is_empty() => {
                 match v.find(&self.find_text, id == ID_FIND_PREV) {
@@ -1554,6 +1549,9 @@ impl App {
             },
             _ => return false,
         };
+        if id == ID_DELETE_SHEET {
+            packages_ui::sync_bi_timer(self);
+        }
         let ok = std::mem::take(&mut self.status);
         self.done(r, &ok);
         true
@@ -1662,6 +1660,7 @@ impl App {
         {
             self.view.set_cursor(cc, false);
         }
+        self.bi_schedule.clear();
         packages_ui::sync_bi_timer(self);
         self.refresh(false);
     }
@@ -2071,7 +2070,15 @@ fn context_menu(hwnd: HWND, ctx: Ctx) {
         Ctx::Cell { note, link, list } => cell_menu(note, link, list),
         Ctx::Rows => header_menu(true),
         Ctx::Cols => header_menu(false),
-        Ctx::Tab { can_delete } => tab_menu(can_delete),
+        Ctx::Tab { can_delete } => {
+            let mut items = tab_menu(can_delete);
+            let actions = with(|a| packages_ui::sheet_menu_items(a)).unwrap_or_default();
+            if !actions.is_empty() {
+                items.push(Item::Sep);
+                items.extend(actions);
+            }
+            items
+        }
         Ctx::Chart { legend, grid, labels } => chart_menu(legend, grid, labels),
     };
     if let Some(id) = popup_here(hwnd, &items) {
@@ -2364,7 +2371,9 @@ fn command(hwnd: HWND, id: usize) {
             if let Some(n) = ask(hwnd, "시트 이름 바꾸기", "새 이름 (31자 이하, [ ] : * ? / \\ 제외)", &sheet) {
                 act(|a| {
                     let i = a.view.sheet;
-                    a.view.rename_sheet(i, &n).map(|_| String::new())
+                    a.view.rename_sheet(i, &n)?;
+                    packages_ui::sync_bi_timer(a);
+                    Ok(String::new())
                 });
             }
         }
@@ -2738,13 +2747,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_BI_REFRESH => {
-            with(|a| {
-                let rep = aegis_bi::refresh_all_dashboards(&mut a.view.wb);
-                if rep.dashboards_refreshed > 0 {
-                    a.view.refilter();
-                    a.refresh(false);
-                }
-            });
+            with(packages_ui::refresh_due);
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -2811,6 +2814,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
                 en(ID_UNDO, a.view.can_undo());
                 en(ID_REDO, a.view.can_redo());
+                packages_ui::enable_sheet_commands(a, en);
                 for (id, verb, label, key) in
                     [(ID_NAV_BACK, "뒤로(&B)", a.view.nav.back_label(), "Alt+←"), (ID_NAV_FORWARD, "앞으로(&N)", a.view.nav.forward_label(), "Alt+→")]
                 {
@@ -2840,6 +2844,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let label = wide(if frozen { "틀 고정 취소(&F)" } else { "현재 셀에서 틀 고정(&F)" });
                 let _ = ModifyMenuW(menu, ID_FREEZE as u32, MF_BYCOMMAND | MF_STRING, ID_FREEZE, pcwstr(&label));
                 en(ID_DELETE_SHEET, a.view.wb.sheets().len() > 1);
+                en(ID_FILTER_CLEAR, a.view.look().filter.as_ref().is_some_and(|f| !f.criteria.is_empty() || !f.values.is_empty() || !f.second.is_empty()));
             });
             return LRESULT(0);
         }
@@ -3346,11 +3351,12 @@ fn smoke_packages(a: &mut App) -> Result<(), String> {
         a.view.select_sheet(i);
     }
     a.refresh(false);
-    let paint_res = a.paint().map_err(|e| e.to_string());
+    let paint_res = a.paint().map_err(|e| e.to_string()).and_then(|_| packages_ui::smoke_sheet_commands(a));
 
     // Restore original smoke scene for snapshot
     a.ui.inspector = saved_inspector;
     a.view = saved_view;
+    packages_ui::sync_bi_timer(a);
     a.refresh(false);
     paint_res
 }
@@ -3641,11 +3647,13 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             painter: None,
             tag: None,
             consoles: console::Consoles::default(),
+            bi_schedule: Default::default(),
         };
         app.make_font();
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
             a.layout();
+            packages_ui::sync_bi_timer(a);
             a.refresh(false);
             a.say("셀에 바로 입력하거나 =로 수식을 시작하세요.", false);
         });

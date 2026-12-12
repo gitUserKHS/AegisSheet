@@ -255,11 +255,101 @@ pub struct RefreshReport {
     pub slicers_applied: usize,
 }
 
+/// Update references inside the BI extension after a sheet has been renamed.
+pub fn rename_sheet_references(wb: &mut Workbook, old: &str, new: &str) -> Result<(), String> {
+    use aegis_core::formula::rewrite::rename_sheet;
+    for sheet in dashboard_sheets(wb) {
+        let Some(mut spec) = load_dashboard(wb, &sheet) else { continue };
+        let before = spec.clone();
+        for sl in &mut spec.slicers {
+            if sl.source_sheet.eq_ignore_ascii_case(old) {
+                sl.source_sheet = new.into();
+            }
+        }
+        for card in &mut spec.kpi_cards {
+            card.formula = rename_sheet(&card.formula, old, new);
+            if let Some(target) = &mut card.target_formula {
+                *target = rename_sheet(target, old, new);
+            }
+        }
+        if spec != before {
+            save_dashboard(wb, &sheet, &spec)?;
+        }
+    }
+    Ok(())
+}
+
+fn control_text(sl: &Slicer) -> String {
+    if sl.selected.is_empty() {
+        "*".into()
+    } else {
+        aegis_core::value::input_text(&Value::text(sl.selected.join(",")))
+    }
+}
+
+// Only undo the filter and control value that this slicer actually wrote.
+// Users can edit either one independently after the last dashboard refresh.
+fn release_slicer(wb: &mut Workbook, sheet: &str, sl: &Slicer) {
+    if sl.selected.is_empty() {
+        return;
+    }
+    if let Some(at) = sl.control_cell.as_deref().and_then(CellCoord::from_a1) {
+        if wb.sheet(sheet).is_some_and(|s| !s.is_encrypted(at.col))
+            && wb.input(sheet, at).is_some_and(|text| text == control_text(sl) || text == sl.selected.join(","))
+        {
+            let _ = wb.set(sheet, at, "*");
+        }
+    }
+    let Some(source) = wb.sheet_mut(&sl.source_sheet) else { return };
+    let Some(filter) = &mut source.look.filter else { return };
+    let Some(values) = filter.values.get(&sl.source_col) else { return };
+    if filter.criteria.get(&sl.source_col).is_some_and(String::is_empty) || !values.iter().all(|v| sl.selected.iter().any(|s| s.trim().eq_ignore_ascii_case(v)))
+    {
+        return;
+    }
+    filter.values.remove(&sl.source_col);
+    if filter.values.is_empty() && filter.criteria.is_empty() && filter.second.is_empty() {
+        source.look.filter = None;
+    }
+}
+
+/// Remove BI overlays and release their filters. Ordinary cells and charts belong to the sheet.
+pub fn remove_dashboard(wb: &mut Workbook, sheet: &str) -> Result<(), String> {
+    let spec = load_dashboard(wb, sheet).ok_or("현재 시트는 BI 대시보드가 아닙니다.")?;
+    for sl in &spec.slicers {
+        release_slicer(wb, sheet, sl);
+    }
+    wb.sheet_mut(sheet).ok_or("시트를 찾을 수 없습니다.")?.extensions.remove(BI_EXT_KEY);
+    wb.recalc();
+    Ok(())
+}
+
+/// Remove a single slicer without leaving a hidden filter on the source sheet.
+pub fn remove_slicer(wb: &mut Workbook, sheet: &str, index: usize) -> Result<(), String> {
+    let mut spec = load_dashboard(wb, sheet).ok_or("현재 시트는 BI 대시보드가 아닙니다.")?;
+    let sl = spec.slicers.get(index).ok_or("슬라이서를 찾을 수 없습니다.")?;
+    release_slicer(wb, sheet, sl);
+    spec.slicers.remove(index);
+    save_dashboard(wb, sheet, &spec)?;
+    refresh_dashboard(wb, sheet).map(|_| ())
+}
+
+pub fn reset_slicers(wb: &mut Workbook, sheet: &str) -> Result<(), String> {
+    let mut spec = load_dashboard(wb, sheet).ok_or("현재 시트는 BI 대시보드가 아닙니다.")?;
+    for sl in &mut spec.slicers {
+        release_slicer(wb, sheet, sl);
+        sl.selected.clear();
+    }
+    save_dashboard(wb, sheet, &spec)?;
+    refresh_dashboard(wb, sheet).map(|_| ())
+}
+
 /// Updates a slicer's selected values and immediately refreshes the dashboard (auto-filters,
 /// control cells, pivots, bound SQL views, formulas and KPI cards).
 pub fn apply_slicer(wb: &mut Workbook, dash_sheet: &str, slicer_id: &str, selected: Vec<String>) -> Result<RefreshReport, String> {
     let mut spec = load_dashboard(wb, dash_sheet).ok_or_else(|| format!("'{dash_sheet}' is not a BI dashboard"))?;
     let sl = spec.slicers.iter_mut().find(|s| s.id == slicer_id).ok_or_else(|| format!("slicer '{slicer_id}' not found"))?;
+    release_slicer(wb, dash_sheet, sl);
     sl.selected = selected.into_iter().filter(|s| !s.trim().is_empty() && s.trim() != "*").collect();
     save_dashboard(wb, dash_sheet, &spec)?;
     refresh_dashboard(wb, dash_sheet)
@@ -325,12 +415,17 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
     // 1. Apply each slicer (mirror to control cell + apply non-destructive AutoFilter on source sheet)
     let mut source_filters: std::collections::BTreeMap<String, Vec<(u32, HashSet<String>)>> = std::collections::BTreeMap::new();
     for sl in &spec.slicers {
-        if let Some(ref cc) = sl.control_cell {
-            let text = if sl.selected.is_empty() { "*".to_string() } else { sl.selected.join(",") };
-            let _ = wb.set_a1(dash_sheet, cc, &text);
+        if let Some(at) = sl.control_cell.as_deref().and_then(CellCoord::from_a1) {
+            let text = control_text(sl);
+            // A control cell may have been repurposed since setup. Never overwrite a user edit.
+            if wb.sheet(dash_sheet).is_some_and(|s| !s.is_encrypted(at.col)) && matches!(wb.input(dash_sheet, at), None | Some("*")) {
+                wb.set(dash_sheet, at, &text)?;
+            }
         }
-        let set = sl.selected.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "*").collect();
-        source_filters.entry(sl.source_sheet.clone()).or_default().push((sl.source_col, set));
+        if !sl.selected.is_empty() {
+            let set = sl.selected.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+            source_filters.entry(sl.source_sheet.clone()).or_default().push((sl.source_col, set));
+        }
         rep.slicers_applied += 1;
     }
 
@@ -351,11 +446,7 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
                 values: Default::default(),
             });
             for (col, set) in col_sets {
-                if sh.is_encrypted(col) || col >= used_c {
-                    continue;
-                }
-                if set.is_empty() {
-                    af.values.remove(&col);
+                if sh.is_encrypted(col) || col >= used_c || af.criteria.get(&col).is_some_and(String::is_empty) {
                     continue;
                 }
                 // AutoFilter compares exact display strings, BI selections ignore ASCII case.
