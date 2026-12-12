@@ -24,6 +24,16 @@ fn exact_factor(f: f64) -> Option<Decimal128> {
     Some(d)
 }
 
+// Decimal128 stores nine fractional digits. A mixed operation must not
+// silently round the Double operand (e.g. 1e-12 becomes a zero divisor).
+fn decimal_operand(v: &Value) -> Option<Decimal128> {
+    let d = v.as_decimal()?;
+    if matches!(v, Value::Double(x, _) if *x != d.to_f64()) {
+        return None;
+    }
+    Some(d)
+}
+
 /// Text that looks like a number takes part in arithmetic like in Excel ("3" + 1 = 4).
 pub fn coerce_numeric_text(v: &Value) -> Value {
     if let Value::Text(s) = v {
@@ -113,7 +123,7 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
     let out_unit = lhs.unit_ref();
     let dec_factor = if needs_conv { exact_factor(conv) } else { None };
     if (matches!(lhs, Value::Decimal(..)) || matches!(rhs, Value::Decimal(..))) && (!needs_conv || dec_factor.is_some()) {
-        if let (Some(da), Some(mut db)) = (lhs.as_decimal(), rhs.as_decimal()) {
+        if let (Some(da), Some(mut db)) = (decimal_operand(&lhs), decimal_operand(&rhs)) {
             if let Some(f) = dec_factor {
                 match db.checked_mul(&f) {
                     Some(v) => db = v,
@@ -176,13 +186,13 @@ pub fn mul_div(a: &Value, b: &Value, div: bool) -> Value {
     }
     let has_factor = (factor - 1.0).abs() > 1e-12;
     if matches!(lhs, Value::Decimal(..)) || matches!(rhs, Value::Decimal(..)) {
-        if let (Some(da), Some(db)) = (lhs.as_decimal(), rhs.as_decimal()) {
+        if let (Some(da), Some(db)) = (decimal_operand(&lhs), decimal_operand(&rhs)) {
             let raw = if div {
                 match da.checked_div(&db) {
                     // Inexact quotients (100/3) are computed in double precision like Excel
                     Some(q) if q.checked_mul(&db) == Some(da) => Some(q),
                     Some(_) => None,
-                    None => return Value::err(ErrorCode::DivZero),
+                    None => return Value::err(ErrorCode::Num),
                 }
             } else {
                 da.checked_mul(&db)
@@ -476,6 +486,16 @@ mod tests {
         assert_eq!(area.unit().unwrap().symbol, "m^2");
         assert_eq!(pow(&Value::int(2), &Value::int(10)), Value::int(1024));
         assert_eq!(compare(&parse_input("1 km"), &parse_input("999 m")), Ok(Ordering::Greater));
+    }
+
+    #[test]
+    fn mixed_precision_preserves_small_floating_operands() {
+        let tiny = Value::num(1e-12);
+        assert_eq!(add_sub(&d("0.0"), &tiny, false).as_f64(), Some(1e-12));
+        assert_eq!(mul_div(&tiny, &d("1.0"), false).as_f64(), Some(1e-12));
+        assert_eq!(mul_div(&d("1.0"), &tiny, true).as_f64(), Some(1e12));
+        assert_eq!(mul_div(&d("1.0"), &Value::num(0.0), true), Value::err(ErrorCode::DivZero));
+        assert_eq!(mul_div(&d("10000000000000000000000000000"), &d("0.000000001"), true), Value::err(ErrorCode::Num));
     }
 
     #[test]

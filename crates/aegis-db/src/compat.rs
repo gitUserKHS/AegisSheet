@@ -180,8 +180,8 @@ fn function_name(name: &str) -> Option<&'static str> {
         "right" => "access_right",
         "isnull" => "is_null",
         "len" => "length",
-        "ucase" => "upper",
-        "lcase" => "lower",
+        "ucase" => "access_ucase",
+        "lcase" => "access_lcase",
         "mid" => "substr",
         "format" => "access_format",
         "int" => "access_int",
@@ -230,6 +230,91 @@ pub fn translate_parameters(sql: &str) -> Result<String, String> {
     let mut tokens = tokenize(sql)?;
     parameters(&mut tokens)?;
     Ok(join(&tokens))
+}
+
+// Access & binds below arithmetic and above comparisons. SQLite || binds
+// above arithmetic and propagates a single NULL, so wrap each chain as a
+// variadic call. Track nested expressions separately, without recursive parsing.
+fn rewrite_concat(tokens: &mut [Token]) -> Result<(), String> {
+    if !tokens.iter().any(|t| t.is("&")) {
+        return Ok(());
+    }
+    let mut stack = Vec::new();
+    let mut start = None;
+    let mut active = false;
+    let mut prev: Option<usize> = None;
+    for i in 0..tokens.len() {
+        let t = &tokens[i];
+        if t.kind == Kind::Space {
+            continue;
+        }
+        let open = t.is("(") || t.is_word("case");
+        let close = t.is(")") || t.is_word("end");
+        let separator = match t.kind {
+            Kind::Punct => matches!(t.text.as_str(), "," | ";" | "=" | "==" | "<" | ">" | "<=" | ">=" | "<>" | "!=") || t.text.starts_with(" LIMIT "),
+            Kind::Word => matches!(
+                t.text.to_ascii_lowercase().as_str(),
+                "select"
+                    | "distinct"
+                    | "all"
+                    | "as"
+                    | "from"
+                    | "where"
+                    | "on"
+                    | "by"
+                    | "having"
+                    | "limit"
+                    | "offset"
+                    | "and"
+                    | "or"
+                    | "not"
+                    | "is"
+                    | "in"
+                    | "like"
+                    | "between"
+                    | "when"
+                    | "then"
+                    | "else"
+                    | "union"
+                    | "order"
+                    | "group"
+                    | "asc"
+                    | "desc"
+                    | "collate"
+                    | "returning"
+                    | "except"
+                    | "intersect"
+            ),
+            _ => false,
+        };
+        // An unadorned output alias after the right operand is outside the expression.
+        let alias = active
+            && matches!(t.kind, Kind::Word | Kind::Quoted)
+            && prev.is_some_and(|p| matches!(tokens[p].kind, Kind::Word | Kind::Quoted | Kind::Str | Kind::Number) || tokens[p].is(")"));
+        if separator || close || alias {
+            if active {
+                tokens[prev.ok_or("missing concatenation operand")?].text.push(')');
+            }
+            (start, active) = if close { stack.pop().ok_or("unbalanced SQL expression")? } else { (None, false) };
+        } else if open {
+            stack.push((start.or(Some(i)), active));
+            (start, active) = (None, false);
+        } else if t.is("&") {
+            let first: usize = start.ok_or("missing left operand of &")?;
+            if !active {
+                tokens[first].text.insert_str(0, "access_concat(");
+                active = true;
+            }
+            tokens[i].text = ",".into();
+        } else {
+            start.get_or_insert(i);
+        }
+        prev = Some(i);
+    }
+    if active {
+        tokens[prev.ok_or("missing concatenation operand")?].text.push(')');
+    }
+    Ok(())
 }
 
 pub fn translate(sql: &str) -> Result<Translated, String> {
@@ -287,8 +372,6 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
         let call = tokens[i].kind == Kind::Word && next_solid(&tokens, i + 1).is_some_and(|k| tokens[k].is("("));
         if tokens[i].kind == Kind::Date {
             tokens[i] = Token::new(Kind::Str, date_literal(&tokens[i].text)?);
-        } else if tokens[i].is("&") {
-            tokens[i] = Token::new(Kind::Punct, "||");
         } else if tokens[i].is_word("like") {
             if let Some(k) = next_solid(&tokens, i + 1).filter(|&k| tokens[k].kind != Kind::Word) {
                 let t = &tokens[k];
@@ -321,6 +404,7 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
         }
         i += 1;
     }
+    rewrite_concat(&mut tokens)?;
     Ok(Translated { sql: join(&tokens), parameters: declared })
 }
 
@@ -475,7 +559,10 @@ mod tests {
         assert_eq!(t("SELECT TOP 3 a FROM t ORDER BY a"), "SELECT a FROM t ORDER BY a LIMIT 3");
         assert_eq!(t("SELECT * FROM (SELECT TOP 1 a FROM t) x"), "SELECT * FROM (SELECT a FROM t LIMIT 1 ) x");
         assert_eq!(t("WHERE d >= #3/1/2024# AND n LIKE 'Kim*'"), "WHERE d >= '2024-03-01' AND n LIKE 'Kim%'");
-        assert_eq!(t("SELECT Left(n,1) & UCase(n) FROM t LEFT JOIN (u) ON 1"), "SELECT access_left(n,1) || upper(n) FROM t LEFT JOIN (u) ON 1");
+        assert_eq!(
+            t("SELECT Left(n,1) & UCase(n) FROM t LEFT JOIN (u) ON 1"),
+            "SELECT access_concat(access_left(n,1) , access_ucase(n)) FROM t LEFT JOIN (u) ON 1"
+        );
         assert_eq!(t("SELECT '&' , \"a&b\", [x&y]"), "SELECT '&' , \"a&b\", [x&y]");
         let p = translate("PARAMETERS [Min amount] Long; SELECT * FROM t WHERE a > [Min amount]").unwrap();
         assert_eq!(p.parameters, ["Min_amount"]);

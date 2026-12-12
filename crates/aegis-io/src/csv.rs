@@ -48,12 +48,23 @@ pub struct ImportReport {
 
 /// Splits CSV text into records.
 pub fn parse_records(text: &str, opts: &ImportOptions) -> Result<Vec<Vec<String>>, String> {
+    parse_prefix(text, opts, usize::MAX, false)
+}
+
+/// Reads up to `limit` complete records from a preview. If the buffer
+/// ends mid-record, keep the preceding rows without accepting a partial row.
+pub fn parse_prefix(text: &str, opts: &ImportOptions, limit: usize, truncated: bool) -> Result<Vec<Vec<String>>, String> {
     let mut rows = Vec::new();
+    if limit == 0 {
+        return Ok(rows);
+    }
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
+    let mut started = false;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        started |= !matches!(c, '\r' | '\n');
         if quoted {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -70,7 +81,7 @@ pub fn parse_records(text: &str, opts: &ImportOptions) -> Result<Vec<Vec<String>
                 '"' if field.is_empty() => quoted = true,
                 ',' => {
                     row.push(std::mem::take(&mut field));
-                    if row.len() > opts.max_columns {
+                    if row.len() >= opts.max_columns {
                         return Err(format!("more than {} columns", opts.max_columns));
                     }
                 }
@@ -79,8 +90,15 @@ pub fn parse_records(text: &str, opts: &ImportOptions) -> Result<Vec<Vec<String>
                         chars.next();
                     }
                     row.push(std::mem::take(&mut field));
-                    if !(row.len() == 1 && row[0].is_empty()) {
+                    if started {
+                        if row.len() > opts.max_columns {
+                            return Err(format!("more than {} columns", opts.max_columns));
+                        }
                         rows.push(std::mem::take(&mut row));
+                        if rows.len() == limit {
+                            return Ok(rows);
+                        }
+                        started = false;
                     }
                     row.clear();
                 }
@@ -91,10 +109,16 @@ pub fn parse_records(text: &str, opts: &ImportOptions) -> Result<Vec<Vec<String>
             return Err(format!("a field is larger than {} bytes (possible DoS)", opts.max_field_bytes));
         }
     }
+    if truncated {
+        return Ok(rows);
+    }
     if quoted {
         return Err("malformed CSV: unterminated quoted field".into());
     }
-    if !field.is_empty() || !row.is_empty() {
+    if started {
+        if row.len() >= opts.max_columns {
+            return Err(format!("more than {} columns", opts.max_columns));
+        }
         row.push(field);
         rows.push(row);
     }
@@ -256,6 +280,17 @@ mod tests {
         let out = export(&wb, "Data", true, true).unwrap();
         assert!(out.starts_with("code,qty,price,when,note\n00123,5,1.25,2026-01-02,"));
         assert!(out.contains("'=cmd|"), "{out}");
+    }
+
+    #[test]
+    fn preview_keeps_complete_records_and_checks_the_last_field() {
+        let opts = ImportOptions { max_columns: 2, ..Default::default() };
+        let data = "지역,수량\r\n\"서울\n본사\",3\n\"부산";
+        assert_eq!(parse_prefix(data, &opts, 4, true).unwrap(), [["지역", "수량"], ["서울\n본사", "3"]]);
+        assert!(parse_records(data, &opts).is_err());
+        assert!(parse_records("1,2,3", &opts).is_err());
+        assert!(parse_records("1,2,\n", &opts).is_err());
+        assert_eq!(parse_records("a\n\"\"\n\n\"\"", &opts).unwrap(), [["a"], [""], [""]]);
     }
 
     #[test]

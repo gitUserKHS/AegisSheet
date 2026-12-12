@@ -34,6 +34,17 @@ fn temp(name: &str) -> PathBuf {
 }
 
 #[test]
+fn access_concat_obeys_precedence_and_null_rules() {
+    let wb = book();
+    assert_eq!(query(&wb, "SELECT 1+2 & '원' AS price, 'A' & 1+2 label, '가' & NULL & '나', IsNull(NULL & NULL)"), [["3원", "A3", "가나", "1"]]);
+    assert_eq!(query(&wb, "SELECT UCase('école'), LCase('ÄBC'), IsNull(UCase(NULL))"), [["ÉCOLE", "äbc", "1"]]);
+    assert_eq!(query(&wb, "SELECT TOP 1 UCase('a' & (1+2)) & '-' & (3*2) WHERE 'a' & 2 = 'a2'"), [["A3-6"]]);
+    assert_eq!(query(&wb, "SELECT CASE WHEN 'a' & 2 = 'a2' THEN 'Y' & 1 ELSE 'Z' END & '!'"), [["Y1!"]]);
+    let r = run_query(&wb, "SELECT 'sum=' & :x + 2", &[("x".into(), Value::int(3))]).unwrap();
+    assert_eq!(grid(&r), [["sum=5"]]);
+}
+
+#[test]
 fn access_syntax_and_saved_queries() {
     let mut wb = book();
     assert_eq!(query(&wb, "SELECT TOP 2 OrderID FROM Orders ORDER BY Amount DESC"), [["102"], ["101"]]);

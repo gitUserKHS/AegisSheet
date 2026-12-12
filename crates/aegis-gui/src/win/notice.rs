@@ -51,7 +51,7 @@ fn text_for_edit(text: &str) -> Vec<u16> {
     wide(&text.replace('\0', "␀").replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"))
 }
 
-unsafe fn work_area(owner: HWND) -> RECT {
+pub(super) unsafe fn work_area(owner: HWND) -> RECT {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
         info.rcWork

@@ -215,6 +215,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" if i == 0 => o.positional.push("help".into()),
             "--csv" => match args.get(i + 1).filter(|a| !a.starts_with("--")) {
                 Some(dir) if o.positional.first().map(String::as_str) != Some("eval") => {
                     o.csv = Some(PathBuf::from(dir));

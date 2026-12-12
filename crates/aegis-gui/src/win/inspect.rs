@@ -15,10 +15,10 @@ use aegis_core::CellCoord;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub const KPI_H: f32 = 26.0;
+pub const KPI_H: f32 = 32.0;
 pub const BANNER_H: f32 = 34.0;
 pub const PROFILE_HDR_H: f32 = 64.0;
-const PANEL_TAB_H: f32 = 30.0;
+const PANEL_TAB_H: f32 = 36.0;
 const LINE_H: f32 = 19.0;
 const BLUE: u32 = 0x2563EB;
 const GREEN: u32 = 0x16A34A;
@@ -98,7 +98,8 @@ pub struct Ui {
     pub tab: Tab,
     /// share of the window the grid keeps while the inspector is open
     pub ratio: f32,
-    pub scroll: f32,
+    pub scroll: std::cell::Cell<f32>,
+    pub scroll_max: std::cell::Cell<f32>,
     pub profile: bool,
     pub kpi: bool,
     pub xray: bool,
@@ -113,6 +114,7 @@ pub struct Ui {
     profiles: RefCell<(u64, String, HashMap<u32, ColumnProfile>)>,
     kpi_cache: RefCell<Option<KpiCache>>,
     xray_cache: RefCell<Option<XrayCache>>,
+    pub(super) xray_summary: RefCell<Vec<String>>,
 }
 
 impl Ui {
@@ -120,7 +122,7 @@ impl Ui {
         Ui { inspector, ratio: if ratio > 0.0 { ratio } else { 0.66 }, kpi, ..Default::default() }
     }
 
-    fn hit(&self, x0: f32, y0: f32, x1: f32, y1: f32, h: Hit) {
+    pub(super) fn hit(&self, x0: f32, y0: f32, x1: f32, y1: f32, h: Hit) {
         self.hits.borrow_mut().push(([x0, y0, x1, y1], h));
     }
 
@@ -228,7 +230,7 @@ impl App {
         g.fill(0.0, y0, l.w, y1, p.header, 1.0);
         g.line(0.0, y1 - 0.5, l.w, y1 - 0.5, p.strong, 1.0);
         let k = self.kpi_now();
-        let mut chips: Vec<(String, String, u32)> = vec![(String::new(), k.scope.clone(), p.accent)];
+        let mut chips: Vec<(String, String, u32)> = vec![(String::new(), k.scope.clone(), p.sel_border)];
         chips.push(("행".into(), group_digits(&k.rows.to_string()), p.text));
         if k.redacted {
             chips.push((String::new(), "암호화된 열: 통계를 숨겼습니다".into(), AMBER));
@@ -254,8 +256,11 @@ impl App {
             if x + lw + vw + 14.0 > l.w {
                 break;
             }
-            g.fill(x, y0 + 3.0, x + lw + vw + 12.0, y1 - 3.0, p.bg, 1.0);
-            g.frame(x + 0.5, y0 + 3.5, x + lw + vw + 11.5, y1 - 3.5, p.grid, 1.0);
+            if label.is_empty() {
+                g.rounded([x, y0 + 5.0, x + lw + vw + 12.0, y1 - 5.0], 5.0, p.header_sel);
+            } else {
+                g.line(x - 3.5, y0 + 9.0, x - 3.5, y1 - 9.0, p.strong, 1.0);
+            }
             if !label.is_empty() {
                 g.text(&label, Font::Ui, x + 6.0, y0, x + 6.0 + lw, y1, p.muted);
             }
@@ -277,10 +282,14 @@ impl App {
         if cols.len() > 3 {
             text.push_str(&format!(" 외 {}열", cols.len() - 3));
         }
-        let buttons = [(ID_PII_ENCRYPT, "첫 열 암호화..."), (extra::ID_PII, "검사 보고서"), (ID_PII_DISMISS, "닫기")];
+        let compact = l.w < 610.0;
+        if compact {
+            text = format!("⚠ 개인정보 의심 {}열", cols.len());
+        }
+        let buttons = [(ID_PII_ENCRYPT, "첫 열 암호화"), (extra::ID_PII, if compact { "보고서" } else { "검사 보고서" }), (ID_PII_DISMISS, "닫기")];
         let mut bx = l.w - 10.0;
         for (id, label) in buttons.iter().rev() {
-            let w = g.measure(label, Font::UiCenter) + 22.0;
+            let w = g.measure(label, Font::UiCenter) + if compact { 14.0 } else { 22.0 };
             bx -= w;
             self.button(bx, y0 + 5.0, w, y1 - y0 - 10.0, label, *id == ID_PII_ENCRYPT);
             self.ui.hit(bx, y0 + 5.0, bx + w, y1 - 5.0, Hit::Cmd(*id));
@@ -292,11 +301,11 @@ impl App {
     fn button(&self, x: f32, y: f32, w: f32, h: f32, label: &str, primary: bool) {
         let (g, p) = (&self.gfx, self.pal);
         if primary {
-            g.fill(x, y, x + w, y + h, p.accent, 1.0);
+            g.rounded([x, y, x + w, y + h], 5.0, p.accent);
             g.text(label, Font::UiCenter, x, y, x + w, y + h, 0xFFFFFF);
         } else {
-            g.fill(x, y, x + w, y + h, p.bg, 1.0);
-            g.frame(x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, p.strong, 1.0);
+            g.rounded([x, y, x + w, y + h], 5.0, p.strong);
+            g.rounded([x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0], 4.0, p.bg);
             g.text(label, Font::UiCenter, x, y, x + w, y + h, p.text);
         }
     }
@@ -410,6 +419,7 @@ impl App {
     }
 
     pub(super) fn paint_xray(&self, l: &Lay) {
+        self.ui.xray_summary.borrow_mut().clear();
         if !self.ui.xray {
             return;
         }
@@ -490,25 +500,13 @@ impl App {
             None => "아직 재계산 시간 기록 없음".into(),
         });
         lines.push("파랑: 선행 · 초록: 후행 · 점선: 범위".into());
-        let (cw, ch) = (330.0, 10.0 + LINE_H * lines.len() as f32);
-        let right = l.cells_x + l.cells_w - 12.0;
-        let low = self.cell_rect(self.view.cursor).is_some_and(|(_, y, _, h)| y + h / 2.0 > l.cells_y + l.cells_h / 2.0);
-        let top = if low { l.cells_y + 8.0 } else { l.cells_y + l.cells_h - ch - 10.0 };
-        g.fill(right - cw, top, right, top + ch, 0x111827, 0.88);
-        for (i, t) in lines.iter().enumerate() {
-            let y = top + 5.0 + i as f32 * LINE_H;
-            if i == 0 {
-                bold(g, t, right - cw + 10.0, y, right - 8.0, y + LINE_H, 0xFFFFFF);
-            } else {
-                g.text(t, Font::Ui, right - cw + 10.0, y, right - 8.0, y + LINE_H, 0xE5E7EB);
-            }
-        }
+        self.ui.xray_summary.replace(lines);
     }
 
     // ---- inspector panel -----------------------------------------------------------------------
 
     pub(super) fn paint_panel(&self, l: &Lay) {
-        if !self.ui.inspector {
+        if l.panel_x >= l.w {
             return;
         }
         let (g, p) = (&self.gfx, self.pal);
@@ -528,7 +526,7 @@ impl App {
                 g.fill(tx + 6.0, y0 + PANEL_TAB_H - 3.0, tx + tw - 6.0, y0 + PANEL_TAB_H - 0.5, p.sel_border, 1.0);
             }
             g.text(
-                label,
+                if tw < 74.0 { ["수식", "기록", "AI 제안", "SQL", "감사"][i] } else { label },
                 if on { Font::UiBold } else { Font::UiCenter },
                 tx + 2.0,
                 y0,
@@ -539,14 +537,44 @@ impl App {
             self.ui.hit(tx, y0, tx + tw, y0 + PANEL_TAB_H, Hit::Tab(*tab));
         }
         let body = (x0 + 10.0, y0 + PANEL_TAB_H + 8.0, x1 - 10.0, y1 - 6.0);
-        g.push_clip(x0 + 1.0, body.1 - 4.0, x1, y1);
-        let mut w = Writer { app: self, x0: body.0, x1: body.2, y: body.1 - self.ui.scroll, bottom: body.3 };
-        match self.ui.tab {
-            Tab::Dag => self.panel_dag(&mut w),
-            Tab::History => self.panel_history(&mut w),
-            Tab::Drafts => self.panel_drafts(&mut w),
-            Tab::Sql => self.panel_sql(&mut w),
-            Tab::Audit => self.panel_audit(&mut w),
+        let viewport = body.3 - body.1;
+        if viewport <= 0.0 {
+            return;
+        }
+        let start = self.ui.hits.borrow().len();
+        let clip_top = body.1 - 4.0;
+        g.push_clip(x0 + 1.0, clip_top, x1, y1);
+        // Content can shrink when the selected cell, zoom or panel width changes.
+        // Redraw once at the new end if the old scroll position is now past it.
+        for _ in 0..2 {
+            self.ui.hits.borrow_mut().truncate(start);
+            g.fill(x0 + 1.0, clip_top, x1, y1, p.panel, 1.0);
+            let scroll = self.ui.scroll.get();
+            let mut w = Writer { app: self, x0: body.0, x1: body.2, y: body.1 - scroll, bottom: body.3 };
+            match self.ui.tab {
+                Tab::Dag => self.panel_dag(&mut w),
+                Tab::History => self.panel_history(&mut w),
+                Tab::Drafts => self.panel_drafts(&mut w),
+                Tab::Sql => self.panel_sql(&mut w),
+                Tab::Audit => self.panel_audit(&mut w),
+            }
+            let max = (w.y + scroll - body.3).max(0.0);
+            self.ui.scroll_max.set(max);
+            if scroll > max {
+                self.ui.scroll.set(max);
+                continue;
+            }
+            if max > 0.0 {
+                let h = (viewport * viewport / (viewport + max)).max(18.0).min(viewport);
+                let y = body.1 + (viewport - h) * scroll / max;
+                g.rounded([x1 - 6.0, y, x1 - 2.0, y + h], 2.0, p.muted);
+            }
+            break;
+        }
+        // Off-screen action buttons must never intercept a click on a tab or banner.
+        for (r, _) in &mut self.ui.hits.borrow_mut()[start..] {
+            r[1] = r[1].max(clip_top);
+            r[3] = r[3].min(y1);
         }
         g.pop_clip();
     }
@@ -565,12 +593,12 @@ impl App {
         }
         let more = |n: usize| if n > 4 { format!(" 외 {}", n - 4) } else { String::new() };
         let (bx0, bx1) = (w.x0, w.x1);
-        let gh = 4.0f32.max(up.len().min(4) as f32).max(down.len().min(4) as f32) * 36.0 + 12.0;
+        let gh = up.len().max(down.len()).clamp(1, 4) as f32 * 36.0 + 34.0;
         let (gy0, gy1) = (w.y, w.y + gh);
         g.fill(bx0, gy0, bx1, gy1, p.bg, 1.0);
         g.frame(bx0 + 0.5, gy0 + 0.5, bx1 - 0.5, gy1 - 0.5, p.grid, 1.0);
         let (nw, nh) = (((bx1 - bx0) / 3.0 - 8.0).clamp(60.0, 120.0), 24.0);
-        let (cx, cy) = ((bx0 + bx1) / 2.0, (gy0 + gy1) / 2.0);
+        let (cx, cy) = ((bx0 + bx1) / 2.0, (gy0 + gy1 - 22.0) / 2.0);
         let focus = self.live_focus().map(|f| f.key.clone());
         let node = |x: f32, y: f32, label: &str, border: u32, on: bool| {
             let (x0, y0, x1, y1) = (x - nw / 2.0, y - nh / 2.0, x + nw / 2.0, y + nh / 2.0);
@@ -606,14 +634,22 @@ impl App {
         w.y = gy1 + 6.0;
         w.muted(&format!(
             "선행 {}{} (주황) · 후행 {}{} (초록){}",
-            up.len(),
+            up.len().min(4),
             more(up.len()),
-            down.len(),
+            down.len().min(4),
             more(down.len()),
             if insp.has_cycle { " · 순환 참조" } else { "" }
         ));
         w.gap();
         self.panel_preview(w);
+        let summary = self.ui.xray_summary.borrow();
+        if let Some((title, lines)) = summary.split_first() {
+            w.title(title);
+            for line in lines {
+                w.muted(line);
+            }
+            w.gap();
+        }
         let Some(dbg) = v.wb.debug_formula(&sheet, at) else { return };
         w.line(&format!("계산 결과: {}", dbg.value.display()), p.text);
         if dbg.trace.is_empty() {
@@ -836,10 +872,12 @@ impl App {
         g.fill(x0, y0, x1, y1, color, 0.22);
         g.frame(x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, color, 3.0);
         let label = format!("{} {}", if f.upstream { "선행" } else { "후행" }, f.key.1.to_a1());
-        let tw = g.measure(&label, Font::UiBold) + 12.0;
-        let ty = if y0 - 20.0 >= l.cells_y { y0 - 20.0 } else { y1 + 1.0 };
-        g.fill(x0 - 1.0, ty, x0 - 1.0 + tw, ty + 19.0, color, 1.0);
-        bold(g, &label, x0 + 5.0, ty, x0 + tw, ty + 19.0, 0xFFFFFF);
+        if l.panel_x == l.w || self.ui.tab != Tab::Dag {
+            let tw = g.measure(&label, Font::UiBold) + 12.0;
+            let ty = if y0 - 20.0 >= l.cells_y { y0 - 20.0 } else { y1 + 1.0 };
+            g.fill(x0 - 1.0, ty, x0 - 1.0 + tw, ty + 19.0, color, 1.0);
+            bold(g, &label, x0 + 5.0, ty, x0 + tw, ty + 19.0, 0xFFFFFF);
+        }
         if let Some((a0, b0, a1, b1)) = self.any_cell_box(l, self.view.cursor, self.view.cursor) {
             let (here, there) = (((a0 + a1) / 2.0, (b0 + b1) / 2.0), ((x0 + x1) / 2.0, (y0 + y1) / 2.0));
             if f.upstream {
@@ -947,10 +985,7 @@ impl Writer<'_> {
     }
 
     fn line(&mut self, text: &str, color: u32) {
-        if self.visible(LINE_H) {
-            self.app.gfx.text(text, Font::Ui, self.x0, self.y, self.x1, self.y + LINE_H, color);
-        }
-        self.y += LINE_H;
+        self.y += self.app.gfx.paragraph(text, self.x0, self.y, self.x1 - self.x0, color);
     }
 
     fn muted(&mut self, text: &str) {
@@ -971,12 +1006,13 @@ impl Writer<'_> {
 
     fn row(&mut self, text: &str, selected: bool, hit: Hit) {
         let p = self.app.pal;
+        let h = self.app.gfx.paragraph(text, self.x0, self.y + 1.0, self.x1 - self.x0, p.text) + 2.0;
         if selected {
-            self.app.gfx.fill(self.x0 - 4.0, self.y, self.x1 + 4.0, self.y + LINE_H + 2.0, p.header_sel, 1.0);
+            self.app.gfx.fill(self.x0 - 4.0, self.y, self.x1 + 4.0, self.y + h, p.sel, p.sel_alpha);
+            self.app.gfx.fill(self.x0 - 4.0, self.y, self.x0 - 2.0, self.y + h, p.sel_border, 1.0);
         }
-        self.app.gfx.text(text, Font::Ui, self.x0, self.y + 1.0, self.x1, self.y + LINE_H + 1.0, p.text);
-        self.app.ui.hit(self.x0 - 4.0, self.y, self.x1 + 4.0, self.y + LINE_H + 2.0, hit);
-        self.y += LINE_H + 2.0;
+        self.app.ui.hit(self.x0 - 4.0, self.y, self.x1 + 4.0, self.y + h, hit);
+        self.y += h;
     }
 
     fn buttons(&mut self, list: &[(usize, &str, bool)]) {
@@ -1007,7 +1043,7 @@ pub(super) fn on_down(a: &mut App, x: f32, y: f32, double: bool) -> bool {
     match hit {
         Hit::Tab(t) => {
             a.ui.tab = t;
-            a.ui.scroll = 0.0;
+            a.ui.scroll.set(0.0);
         }
         Hit::Cmd(id) => post_command(a.hwnd, id),
         Hit::Divider => {
@@ -1036,12 +1072,12 @@ pub(super) fn on_down(a: &mut App, x: f32, y: f32, double: bool) -> bool {
 }
 
 /// Mouse wheel over the inspector scrolls it; true when it was over the panel.
-pub(super) fn on_wheel(a: &mut App, x: f32, delta: i32) -> bool {
+pub(super) fn on_wheel(a: &mut App, x: f32, y: f32, delta: i32) -> bool {
     let l = a.lay();
-    if !a.ui.inspector || x < l.panel_x {
+    if !(l.panel_x..l.w).contains(&x) || !(l.top..l.h - STATUS_H).contains(&y) {
         return false;
     }
-    a.ui.scroll = (a.ui.scroll - delta as f32 / 120.0 * LINE_H * 3.0).max(0.0);
+    a.ui.scroll.set((a.ui.scroll.get() - delta as f32 / 120.0 * LINE_H * 3.0).clamp(0.0, a.ui.scroll_max.get()));
     a.invalidate();
     true
 }

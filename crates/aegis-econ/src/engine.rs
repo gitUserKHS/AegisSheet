@@ -16,22 +16,16 @@ use std::f64::consts::PI;
 // ---- Lag & Diff --------------------------------------------------------------------------------
 
 /// Shifts `y` by `k` periods (`k > 0`: lag, `k < 0`: lead). `None` marks out-of-bounds entries.
-pub fn lag(y: &[f64], k: isize) -> Vec<Option<f64>> {
-    let n = y.len();
-    (0..n)
-        .map(|i| {
-            let src = i as isize - k;
-            if src >= 0 && (src as usize) < n {
-                Some(y[src as usize])
-            } else {
-                None
-            }
-        })
-        .collect()
+pub fn lag<T: Clone>(y: &[T], k: isize) -> Vec<Option<T>> {
+    (0..y.len()).map(|i| (i as isize).checked_sub(k).and_then(|j| usize::try_from(j).ok()).and_then(|j| y.get(j)).cloned()).collect()
 }
 
 /// Applies `d` rounds of lag-`s` differencing (`s = 1` for regular diff, `s = 4/12` seasonal).
 pub fn diff(y: &[f64], d: usize, s: usize) -> Result<Vec<f64>, String> {
+    diff_by(y, d, s, |x, prev| x - prev)
+}
+
+pub(crate) fn diff_by<T: Clone>(y: &[T], d: usize, s: usize, subtract: impl Fn(&T, &T) -> T) -> Result<Vec<T>, String> {
     if s == 0 {
         return Err("seasonal period s must be >= 1".into());
     }
@@ -40,7 +34,7 @@ pub fn diff(y: &[f64], d: usize, s: usize) -> Result<Vec<f64>, String> {
         if cur.len() <= s {
             return Err("series too short for requested differencing order".into());
         }
-        cur = (s..cur.len()).map(|i| cur[i] - cur[i - s]).collect();
+        cur = (s..cur.len()).map(|i| subtract(&cur[i], &cur[i - s])).collect();
     }
     Ok(cur)
 }

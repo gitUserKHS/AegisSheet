@@ -53,16 +53,30 @@ pub fn sheet_name_for(path: &Path) -> String {
 
 /// The first rows of a CSV file, for the import options.
 pub fn csv_preview(path: &Path, rows: usize) -> Vec<Vec<String>> {
-    let Ok(bytes) = aegis_security::fs::read_limited(path, MAX_FILE_BYTES) else { return Vec::new() };
-    let head = &bytes[..bytes.len().min(64 << 10)];
+    use std::io::Read;
+    const LIMIT: usize = 64 << 10;
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let mut bytes = Vec::new();
+    if file.take((LIMIT + 1) as u64).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let truncated = bytes.len() > LIMIT;
+    bytes.truncate(LIMIT);
+    let head = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let text = match std::str::from_utf8(head) {
         Ok(t) => t.to_string(),
-        Err(e) => String::from_utf8_lossy(&head[..e.valid_up_to()]).into_owned(),
+        Err(e) if truncated && e.error_len().is_none() => String::from_utf8_lossy(&head[..e.valid_up_to()]).into_owned(),
+        Err(_) => {
+            let mut decoded = aegis_security::fs::ansi_to_utf8(head);
+            if decoded.is_none() && truncated {
+                // A preview can end between the bytes of a CP949 character.
+                decoded = aegis_security::fs::ansi_to_utf8(&head[..head.len() - 1]);
+            }
+            let Some(t) = decoded else { return Vec::new() };
+            t
+        }
     };
-    let text = text.trim_start_matches('\u{feff}');
-    let mut out = csv::parse_records(text, &csv::ImportOptions::default()).unwrap_or_default();
-    out.truncate(rows);
-    out
+    csv::parse_prefix(&text, &csv::ImportOptions::default(), rows, truncated).unwrap_or_default()
 }
 
 /// `1=Text, 3=Decimal128` (1-based columns) -> zero-based column types.
@@ -81,7 +95,7 @@ pub fn parse_column_types(text: &str) -> Result<BTreeMap<u32, StrongType>, Strin
 
 /// Imports a CSV file into a new workbook with the given options.
 pub fn load_csv(path: &Path, sheet: &str, opts: &csv::ImportOptions) -> Result<(Workbook, Vec<String>), String> {
-    let bytes = aegis_security::fs::read_limited(path, MAX_FILE_BYTES)?;
+    let bytes = aegis_security::fs::read_limited(path, MAX_FILE_BYTES.min(opts.max_file_bytes as u64))?;
     let mut wb = Workbook::empty();
     let rep = csv::import(&mut wb, sheet, &bytes, opts)?;
     let mut notes = rep.warnings;
@@ -146,6 +160,12 @@ pub fn is_native(path: &Path) -> bool {
     ext(path) == "aegis"
 }
 
+/// Imported JSON lines have no writer. A multi-sheet book must not
+/// overwrite its original CSV with whichever sheet happens to be active.
+pub fn can_save_in_place(path: &Path, multiple: bool) -> bool {
+    matches!(ext(path).as_str(), "aegis" | "xlsx" | "xlsm") || (is_csv(path) && !multiple)
+}
+
 /// Saves by extension; `sheet` is the sheet a CSV gets. Returns a short note.
 pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str) -> Result<String, String> {
     save_with_options(wb, ks, path, sheet, xlsx::PackageFormulaExport::KeepFormula)
@@ -156,17 +176,21 @@ pub fn save_with_options(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str,
     match ext(path).as_str() {
         "aegis" => {
             aegis::save(wb, ks, path, aegis::Version::V3)?;
-            Ok("saved".into())
+            Ok("저장했습니다".into())
         }
         e @ ("xlsx" | "xlsm") => {
             let (bytes, rep) = xlsx::export(wb, &xlsx::ExportOptions { macro_enabled: e == "xlsm", package_formulas, ..Default::default() })?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
-            Ok(rep.warnings.first().cloned().unwrap_or_else(|| "exported to Excel".into()))
+            Ok(rep.warnings.first().cloned().unwrap_or_else(|| "Excel 파일로 저장했습니다".into()))
         }
         "csv" => {
             let text = csv::export(wb, sheet, true, true)?;
             aegis_security::fs::atomic_write(path, text.as_bytes(), None)?;
-            Ok(if wb.sheets().len() > 1 { format!("saved sheet '{sheet}' only (CSV holds one sheet)") } else { "saved".into() })
+            Ok(if wb.sheets().len() > 1 {
+                format!("‘{sheet}’ 시트만 내보냈습니다. 전체 문서는 따로 저장해 주세요.")
+            } else {
+                "CSV로 저장했습니다".into()
+            })
         }
         e => Err(format!("AegisSheet cannot write '.{e}' files (use .aegis, .xlsx, .xlsm or .csv)")),
     }
@@ -175,6 +199,15 @@ pub fn save_with_options(wb: &Workbook, ks: &KeyStore, path: &Path, sheet: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_target_preserves_other_sheets() {
+        assert!(can_save_in_place(Path::new("one.CSV"), false));
+        assert!(!can_save_in_place(Path::new("two.csv"), true));
+        assert!(!can_save_in_place(Path::new("data.jsonl"), false));
+        assert!(can_save_in_place(Path::new("two.aegis"), true));
+        assert!(can_save_in_place(Path::new("two.xlsx"), true));
+    }
 
     #[test]
     fn csv_options_helpers() {
@@ -194,6 +227,8 @@ mod tests {
         let opts = csv::ImportOptions { column_types: parse_column_types("1=Text").unwrap(), ..Default::default() };
         let (wb, _) = load_csv(&f, "P", &opts).unwrap();
         assert_eq!(wb.sheet("P").unwrap().value(aegis_core::CellCoord::new(0, 0)).display(), "007");
+        std::fs::write(&f, format!("도시,수량\n서울,2\n\"{}", "가".repeat(24000))).unwrap();
+        assert_eq!(csv_preview(&f, 4), [["도시", "수량"], ["서울", "2"]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

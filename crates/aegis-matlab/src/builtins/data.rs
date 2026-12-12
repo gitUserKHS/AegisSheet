@@ -9,14 +9,30 @@ use num_complex::Complex64;
 /// The dimension a reduction works along: the given one, else the first non-singleton.
 fn dimension(m: &Matrix, args: &[MValue], at: usize) -> Result<usize, String> {
     match args.get(at) {
-        Some(v) if !v.is_empty() && !v.is_char() => Ok(v.to_count()?.max(1)),
+        Some(v) if !v.is_empty() && !v.is_char() => match v.to_count()? {
+            0 => Err("dimension must be a positive integer".into()),
+            d => Ok(d),
+        },
         _ => Ok(if m.rows == 1 { 2 } else { 1 }),
     }
+}
+
+// Reserve dimension zero for reductions over all elements in column-major order.
+fn reduction_dimension(m: &Matrix, args: &[MValue], at: usize) -> Result<usize, String> {
+    if let Some(v) = args.get(at).filter(|v| v.is_char()) {
+        match v.to_text()?.to_ascii_lowercase().as_str() {
+            "all" => return Ok(0),
+            "omitnan" | "includenan" => {}
+            _ => return Err("unsupported reduction option".into()),
+        }
+    }
+    dimension(m, args, at)
 }
 
 /// Output shape and the element indices of each slice along `dim`.
 fn slices(m: &Matrix, dim: usize) -> (usize, usize, Vec<Vec<usize>>) {
     match dim {
+        0 => (1, 1, vec![(0..m.len()).collect()]),
         1 => {
             // sum([]) is 0, not an empty row
             if m.rows == 0 && m.cols == 0 {
@@ -114,7 +130,7 @@ fn without_nan(v: &[f64]) -> Vec<f64> {
 
 fn statistic(args: &[MValue], dim_at: usize, f: impl Fn(&[f64]) -> f64) -> Outputs {
     let m = matrix(args, 0)?;
-    let dim = dimension(m, args, dim_at)?;
+    let dim = reduction_dimension(m, args, dim_at)?;
     let skip = omit_nan(args);
     one(reduce(m, dim, |v| if skip { f(&without_nan(v)) } else { f(v) })?)
 }
@@ -150,7 +166,7 @@ fn extreme(it: &mut Interp, args: &[MValue], largest: bool, nargout: usize) -> O
         return one(Matrix::new(r, c, out));
     }
     it.step()?;
-    let dim = dimension(a, args, 2)?;
+    let dim = reduction_dimension(a, args, 2)?;
     if a.is_empty() {
         return Ok(vec![MValue::empty(), MValue::empty()]);
     }
@@ -486,7 +502,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         })(),
         "sum" | "prod" | "mean" | "average" => (|| {
             let m = matrix(args, 0)?;
-            let dim = dimension(m, args, 1)?;
+            let dim = reduction_dimension(m, args, 1)?;
             let skip = omit_nan(args);
             let name = if name == "average" { "mean" } else { name };
             one(reduce_complex(m, dim, |v| {
@@ -499,9 +515,9 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 }
             }))
         })(),
-        "nansum" => matrix(args, 0).and_then(|m| one(reduce(m, dimension(m, args, 1)?, |v| without_nan(v).iter().sum())?)),
+        "nansum" => matrix(args, 0).and_then(|m| one(reduce(m, reduction_dimension(m, args, 1)?, |v| without_nan(v).iter().sum())?)),
         "nanmean" => matrix(args, 0).and_then(|m| {
-            one(reduce(m, dimension(m, args, 1)?, |v| {
+            one(reduce(m, reduction_dimension(m, args, 1)?, |v| {
                 let k = without_nan(v);
                 k.iter().sum::<f64>() / k.len() as f64
             })?)

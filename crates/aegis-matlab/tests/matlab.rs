@@ -15,6 +15,23 @@ fn err(code: &str) -> String {
 }
 
 #[test]
+fn reductions_over_all_elements() {
+    ok(r#"
+        x = [1 2;3 4];
+        assert(isequal(sum(x), [4 6]) && isequal(sum(x,2), [3;7]))
+        assert(sum(x,'all') == 10 && prod(x,'all') == 24)
+        assert(mean(x,'all') == 2.5 && median(x,'all') == 2.5)
+        assert(abs(std(x,0,'all') - sqrt(5/3)) < 1e-10)
+        assert(max(x,[],'all') == 4 && min(x,[],'all') == 1)
+        assert(sum([1 NaN;2 3],'all','omitnan') == 6)
+        assert(sum([],'all') == 0)
+    "#);
+    assert!(err("sum([1 2],0)").contains("positive"));
+    assert!(err("sum([1 2],-1)").contains("positive"));
+    err("mean([1 2],'unknown')");
+}
+
+#[test]
 fn matrices_and_indexing() {
     ok(r#"
         A = [1 2 3; 4 5 6; 7 8 10];

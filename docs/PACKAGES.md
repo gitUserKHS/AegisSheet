@@ -50,10 +50,12 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 | `ECON.REGRESS_CLUSTER(y, X, clusters)` | 군집 강건 표준오차(CR1) OLS 회귀 |
 | `ECON.PANEL_FE(y, X, entities, [times])` | 1-way 개체 고정효과 및 2-way 개체+시간 고정효과(비균형 패널 지원) |
 | `ECON.HPFILTER(series, [lambda])` | Hodrick-Prescott 추세·순환 분해 (O(n) 오대각 LDLᵀ 솔버; 분기=1600, 연=100, 월=14400) |
-| `ECON.LAG(series, [k])` | k기 시차(lag) 시리즈 |
-| `ECON.DIFF(series, [d])` | d차 차분 시리즈 |
+| `ECON.LAG(series, [k], [fill])` | k기 시차. 음수는 앞당기며, 범위를 벗어난 자리만 fill로 채웁니다. 원본의 빈칸은 그대로 이동합니다. |
+| `ECON.DIFF(series, [d], [seasonal_s])` | seasonal_s 간격으로 d차 차분합니다. 빼는 두 값 중 하나라도 비어 있으면 결과도 빈칸입니다. |
 | `ECON.ACF(series, [max_lag])` | 자기상관함수(ACF)와 95% 신뢰 구간 |
 | `ECON.PACF(series, [max_lag])` | 편자기상관함수(PACF, Durbin-Levinson) |
+
+그 밖의 ECON 함수는 숫자 범위에 빈 셀이 있으면 오류를 반환합니다. 분석 전에 누락된 기간과 회귀 변수의 빈칸을 확인하세요.
 
 ### 3.3 데이터베이스 — Access 방식 (`aegis-db`, 7개 함수 + 도구)
 
@@ -64,6 +66,7 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 - **조회 쿼리**: 조인·하위 쿼리·그룹·창 함수를 포함한 `SELECT`, 저장 쿼리, `:이름` 또는 `PARAMETERS` 매개 변수 쿼리, `TRANSFORM … PIVOT` 크로스탭. `SUM`/`AVG`는 10진수로 정확히 더합니다.
 - SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
 - **Access SQL 호환**: `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
+- 문자열을 연결하기 전에 산술식을 계산합니다. `1 + 2 & '원'`은 `3원`입니다. `&` 양쪽이 모두 NULL이면 NULL을 반환하고 한쪽만 NULL이면 빈 문자열로 처리합니다.
 - **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
 - **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산), 피벗 + 차트 보고서.
 - **함수**: `DB.LOOKUP` `DB.COUNT` `DB.SUM` `DB.EXISTS` `DB.UNIQUE_CHECK`, `DB.SQL(쿼리, 범위1, ...)`(범위는 `t1`, `t2`, … 표, 첫 범위는 `t`), `DB.CROSSTAB(범위, 행필드, 열필드, 값필드, [집계])`.
@@ -85,6 +88,7 @@ aegis db check shop.aegis
 
 ### 3.4 비즈니스 인텔리전스 BI (`aegis-bi`, 6개 함수 + 대시보드)
 - **함수**: `BI.GROWTH`, `BI.SHARE`, `BI.KPI_STATUS`, `BI.FILTERED_SUM`, `BI.FILTERED_AVG`, `BI.FILTERED_COUNT`
+- `BI.FILTERED_SUM`과 `BI.FILTERED_AVG`에 두 번째 조건을 쓸 때는 조건 범위와 비교값을 함께 넣으세요. 평균을 구할 때 빈 셀은 제외하고 숫자 0은 포함합니다. 슬라이서를 변경해도 직접 숨긴 행은 숨긴 상태를 유지합니다.
 - **대시보드 시트(`Sheet.extensions["bi"]`)**: KPI 카드(수식 + 목표 대비 증감률 배지), 여러 차트와 피벗을 동시에 제어하는 **다중 차트 슬라이서**(클릭 시 공용 폼으로 필터 선택, 암호화 열은 차단), 초 단위 **자동 새로 고침** 타이머.
 - **CLI**: `aegis template bi --output bi.aegis`, `aegis bi refresh <file.aegis> [--slicer ID --select 값1,값2]`.
 
@@ -110,6 +114,8 @@ aegis db check shop.aegis
 ### 3.6 행렬 언어 — MATLAB 방식 (`aegis-matlab`, 함수 1개 + 명령 창)
 
 MATLAB 문법 스크립트를 실행합니다. MATLAB 프로그램은 필요 없습니다.
+
+`A = [1 2; 3 4]`일 때 `sum(A)`는 열별 합 `[4 6]`, `sum(A,2)`는 행별 합 `[3; 7]`, `sum(A,'all')`은 전체 합 `10`을 반환합니다. `mean(A,'all')`, `std(A,0,'all')`, `max(A,[],'all')`도 전체 원소를 대상으로 합니다.
 
 | 분류 | 내용 |
 |---|---|

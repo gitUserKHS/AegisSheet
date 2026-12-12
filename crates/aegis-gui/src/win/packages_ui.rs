@@ -267,6 +267,7 @@ pub fn apply_slicer_by_index(hwnd: HWND, slicer_idx: usize) {
     let normalized = if chosen.is_empty() || (total_opts > 0 && chosen.len() >= total_opts) { Vec::new() } else { chosen };
     with(|a| match aegis_bi::apply_slicer(&mut a.view.wb, &sheet, &slicer_id, normalized.clone()) {
         Ok(rep) => {
+            a.view.refilter();
             a.view.touch();
             let desc = if normalized.is_empty() { "전체".to_string() } else { normalized.join(", ") };
             a.say(format!("슬라이서 적용: {desc} (KPI {}개 갱신)", rep.kpis_updated), false);
@@ -779,6 +780,7 @@ fn bi_refresh_all(hwnd: HWND) {
     let _ = hwnd;
     with(|a| {
         let rep = aegis_bi::refresh_all_dashboards(&mut a.view.wb);
+        a.view.refilter();
         a.say(
             format!("BI 대시보드 새로 고침: 대시보드 {}개 · 슬라이서 {}개 · KPI {}개 갱신", rep.dashboards_refreshed, rep.slicers_applied, rep.kpis_updated),
             false,

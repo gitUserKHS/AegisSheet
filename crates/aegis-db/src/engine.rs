@@ -468,6 +468,9 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
             Ok(f(&values))
         })
     };
+    scalar("access_ucase", 1, |a| if a[0] == Sql::Null { Sql::Null } else { Sql::Text(text_of(&a[0]).to_uppercase()) })?;
+    scalar("access_lcase", 1, |a| if a[0] == Sql::Null { Sql::Null } else { Sql::Text(text_of(&a[0]).to_lowercase()) })?;
+    scalar("access_concat", -1, |a| if a.iter().all(|v| *v == Sql::Null) { Sql::Null } else { Sql::Text(a.iter().map(text_of).collect()) })?;
     scalar("nz", 1, |a| if a[0] == Sql::Null { Sql::Text(String::new()) } else { a[0].clone() })?;
     scalar("nz", 2, |a| if a[0] == Sql::Null { a[1].clone() } else { a[0].clone() })?;
     scalar("is_null", 1, |a| Sql::Integer(i64::from(a[0] == Sql::Null)))?;

@@ -718,14 +718,19 @@ impl View {
             if at.col < self.left {
                 self.left = at.col;
             } else {
+                // Work backwards from the target. Jumping to XFD used to re-sum
+                // the entire remaining range for every column scrolled.
                 let fixed: f32 = (0..fc).map(|c| self.col_w(c)).sum();
-                loop {
-                    let x: f32 = fixed + (self.left..=at.col).map(|c| self.col_w(c)).sum::<f32>();
-                    if x <= width || self.left >= at.col {
+                let mut x = fixed + self.col_w(at.col);
+                let mut left = at.col;
+                while left > self.left {
+                    x += self.col_w(left - 1);
+                    if x > width {
                         break;
                     }
-                    self.left += 1;
+                    left -= 1;
                 }
+                self.left = left;
             }
         }
         if at.row >= fr {
@@ -1166,15 +1171,15 @@ impl View {
 
     // ---- formatting --------------------------------------------------------------------------
 
-    /// The cells a formatting command changes: the selection, with whole rows or columns cut
+    /// The selected cells, with whole rows or columns cut
     /// down to the used part of the sheet.
-    fn format_rect(&self) -> Rect {
+    fn edit_rect(&self) -> Rect {
         let mut r = self.selection();
         let (rows, cols) = self.sheet().used_size();
-        if r.r1 == MAX_ROWS - 1 {
+        if r.rows() == MAX_ROWS {
             r.r1 = rows.saturating_sub(1).max(r.r0);
         }
-        if r.c1 == MAX_COLS - 1 {
+        if r.cols() == MAX_COLS {
             r.c1 = cols.saturating_sub(1).max(r.c0);
         }
         r
@@ -1182,7 +1187,7 @@ impl View {
 
     /// Changes the style of every selected cell as one undoable step.
     pub fn format(&mut self, label: &str, f: impl Fn(&mut CellStyle)) -> Result<(), String> {
-        let r = self.format_rect();
+        let r = self.edit_rect();
         if r.cell_count() > FORMAT_LIMIT {
             return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
         }
@@ -1205,7 +1210,7 @@ impl View {
     /// Borders: "all", "outside", "thick", "bottom", "top", "left", "right", "none".
     pub fn set_borders(&mut self, kind: &str) -> Result<(), String> {
         use aegis_core::present::{Pen, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
-        let r = self.format_rect();
+        let r = self.edit_rect();
         if r.cell_count() > FORMAT_LIMIT {
             return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
         }
@@ -1317,7 +1322,7 @@ impl View {
     }
 
     pub fn set_rows_hidden(&mut self, hidden: bool) -> Result<(), String> {
-        let r = self.format_rect();
+        let r = self.edit_rect();
         self.change_look(if hidden { "Hide rows" } else { "Unhide rows" }, |look| {
             for row in r.r0..=r.r1 {
                 if hidden {
@@ -1355,7 +1360,7 @@ impl View {
     }
 
     pub fn delete_rows(&mut self) -> Result<(), String> {
-        let sel = self.format_rect();
+        let sel = self.edit_rect();
         let name = self.sheet_name();
         self.change_layout(&format!("Delete {} row(s)", sel.rows()), |wb| wb.delete_rows(&name, sel.r0, sel.rows()))?;
         self.set_cursor(CellCoord::new(sel.r0, self.cursor.col), false);
@@ -1370,7 +1375,7 @@ impl View {
     }
 
     pub fn delete_cols(&mut self) -> Result<(), String> {
-        let sel = self.format_rect();
+        let sel = self.edit_rect();
         let name = self.sheet_name();
         self.change_layout(&format!("Delete {} column(s)", sel.cols()), |wb| wb.delete_cols(&name, sel.c0, sel.cols()))?;
         self.set_cursor(CellCoord::new(self.cursor.row, sel.c0), false);
@@ -1381,8 +1386,11 @@ impl View {
 
     /// Tab-separated values of the selection (what other programs get) and remembers the inputs
     /// and formats behind it, so pasting back here keeps formulas (moved) and formatting.
-    pub fn copy(&mut self) -> String {
-        let sel = self.clip_rect(self.selection());
+    pub fn copy(&mut self) -> Result<String, String> {
+        let sel = self.edit_rect();
+        if sel.cell_count() > FORMAT_LIMIT {
+            return Err(format!("한 번에 복사할 수 있는 셀은 최대 {FORMAT_LIMIT}개입니다"));
+        }
         let mut shown = Vec::new();
         let mut inputs = Vec::new();
         let mut styles = Vec::new();
@@ -1400,7 +1408,7 @@ impl View {
         }
         let text = to_tsv(&shown);
         self.clip = Some(Clip { text: text.clone(), inputs, values, styles, origin: CellCoord::new(sel.r0, sel.c0) });
-        text
+        Ok(text)
     }
 
     /// Pastes clipboard text at the active cell. A single value fills the whole selection.
@@ -1418,7 +1426,15 @@ impl View {
         }
         let sel = self.selection();
         let single = grid.len() == 1 && grid[0].len() == 1;
-        let target = if single && sel.cell_count() > 1 { self.clip_rect(sel) } else { Rect { r0: sel.r0, c0: sel.c0, r1: sel.r0, c1: sel.c0 } };
+        let target = self.edit_rect();
+        let height = grid.len() as u64;
+        let width = grid.iter().map(Vec::len).max().unwrap_or(1) as u32;
+        if height > MAX_ROWS - sel.r0 || width > MAX_COLS - sel.c0 {
+            return Err("붙여넣을 범위가 시트 끝을 넘어갑니다. 시작 셀을 바꿔 주세요.".into());
+        }
+        if single && target.cell_count() > FORMAT_LIMIT {
+            return Err(format!("한 번에 채울 수 있는 셀은 최대 {FORMAT_LIMIT}개입니다"));
+        }
         let moved = |text: &str, src: CellCoord, dst: CellCoord| -> String {
             if own.is_some() && text.starts_with('=') {
                 translate(text, dst.row as i64 - src.row as i64, dst.col as i64 - src.col as i64)
@@ -1440,35 +1456,36 @@ impl View {
             for (dr, row) in grid.iter().enumerate() {
                 for (dc, text) in row.iter().enumerate() {
                     let (r, c) = (sel.r0 + dr as u64, sel.c0 as u64 + dc as u64);
-                    if r < MAX_ROWS && c < MAX_COLS as u64 {
-                        let at = CellCoord::new(r, c as u32);
-                        edits.push((at, moved(text, CellCoord::new(origin.row + dr as u64, origin.col + dc as u32), at)));
-                        if let Some(cl) = &own {
-                            styles.push((at, cl.styles[dr][dc].clone()));
-                        }
+                    let at = CellCoord::new(r, c as u32);
+                    edits.push((at, moved(text, CellCoord::new(origin.row + dr as u64, origin.col + dc as u32), at)));
+                    if let Some(cl) = &own {
+                        styles.push((at, cl.styles[dr][dc].clone()));
                     }
                 }
             }
-            let (h, w) = (grid.len() as u64, grid.iter().map(Vec::len).max().unwrap_or(1) as u32);
-            self.select(CellCoord::new(sel.r0, sel.c0), CellCoord::new(sel.r0 + h - 1, sel.c0 + w - 1));
         }
         let label = format!("Paste into {}", CellCoord::new(sel.r0, sel.c0).to_a1());
-        if styles.is_empty() {
-            return self.apply(edits, &label);
-        }
-        self.apply_full(
-            edits,
-            &label,
-            Some(&move |look: &mut Look| {
-                for (at, st) in &styles {
-                    match st {
-                        Some(s) => look.styles.set(*at, s.clone()),
-                        None => look.styles.remove(*at),
+        let changed = if styles.is_empty() {
+            self.apply(edits, &label)?
+        } else {
+            self.apply_full(
+                edits,
+                &label,
+                Some(&move |look: &mut Look| {
+                    for (at, st) in &styles {
+                        match st {
+                            Some(s) => look.styles.set(*at, s.clone()),
+                            None => look.styles.remove(*at),
+                        }
                     }
-                }
-                Ok(())
-            }),
-        )
+                    Ok(())
+                }),
+            )?
+        };
+        if !single {
+            self.select(CellCoord::new(sel.r0, sel.c0), CellCoord::new(sel.r0 + height - 1, sel.c0 + width - 1));
+        }
+        Ok(changed)
     }
 
     // ---- fill, find, sort --------------------------------------------------------------------
@@ -1531,7 +1548,7 @@ impl View {
 
     /// Ctrl+D / Ctrl+R: copies the first row (column) of the selection over the rest.
     pub fn fill_down_right(&mut self, down: bool) -> Result<usize, String> {
-        let sel = self.clip_rect(self.selection());
+        let sel = self.edit_rect();
         let src = if down { Rect { r1: sel.r0, ..sel } } else { Rect { c1: sel.c0, ..sel } };
         if src == sel {
             return Ok(0);
@@ -1783,12 +1800,20 @@ impl View {
         let sel = self.selection();
         let mut edits = Vec::new();
         let mut styles: Vec<(CellCoord, Option<CellStyle>)> = Vec::new();
-        for (dr, row) in c.inputs.iter().enumerate() {
-            for (dc, input) in row.iter().enumerate() {
-                let (tr, tc) = if mode == PasteMode::Transpose { (dc as u64, dr as u32) } else { (dr as u64, dc as u32) };
+        let single = c.inputs.len() == 1 && c.inputs[0].len() == 1;
+        let rect = self.edit_rect();
+        if single && rect.cell_count() > FORMAT_LIMIT {
+            return Err(format!("한 번에 채울 수 있는 셀은 최대 {FORMAT_LIMIT}개입니다"));
+        }
+        let (rows, cols) = if single { (rect.rows() as usize, rect.cols() as usize) } else { (c.inputs.len(), c.inputs[0].len()) };
+        for row in 0..rows {
+            for col in 0..cols {
+                let (dr, dc) = if single { (0, 0) } else { (row, col) };
+                let input = &c.inputs[dr][dc];
+                let (tr, tc) = if !single && mode == PasteMode::Transpose { (col as u64, row as u32) } else { (row as u64, col as u32) };
                 let (r, col) = (sel.r0 + tr, sel.c0 as u64 + tc as u64);
                 if r >= MAX_ROWS || col >= MAX_COLS as u64 {
-                    continue;
+                    return Err("붙여넣을 범위가 시트 끝을 넘어갑니다. 시작 셀을 바꿔 주세요.".into());
                 }
                 let at = CellCoord::new(r, col as u32);
                 let src = CellCoord::new(c.origin.row + dr as u64, c.origin.col + dc as u32);
@@ -2000,18 +2025,6 @@ impl View {
         }
     }
 
-    /// Removes custom heights from the selected rows (they fit their text again).
-    pub fn autofit_rows(&mut self) -> Result<(), String> {
-        let sel = self.selection();
-        self.change_look("Autofit row height", |look| {
-            let rows: Vec<u64> = look.row_heights.range(sel.r0..=sel.r1).map(|(r, _)| *r).collect();
-            for r in rows {
-                look.row_heights.remove(&r);
-            }
-            Ok(())
-        })
-    }
-
     /// Adds a chart of the current region next to it; returns its index.
     pub fn add_chart(&mut self, kind: ChartKind) -> Result<usize, String> {
         let r = self.current_region();
@@ -2084,7 +2097,7 @@ impl View {
     /// Validation of the selection: "a,b,c" (list), "1~100" (decimal), "정수 1~10" / "whole 1~10";
     /// empty removes the rules that overlap the selection.
     pub fn set_validation(&mut self, spec: &str) -> Result<(), String> {
-        let area = self.format_rect().area();
+        let area = self.edit_rect().area();
         let rule = if spec.trim().is_empty() {
             None
         } else {
@@ -2104,7 +2117,7 @@ impl View {
     }
 
     pub fn add_cond_rule(&mut self, mut rule: CondRule) -> Result<(), String> {
-        rule.area = self.format_rect().area();
+        rule.area = self.edit_rect().area();
         self.change_look("Conditional format", |look| {
             look.cond_rules.push(rule);
             Ok(())
@@ -2126,7 +2139,7 @@ impl View {
 
     /// Clears formats (not values) of the selection.
     pub fn clear_formats(&mut self) -> Result<(), String> {
-        let area = self.format_rect().area();
+        let area = self.edit_rect().area();
         self.change_look("Clear formats", |look| {
             let styled: Vec<CellCoord> = look.styles.in_area(area).map(|(k, _)| *k).collect();
             for at in styled {
@@ -2243,7 +2256,7 @@ impl View {
         let target = if sel.cell_count() == 1 {
             Rect { r0: sel.r0, c0: sel.c0, r1: (sel.r0 + f.rows - 1).min(MAX_ROWS - 1), c1: (sel.c0 + f.cols - 1).min(MAX_COLS - 1) }
         } else {
-            self.format_rect()
+            self.edit_rect()
         };
         if target.cell_count() > FORMAT_LIMIT {
             return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
@@ -2266,7 +2279,7 @@ impl View {
     /// The colour of borders drawn from now on; the borders already in the selection take it too.
     pub fn set_border_color(&mut self, rgb: Option<u32>) -> Result<usize, String> {
         self.border_rgb = rgb;
-        let r = self.format_rect();
+        let r = self.edit_rect();
         if r.cell_count() > FORMAT_LIMIT {
             return Err(format!("Format at most {FORMAT_LIMIT} cells at once"));
         }
@@ -2295,9 +2308,10 @@ impl View {
         self.clip.as_ref().is_some_and(|c| normalize(&c.text) == normalize(text))
     }
 
-    /// Changes undo can step back over, for the paste and fill option buttons.
-    pub fn undo_depth(&self) -> usize {
-        self.undo.len()
+    /// Reapply the in-app copy, even if the system clipboard changed.
+    pub fn paste_original(&mut self) -> Result<usize, String> {
+        let text = self.clip.as_ref().ok_or("다시 붙여넣을 내용이 없습니다")?.text.clone();
+        self.paste(&text)
     }
 
     /// After a change undo cannot step back over (scenario switch, merge, review).
@@ -2343,10 +2357,10 @@ impl View {
             return None;
         }
         if nums == 0 || !exact {
-            return Some(format!("Count: {count}"));
+            return Some(format!("개수 {count}"));
         }
         let avg = sum.checked_div(&Decimal128::from_i64(nums as i64)).map_or_else(|| format!("{}", sum.to_f64() / nums as f64), |d| d.to_string());
-        Some(format!("Average: {avg}    Count: {count}    Sum: {sum}"))
+        Some(format!("평균 {avg}    개수 {count}    합계 {sum}"))
     }
 
     pub fn mark_saved(&mut self, path: PathBuf) {
@@ -2557,11 +2571,62 @@ mod tests {
     }
 
     #[test]
+    fn paste_and_fill_extend_beyond_used_cells() {
+        let mut v = View::new(Workbook::new());
+        v.select(at("C3"), at("E5"));
+        assert_eq!(v.paste("7").unwrap(), 9);
+        assert_eq!(v.input(at("E5")), "7");
+        v.undo().unwrap();
+        v.set_input(at("A1"), "3").unwrap();
+        v.select(at("A1"), at("A5"));
+        assert_eq!(v.fill_down_right(true).unwrap(), 4);
+        v.select(at("A5"), at("E5"));
+        assert_eq!(v.fill_down_right(false).unwrap(), 4);
+        assert_eq!(v.input(at("E5")), "3");
+    }
+
+    #[test]
+    fn paste_special_repeats_a_single_source_and_moves_formulas() {
+        let mut v = View::new(Workbook::new());
+        v.set_input(at("A1"), "4").unwrap();
+        v.set_input(at("B1"), "=A1+1").unwrap();
+        v.select(at("B1"), at("B1"));
+        v.copy().unwrap();
+        v.select(at("B2"), at("B4"));
+        assert_eq!(v.paste_special(PasteMode::Values).unwrap(), 3);
+        assert_eq!(v.input(at("B4")), "5");
+        v.undo().unwrap();
+        v.paste_original().unwrap();
+        assert_eq!(v.input(at("B4")), "=A4+1");
+    }
+
+    #[test]
+    fn rejected_paste_keeps_contents_and_selection() {
+        let mut v = View::new(Workbook::new());
+        v.select(at("A1"), at("B1"));
+        v.paste("1\t2").unwrap();
+        let clip = v.copy().unwrap();
+        v.set_cursor(at("XFD1"), false);
+        assert!(v.paste(&clip).is_err());
+        assert!(v.paste_special(PasteMode::Values).is_err());
+        assert_eq!(v.input(at("XFD1")), "");
+        v.set_cursor(at("A1048576"), false);
+        assert!(v.paste_special(PasteMode::Transpose).is_err());
+        assert_eq!(v.input(at("A1048576")), "");
+        v.set_cursor(at("B1"), false);
+        v.set_validation("서울,부산").unwrap();
+        v.set_cursor(at("A1"), false);
+        assert!(v.paste("5\t6").is_err());
+        assert_eq!(v.selection(), Rect::of(at("A1"), at("A1")));
+        assert_eq!(v.input(at("A1")), "1");
+    }
+
+    #[test]
     fn clipboard_round_trip() {
         let mut v = view();
         v.select(at("A1"), at("A3"));
         v.format("Bold", |s| s.bold = true).unwrap();
-        let text = v.copy();
+        let text = v.copy().unwrap();
         assert_eq!(text, "1\r\n2\r\n3\r\n");
         v.set_cursor(at("C1"), false);
         assert_eq!(v.paste(&text).unwrap(), 3);
@@ -2576,7 +2641,7 @@ mod tests {
         // one value fills the selection
         v.select(at("F1"), at("F3"));
         assert_eq!(v.paste("7").unwrap(), 3);
-        assert_eq!(v.stats().unwrap(), "Average: 7    Count: 3    Sum: 21");
+        assert_eq!(v.stats().unwrap(), "평균 7    개수 3    합계 21");
         v.clear_selection().unwrap();
         assert_eq!(v.input(at("F2")), "");
         assert_eq!(parse_tsv("a\nb\n"), vec![vec!["a".to_string()], vec!["b".to_string()]]);
