@@ -65,9 +65,9 @@ jobs:
           "$A" convert smoke/m.txt smoke/m.aegis
           "$A" convert smoke/m.aegis smoke/m.xlsx
           "$A" convert smoke/m.xlsx smoke/m.csv
-          "$A" pii smoke/m.csv | grep -q 'B'
+          "$A" pii smoke/m.csv | grep 'B' > /dev/null
           "$A" encrypt smoke/m.aegis --sheet Sheet1 --col B --key ci
-          "$A" open smoke/m.aegis | grep -q '\*\*\*\*'
+          "$A" open smoke/m.aegis | grep '\*\*\*\*' > /dev/null
           "$A" convert smoke/m.aegis smoke/plain.csv --include-decrypted
           grep -q 'kim@example.com' smoke/plain.csv
           "$A" audit smoke/m.aegis --format csv > /dev/null
@@ -82,7 +82,7 @@ jobs:
           printf '{"columns":[{"name":"id","unique":true,"regex":"^A-[0-9]+$"},{"name":"qty","type":"Int64","min":"0"}]}' > smoke/schema.json
           set +e; "$A" validate-schema smoke/schema.json smoke/c.csv --output smoke/checked.aegis; code=$?; set -e
           [ "$code" = 2 ] || { echo "validate-schema exit $code, expected 2"; exit 1; }
-          "$A" open smoke/checked.aegis | grep -q '_Quarantine_'
+          "$A" open smoke/checked.aegis | grep '_Quarantine_' > /dev/null
           "$A" optimize smoke/checked.aegis --dry-run
 
       - name: Versioning, SQL and MCP smoke test
@@ -96,14 +96,14 @@ jobs:
           printf '[D]\nA1: 5\nB1: 2\n' > smoke/ours.txt
           printf '[D]\nA1: 1\nB1: 7\n' > smoke/theirs.txt
           for f in base ours theirs; do "$A" convert smoke/$f.txt smoke/$f.aegis; done
-          "$A" merge smoke/base.aegis smoke/ours.aegis smoke/theirs.aegis --output smoke/merged.aegis | grep -q 'auto-merged=1'
+          "$A" merge smoke/base.aegis smoke/ours.aegis smoke/theirs.aegis --output smoke/merged.aegis | grep 'auto-merged=1' > /dev/null
           printf 'x,y\n1,2\n3,4\n' > smoke/t.csv
-          "$A" sql smoke/t.csv 'SELECT SUM(y) AS s FROM t' --csv | grep -q '^6$'
+          "$A" sql smoke/t.csv 'SELECT SUM(y) AS s FROM t' --csv | grep '^6$' > /dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | "$M" --demo | grep -q 'propose_batch_patch'
+            | "$M" --demo | grep 'propose_batch_patch' > /dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"try_formula","arguments":{"formula":"=MDETERM({4,7;2,6})"}}}' \
-            | "$M" --demo | grep -q '"ok":true'
-          "$A" function ODE.SOLVE | grep -q 'example:'
+            | "$M" --demo | grep '"ok":true' > /dev/null
+          "$A" function ODE.SOLVE | grep 'example:' > /dev/null
 
       - name: GUI smoke test (Direct2D, hidden window)
         if: runner.os == 'Windows'
