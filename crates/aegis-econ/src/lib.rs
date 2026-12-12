@@ -37,12 +37,28 @@ fn present(a: &[Expr], i: usize) -> Option<&Expr> {
     a.get(i).filter(|e| !matches!(e, Expr::Missing))
 }
 
+// Keep positions (including missing periods) and exact numbers for lag/diff.
+fn series(ev: &mut Evaluator, e: &Expr) -> Result<Vec<Value>, ErrorCode> {
+    ev.array(e)?
+        .data
+        .iter()
+        .map(|v| {
+            let n = aegis_core::formula::ops::coerce_numeric_text(v);
+            if n.is_empty() || n.is_numeric() {
+                Ok(n)
+            } else {
+                to_number(v).map(Value::num)
+            }
+        })
+        .collect()
+}
+
 fn num_vec(ev: &mut Evaluator, e: &Expr) -> Result<Vec<f64>, ErrorCode> {
     let arr = ev.array(e)?;
     let mut out = Vec::with_capacity(arr.data.len());
     for v in &arr.data {
         if v.is_empty() {
-            continue;
+            return Err(val_err("missing observation in numeric range"));
         }
         let x = to_number(v)?;
         if !x.is_finite() {
@@ -75,6 +91,9 @@ fn x_columns(ev: &mut Evaluator, e: &Expr, n: usize) -> Result<Vec<Vec<f64>>, Er
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
         for c in 0..cols {
+            if arr.at(r, c).is_empty() {
+                return Err(val_err("missing observation in X"));
+            }
             let x = to_number(arr.at(r, c))?;
             if !x.is_finite() {
                 return Err(num_err("non-finite value in X"));
@@ -135,24 +154,31 @@ fn robust_table(r: &engine::RobustOls) -> Value {
 fn call_econ(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
     let r: R = match name {
         "ECON.LAG" => (|| {
-            let y = num_vec(ev, arg(a, 0)?)?;
+            let y = series(ev, arg(a, 0)?)?;
             let k = ev.int_or(a, 1, 1)? as isize;
             let fill = match present(a, 2) {
                 Some(e) => ev.scalar(e),
                 None => Value::Empty,
             };
-            let rows: Vec<Vec<Value>> = engine::lag(&y, k).into_iter().map(|v| vec![v.map_or_else(|| fill.clone(), Value::num)]).collect();
+            let rows: Vec<Vec<Value>> = engine::lag(&y, k).into_iter().map(|v| vec![v.unwrap_or_else(|| fill.clone())]).collect();
             Ok(Value::array(Array::from_rows(rows)))
         })(),
         "ECON.DIFF" => (|| {
-            let y = num_vec(ev, arg(a, 0)?)?;
+            let y = series(ev, arg(a, 0)?)?;
             let d = ev.int_or(a, 1, 1)?;
             let s = ev.int_or(a, 2, 1)?;
             if d < 0 || s < 1 || d > 10 {
                 return Err(val_err("diff order d must be 0..=10 and seasonal period s >= 1"));
             }
-            let out = engine::diff(&y, d as usize, s as usize).map_err(num_err)?;
-            let rows: Vec<Vec<Value>> = out.into_iter().map(|v| vec![Value::num(v)]).collect();
+            let out = engine::diff_by(&y, d as usize, s as usize, |x, prev| {
+                if x.is_empty() || prev.is_empty() {
+                    Value::Empty
+                } else {
+                    aegis_core::formula::ops::add_sub(x, prev, true)
+                }
+            })
+            .map_err(num_err)?;
+            let rows: Vec<Vec<Value>> = out.into_iter().map(|v| vec![v]).collect();
             Ok(Value::array(Array::from_rows(rows)))
         })(),
         "ECON.HPFILTER" => (|| {
@@ -484,6 +510,26 @@ mod tests {
     use aegis_core::formula::registry::{clear_message, last_message};
     use aegis_core::{CellCoord, Workbook};
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn missing_periods_never_shift_observations() {
+        let mut wb = Workbook::with_registry(registry_with_econ());
+        for (cell, value) in [("A1", "10"), ("A3", "30"), ("A4", "40")] {
+            wb.set_a1("Sheet1", cell, value).unwrap();
+        }
+        let column = |formula| {
+            let Value::Array(a) = wb.evaluate("Sheet1", formula).unwrap() else { panic!("{formula}") };
+            a.data.iter().map(Value::display).collect::<Vec<_>>()
+        };
+        assert_eq!(column("=ECON.LAG(A1:A4,1,-1)"), ["-1", "10", "", "30"]);
+        assert_eq!(column("=ECON.LAG(A1:A4,-1,-1)"), ["", "30", "40", "-1"]);
+        assert_eq!(column("=ECON.DIFF(A1:A4)"), ["", "", "10"]);
+        assert_eq!(column("=ECON.DIFF(A1:A4,1,2)"), ["20", ""]);
+        assert_eq!(column("=ECON.DIFF({9007199254740992;9007199254740993})"), ["1"]);
+        assert!(wb.evaluate("Sheet1", "=ECON.ACF(A1:A4,1)").unwrap().is_error());
+        assert!(wb.evaluate("Sheet1", "=ECON.REGRESS_HC({1;2;3;4},A1:A4)").unwrap().is_error());
+        assert_eq!(engine::lag(&[1, 2], isize::MIN), [None, None]);
+    }
 
     #[test]
     fn every_econ_function_has_a_working_example() {

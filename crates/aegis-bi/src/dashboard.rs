@@ -260,7 +260,7 @@ pub struct RefreshReport {
 pub fn apply_slicer(wb: &mut Workbook, dash_sheet: &str, slicer_id: &str, selected: Vec<String>) -> Result<RefreshReport, String> {
     let mut spec = load_dashboard(wb, dash_sheet).ok_or_else(|| format!("'{dash_sheet}' is not a BI dashboard"))?;
     let sl = spec.slicers.iter_mut().find(|s| s.id == slicer_id).ok_or_else(|| format!("slicer '{slicer_id}' not found"))?;
-    sl.selected = selected;
+    sl.selected = selected.into_iter().filter(|s| !s.trim().is_empty() && s.trim() != "*").collect();
     save_dashboard(wb, dash_sheet, &spec)?;
     refresh_dashboard(wb, dash_sheet)
 }
@@ -274,7 +274,11 @@ fn format_kpi_value(val: &Value) -> String {
     }
     let neg = x < 0.0;
     let abs = x.abs();
-    let rounded = if (abs - abs.round()).abs() < 1e-9 && abs < 1e15 {
+    let rounded = if let Value::Int(n, _) = val {
+        n.unsigned_abs().to_string()
+    } else if let Value::Decimal(d, _) = val {
+        d.round_dp(2).unwrap_or(*d).abs().to_string()
+    } else if (abs - abs.round()).abs() < 1e-9 && abs < 1e15 {
         format!("{}", abs.round() as u64)
     } else {
         let s = format!("{abs:.2}");
@@ -285,7 +289,7 @@ fn format_kpi_value(val: &Value) -> String {
         None => (rounded.as_str(), None),
     };
     let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 2);
-    if neg {
+    if neg && rounded != "0" {
         grouped.push('-');
     }
     for (idx, ch) in int_part.chars().enumerate() {
@@ -301,8 +305,15 @@ fn format_kpi_value(val: &Value) -> String {
     grouped
 }
 
+#[test]
+fn kpi_display_preserves_large_integers_and_decimal_rounding() {
+    assert_eq!(format_kpi_value(&Value::int(9007199254740993)), "9,007,199,254,740,993");
+    assert_eq!(format_kpi_value(&aegis_core::value::parse_input("9007199254740993.126")), "9,007,199,254,740,993.13");
+    assert_eq!(format_kpi_value(&Value::num(-0.0001)), "0");
+}
+
 /// Refreshes one BI dashboard sheet:
-/// 1. Applies every slicer's selection to its `source_sheet` AutoFilter + `hidden_rows` and writes
+/// 1. Applies every slicer's selection to its `source_sheet` AutoFilter and writes
 ///    its reactive `control_cell` (if configured),
 /// 2. Refreshes bound SQL views & live pivot tables,
 /// 3. Recalculates workbook formulas,
@@ -318,47 +329,42 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
             let text = if sl.selected.is_empty() { "*".to_string() } else { sl.selected.join(",") };
             let _ = wb.set_a1(dash_sheet, cc, &text);
         }
-        if !sl.selected.is_empty() {
-            let set: HashSet<String> = sl.selected.iter().cloned().collect();
-            source_filters.entry(sl.source_sheet.clone()).or_default().push((sl.source_col, set));
-        } else {
-            source_filters.entry(sl.source_sheet.clone()).or_default();
-        }
+        let set = sl.selected.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "*").collect();
+        source_filters.entry(sl.source_sheet.clone()).or_default().push((sl.source_col, set));
         rep.slicers_applied += 1;
     }
 
     for (src_name, col_sets) in source_filters {
         if let Some(sh) = wb.sheet_mut(&src_name) {
             let (used_r, used_c) = sh.used_size();
-            if used_r < 2 || used_c == 0 {
+            if used_c == 0 {
                 continue;
             }
-            sh.look.hidden_rows.clear();
-            let mut af =
-                AutoFilter { header_row: 0, c0: 0, c1: used_c - 1, criteria: Default::default(), second: Default::default(), values: Default::default() };
-            for (col, set) in &col_sets {
-                if sh.is_encrypted(*col) {
+            // AutoFilter already drives row visibility. Duplicating its rows into
+            // hidden_rows makes them indistinguishable from manual user choices.
+            let mut af = sh.look.filter.take().unwrap_or_else(|| AutoFilter {
+                header_row: 0,
+                c0: 0,
+                c1: used_c - 1,
+                criteria: Default::default(),
+                second: Default::default(),
+                values: Default::default(),
+            });
+            for (col, set) in col_sets {
+                if sh.is_encrypted(col) || col >= used_c {
                     continue;
                 }
-                af.values.insert(*col, set.iter().cloned().collect());
-            }
-            if !col_sets.is_empty() {
-                for r in 1..used_r {
-                    let keep = col_sets.iter().all(|(col, set)| {
-                        if sh.is_encrypted(*col) {
-                            return true;
-                        }
-                        let v = sh.value(CellCoord::new(r, *col)).display();
-                        set.iter().any(|sel| sel.eq_ignore_ascii_case(&v))
-                    });
-                    if !keep {
-                        sh.look.hidden_rows.insert(r);
-                    }
+                if set.is_empty() {
+                    af.values.remove(&col);
+                    continue;
                 }
-                sh.look.filter = Some(af);
-            } else {
-                sh.look.filter = None;
+                // AutoFilter compares exact display strings, BI selections ignore ASCII case.
+                let labels = (1..used_r).map(|r| sh.value(CellCoord::new(r, col)).display()).filter(|s| set.contains(&s.to_ascii_lowercase())).collect();
+                af.c0 = af.c0.min(col);
+                af.c1 = af.c1.max(col);
+                af.values.insert(col, labels);
             }
+            sh.look.filter = (!af.values.is_empty() || !af.criteria.is_empty()).then_some(af);
         }
     }
 

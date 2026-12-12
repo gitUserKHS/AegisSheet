@@ -47,14 +47,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 // ---- layout (device-independent pixels) ----------------------------------------------------------
 
-const TOOL_H: f32 = 34.0;
+const TOOL_H: f32 = 40.0;
+const ID_TOOL_MORE: usize = 907;
+const ID_SHEET_LIST: usize = 908;
+const ID_STATUS_DETAILS: usize = 909;
+const ID_XRAY_DETAILS: usize = 910;
 const BAR_H: f32 = 36.0;
 /// Top of the grid: below the toolbar and the formula bar
 const TOP: f32 = TOOL_H + BAR_H;
 const COL_HDR_H: f32 = 24.0;
 const ROW_HDR_W: f32 = 56.0;
-const TAB_H: f32 = 30.0;
-const STATUS_H: f32 = 24.0;
+const TAB_H: f32 = 36.0;
+const STATUS_H: f32 = 30.0;
 const SB: f32 = 17.0;
 const NAME_W: f32 = 96.0;
 
@@ -170,6 +174,7 @@ struct App {
     status_err: bool,
     dpi: u32,
     font: HFONT,
+    editor_font: HFONT,
     drag: Drag,
     /// pointer movement of the chart being dragged
     drag_delta: (f32, f32),
@@ -273,20 +278,28 @@ impl App {
             cells_w: (panel_x - ROW_HDR_W - SB).max(10.0),
             cells_h: (grid_bottom - cells_y).max(10.0),
             grid_bottom,
-            tabs_w: (panel_x * 0.6).max(200.0).min(panel_x - 80.0),
+            tabs_w: (panel_x * 0.7).max(200.0).min(panel_x - 80.0),
         }
     }
 
     fn make_font(&mut self) {
         unsafe {
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(self.font);
+            // Sheet zoom applies to the cell editor only. The formula bar,
+            // toolbar and dialogs have a fixed height in device-independent pixels.
+            let make = |size: f32| CreateFontW(-((size * self.scale()).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let ui = make(14.0);
+            let editor = make(13.0 * self.view.zoom);
+            for c in [self.bar, self.namebox, self.fontbox, self.sizebox] {
+                SendMessageW(c, WM_SETFONT, WPARAM(ui.0 as usize), LPARAM(1));
             }
-            let h = -((14.0 * self.view.zoom.min(1.5) * self.scale()).round() as i32);
-            self.font = CreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
-            for c in [self.editor, self.bar, self.namebox, self.fontbox, self.sizebox] {
-                SendMessageW(c, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+            SendMessageW(self.editor, WM_SETFONT, WPARAM(editor.0 as usize), LPARAM(1));
+            for old in [self.font, self.editor_font] {
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old);
+                }
             }
+            self.font = ui;
+            self.editor_font = editor;
         }
     }
 
@@ -296,8 +309,8 @@ impl App {
         let s = self.scale();
         let p = |v: f32| (v * s).round() as i32;
         unsafe {
-            let _ = MoveWindow(self.fontbox, p(6.0), p(5.0), p(paint::FONT_BOX_W), p(360.0), true);
-            let _ = MoveWindow(self.sizebox, p(12.0 + paint::FONT_BOX_W), p(5.0), p(paint::SIZE_BOX_W), p(360.0), true);
+            let _ = MoveWindow(self.fontbox, p(6.0), p(8.0), p(paint::FONT_BOX_W), p(360.0), true);
+            let _ = MoveWindow(self.sizebox, p(12.0 + paint::FONT_BOX_W), p(8.0), p(paint::SIZE_BOX_W), p(360.0), true);
             let _ = MoveWindow(self.namebox, p(6.0), p(TOOL_H + 6.0), p(NAME_W), p(24.0), true);
             let fx = 6.0 + NAME_W + 34.0;
             let _ = MoveWindow(self.bar, p(fx), p(TOOL_H + 6.0), p((l.w - fx - 6.0).max(40.0)), p(24.0), true);
@@ -339,9 +352,9 @@ impl App {
                     let text = window_text(self.editor);
                     let need = text.split('\n').map(|line| self.gfx.measure(line.trim_end_matches('\r'), Font::CellLeft)).fold(0.0, f32::max) + 16.0;
                     let l = self.lay();
-                    let w = w.max(need).min(l.cells_x + l.cells_w - x).max(w);
+                    let w = w.max(need).min(l.cells_x + l.cells_w - x).max(2.0);
                     let lines = text.matches('\n').count() as f32;
-                    let h = (h + lines * 18.0 * self.view.zoom).min(l.cells_y + l.cells_h - y).max(h);
+                    let h = (h + lines * 18.0 * self.view.zoom).min(l.cells_y + l.cells_h - y).max(2.0);
                     let _ = MoveWindow(self.editor, (x * s) as i32 + 1, (y * s) as i32 + 1, (w * s) as i32 - 2, (h * s) as i32 - 2, true);
                 }
                 _ => {
@@ -514,8 +527,10 @@ impl App {
         self.bar_editing = false;
         self.suggest = None;
         sys::set_window_text(self.editor, "");
-        unsafe {
-            let _ = SetFocus(self.editor);
+        if !self.smoke {
+            unsafe {
+                let _ = SetFocus(self.editor);
+            }
         }
         self.refresh(true);
     }
@@ -653,6 +668,10 @@ impl App {
     /// Keys while editing in the cell. Returns true when handled.
     fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         let shift = key_down(VK_SHIFT);
+        if vk == VK_S && key_down(VK_CONTROL) && !key_down(VK_MENU) {
+            post_command(self.hwnd, if shift { ID_SAVE_AS } else { ID_SAVE });
+            return true;
+        }
         if assist::key(self, vk) {
             return true;
         }
@@ -712,10 +731,10 @@ impl App {
     // ---- mouse ---------------------------------------------------------------------------------
 
     fn tool_at(&self, x: f32, y: f32) -> Option<(usize, &'static str)> {
-        if y >= TOOL_H {
+        if !(4.0..TOOL_H - 4.0).contains(&y) {
             return None;
         }
-        paint::tool_layout().into_iter().find(|t| x >= t.3 && x < t.4).map(|t| (t.0, t.2))
+        paint::toolbar(self.lay().w).into_iter().find(|t| x >= t.3 && x < t.4).map(|t| (t.0, t.2))
     }
 
     /// The bottom-right corner of the selection (the fill handle) is under the point.
@@ -746,7 +765,7 @@ impl App {
 
     fn on_down(&mut self, x: f32, y: f32, double: bool) {
         let l = self.lay();
-        if self.ui.hit_at(x, y).is_some_and(|h| matches!(h, inspect::Hit::Suggest(_))) {
+        if self.ui.hit_at(x, y).is_some_and(|h| matches!(h, inspect::Hit::Suggest(_) | inspect::Hit::Cmd(ID_STATUS_DETAILS))) {
             inspect::on_down(self, x, y, double);
             return;
         }
@@ -857,9 +876,8 @@ impl App {
         if in_row_hdr {
             if let Some((row, h)) = self.row_border(y) {
                 if double {
-                    let d = self.view.default_row_h();
-                    self.view.set_row_h(row, d);
-                    self.refresh(false);
+                    let r = self.autofit_rows(row, row);
+                    self.done(r, "");
                 } else {
                     self.drag = Drag::RowHeight { row, y0: y, h0: h };
                     unsafe { SetCapture(self.hwnd) };
@@ -946,9 +964,6 @@ impl App {
                 let hover = self.tool_at(x, y);
                 if hover.map(|h| h.0) != self.hover_tool {
                     self.hover_tool = hover.map(|h| h.0);
-                    if let Some((_, tip)) = hover {
-                        self.say(tip, false);
-                    }
                     self.invalidate();
                 }
             }
@@ -1096,8 +1111,8 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, x: f32, delta: i32) {
-        if inspect::on_wheel(self, x, delta) {
+    fn on_wheel(&mut self, x: f32, y: f32, delta: i32) {
+        if inspect::on_wheel(self, x, y, delta) {
             return;
         }
         let steps = delta as f32 / 120.0;
@@ -1154,10 +1169,11 @@ impl App {
         if y >= l.grid_bottom && y < l.grid_bottom + TAB_H && x < l.tabs_w {
             let &(i, _, _) = self.tabs.iter().find(|t| x >= t.1 && x < t.2)?;
             self.view.select_sheet(i);
+            self.chart_sel = None;
             self.refresh(false);
             return Some(Ctx::Tab { can_delete: self.view.wb.sheets().len() > 1 });
         }
-        if y < TOP || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
+        if y < l.top || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
             return None;
         }
         let (in_col_hdr, in_row_hdr) = (y < l.cells_y, x < l.cells_x);
@@ -1209,6 +1225,42 @@ impl App {
         self.say(format!("확대/축소 {}%", (self.view.zoom * 100.0).round()), false);
     }
 
+    /// Measure populated cells at 100% so the stored height is zoom-independent.
+    fn autofit_rows(&mut self, first: u64, last: u64) -> Result<(), String> {
+        let v = &self.view;
+        let mut heights = std::collections::BTreeMap::<u64, u32>::new();
+        for (at, _) in v.sheet().cells().filter(|(at, _)| (first..=last).contains(&at.row)) {
+            if v.col_hidden(at.col) {
+                continue;
+            }
+            let st = v.style(*at);
+            let text = v.shown(*at).0;
+            if text.is_empty() {
+                continue;
+            }
+            let mut width = v.col_w(at.col);
+            if let Some(m) = v.merge_at(*at) {
+                if m.start() != *at || m.r0 != m.r1 {
+                    continue;
+                }
+                width = (m.c0..=m.c1.min(MAX_COLS - 1)).map(|c| v.col_w(c)).sum();
+            }
+            let size = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 * 4.0 / 3.0 } else { 13.0 };
+            let spec = gfx::TextSpec { family: &st.font_name, size, bold: st.bold, italic: st.italic, underline: st.underline, align: 0, wrap: st.wrap };
+            let padding = if self.filter_button(*at) { paint::CELL_BUTTON_W + 6.0 } else { 8.0 };
+            let h = (self.gfx.text_height(&text, &spec, width / v.zoom - padding) + 5.0).ceil().min(2000.0) as u32;
+            if h > crate::model::ROW_H as u32 {
+                let entry = heights.entry(at.row).or_default();
+                *entry = (*entry).max(h);
+            }
+        }
+        self.view.change_look("Autofit row height", |look| {
+            look.row_heights.retain(|r, _| !(first..=last).contains(r));
+            look.row_heights.extend(heights);
+            Ok(())
+        })
+    }
+
     /// Fits a column to the widest value among its first 5,000 used rows.
     fn autofit(&mut self, col: u32) {
         let (rows, _) = self.view.sheet().used_size();
@@ -1225,7 +1277,8 @@ impl App {
                     let spec = gfx::TextSpec { family: &st.font_name, size, bold: st.bold, italic: st.italic, underline: false, align: 0, wrap: false };
                     self.gfx.measure_styled(&text, &spec)
                 };
-                w = w.max(wd + 14.0);
+                let pad = if self.filter_button(at) { paint::CELL_BUTTON_W + 10.0 } else { 14.0 };
+                w = w.max(wd + pad);
             }
         }
         self.view.set_col_w(col, w.min(800.0 * self.view.zoom));
@@ -1261,8 +1314,8 @@ impl App {
                 return true;
             }
             ID_COPY | ID_CUT => {
-                let text = v.copy();
-                if let Err(e) = sys::clipboard_set(self.hwnd, &text) {
+                self.tag = None;
+                if let Err(e) = v.copy().and_then(|text| sys::clipboard_set(self.hwnd, &text)) {
                     self.say(e, true);
                 } else if id == ID_CUT {
                     let r = self.view.clear_selection();
@@ -1523,32 +1576,34 @@ impl App {
     }
 
     fn goto(&mut self, text: &str) {
-        let text = text.trim();
-        let (sheet, addr) = match text.rsplit_once('!') {
-            Some((s, a)) => (Some(s.trim_matches('\'')), a),
-            None => (None, text),
+        let mut target = text.trim().to_string();
+        let mut seen = BTreeSet::new();
+        loop {
+            let Some(name) = self.view.wb.names().find(|n| n.name.eq_ignore_ascii_case(&target)) else { break };
+            if !seen.insert(name.name.clone()) {
+                return self.say(format!("'{text}' 이름이 순환 참조를 포함합니다"), true);
+            }
+            target = name.formula.trim().to_string();
+        }
+        let (sheet, addr) = match target.rsplit_once('!') {
+            Some((s, a)) => {
+                let s = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(s).replace("''", "'");
+                let Some(i) = self.view.wb.sheet_index(&s) else {
+                    return self.say(format!("'{s}' 시트가 없습니다"), true);
+                };
+                (i, a)
+            }
+            None => (self.view.sheet, target.as_str()),
         };
-        if let Some(s) = sheet {
-            match self.view.wb.sheet_index(s) {
-                Some(i) => self.view.select_sheet(i),
-                None => return self.say(format!("'{s}' 시트가 없습니다"), true),
-            }
-        }
         let (a, b) = addr.split_once(':').unwrap_or((addr, addr));
-        match (CellCoord::from_a1(a), CellCoord::from_a1(b)) {
-            (Some(a), Some(b)) => {
-                self.view.select(a, b);
-                self.say("", false);
-            }
-            _ => {
-                // a defined name that is a reference
-                let target = self.view.wb.names().find(|n| n.name.eq_ignore_ascii_case(text)).map(|n| n.formula.clone());
-                match target {
-                    Some(f) if f != text => return self.goto(&f),
-                    _ => self.say(format!("'{text}'은(는) 셀 주소가 아닙니다"), true),
-                }
-            }
-        }
+        let valid = |s: &str| CellCoord::from_a1(s).filter(|c| c.row < MAX_ROWS && c.col < MAX_COLS);
+        let (Some(a), Some(b)) = (valid(a), valid(b)) else {
+            return self.say(format!("'{text}'은(는) 유효한 셀 주소나 범위가 아닙니다 (A1~XFD1048576)"), true);
+        };
+        self.chart_sel = None;
+        self.view.select_sheet(sheet);
+        self.view.select(a, b);
+        self.say("", false);
         self.refresh(true);
     }
 
@@ -1583,6 +1638,21 @@ impl App {
         self.mode = Mode::Ready;
         self.chart_sel = None;
         self.fill_to = None;
+        self.bar_editing = false;
+        self.suggest = None;
+        self.point = None;
+        self.painter = None;
+        self.tag = None;
+        self.status.clear();
+        self.status_err = false;
+        self.hover_tool = None;
+        // A new View can reuse the old sheet name. Drop all
+        // document-specific results, hit targets and caches on replacement.
+        let mut ui = inspect::Ui::new(self.ui.inspector, self.ui.ratio, self.ui.kpi);
+        ui.profile = self.ui.profile;
+        ui.xray = self.ui.xray;
+        self.ui = ui;
+        self.layout();
         self.drop_recovery();
         self.consoles.forget();
         console::reload(self);
@@ -1668,12 +1738,12 @@ fn act(f: impl FnOnce(&mut App) -> Result<String, String>) {
 
 /// Offers to save unsaved changes. False: the user cancelled.
 fn confirm_discard(hwnd: HWND) -> bool {
-    let Some((modified, name)) = with(|a| {
-        if a.mode != Mode::Ready {
-            a.commit();
-        }
-        (a.view.modified, a.view.path.as_ref().and_then(|p| p.file_name()).map_or("제목 없음".into(), |n| n.to_string_lossy().into_owned()))
-    }) else {
+    if with(App::commit) != Some(true) {
+        return false;
+    }
+    let Some((modified, name)) =
+        with(|a| (a.view.modified, a.view.path.as_ref().and_then(|p| p.file_name()).map_or("제목 없음".into(), |n| n.to_string_lossy().into_owned())))
+    else {
         return false;
     };
     if !modified {
@@ -1687,16 +1757,14 @@ fn confirm_discard(hwnd: HWND) -> bool {
 }
 
 fn save(hwnd: HWND, ask_path: bool) -> bool {
-    let Some((path, sheet)) = with(|a| {
-        if a.mode != Mode::Ready {
-            a.commit();
-        }
-        (a.view.path.clone(), a.view.sheet_name())
-    }) else {
+    if with(App::commit) != Some(true) {
+        return false;
+    }
+    let Some((path, sheet, multiple)) = with(|a| (a.view.path.clone(), a.view.sheet_name(), a.view.wb.sheets().len() > 1)) else {
         return false;
     };
     let path = match path {
-        Some(p) if !ask_path => p,
+        Some(p) if !ask_path && files::can_save_in_place(&p, multiple) => p,
         p => {
             let initial = p.as_ref().map(|p| p.with_extension("aegis").to_string_lossy().into_owned());
             match sys::save_dialog(hwnd, initial.as_deref()) {
@@ -1705,6 +1773,18 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
             }
         }
     };
+    // A CSV export cannot satisfy a pending save-before-close for a multi-sheet workbook.
+    let partial = multiple && files::is_csv(&path);
+    if partial
+        && sys::message(
+            hwnd,
+            &format!("CSV에는 현재 시트 ‘{sheet}’만 내보냅니다. 다른 시트를 보존하려면 통합 문서를 따로 저장해야 합니다. 계속할까요?"),
+            "CSV 내보내기",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+    {
+        return false;
+    }
     let pkg_mode = if !with(|a| a.smoke).unwrap_or(true)
         && matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "xlsx" | "xlsm")
     {
@@ -1718,17 +1798,20 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
     };
     let r = with(|a| {
         files::save_with_options(&a.view.wb, &a.ks, &path, &sheet, pkg_mode).map(|note| {
-            a.view.mark_saved(path.clone());
-            a.drop_recovery();
+            if !partial {
+                a.view.mark_saved(path.clone());
+                a.drop_recovery();
+            }
             if !a.smoke {
                 settings::add_recent(&path);
             }
-            a.say(format!("{}: {note}", path.display()), false);
+            let suffix = if files::is_native(&path) || partial { "" } else { " · 기록, 분기, 암호화는 .aegis에만 남습니다" };
+            a.say(format!("{note}{suffix}  ·  {}", path.display()), false);
             a.update_title();
         })
     });
     match r {
-        Some(Ok(())) => true,
+        Some(Ok(())) => !partial,
         Some(Err(e)) => {
             sys::error(hwnd, &format!("{}을(를) 저장하지 못했습니다:\n{e}", path.display()));
             false
@@ -2021,7 +2104,7 @@ fn conflict_choice(hwnd: HWND, n: usize) -> Option<aegis_core::history::MergeCho
 
 fn command(hwnd: HWND, id: usize) {
     if with(|a| {
-        if a.mode != Mode::Ready && !matches!(id, ID_UNDO | ID_REDO | ID_ZOOM_IN | ID_ZOOM_OUT | ID_ZOOM_100 | ID_DARK) && !a.commit() {
+        if a.mode != Mode::Ready && !matches!(id, ID_STATUS_DETAILS | ID_UNDO | ID_REDO | ID_ZOOM_IN | ID_ZOOM_OUT | ID_ZOOM_100 | ID_DARK) && !a.commit() {
             return true;
         }
         a.command_inline(id)
@@ -2071,15 +2154,8 @@ fn command(hwnd: HWND, id: usize) {
                 open_path(hwnd, &p);
             }
         }
-        ID_SAVE => {
-            let native = with(|a| a.view.path.as_ref().is_some_and(|p| files::is_native(p))).unwrap_or(true);
-            save(hwnd, false);
-            if !native {
-                with(|a| a.say(format!("{} (기록, 분기, 암호화는 .aegis에만 남습니다)", a.status), false));
-            }
-        }
-        ID_SAVE_AS => {
-            save(hwnd, true);
+        ID_SAVE | ID_SAVE_AS => {
+            save(hwnd, id == ID_SAVE_AS);
         }
         ID_EXIT => unsafe {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2092,6 +2168,56 @@ fn command(hwnd: HWND, id: usize) {
                 env!("CARGO_PKG_VERSION")
             );
             sys::message(hwnd, &text, "AegisSheet 정보", MB_OK | MB_ICONINFORMATION);
+        }
+        ID_XRAY_DETAILS => {
+            if let Some(text) = with(|a| a.ui.xray_summary.borrow().join("\n")) {
+                sys::message(hwnd, &text, "수식 X-Ray", MB_OK | MB_ICONINFORMATION);
+            }
+        }
+        ID_STATUS_DETAILS => {
+            if let Some((text, err)) = with(|a| (a.status.clone(), a.status_err)) {
+                sys::message(hwnd, &text, "상태 메시지", MB_OK | if err { MB_ICONWARNING } else { MB_ICONINFORMATION });
+            }
+        }
+        ID_SHEET_LIST => {
+            let Some(items) = with(|a| {
+                a.view
+                    .wb
+                    .sheets()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| Item::Check(ID_DYNAMIC_BASE + i, s.name.replace('&', "&&"), i == a.view.sheet))
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            if let Some(i) = popup_here(hwnd, &items).and_then(|id| id.checked_sub(ID_DYNAMIC_BASE)) {
+                with(|a| {
+                    a.view.select_sheet(i);
+                    a.chart_sel = None;
+                    a.refresh(false);
+                });
+            }
+        }
+        ID_TOOL_MORE => {
+            let Some(items) = with(|a| {
+                let visible = paint::toolbar(a.lay().w);
+                paint::tool_layout()
+                    .into_iter()
+                    .filter(|t| !visible.iter().any(|b| b.0 == t.0))
+                    .map(|(id, _, label, _, _)| match id {
+                        ID_BORDERS_MENU => Item::Sub(label.into(), borders_items()),
+                        ID_NUMFMT_MENU => Item::Sub(label.into(), number_items()),
+                        ID_CHART_MENU => Item::Sub(label.into(), chart_items(ID_CHART_BASE)),
+                        _ => cmd(id, label),
+                    })
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            if let Some(c) = popup_here(hwnd, &items) {
+                command(hwnd, c);
+            }
         }
         // toolbar drop-downs
         ID_BORDERS_MENU | ID_NUMFMT_MENU | ID_CHART_MENU => {
@@ -2488,6 +2614,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 None => MISSED_PAINT.with(|m| m.set(true)),
             }
         }
+        WM_GETMINMAXINFO => {
+            let size = &mut (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize;
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            size.x = size.x.max((380.0 * scale).ceil() as i32);
+            size.y = size.y.max((420.0 * scale).ceil() as i32);
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             with(|a| {
@@ -2553,7 +2686,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 if a.ui.hit_at(x, y) == Some(inspect::Hit::Divider) {
                     Some(IDC_SIZEWE)
-                } else if a.ui.hit_at(x, y).is_some() {
+                } else if a.ui.hit_at(x, y).is_some()
+                    || a.tool_at(x, y).is_some()
+                    || ((l.grid_bottom..l.grid_bottom + TAB_H).contains(&y)
+                        && x < l.tabs_w
+                        && (a.tabs.iter().any(|t| (t.1..t.2).contains(&x)) || (a.plus_tab.0..a.plus_tab.1).contains(&x)))
+                {
                     Some(IDC_HAND)
                 } else if (l.top..l.cells_y).contains(&y) && a.col_border(x).is_some() {
                     Some(IDC_SIZEWE)
@@ -2586,7 +2724,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             with(|a| {
                 let x = pt.x as f32 / a.scale();
-                a.on_wheel(x, hi(wp.0 as isize))
+                a.hover_tool = None;
+                a.on_wheel(x, pt.y as f32 / a.scale(), hi(wp.0 as isize))
             });
             return LRESULT(0);
         }
@@ -2602,6 +2741,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with(|a| {
                 let rep = aegis_bi::refresh_all_dashboards(&mut a.view.wb);
                 if rep.dashboards_refreshed > 0 {
+                    a.view.refilter();
                     a.refresh(false);
                 }
             });
@@ -2767,7 +2907,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_CHAR => {
             let ch = wp.0 as u32;
             let mode = with(|a| a.mode);
-            if matches!(ch, 0x0D | 0x09 | 0x1B | 0x0A) || (mode == Some(Mode::Ready) && ch < 0x20) {
+            if matches!(ch, 0x0D | 0x09 | 0x1B | 0x0A | 0x13) || (mode == Some(Mode::Ready) && ch < 0x20) {
                 return LRESULT(0); // handled on key-down; no beep
             }
             // typing ends the reference being picked
@@ -2813,11 +2953,20 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(wp.0 as u16);
+            if id == ID_BAR && vk == VK_S && key_down(VK_CONTROL) && !key_down(VK_MENU) {
+                with(|a| post_command(a.hwnd, if key_down(VK_SHIFT) { ID_SAVE_AS } else { ID_SAVE }));
+                return LRESULT(0);
+            }
             if matches!(vk, VK_RETURN | VK_ESCAPE | VK_TAB) {
                 with(|a| {
                     if id == ID_NAMEBOX {
                         if vk == VK_RETURN {
-                            a.goto(&window_text(a.namebox));
+                            let target = window_text(a.namebox);
+                            if !a.commit() {
+                                let _ = SetFocus(if a.bar_editing { a.bar } else { a.editor });
+                                return;
+                            }
+                            a.goto(&target);
                         }
                         let _ = SetFocus(a.editor);
                         a.refresh(false);
@@ -2833,10 +2982,11 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     } else if vk == VK_ESCAPE {
                         a.cancel_edit();
                     } else if a.mode != Mode::Ready && a.commit() {
+                        let step = if key_down(VK_SHIFT) { -1 } else { 1 };
                         if vk == VK_RETURN {
-                            a.view.step_within(1, 0);
+                            a.view.step_within(step, 0);
                         } else {
-                            a.view.step_within(0, 1);
+                            a.view.step_within(0, step);
                         }
                         a.refresh(true);
                     } else if a.mode == Mode::Ready {
@@ -2850,7 +3000,7 @@ unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             with(|a| a.edit_key(VK_RETURN));
             return LRESULT(0);
         }
-        WM_CHAR if matches!(wp.0 as u32, 0x0D | 0x09 | 0x1B) => return LRESULT(0),
+        WM_CHAR if matches!(wp.0 as u32, 0x0D | 0x09 | 0x1B | 0x13) => return LRESULT(0),
         WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
         _ => {}
     }
@@ -2964,7 +3114,7 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     a.layout();
     // the option button after a paste of our own copy
     a.view.select(at("B2")?, at("C3")?);
-    let clip = a.view.copy();
+    let clip = a.view.copy()?;
     a.view.select(at("H2")?, at("H2")?);
     a.view.paste(&clip)?;
     a.set_tag(assist::TagKind::Paste { at: at("H2")? });
@@ -3184,6 +3334,14 @@ fn smoke_packages(a: &mut App) -> Result<(), String> {
         return Err(format!("BI slicer expected 320,000원, got '{after}'"));
     }
     a.view = View::new(bi_wb);
+    if let Some(i) = a.view.wb.sheet_index("SalesData") {
+        a.view.select_sheet(i);
+        if (1..=6).filter(|&r| a.view.row_hidden(r)).count() != 4 {
+            a.ui.inspector = saved_inspector;
+            a.view = saved_view;
+            return Err("BI slicer did not filter the source sheet".into());
+        }
+    }
     if let Some(i) = a.view.wb.sheet_index("Dashboard") {
         a.view.select_sheet(i);
     }
@@ -3195,6 +3353,69 @@ fn smoke_packages(a: &mut App) -> Result<(), String> {
     a.view = saved_view;
     a.refresh(false);
     paint_res
+}
+
+/// Exercise the same edit, navigation and panel paths as the main window
+/// without touching the OS clipboard, activating a window or sending input.
+fn smoke_workspace(a: &mut App) -> Result<(), String> {
+    form::smoke(a.hwnd, a.font, a.scale())?;
+    a.view.wb.load_name("alpha", "beta", "")?;
+    a.view.wb.load_name("beta", "alpha", "")?;
+    a.goto("alpha");
+    if !a.status_err || !a.status.contains("순환") {
+        return Err("name cycle was not rejected".into());
+    }
+    a.view.add_sheet()?;
+    a.goto("Sheet1!XFE1");
+    if !a.status_err || a.view.sheet != 1 {
+        return Err("bad address changed sheet".into());
+    }
+    a.goto("Sheet1!XFD1048576");
+    if a.view.cursor != CellCoord::new(MAX_ROWS - 1, MAX_COLS - 1) || a.cell_rect(a.view.cursor).is_none() {
+        return Err("last grid cell was not revealed".into());
+    }
+    a.goto("A1");
+    a.view.set_input(CellCoord::default(), "첫 줄\n둘째 줄\n셋째 줄")?;
+    a.autofit_rows(0, 0)?;
+    if a.view.row_h(0) <= a.view.default_row_h() {
+        return Err("multiline autofit failed".into());
+    }
+    a.view.undo()?;
+    if a.view.row_h(0) != a.view.default_row_h() {
+        return Err("autofit undo failed".into());
+    }
+    a.view.set_validation("예,아니요")?;
+    a.begin_edit(Mode::Enter, false);
+    sys::set_window_text(a.editor, "거부");
+    if a.commit() || a.mode == Mode::Ready || window_text(a.editor) != "거부" {
+        return Err("invalid input did not stay editable".into());
+    }
+    a.cancel_edit();
+    a.ui.inspector = true;
+    a.ui.tab = inspect::Tab::Sql;
+    a.ui.sql = Some(("긴 쿼리 ".repeat(500), Err("잘못된 쿼리".into())));
+    a.layout();
+    a.paint().map_err(|e| e.to_string())?;
+    let l = a.lay();
+    if l.panel_x < l.w {
+        let x = l.w - 30.0;
+        inspect::on_wheel(a, x, l.top + 80.0, -120000);
+        if a.ui.scroll.get() <= 0.0 || a.ui.scroll.get() != a.ui.scroll_max.get() {
+            return Err("inspector did not stop at the last line".into());
+        }
+        a.ui.sql = None;
+        a.paint().map_err(|e| e.to_string())?;
+        if a.ui.scroll.get() > a.ui.scroll_max.get() || !matches!(a.ui.hit_at(x, l.top + 12.0), Some(inspect::Hit::Tab(_))) {
+            return Err("hidden controls captured a panel tab".into());
+        }
+    }
+    a.ui.pii = Some(vec![]);
+    a.ui.sql = Some(("old".into(), Err("old".into())));
+    a.open_workbook(Workbook::new(), KeyStore::new(), None);
+    if a.ui.sql.is_some() || a.ui.pii.is_some() || a.ui.scroll.get() != 0.0 {
+        return Err("new document retained previous inspector state".into());
+    }
+    Ok(())
 }
 
 fn run_app() -> i32 {
@@ -3217,7 +3438,6 @@ fn run_app() -> i32 {
                         unsafe {
                             let _ = GetClientRect(a.hwnd, &mut rc);
                         }
-                        a.gfx.draw_to_bitmap(rc.right as u32, rc.bottom as u32).map_err(|e| e.to_string())?;
                         if let Some(f) = &file {
                             let mut ks = KeyStore::new();
                             let (wb, _) = files::load(f, &mut ks)?;
@@ -3234,9 +3454,30 @@ fn run_app() -> i32 {
                             // the dark frame was drawn last; draw the light one into the picture unless --dark
                             a.set_theme(snap_dark);
                         }
+                        // An optional logical window width supports repeatable narrow-layout snapshots.
+                        let width = args.iter().find_map(|arg| arg.strip_prefix("--width=")?.parse::<u32>().ok());
+                        if let Some(width) = width {
+                            unsafe {
+                                SetWindowPos(
+                                    a.hwnd,
+                                    None,
+                                    0,
+                                    0,
+                                    (width.clamp(380, 3840) as f32 * a.scale()) as i32,
+                                    (800.0 * a.scale()) as i32,
+                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let _ = GetClientRect(a.hwnd, &mut rc);
+                            }
+                            a.layout();
+                        }
+                        a.gfx.draw_to_bitmap(rc.right as u32, rc.bottom as u32).map_err(|e| e.to_string())?;
+                        a.layout();
                         a.paint().map_err(|e| e.to_string())?;
                         return a.gfx.save_png(png).map_err(|e| e.to_string());
                     }
+                    smoke_workspace(a)?;
                     smoke_scene(a)
                 });
                 let r = match r {
@@ -3316,9 +3557,9 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         )?;
         let dpi = GetDpiForWindow(hwnd).max(96);
         let s = dpi as f32 / 96.0;
-        if !smoke {
-            // 1280 x 800 DIPs, not pixels
-            let _ = SetWindowPos(hwnd, None, 0, 0, (1280.0 * s) as i32, (800.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        if !smoke || dpi != 96 {
+            // Keep hidden test scenes large enough for the inspector at high DPI.
+            let _ = SetWindowPos(hwnd, None, 0, 0, (1280.0 * s) as i32, (800.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let child = |class: PCWSTR, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, id: usize| {
             CreateWindowExW(ex, class, PCWSTR::null(), WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, hwnd, HMENU(id as _), inst, None)
@@ -3378,6 +3619,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             status_err: false,
             dpi,
             font: HFONT::default(),
+            editor_font: HFONT::default(),
             drag: Drag::None,
             drag_delta: (0.0, 0.0),
             pal: if settings.dark { gfx::DARK } else { gfx::LIGHT },
@@ -3405,14 +3647,16 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         with(|a| {
             a.layout();
             a.refresh(false);
-            a.say("준비. 셀에 바로 입력하세요. 수식은 '='로 시작합니다.", false);
+            a.say("셀에 바로 입력하거나 =로 수식을 시작하세요.", false);
         });
         if !smoke {
             SetTimer(hwnd, TIMER_AUTOSAVE, settings::AUTOSAVE_MINUTES * 60 * 1000, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
         }
-        let _ = SetFocus(editor);
+        if !smoke {
+            let _ = SetFocus(editor);
+        }
         Ok(hwnd)
     }
 }

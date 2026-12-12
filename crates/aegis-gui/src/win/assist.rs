@@ -4,7 +4,7 @@
 use super::gfx::Font;
 use super::inspect::{bold, Hit};
 use super::menus::{cmd, popup_here, Item};
-use super::{act, extra, sys, App, Lay, Mode};
+use super::{act, extra, App, Lay, Mode};
 use crate::model::{PasteMode, Rect};
 use aegis_core::autofill::FillMode;
 use aegis_core::formula::registry::{self, FunctionRegistry};
@@ -41,8 +41,8 @@ pub struct Tag {
     pub kind: TagKind,
     pub rect: Rect,
     pub sheet: usize,
-    /// undo depth right after the edit: the button goes away with the next one
-    pub depth: usize,
+    /// The undo stack can stay at capacity while its top entry changes.
+    pub revision: u64,
 }
 
 /// Visible function names from `reg`, sorted.
@@ -318,7 +318,7 @@ impl App {
     }
 
     pub(super) fn live_tag(&self) -> Option<&Tag> {
-        self.tag.as_ref().filter(|t| t.depth == self.view.undo_depth() && t.sheet == self.view.sheet && self.mode == Mode::Ready)
+        self.tag.as_ref().filter(|t| t.revision == self.view.rev && t.sheet == self.view.sheet && self.mode == Mode::Ready)
     }
 
     /// Remembers the paste or fill that just happened for the ▾ button.
@@ -327,7 +327,7 @@ impl App {
             TagKind::Fill { dst, .. } => *dst,
             TagKind::Paste { .. } => self.view.selection(),
         };
-        self.tag = Some(Tag { kind, rect, sheet: self.view.sheet, depth: self.view.undo_depth() });
+        self.tag = Some(Tag { kind, rect, sheet: self.view.sheet, revision: self.view.rev });
     }
 }
 
@@ -350,18 +350,23 @@ pub(super) fn tag_menu(hwnd: HWND) {
         ],
     };
     let Some(id) = popup_here(hwnd, &items) else { return };
-    let clip = sys::clipboard_get(hwnd).unwrap_or_default();
     act(|a| {
-        a.view.undo()?;
+        if a.live_tag() != Some(&t) {
+            return Err("편집 내용이 바뀌어 옵션을 적용할 수 없습니다".into());
+        }
+        if a.view.undo()?.is_none() {
+            return Err("되돌릴 편집이 없습니다".into());
+        }
+        let undone = a.view.rev;
         let r = match (&t.kind, id) {
             (TagKind::Paste { at }, _) => {
-                a.view.select(*at, *at);
+                a.view.select(*at, CellCoord::new(t.rect.r1, t.rect.c1));
                 match id {
                     extra::ID_PASTE_VALUES => a.view.paste_special(PasteMode::Values),
                     extra::ID_PASTE_FORMULAS => a.view.paste_special(PasteMode::Formulas),
                     extra::ID_PASTE_FORMATS => a.view.paste_special(PasteMode::Formats),
                     extra::ID_PASTE_TRANSPOSE => a.view.paste_special(PasteMode::Transpose),
-                    _ => a.view.paste(&clip),
+                    _ => a.view.paste_original(),
                 }
             }
             (TagKind::Fill { src, dst }, _) => {
@@ -374,8 +379,17 @@ pub(super) fn tag_menu(hwnd: HWND) {
                 a.view.fill_mode(*src, *dst, mode)
             }
         };
-        let n = r?;
-        a.tag = Some(Tag { depth: a.view.undo_depth(), ..t.clone() });
+        let n = match r {
+            Ok(n) => n,
+            Err(e) => {
+                // Validation or a transposed range can fail after the original
+                // paste was undone. Restore it before reporting the error.
+                a.view.redo()?;
+                a.tag = Some(Tag { revision: a.view.rev, ..t.clone() });
+                return Err(e);
+            }
+        };
+        a.tag = (a.view.rev != undone).then(|| Tag { revision: a.view.rev, ..t.clone() });
         Ok(format!("{n}개 셀을 다시 붙였습니다"))
     });
 }

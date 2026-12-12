@@ -292,7 +292,10 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
             a.view.freeze_first(id == ID_FREEZE_ROW);
             Ok(if id == ID_FREEZE_ROW { "첫 행을 고정했습니다".into() } else { "첫 열을 고정했습니다".into() })
         }),
-        ID_AUTOFIT_ROWS => act(|a| a.view.autofit_rows().map(|_| String::new())),
+        ID_AUTOFIT_ROWS => act(|a| {
+            let sel = a.view.selection();
+            a.autofit_rows(sel.r0, sel.r1).map(|_| String::new())
+        }),
         ID_FONT_BIGGER | ID_FONT_SMALLER => act(|a| {
             let st = a.view.style(a.view.cursor);
             let pt = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 } else { 10.0 };

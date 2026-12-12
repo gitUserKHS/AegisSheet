@@ -31,17 +31,17 @@ pub struct Palette {
 
 pub const LIGHT: Palette = Palette {
     bg: 0xFFFFFF,
-    panel: 0xF3F5F8,
-    header: 0xF7F9FB,
-    header_sel: 0xD7EBDD,
+    panel: 0xF1F5F9,
+    header: 0xF8FAFC,
+    header_sel: 0xD4F1EA,
     grid: 0xE2E7EE,
     strong: 0xCBD5E1,
-    sel: 0x107C41,
+    sel: 0x00766A,
     sel_alpha: 0.11,
-    sel_border: 0x107C41,
+    sel_border: 0x00766A,
     accent: 0x0F766E,
     text: 0x111827,
-    muted: 0x64748B,
+    muted: 0x52657C,
     red: 0xDC2626,
 };
 
@@ -49,15 +49,15 @@ pub const DARK: Palette = Palette {
     bg: 0x10151D,
     panel: 0x161D28,
     header: 0x1B2331,
-    header_sel: 0x1F4D3A,
+    header_sel: 0x154C48,
     grid: 0x232E40,
     strong: 0x334155,
     sel: 0x10B981,
     sel_alpha: 0.18,
-    sel_border: 0x34D399,
-    accent: 0x0D9488,
+    sel_border: 0x5EEAD4,
+    accent: 0x0F766E,
     text: 0xF1F5F9,
-    muted: 0x94A3B8,
+    muted: 0xB2C1D4,
     red: 0xF87171,
 };
 
@@ -245,6 +245,12 @@ impl Gfx {
         unsafe { self.rt().FillRectangle(&rect(x0, y0, x1, y1), self.brush(rgb, a)) };
     }
 
+    pub fn rounded(&self, bounds: [f32; 4], radius: f32, rgb: u32) {
+        let [x0, y0, x1, y1] = bounds;
+        let shape = D2D1_ROUNDED_RECT { rect: rect(x0, y0, x1, y1), radiusX: radius, radiusY: radius };
+        unsafe { self.rt().FillRoundedRectangle(&shape, self.brush(rgb, 1.0)) };
+    }
+
     pub fn frame(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32) {
         unsafe { self.rt().DrawRectangle(&rect(x0, y0, x1, y1), self.brush(rgb, 1.0), width, None) };
     }
@@ -286,6 +292,22 @@ impl Gfx {
             }
         }
     }
+    /// DirectWrite wraps long words, Korean and explicit newlines with the
+    /// same layout used for measuring the inspector's scroll extent.
+    pub fn paragraph(&self, s: &str, x: f32, y: f32, width: f32, rgb: u32) -> f32 {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&text, self.format(Font::Ui), width.max(1.0), 1_000_000.0) else { return 19.0 };
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            let h = (m.height.ceil() + 3.0).max(19.0);
+            self.rt().DrawTextLayout(D2D_POINT_2F { x, y: y + 1.0 }, &layout, self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            h
+        }
+    }
+
     /// A line drawn dashed or dotted.
     #[allow(clippy::too_many_arguments)]
     pub fn line_dashed(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32, dash: Dash) {
@@ -431,6 +453,18 @@ impl Gfx {
             } else {
                 self.rt().DrawText(&w, &format, &rect(x0, y0, x1, y1), self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             }
+        }
+    }
+
+    /// Height of formatted cell contents including hard and soft line breaks.
+    pub fn text_height(&self, s: &str, t: &TextSpec, width: f32) -> f32 {
+        let Some(format) = self.styled_format(t) else { return 0.0 };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&text, &format, width.max(1.0), 100_000.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            m.height
         }
     }
 

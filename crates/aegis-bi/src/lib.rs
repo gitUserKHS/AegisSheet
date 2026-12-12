@@ -4,6 +4,7 @@
 pub mod dashboard;
 
 use aegis_core::formula::eval::{to_number, Evaluator, R};
+use aegis_core::formula::ops;
 use aegis_core::formula::parser::Expr;
 use aegis_core::formula::registry::{register_default_provider, set_message, FunctionInfo, FunctionProvider, FunctionRegistry};
 use aegis_core::value::{ErrorCode, Value};
@@ -110,18 +111,25 @@ fn call_bi(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 return Err(val_err("values and categories ranges must have the same length"));
             }
             // Optional secondary criterion: (extra_range, extra_match) for multi-dimensional dashboard tables
+            if a.len() > 5 {
+                return Err(val_err("expected at most five arguments"));
+            }
             let extra = match (present(a, 3), present(a, 4)) {
                 (Some(er), Some(em)) => {
                     let arr = ev.array(er)?;
                     if arr.data.len() != vals.data.len() {
                         return Err(val_err("secondary criterion range must match values length"));
                     }
-                    let m = ev.scalar(em).display();
-                    Some((arr, m))
+                    let m = ev.scalar(em);
+                    if let Value::Error(err) = m {
+                        return Err(err);
+                    }
+                    Some((arr, m.display()))
                 }
-                _ => None,
+                (None, None) => None,
+                _ => return Err(val_err("extra_range and extra_match must be provided together")),
             };
-            let mut sum = 0.0;
+            let mut sum = Value::int(0);
             let mut cnt = 0usize;
             for i in 0..vals.data.len() {
                 if !matches_selection(&cats.data[i].display(), sel.as_deref()) {
@@ -132,21 +140,32 @@ fn call_bi(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                         continue;
                     }
                 }
-                if let Ok(x) = to_number(&vals.data[i]) {
-                    if x.is_finite() {
-                        sum += x;
-                        cnt += 1;
-                    }
+                let v = &vals.data[i];
+                if let Value::Error(err) = v {
+                    return Err(*err);
                 }
-            }
-            if name == "BI.FILTERED_AVG" {
-                if cnt == 0 {
-                    Ok(Value::num(0.0))
+                if v.is_empty() {
+                    continue;
+                }
+                // Preserve exact numbers and units through the same arithmetic as SUM.
+                let numeric = ops::coerce_numeric_text(v);
+                let n = if numeric.is_numeric() {
+                    numeric
+                } else if let Ok(x) = to_number(v) {
+                    Value::num(x)
                 } else {
-                    Ok(Value::num(sum / cnt as f64))
+                    continue;
+                };
+                sum = if cnt == 0 { n } else { ops::add_sub(&sum, &n, false) };
+                if let Value::Error(err) = sum {
+                    return Err(err);
                 }
+                cnt += 1;
+            }
+            if name == "BI.FILTERED_AVG" && cnt > 0 {
+                Ok(ops::mul_div(&sum, &Value::int(cnt as i64), true))
             } else {
-                Ok(Value::num(sum))
+                Ok(sum)
             }
         })(),
         "BI.FILTERED_COUNT" => (|| {
@@ -200,14 +219,14 @@ impl BiProvider {
                 ),
                 info(
                     "BI.FILTERED_SUM",
-                    "values, categories, slicer_selection, [extra_range], [extra_match]",
+                    "values, categories, slicer_selection, [extra_range, extra_match]",
                     "Sums values matching a BI slicer selection (\"*\" = all) and optional breakdown key",
                     "=BI.FILTERED_SUM({100;200;150}, {\"서울\";\"부산\";\"서울\"}, \"서울\")",
                     "filtered sum",
                 ),
                 info(
                     "BI.FILTERED_AVG",
-                    "values, categories, slicer_selection, [extra_range], [extra_match]",
+                    "values, categories, slicer_selection, [extra_range, extra_match]",
                     "Averages values matching a BI slicer selection",
                     "=BI.FILTERED_AVG({100;200;150}, {\"서울\";\"부산\";\"서울\"}, \"서울\")",
                     "filtered average",
@@ -268,6 +287,20 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     #[test]
+    fn filtered_aggregates_keep_precision_and_skip_blanks() {
+        let mut wb = Workbook::with_registry(registry_with_bi());
+        wb.set_a1("Sheet1", "A1", "2").unwrap();
+        wb.set_a1("Sheet1", "A3", "6").unwrap();
+        let eval = |f| wb.evaluate("Sheet1", f).unwrap();
+        assert_eq!(eval(r#"=BI.FILTERED_SUM({9007199254740992;1;-9007199254740992},{"a";"a";"a"},"a")"#).display(), "1");
+        assert_eq!(eval(r#"=BI.FILTERED_SUM({0.1;0.2;-0.3},{"a";"a";"a"},"a")"#).as_f64(), Some(0.0));
+        assert_eq!(eval(r#"=BI.FILTERED_SUM({0.0;1e-12},{"a";"a"},"a")"#).as_f64(), Some(1e-12));
+        assert_eq!(eval(r#"=BI.FILTERED_AVG(A1:A3,{"a";"a";"a"},"a")"#).as_f64(), Some(4.0));
+        assert!(eval(r#"=BI.FILTERED_SUM({1;2},{"a";"a"},"a",{"x";"y"})"#).is_error());
+        assert!(eval(r#"=BI.FILTERED_AVG({1;2},{"a";"a"},"a",,"x")"#).is_error());
+    }
+
+    #[test]
     fn dashboard_slicer_drives_multiple_charts_and_kpi_cards() {
         let mut wb = bi_template();
         let dash = load_dashboard(&wb, "Dashboard").unwrap();
@@ -288,7 +321,9 @@ mod tests {
         assert_eq!(dash2.kpi_cards[2].cached_value, "2건");
         assert_eq!(wb.value_a1("Dashboard", "B9").display(), "180000"); // Q1 Seoul
         assert_eq!(wb.value_a1("Dashboard", "B10").display(), "140000"); // Q2 Seoul
-        assert_eq!(wb.sheet("SalesData").unwrap().look.hidden_rows.len(), 4);
+        let sales = wb.sheet("SalesData").unwrap();
+        assert_eq!(sales.look.filtered_rows(6, &|at| sales.value(at)).len(), 4);
+        assert!(sales.look.hidden_rows.is_empty());
 
         // Multi-select slicer = ["서울", "부산"] -> comma-separated control cell works too!
         apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into(), "부산".into()]).unwrap();
@@ -299,6 +334,24 @@ mod tests {
         apply_slicer(&mut wb, "Dashboard", "region", Vec::new()).unwrap();
         assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "730,000원");
         assert!(wb.sheet("SalesData").unwrap().look.hidden_rows.is_empty());
+    }
+
+    #[test]
+    fn slicer_preserves_manual_hiding_and_other_column_filters() {
+        let mut wb = bi_template();
+        wb.sheet_mut("SalesData").unwrap().look.hidden_rows.extend([1, 4]);
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["서울".into()]).unwrap();
+        let filter = wb.sheet_mut("SalesData").unwrap().look.filter.as_mut().unwrap();
+        let other = filter.c1;
+        assert!(!filter.values.contains_key(&other));
+        filter.criteria.insert(other, ">100000".into());
+        apply_slicer(&mut wb, "Dashboard", "region", vec!["*".into()]).unwrap();
+        let look = &wb.sheet("SalesData").unwrap().look;
+        assert_eq!(look.hidden_rows.iter().copied().collect::<Vec<_>>(), [1, 4]);
+        let filter = look.filter.as_ref().unwrap();
+        assert_eq!(filter.criteria[&other], ">100000");
+        assert!(filter.values.is_empty());
+        assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "730,000원");
     }
 
     #[test]

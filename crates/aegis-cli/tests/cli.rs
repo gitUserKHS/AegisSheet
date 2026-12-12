@@ -51,6 +51,14 @@ fn book(d: &Dir, name: &str, script: &str) -> String {
 const BASE: &str = "[Data]\nA1: Item\nB1: Qty\nA2: pen\nB2: 3\nA3: ink\nB3: 5\nC2: =B2*10\n";
 
 #[test]
+fn help_aliases_show_usage_without_a_value() {
+    let usage = ok(&["help"]);
+    assert!(!usage.is_empty());
+    assert_eq!(ok(&["--help"]), usage);
+    assert_eq!(ok(&["-h"]), usage);
+}
+
+#[test]
 fn stata_output_after_reverting_a_saved_edit() {
     let d = Dir::new("stata-save");
     let input = book(&d, "input", "[Data]\nA1: x\nA2: 1\n");
