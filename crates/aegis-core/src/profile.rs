@@ -394,7 +394,8 @@ pub fn has_whole_column_ref(formula: &str) -> bool {
         while l > 0 && b[l - 1].is_ascii_alphabetic() {
             l -= 1;
         }
-        let left_ok = l < i && (l == 0 || !(b[l - 1].is_ascii_alphanumeric() || b[l - 1] == b'_' || b[l - 1] == b'.')) || (l > 0 && b[l - 1] == b'$' && l < i);
+        let left_ok = l < i && (l == 0 || !(b[l - 1].is_ascii_alphanumeric() || b[l - 1] >= 0x80 || b[l - 1] == b'_' || b[l - 1] == b'.'))
+            || (l > 0 && b[l - 1] == b'$' && l < i);
         let mut r = i + 1;
         if r < b.len() && b[r] == b'$' {
             r += 1;
@@ -403,7 +404,7 @@ pub fn has_whole_column_ref(formula: &str) -> bool {
         while r < b.len() && b[r].is_ascii_alphabetic() {
             r += 1;
         }
-        let right_ok = r > start && r - start <= 3 && (r == b.len() || !(b[r].is_ascii_alphanumeric() || b[r] == b'_' || b[r] == b'('));
+        let right_ok = r > start && r - start <= 3 && (r == b.len() || !(b[r].is_ascii_alphanumeric() || b[r] >= 0x80 || b[r] == b'_' || b[r] == b'('));
         if left_ok && right_ok && i - l <= 3 {
             return true;
         }

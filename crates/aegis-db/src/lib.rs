@@ -2,6 +2,7 @@
 //! `aegis-core`'s [`FunctionRegistry`] and exposes relational tables, PK/FK integrity checking,
 //! saved queries, draft-branch writes, shared input forms and pivot/chart reports.
 
+mod access_fn;
 pub mod compat;
 pub mod engine;
 pub mod import;

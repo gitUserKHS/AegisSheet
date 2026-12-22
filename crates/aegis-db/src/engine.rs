@@ -6,6 +6,7 @@
 
 use crate::compat::{self, Translated};
 use crate::schema::{DbSchema, TableDef};
+use aegis_core::formula::numfmt::format_pattern;
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
 use aegis_core::workbook::{Sheet, Workbook};
 use aegis_core::{Decimal128, StrongType};
@@ -377,7 +378,7 @@ impl Aggregate<Vec<Sql>, Sql> for Collect {
     }
 }
 
-fn number_of(v: &Sql) -> Option<f64> {
+pub(crate) fn number_of(v: &Sql) -> Option<f64> {
     match v {
         Sql::Integer(i) => Some(*i as f64),
         Sql::Real(x) => Some(*x),
@@ -387,7 +388,7 @@ fn number_of(v: &Sql) -> Option<f64> {
     }
 }
 
-fn text_of(v: &Sql) -> String {
+pub(crate) fn text_of(v: &Sql) -> String {
     match v {
         Sql::Null => String::new(),
         Sql::Integer(i) => i.to_string(),
@@ -397,57 +398,53 @@ fn text_of(v: &Sql) -> String {
     }
 }
 
-/// Access `Format(value, "pattern")` for the common numeric and date patterns.
+/// Access `Format(value, "pattern")`: named formats, then the patterns cells use.
 fn format_value(v: &Sql, pattern: &str) -> Sql {
-    let lower = pattern.to_ascii_lowercase();
-    if let Sql::Text(s) = v {
-        if let Value::Date(d) = parse_input(s) {
-            if lower.contains(['y', 'm', 'd']) {
-                let out = lower
-                    .replace("yyyy", &format!("{:04}", d.year))
-                    .replace("yy", &format!("{:02}", d.year.rem_euclid(100)))
-                    .replace("mm", &format!("{:02}", d.month))
-                    .replace("dd", &format!("{:02}", d.day))
-                    .replace('m', &d.month.to_string())
-                    .replace('d', &d.day.to_string());
-                return Sql::Text(out);
-            }
-        }
-    }
-    let Some(mut x) = number_of(v) else { return v.clone() };
-    let percent = pattern.contains('%') || lower == "percent";
-    if percent {
-        x *= 100.0;
-    }
-    let (decimals, grouped) = match lower.as_str() {
-        "fixed" | "percent" => (2, false),
-        "standard" | "currency" => (2, true),
-        "general number" => return Sql::Text(x.to_string()),
-        _ => (pattern.split_once('.').map_or(0, |(_, f)| f.chars().filter(|c| matches!(c, '0' | '#')).count()).min(15), pattern.contains(',')),
+    let lower = pattern.trim().to_ascii_lowercase();
+    let date = match v {
+        Sql::Text(s) => aegis_core::date::IsoDate::parse_loose(s),
+        _ => None,
     };
-    let mut out = format!("{x:.decimals$}");
-    if grouped {
-        let (sign, rest) = out.strip_prefix('-').map_or(("", out.as_str()), |r| ("-", r));
-        let (whole, fraction) = rest.split_once('.').map_or((rest, None), |(a, b)| (a, Some(b)));
-        let mut with = String::new();
-        for (i, c) in whole.chars().enumerate() {
-            if i > 0 && (whole.len() - i) % 3 == 0 {
-                with.push(',');
-            }
-            with.push(c);
+    let named = match lower.as_str() {
+        "general number" => return number_of(v).map_or_else(|| v.clone(), |x| Sql::Text(x.to_string())),
+        "general date" => return Sql::Text(text_of(v)),
+        "yes/no" | "true/false" | "on/off" => {
+            let (yes, no) = lower.split_once('/').unwrap_or_default();
+            let word = if number_of(v).is_some_and(|x| x != 0.0) { yes } else { no };
+            return Sql::Text(word[..1].to_uppercase() + &word[1..]);
         }
-        out = match fraction {
-            Some(f) => format!("{sign}{with}.{f}"),
-            None => format!("{sign}{with}"),
-        };
+        ">" => return Sql::Text(text_of(v).to_uppercase()),
+        "<" => return Sql::Text(text_of(v).to_lowercase()),
+        "fixed" => "0.00",
+        "percent" => "0.00%",
+        "standard" | "currency" => "#,##0.00",
+        "scientific" => "0.00E+00",
+        "short date" | "medium date" => "yyyy-mm-dd",
+        "long date" => "yyyy\"년\" m\"월\" d\"일\"",
+        "short time" | "medium time" => "hh:mm",
+        "long time" => "hh:mm:ss",
+        _ => pattern,
+    };
+    if let Some(d) = date {
+        // Access writes minutes as n and the quarter as q
+        let mut out = String::new();
+        let mut quoted = false;
+        for c in named.chars() {
+            quoted ^= c == '"';
+            match c {
+                'n' | 'N' if !quoted => out.push('m'),
+                'q' | 'Q' if !quoted => out.push_str(&format!("\"{}\"", d.month.div_ceil(3))),
+                c => out.push(c),
+            }
+        }
+        return Sql::Text(format_pattern(&Value::Date(d), &out));
     }
-    if percent {
-        out.push('%');
-    }
-    Sql::Text(out)
+    let Some(x) = number_of(v) else { return v.clone() };
+    Sql::Text(format_pattern(&Value::num(x), named))
 }
 
 fn register_functions(c: &Connection) -> rusqlite::Result<()> {
+    crate::access_fn::register(c)?;
     c.create_collation(DECIMAL_COLLATION, compare_decimal_text)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     c.create_window_function("sum", 1, flags, ExactSum { average: false })?;
@@ -529,6 +526,8 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
 pub struct Engine {
     conn: Connection,
     pub tables: Vec<EngineTable>,
+    /// lower-case names of the columns that hold dates
+    dates: HashSet<String>,
     cells: u64,
 }
 
@@ -546,7 +545,7 @@ impl Engine {
             conn.set_limit(limit, value).map_err(err)?;
         }
         register_functions(&conn).map_err(err)?;
-        Ok(Engine { conn, tables: Vec::new(), cells: 0 })
+        Ok(Engine { conn, tables: Vec::new(), dates: HashSet::new(), cells: 0 })
     }
 
     fn charge(&mut self, rows: u64, cols: usize) -> Result<(), String> {
@@ -574,6 +573,11 @@ impl Engine {
             let mut values = (layout.first_row..rows).map(|r| sheet.value(CellCoord::new(r, c.col))).filter(|v| !v.is_empty()).peekable();
             if values.peek().is_some() && values.all(|v| matches!(v, Value::Bool(_))) {
                 c.ty = StrongType::Bool;
+            }
+        }
+        for c in layout.columns.iter().filter(|c| !c.encrypted) {
+            if c.ty == StrongType::IsoDate || (layout.first_row..rows).any(|r| matches!(sheet.value(CellCoord::new(r, c.col)), Value::Date(_))) {
+                self.dates.insert(c.name.to_lowercase());
             }
         }
         let mut declarations = Vec::new();
@@ -657,9 +661,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Access SQL as SQLite SQL, with the knowledge of which columns hold dates.
+    pub fn translate(&self, sql: &str) -> Result<Translated, String> {
+        let mut dates = self.dates.clone();
+        dates.extend(compat::date_aliases(sql, &self.dates)?);
+        compat::translate_with(sql, &dates)
+    }
+
     /// A saved query usable by name inside other queries.
-    pub fn create_view(&self, name: &str, sql: &str) -> Result<(), String> {
-        let translated = compat::translate(sql)?;
+    pub fn create_view(&mut self, name: &str, sql: &str) -> Result<(), String> {
+        self.dates.extend(compat::date_aliases(sql, &self.dates)?);
+        let translated = self.translate(sql)?;
         let body = translated.sql.trim().trim_end_matches(';').to_string();
         self.conn.execute_batch(&format!("CREATE VIEW {} AS {body}", quote(name))).map_err(err)
     }
@@ -699,7 +711,7 @@ impl Engine {
             return Err("this query changes data: run it as an action query".into());
         }
         let (columns, decimal_columns): (Vec<_>, Vec<_>) =
-            statement.columns().iter().map(|c| (c.name().to_string(), c.decl_type() == Some(DECIMAL_TEXT))).unzip();
+            statement.columns().iter().map(|c| (compat::heading(c.name()), c.decl_type() == Some(DECIMAL_TEXT))).unzip();
         Engine::bind(&mut statement, parameters, true)?;
         let mut rows = Vec::new();
         let mut found = statement.raw_query();

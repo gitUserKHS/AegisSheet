@@ -765,7 +765,9 @@ impl Gatekeeper {
             if text.starts_with('=') {
                 if let Some((reads, calls)) = self.wb.formula_footprint(&p.sheet, text) {
                     let permitted = reads.iter().all(|(sh, c0, c1)| tok.allows_sheet(sh) && self.wb.sheet(sh).is_none_or_clean(*c0, *c1))
-                        && (tok.allow_wasm || !calls.iter().any(|c| c == "WASM" || c.starts_with("WASM.")));
+                        && (tok.allow_wasm || !calls.iter().any(|c| c == "WASM" || c.starts_with("WASM.")))
+                        // an address made from text could name a sheet outside the scope
+                        && (tok.allowed_sheets.is_empty() || !calls.iter().any(|c| c == "INDIRECT"));
                     if !permitted {
                         return Err("Formula uses a restricted dependency or capability".into());
                     }
@@ -776,6 +778,13 @@ impl Gatekeeper {
             overlay.insert((name, p.at), st);
         }
         Ok(overlay)
+    }
+
+    /// A token limited to some sheets must not steer an existing INDIRECT formula to another
+    /// sheet by changing the text it takes its address from.
+    fn moves_an_indirect_reference(&self, tok: &CapabilityToken, rep: &DiffReport) -> bool {
+        let indirect = |d: &DiffEntry| self.wb.formula_footprint(&d.sheet, &d.after.raw_input).is_some_and(|f| f.1.iter().any(|c| c == "INDIRECT"));
+        !tok.allowed_sheets.is_empty() && rep.direct.iter().chain(&rep.cascaded).any(|d| d.after.raw_input.starts_with('=') && indirect(d))
     }
 
     /// Drops out-of-scope entries and masks encrypted columns.
@@ -808,6 +817,10 @@ impl Gatekeeper {
             }
         };
         let mut rep = self.wb.simulate_overlay(&overlay, label);
+        if self.moves_an_indirect_reference(tok, &rep) {
+            self.log(tok, "simulate_proposal", "dry-run", INDIRECT_REFUSED, false, rationale);
+            return failure(INDIRECT_REFUSED);
+        }
         self.redact_diff(tok, &mut rep);
         let cyc = if rep.has_cycle { " [CYCLE_DETECTED]" } else { "" };
         self.log(
@@ -854,6 +867,9 @@ impl Gatekeeper {
             Err(e) => return fail(self, &name, &e),
         };
         let sim = self.wb.simulate_overlay(&overlay, &name);
+        if self.moves_an_indirect_reference(tok, &sim) {
+            return fail(self, &name, INDIRECT_REFUSED);
+        }
         if let Some(d) = sim.direct.iter().chain(&sim.cascaded).find(|d| d.after.value.error() == Some(aegis_core::ErrorCode::Cycle)) {
             return fail(self, &name, &format!("Atomic rollback: proposed patch introduces circular dependency at {}!{}", d.sheet, d.at.to_a1()));
         }
@@ -1272,6 +1288,8 @@ impl Gatekeeper {
 }
 
 /// `Atomic rollback at patch[0]` keeps its case; `patch[0]` alone starts with a capital.
+const INDIRECT_REFUSED: &str = "The change moves an INDIRECT reference, which a token limited to some sheets may not do";
+
 fn capitalize(e: &str) -> String {
     match e.strip_prefix("patch[") {
         Some(rest) => format!("Patch[{rest}"),

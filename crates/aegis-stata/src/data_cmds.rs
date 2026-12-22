@@ -463,6 +463,7 @@ pub fn set(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             if n > MAX_OBS || n.saturating_mul(ctx.s.data.vars.len().max(1)) > 5_000_000 {
                 return Err("too many observations".into());
             }
+            let before = ctx.s.data.n;
             for v in &mut ctx.s.data.vars {
                 match &mut v.data {
                     Column::Num(x) => x.resize(n, f64::NAN),
@@ -474,7 +475,7 @@ pub fn set(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             if ctx.s.data.vars.is_empty() {
                 ctx.s.source = None;
             }
-            ctx.print(&format!("number of observations (_N) was {n}"));
+            ctx.print(&format!("number of observations (_N) was {before}, now {n}"));
             Ok(())
         }
         Some("seed") => {
@@ -1279,6 +1280,79 @@ pub fn label(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 
 fn target(c: &Command) -> Result<&str, String> {
     c.option("generate", 1).filter(|s| !s.is_empty()).ok_or_else(|| format!("{} needs generate(newvar)", c.name))
+}
+
+/// `input x str10 name` followed by data lines and `end`.
+pub fn input(ctx: &mut Ctx, text: &str) -> Result<(), String> {
+    if !ctx.s.data.is_empty() {
+        return Err("input needs empty memory: use 'clear' first".into());
+    }
+    let mut lines = text.lines();
+    let mut columns: Vec<(String, bool)> = Vec::new();
+    let mut string = false;
+    for word in lines.next().unwrap_or("").split_whitespace() {
+        let kind = word.strip_prefix("str").is_some_and(|w| w == "L" || (!w.is_empty() && w.chars().all(|c| c.is_ascii_digit())));
+        if kind {
+            string = true;
+        } else if !matches!(word, "byte" | "int" | "long" | "float" | "double") {
+            valid_name(word)?;
+            columns.push((word.to_string(), std::mem::take(&mut string)));
+        }
+    }
+    if columns.is_empty() {
+        return Err("input needs variable names".into());
+    }
+    let mut data: Vec<Column> = columns.iter().map(|c| if c.1 { Column::Str(Vec::new()) } else { Column::Num(Vec::new()) }).collect();
+    let mut n = 0;
+    for line in lines {
+        let words = script::words(line);
+        if words.len() != columns.len() {
+            return Err(format!("input: '{line}' has {} values for {} variables", words.len(), columns.len()));
+        }
+        n += 1;
+        if n > MAX_OBS {
+            return Err("too many observations".into());
+        }
+        for (w, (c, (name, _))) in words.iter().zip(data.iter_mut().zip(&columns)) {
+            match c {
+                Column::Str(v) => v.push(script::unquote(w)),
+                Column::Num(v) => {
+                    let missing = w == "." || (w.len() == 2 && w.starts_with('.') && w.ends_with(|c: char| c.is_ascii_lowercase()));
+                    v.push(if missing { f64::NAN } else { w.parse().map_err(|_| format!("input: '{w}' is not a number for {name}"))? });
+                }
+            }
+        }
+    }
+    ctx.s.source = None;
+    for ((name, _), c) in columns.iter().zip(data) {
+        ctx.s.data.add(Variable::new(name, c))?;
+    }
+    ctx.print(&format!("({n} observations read)"));
+    Ok(())
+}
+
+/// `xtile new = variable, nquantiles(4)`: the quantile group of every observation.
+pub fn xtile(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[("nquantiles", 1), ("nq", 2)])?;
+    let (_, name, expression) = assignment(&c.body)?;
+    valid_name(name)?;
+    let name = name.to_string();
+    let n: usize = match c.option("nquantiles", 1) {
+        Some(k) => k.parse().ok().filter(|k| (2..=1000).contains(k)).ok_or("nquantiles() must be between 2 and 1000")?,
+        None => 2,
+    };
+    let rows = ctx.selection(c)?;
+    let values = evaluate_rows(ctx, expression, &rows)?.iter().map(Val::num).collect::<Result<Vec<f64>, _>>()?;
+    let sorted = sorted_present(values.iter().copied());
+    let cuts: Vec<f64> = (1..n).map(|k| percentile(&sorted, 100.0 * k as f64 / n as f64)).collect();
+    let mut out = vec![f64::NAN; ctx.s.data.n];
+    for (&row, x) in rows.iter().zip(values) {
+        if !x.is_nan() {
+            out[row] = 1.0 + cuts.partition_point(|cut| *cut < x) as f64;
+        }
+    }
+    ctx.s.data.add(Variable::new(&name, Column::Num(out)))?;
+    Ok(())
 }
 
 pub fn encode(ctx: &mut Ctx, c: &Command) -> Result<(), String> {

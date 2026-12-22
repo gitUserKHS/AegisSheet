@@ -1,23 +1,30 @@
 //! A small SQL dialect over sheets (ported from the C++ engine, same results and messages):
 //!
-//! `SELECT cols | * | SUM/AVG/MIN/MAX/COUNT(col) | COUNT(*) [AS alias]
+//! `SELECT [DISTINCT] cols | * | SUM/AVG/MIN/MAX/COUNT([DISTINCT] col) | COUNT(*) [AS alias]
 //!  FROM Sheet [alias] [[INNER|LEFT [OUTER]] JOIN Sheet [alias] ON a.x = b.y]...
-//!  [WHERE cond] [GROUP BY cols] [ORDER BY col [ASC|DESC], ...] [LIMIT n] [OFFSET n]`
+//!  [WHERE cond] [GROUP BY cols] [HAVING cond] [ORDER BY col | aggregate | position [ASC|DESC], ...]
+//!  [LIMIT n] [OFFSET n]`
 //!
-//! Conditions: comparisons (`= != <> < <= > >=`) against literals or columns, `LIKE` (`%`, `_`,
-//! case-insensitive), `IS [NOT] NULL`, `ISNUMERIC(col)`, `TRY_CAST(col AS NUMBER)` /
-//! `TO_NUMBER(col)` on the left side, `AND`, `OR`, `NOT` and parentheses.
+//! Conditions: comparisons (`= != <> < <= > >=`) against literals or columns, `[NOT] IN (...)`,
+//! `[NOT] BETWEEN a AND b`, `[NOT] LIKE` (`%`, `_`, case-insensitive), `IS [NOT] NULL`,
+//! `ISNUMERIC(col)`, `TRY_CAST(col AS NUMBER)` / `TO_NUMBER(col)` on the left side, `AND`, `OR`,
+//! `NOT` and parentheses. A date column is compared with text such as `'2026-03-15'` as a date.
+//!
+//! Names may use any letters (`매출`); names with spaces or keywords are written `"Unit Price"`,
+//! `[Unit Price]` or `` `Unit Price` ``. When a sheet still has the default column names (A, B,
+//! ...) and the query uses other names, the first row is read as the header.
 //!
 //! A sheet is a table whose column names are the column schema names; every row with a value is
 //! a record. Sums of integers and decimals are exact (Decimal128). Encrypted columns: values can
 //! be masked, and predicates, joins, grouping, sorting and aggregates on them are refused.
 
+use crate::date::IsoDate;
 use crate::history::AuditMeta;
-use crate::value::{CellCoord, StrongType, Value};
+use crate::value::{col_name, CellCoord, StrongType, Value};
 use crate::workbook::{ColumnSchema, Sheet, Workbook};
 use crate::{Decimal128, Unit};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -91,6 +98,15 @@ fn tok(kind: Tk, text: impl Into<String>) -> Tok {
     Tok { kind, upper: text.to_ascii_uppercase(), text }
 }
 
+/// A quoted name: never a keyword.
+fn quoted(text: String) -> Tok {
+    Tok { kind: Tk::Ident, upper: format!("\"{}", text.to_uppercase()), text }
+}
+
+fn word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -121,7 +137,15 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             if !closed {
                 return Err("Unterminated SQL string literal".into());
             }
-            out.push(tok(if c == b'\'' { Tk::Str } else { Tk::Ident }, String::from_utf8_lossy(&s).into_owned()));
+            let s = String::from_utf8_lossy(&s).into_owned();
+            out.push(if c == b'\'' { tok(Tk::Str, s) } else { quoted(s) });
+            continue;
+        }
+        if c == b'[' || c == b'`' {
+            let close = if c == b'[' { ']' } else { '`' };
+            let end = src[i + 1..].find(close).ok_or("Unterminated SQL column name")?;
+            out.push(quoted(src[i + 1..i + 1 + end].to_string()));
+            i += end + 2;
             continue;
         }
         if c.is_ascii_digit() || (c == b'-' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
@@ -132,12 +156,25 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 dot |= b[i] == b'.';
                 i += 1;
             }
+            // a name that starts with digits: `2026매출`
+            if !dot && c != b'-' && i < b.len() && word_byte(b[i]) {
+                while i < b.len() && word_byte(b[i]) {
+                    i += 1;
+                }
+                out.push(tok(Tk::Ident, &src[start..i]));
+                continue;
+            }
             out.push(tok(Tk::Num, &src[start..i]));
             continue;
         }
-        if c.is_ascii_alphabetic() || c == b'_' {
+        // full-width spaces (typed with a Korean input method) separate words too
+        if let Some(ch) = src[i..].chars().next().filter(|ch| !ch.is_ascii() && ch.is_whitespace()) {
+            i += ch.len_utf8();
+            continue;
+        }
+        if word_byte(c) {
             let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            while i < b.len() && word_byte(b[i]) {
                 i += 1;
             }
             out.push(tok(Tk::Ident, &src[start..i]));
@@ -192,6 +229,7 @@ impl ColRef {
 struct SelectItem {
     star: bool,
     agg: String,
+    distinct: bool,
     count_star: bool,
     col: ColRef,
     alias: String,
@@ -228,19 +266,25 @@ enum Cond {
     Or(Box<Cond>, Box<Cond>),
     Not(Box<Cond>),
     Cmp { lhs: ColRef, try_num: bool, op: CmpOp, rhs: Rhs },
-    Like { lhs: ColRef, pattern: String },
+    Like { lhs: ColRef, pattern: String, not: bool },
+    In { lhs: ColRef, try_num: bool, list: Vec<Value>, not: bool },
+    Between { lhs: ColRef, try_num: bool, lo: Rhs, hi: Rhs, not: bool },
     IsNull { lhs: ColRef, try_num: bool, not: bool },
     IsNumeric(ColRef),
 }
 
 #[derive(Debug, Default)]
 struct Query {
+    distinct: bool,
     items: Vec<SelectItem>,
+    /// aggregates used only by HAVING and ORDER BY, named by `hidden_name`
+    hidden: Vec<SelectItem>,
     from: String,
     from_alias: String,
     joins: Vec<Join>,
     filter: Option<Cond>,
     group_by: Vec<ColRef>,
+    having: Option<Cond>,
     order_by: Vec<(ColRef, bool)>,
     limit: Option<u64>,
     offset: u64,
@@ -254,10 +298,18 @@ struct Parser {
     pos: usize,
     nesting: usize,
     terms: usize,
+    /// aggregates may stand where a column does (HAVING, ORDER BY)
+    allow_agg: bool,
+    hidden: Vec<SelectItem>,
+}
+
+/// Internal column name of the n-th hidden aggregate.
+fn hidden_name(n: usize) -> String {
+    format!("\u{1}{n}")
 }
 
 fn is_clause_kw(up: &str) -> bool {
-    matches!(up, "FROM" | "WHERE" | "JOIN" | "INNER" | "LEFT" | "GROUP" | "ORDER" | "LIMIT" | "OFFSET")
+    matches!(up, "FROM" | "WHERE" | "JOIN" | "INNER" | "LEFT" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET")
 }
 
 type PResult<T> = Result<T, String>;
@@ -295,7 +347,37 @@ impl Parser {
         Ok(self.advance().text)
     }
 
+    /// `SUM(col)`, `COUNT(*)`, `COUNT(DISTINCT col)`
+    fn aggregate(&mut self) -> PResult<SelectItem> {
+        let mut item = SelectItem::default();
+        let f = self.advance().upper;
+        if !matches!(f.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
+            return Err(format!("Unsupported SQL aggregate function: {f}"));
+        }
+        self.advance();
+        if f == "COUNT" && self.kind() == Tk::Star {
+            self.advance();
+            item.count_star = true;
+        } else {
+            item.distinct = !matches!(self.peek(1).kind, Tk::RParen | Tk::Dot) && self.kw("DISTINCT");
+            let agg = std::mem::replace(&mut self.allow_agg, false);
+            item.col = self.col_ref()?;
+            self.allow_agg = agg;
+        }
+        if self.kind() != Tk::RParen {
+            return Err("Expected ')' after aggregate argument".into());
+        }
+        self.advance();
+        item.agg = f;
+        Ok(item)
+    }
+
     fn col_ref(&mut self) -> PResult<ColRef> {
+        if self.allow_agg && self.kind() == Tk::Ident && self.peek(1).kind == Tk::LParen {
+            let item = self.aggregate()?;
+            self.hidden.push(item);
+            return Ok(ColRef { table: String::new(), col: hidden_name(self.hidden.len() - 1) });
+        }
         if self.kind() != Tk::Ident {
             return Err(format!("Expected column identifier, got '{}'", self.peek(0).text));
         }
@@ -338,29 +420,14 @@ impl Parser {
         if !self.kw("SELECT") {
             return Err("SQL query must start with SELECT".into());
         }
-        let mut q = Query::default();
+        let mut q = Query { distinct: !matches!(self.peek(1).kind, Tk::Comma | Tk::Dot) && self.kw("DISTINCT"), ..Default::default() };
         loop {
             let mut item = SelectItem::default();
             if self.kind() == Tk::Star {
                 self.advance();
                 item.star = true;
             } else if self.kind() == Tk::Ident && self.peek(1).kind == Tk::LParen {
-                let f = self.advance().upper;
-                if !matches!(f.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
-                    return Err(format!("Unsupported SQL aggregate function: {f}"));
-                }
-                self.advance();
-                if f == "COUNT" && self.kind() == Tk::Star {
-                    self.advance();
-                    item.count_star = true;
-                } else {
-                    item.col = self.col_ref()?;
-                }
-                if self.kind() != Tk::RParen {
-                    return Err("Expected ')' after aggregate argument".into());
-                }
-                self.advance();
-                item.agg = f;
+                item = self.aggregate()?;
             } else {
                 item.col = self.col_ref()?;
             }
@@ -420,12 +487,29 @@ impl Parser {
                 self.advance();
             }
         }
+        self.allow_agg = true;
+        if self.kw("HAVING") {
+            q.having = Some(self.or()?);
+        }
         if self.kw("ORDER") {
             if !self.kw("BY") {
                 return Err("Expected BY after ORDER".into());
             }
             loop {
-                let c = self.col_ref()?;
+                let c = if self.kind() == Tk::Num {
+                    // position in the SELECT list
+                    let n = self.count("ORDER BY")?;
+                    let item = n.checked_sub(1).and_then(|k| q.items.get(k as usize)).filter(|it| !it.star);
+                    let item = item.ok_or_else(|| format!("ORDER BY position {n} is not in the SELECT list"))?;
+                    if item.agg.is_empty() {
+                        item.col.clone()
+                    } else {
+                        self.hidden.push(item.clone());
+                        ColRef { table: String::new(), col: hidden_name(self.hidden.len() - 1) }
+                    }
+                } else {
+                    self.col_ref()?
+                };
                 let desc = if self.kw("DESC") {
                     true
                 } else {
@@ -451,6 +535,7 @@ impl Parser {
         if self.kind() != Tk::End {
             return Err(format!("Unexpected SQL token: '{}'", self.peek(0).text));
         }
+        q.hidden = self.hidden;
         Ok(q)
     }
 
@@ -551,11 +636,43 @@ impl Parser {
             }
             return Ok(Cond::IsNull { lhs: col, try_num, not });
         }
+        let not = self.kw("NOT");
         if self.kw("LIKE") {
             if self.kind() != Tk::Str {
                 return Err("Expected string pattern after LIKE".into());
             }
-            return Ok(Cond::Like { lhs: col, pattern: self.advance().text });
+            return Ok(Cond::Like { lhs: col, pattern: self.advance().text, not });
+        }
+        if self.kw("BETWEEN") {
+            let lo = self.operand()?;
+            if !self.kw("AND") {
+                return Err("Expected AND in BETWEEN".into());
+            }
+            let hi = self.operand()?;
+            return Ok(Cond::Between { lhs: col, try_num, lo, hi, not });
+        }
+        if self.kw("IN") {
+            if self.kind() != Tk::LParen {
+                return Err("Expected '(' after IN".into());
+            }
+            let mut list = Vec::new();
+            loop {
+                self.advance();
+                match self.operand()? {
+                    Rhs::Lit(v) => list.push(v),
+                    Rhs::Col(c) => return Err(format!("IN accepts only literal values, not column {}", c.full_name())),
+                }
+                match self.kind() {
+                    Tk::Comma => {}
+                    Tk::RParen => break,
+                    _ => return Err("Expected ',' or ')' in IN list".into()),
+                }
+            }
+            self.advance();
+            return Ok(Cond::In { lhs: col, try_num, list, not });
+        }
+        if not {
+            return Err("Expected LIKE, IN or BETWEEN after NOT".into());
         }
         let op = match self.kind() {
             Tk::Eq => CmpOp::Eq,
@@ -567,7 +684,13 @@ impl Parser {
             _ => return Err(format!("Expected comparison operator after '{}'", col.full_name())),
         };
         self.advance();
-        let rhs = match self.kind() {
+        let rhs = self.operand()?;
+        Ok(Cond::Cmp { lhs: col, try_num, op, rhs })
+    }
+
+    /// A literal or a column on the right side of a comparison.
+    fn operand(&mut self) -> PResult<Rhs> {
+        Ok(match self.kind() {
             Tk::Str => Rhs::Lit(Value::text(self.advance().text)),
             Tk::Num => {
                 let n = self.advance().text;
@@ -583,8 +706,7 @@ impl Parser {
             Tk::Ident if matches!(self.peek(0).upper.as_str(), "TRUE" | "FALSE") => Rhs::Lit(Value::Bool(self.advance().upper == "TRUE")),
             Tk::Ident => Rhs::Col(self.col_ref()?),
             _ => return Err("Expected literal or column in WHERE comparison".into()),
-        };
-        Ok(Cond::Cmp { lhs: col, try_num, op, rhs })
+        })
     }
 }
 
@@ -627,16 +749,16 @@ fn resolve(schema: &[Field], r: &ColRef) -> Result<usize, String> {
     found.ok_or_else(|| format!("Unknown SQL column reference: {}", r.full_name()))
 }
 
-/// `%` and `_` wildcards, ASCII case-insensitive (bytes, as the C++ matcher).
+/// `%` and `_` (one character) wildcards, ASCII case-insensitive.
 pub fn like(text: &str, pat: &str) -> bool {
-    let (t, p) = (text.as_bytes(), pat.as_bytes());
+    let (t, p): (Vec<char>, Vec<char>) = (text.chars().collect(), pat.chars().collect());
     let (mut ti, mut pi) = (0, 0);
     let (mut star, mut mark) = (None, 0);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'_' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+        if pi < p.len() && (p[pi] == '_' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             ti += 1;
             pi += 1;
-        } else if pi < p.len() && p[pi] == b'%' {
+        } else if pi < p.len() && p[pi] == '%' {
             star = Some(pi);
             pi += 1;
             mark = ti;
@@ -648,7 +770,7 @@ pub fn like(text: &str, pat: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'%' {
+    while pi < p.len() && p[pi] == '%' {
         pi += 1;
     }
     pi == p.len()
@@ -698,6 +820,53 @@ pub fn compare(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+/// Strict total order for sorting (`compare` treats nearly equal numbers as equal, which is not
+/// transitive).
+fn sort_compare(a: &Value, b: &Value) -> Ordering {
+    if rank(a) != 5 || rank(b) != 5 {
+        return compare(a, b);
+    }
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0) + 0.0;
+    let exact = |v: &Value| !matches!(v, Value::Double(..));
+    num(a).total_cmp(&num(b)).then_with(|| if exact(a) && exact(b) { a.as_decimal().cmp(&b.as_decimal()) } else { exact(b).cmp(&exact(a)) })
+}
+
+/// One comparison of a condition; blanks and errors never match.
+fn matches_op(lv: &Value, op: CmpOp, rv: &Value) -> bool {
+    if lv.is_empty() || rv.is_empty() || lv.is_error() || rv.is_error() {
+        return false;
+    }
+    // a date column against '2026-03-15'
+    let (mut l, mut r) = (lv, rv);
+    let parsed;
+    match (lv, rv) {
+        (Value::Date(_), Value::Text(t)) => {
+            let Some(d) = IsoDate::parse_loose(t) else { return false };
+            parsed = Value::Date(d);
+            r = &parsed;
+        }
+        (Value::Text(t), Value::Date(_)) => {
+            let Some(d) = IsoDate::parse_loose(t) else { return false };
+            parsed = Value::Date(d);
+            l = &parsed;
+        }
+        _ => {}
+    }
+    // never compare text footnotes against numbers (or dates against non-dates)
+    if l.is_numeric() != r.is_numeric() || matches!(l, Value::Date(_)) != matches!(r, Value::Date(_)) {
+        return false;
+    }
+    let o = compare(l, r);
+    match op {
+        CmpOp::Eq => o == Ordering::Equal,
+        CmpOp::Ne => o != Ordering::Equal,
+        CmpOp::Lt => o == Ordering::Less,
+        CmpOp::Le => o != Ordering::Greater,
+        CmpOp::Gt => o == Ordering::Greater,
+        CmpOp::Ge => o != Ordering::Less,
+    }
+}
+
 fn try_number(v: &Value) -> Value {
     if v.is_numeric() {
         return v.clone();
@@ -735,6 +904,18 @@ impl Ctx<'_> {
         Ok(i)
     }
 
+    fn left(&self, c: &ColRef, try_num: bool, row: &[Value]) -> Result<Value, String> {
+        let v = &row[self.col(c)?];
+        Ok(if try_num { try_number(v) } else { v.clone() })
+    }
+
+    fn right(&self, r: &Rhs, row: &[Value]) -> Result<Value, String> {
+        Ok(match r {
+            Rhs::Lit(v) => v.clone(),
+            Rhs::Col(c) => row[self.col(c)?].clone(),
+        })
+    }
+
     fn eval(&self, c: &Cond, row: &[Value]) -> Result<bool, String> {
         Ok(match c {
             Cond::And(a, b) => self.eval(a, row)? && self.eval(b, row)?,
@@ -746,33 +927,19 @@ impl Ctx<'_> {
                 empty != *not
             }
             Cond::IsNumeric(lhs) => row[self.col(lhs)?].is_numeric(),
-            Cond::Like { lhs, pattern } => {
+            Cond::Like { lhs, pattern, not } => {
                 let v = &row[self.col(lhs)?];
-                !v.is_empty() && like(&raw_text(v), pattern)
+                !v.is_empty() && like(&raw_text(v), pattern) != *not
             }
-            Cond::Cmp { lhs, try_num, op, rhs } => {
-                let raw = &row[self.col(lhs)?];
-                let lv = if *try_num { try_number(raw) } else { raw.clone() };
-                let rv = match rhs {
-                    Rhs::Lit(v) => v.clone(),
-                    Rhs::Col(r) => row[self.col(r)?].clone(),
-                };
-                if lv.is_empty() || rv.is_empty() || lv.is_error() || rv.is_error() {
-                    return Ok(false);
-                }
-                // never compare text footnotes against numbers (or dates against non-dates)
-                if lv.is_numeric() != rv.is_numeric() || matches!(lv, Value::Date(_)) != matches!(rv, Value::Date(_)) {
-                    return Ok(false);
-                }
-                let o = compare(&lv, &rv);
-                match op {
-                    CmpOp::Eq => o == Ordering::Equal,
-                    CmpOp::Ne => o != Ordering::Equal,
-                    CmpOp::Lt => o == Ordering::Less,
-                    CmpOp::Le => o != Ordering::Greater,
-                    CmpOp::Gt => o == Ordering::Greater,
-                    CmpOp::Ge => o != Ordering::Less,
-                }
+            Cond::Cmp { lhs, try_num, op, rhs } => matches_op(&self.left(lhs, *try_num, row)?, *op, &self.right(rhs, row)?),
+            Cond::In { lhs, try_num, list, not } => {
+                let v = self.left(lhs, *try_num, row)?;
+                !v.is_empty() && list.iter().any(|x| matches_op(&v, CmpOp::Eq, x)) != *not
+            }
+            Cond::Between { lhs, try_num, lo, hi, not } => {
+                let v = self.left(lhs, *try_num, row)?;
+                let (lo, hi) = (self.right(lo, row)?, self.right(hi, row)?);
+                !(v.is_empty() || lo.is_empty() || hi.is_empty()) && (matches_op(&v, CmpOp::Ge, &lo) && matches_op(&v, CmpOp::Le, &hi)) != *not
             }
         })
     }
@@ -874,17 +1041,39 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
     (0..n).map(|c| sh.column(c).cloned().unwrap_or_else(|| ColumnSchema::new(c))).collect()
 }
 
+/// Names in the first used row of a sheet whose columns still have their default letters, with
+/// the row they are in.
+fn header_row(sh: &Sheet) -> Option<(u64, Vec<String>)> {
+    let cols = table_columns(sh);
+    if cols.is_empty() || cols.iter().enumerate().any(|(i, c)| c.encrypted || c.name != col_name(i as u32)) {
+        return None;
+    }
+    let row = sh.cells.keys().map(|a| a.row).min()?;
+    let mut names: Vec<String> = Vec::with_capacity(cols.len());
+    for c in 0..cols.len() {
+        match sh.value(CellCoord::new(row, c as u32)) {
+            Value::Text(t) if !t.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(t.trim())) => names.push(t.trim().to_string()),
+            _ => return None,
+        }
+    }
+    Some((row, names))
+}
+
 struct Table {
     schema: Vec<Field>,
     rows: Vec<Vec<Value>>,
 }
 
-fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, scanned: &mut u64) -> Result<Table, String> {
+fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, headers: bool, scanned: &mut u64) -> Result<Table, String> {
     if !sheet_allowed(name, opts) {
         return Err(format!("Access denied to sheet: {name}"));
     }
     let sh = wb.sheet(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
-    let cols = table_columns(sh);
+    let mut cols = table_columns(sh);
+    let header = if headers { header_row(sh) } else { None };
+    if let Some((_, names)) = &header {
+        cols.iter_mut().zip(names).for_each(|(c, n)| c.name = n.clone());
+    }
     let alias = if alias.is_empty() { sh.name.clone() } else { alias.to_string() };
     let schema = cols
         .iter()
@@ -898,7 +1087,8 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, scanned
     row_ids.sort_unstable();
     row_ids.dedup();
     let mut rows = Vec::new();
-    for r in row_ids.into_iter().take_while(|r| *r < opts.max_scan_rows) {
+    let skip = header.map(|(r, _)| r);
+    for r in row_ids.into_iter().take_while(|r| *r < opts.max_scan_rows).filter(|r| Some(*r) != skip) {
         let mut any = false;
         let row: Vec<Value> = cols
             .iter()
@@ -932,7 +1122,7 @@ fn output_meta(item: &SelectItem, idx: Option<usize>, schema: &[Field]) -> SqlCo
     } else if item.count_star {
         "COUNT(*)".into()
     } else if !item.agg.is_empty() {
-        format!("{}({})", item.agg, item.col.col)
+        format!("{}({}{})", item.agg, if item.distinct { "DISTINCT " } else { "" }, item.col.col)
     } else {
         item.col.col.clone()
     };
@@ -952,10 +1142,15 @@ fn output_meta(item: &SelectItem, idx: Option<usize>, schema: &[Field]) -> SqlCo
     m
 }
 
+/// Equal values have equal keys; `1` and `'1'` differ.
+fn distinct_key(v: &Value) -> (u8, String) {
+    (rank(v), raw_text(v))
+}
+
 fn sort_rows(rows: &mut [Vec<Value>], keys: &[(usize, bool)]) {
     rows.sort_by(|a, b| {
         for &(i, desc) in keys {
-            let o = compare(&a[i], &b[i]);
+            let o = sort_compare(&a[i], &b[i]);
             if o != Ordering::Equal {
                 return if desc { o.reverse() } else { o };
             }
@@ -964,19 +1159,53 @@ fn sort_rows(rows: &mut [Vec<Value>], keys: &[(usize, bool)]) {
     });
 }
 
+/// Every column a condition reads.
+fn cond_columns<'c>(c: &'c mut Cond, out: &mut Vec<&'c mut ColRef>) {
+    let rhs = |r: &'c mut Rhs, out: &mut Vec<&'c mut ColRef>| {
+        if let Rhs::Col(c) = r {
+            out.push(c);
+        }
+    };
+    match c {
+        Cond::And(a, b) | Cond::Or(a, b) => {
+            cond_columns(a, out);
+            cond_columns(b, out);
+        }
+        Cond::Not(a) => cond_columns(a, out),
+        Cond::Cmp { lhs, rhs: r, .. } => {
+            out.push(lhs);
+            rhs(r, out);
+        }
+        Cond::Between { lhs, lo, hi, .. } => {
+            out.push(lhs);
+            rhs(lo, out);
+            rhs(hi, out);
+        }
+        Cond::Like { lhs, .. } | Cond::In { lhs, .. } | Cond::IsNull { lhs, .. } | Cond::IsNumeric(lhs) => out.push(lhs),
+    }
+}
+
 /// Runs a query.
 pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult, String> {
+    match run(wb, sql, opts, false) {
+        // the names may be those of a header row typed above the data
+        Err(e) if e.starts_with("Unknown SQL column reference") => run(wb, sql, opts, true).map_err(|_| e),
+        r => r,
+    }
+}
+
+fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, headers: bool) -> Result<SqlResult, String> {
     let t0 = Instant::now();
-    let q = Parser { toks: tokenize(sql)?, pos: 0, nesting: 0, terms: 0 }.parse()?;
+    let mut q = Parser { toks: tokenize(sql)?, pos: 0, nesting: 0, terms: 0, allow_agg: false, hidden: Vec::new() }.parse()?;
     let mut res = SqlResult::default();
-    let has_agg = !q.group_by.is_empty() || q.items.iter().any(|i| !i.agg.is_empty());
+    let has_agg = !q.group_by.is_empty() || q.having.is_some() || q.items.iter().chain(&q.hidden).any(|i| !i.agg.is_empty());
     if has_agg && q.items.iter().any(|i| i.star) {
         return Err("SELECT * cannot be combined with aggregates/GROUP BY".into());
     }
 
-    let mut table = load_table(wb, &q.from, &q.from_alias, opts, &mut res.rows_scanned)?;
+    let mut table = load_table(wb, &q.from, &q.from_alias, opts, headers, &mut res.rows_scanned)?;
     for j in &q.joins {
-        let rhs = load_table(wb, &j.sheet, &j.alias, opts, &mut res.rows_scanned)?;
+        let rhs = load_table(wb, &j.sheet, &j.alias, opts, headers, &mut res.rows_scanned)?;
         let (lk, rk) = match resolve(&table.schema, &j.lkey) {
             Ok(l) => (l, resolve(&rhs.schema, &j.rkey)?),
             Err(_) => (resolve(&table.schema, &j.rkey)?, resolve(&rhs.schema, &j.lkey)?),
@@ -1032,6 +1261,28 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
             }
             gb.push(i);
         }
+        // HAVING and ORDER BY may use grouped columns and aggregates that are not selected
+        let shown = q.items.len();
+        let names: Vec<String> = q.items.iter().map(|it| output_meta(it, None, &[]).name).collect();
+        for (n, it) in std::mem::take(&mut q.hidden).into_iter().enumerate() {
+            q.items.push(SelectItem { alias: hidden_name(n), ..it });
+        }
+        let mut refs: Vec<&mut ColRef> = q.order_by.iter_mut().map(|(c, _)| c).collect();
+        if let Some(h) = &mut q.having {
+            cond_columns(h, &mut refs);
+        }
+        for c in refs {
+            if c.col.starts_with('\u{1}') {
+                continue;
+            }
+            if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(&c.col) || n.eq_ignore_ascii_case(&c.full_name())) {
+                *c = ColRef { table: String::new(), col: n.clone() };
+            } else if resolve(&table.schema, c).is_ok_and(|i| gb.contains(&i)) {
+                let alias = format!("\u{1}g{}", q.items.len());
+                q.items.push(SelectItem { col: c.clone(), alias: alias.clone(), ..Default::default() });
+                *c = ColRef { table: String::new(), col: alias };
+            }
+        }
         let mut idx = Vec::new();
         for it in &q.items {
             if it.count_star {
@@ -1076,6 +1327,14 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
                         return Value::int(ids.len() as i64);
                     }
                     let c = i.expect("aggregate column");
+                    let unique: Vec<usize>;
+                    let ids = if it.distinct {
+                        let mut seen = HashSet::new();
+                        unique = ids.iter().copied().filter(|&r| seen.insert(distinct_key(&table.rows[r][c]))).collect();
+                        &unique[..]
+                    } else {
+                        ids
+                    };
                     if it.agg == "COUNT" {
                         return Value::int(ids.iter().filter(|&&r| !table.rows[r][c].is_empty()).count() as i64);
                     }
@@ -1083,10 +1342,27 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
                     for &r in ids {
                         agg.add(&table.rows[r][c]);
                     }
+                    if agg.count == 0 && matches!(it.agg.as_str(), "MIN" | "MAX") {
+                        // dates and text
+                        let vals = ids.iter().map(|&r| &table.rows[r][c]).filter(|v| !v.is_empty() && !v.is_error());
+                        let best = if it.agg == "MIN" { vals.min_by(|a, b| sort_compare(a, b)) } else { vals.max_by(|a, b| sort_compare(a, b)) };
+                        return best.cloned().unwrap_or(Value::Empty);
+                    }
                     agg.result(&it.agg, table.schema[c].meta.ty, &table.schema[c].meta.unit)
                 })
                 .collect();
             res.rows.push(out);
+        }
+        if let Some(h) = &q.having {
+            let schema: Vec<Field> = res.columns.iter().map(|m| Field { alias: String::new(), sheet: String::new(), meta: m.clone() }).collect();
+            let having = Ctx { schema: &schema, opts };
+            let mut kept = Vec::new();
+            for row in std::mem::take(&mut res.rows) {
+                if having.eval(h, &row)? {
+                    kept.push(row);
+                }
+            }
+            res.rows = kept;
         }
         if !q.order_by.is_empty() {
             let mut keys = Vec::new();
@@ -1100,6 +1376,8 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
             }
             sort_rows(&mut res.rows, &keys);
         }
+        res.columns.truncate(shown);
+        res.rows.iter_mut().for_each(|r| r.truncate(shown));
     } else {
         let mut items = Vec::new();
         for it in &q.items {
@@ -1126,7 +1404,11 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
         if !q.order_by.is_empty() {
             let mut keys = Vec::new();
             for (c, desc) in &q.order_by {
-                let i = resolve(&table.schema, c)?;
+                let i = match resolve(&table.schema, c) {
+                    Ok(i) => i,
+                    // an alias of the SELECT list
+                    Err(e) => items.iter().position(|it| c.table.is_empty() && it.alias.eq_ignore_ascii_case(&c.col)).map(|k| idx[k]).ok_or(e)?,
+                };
                 if opts.forbid_encrypted_predicates && table.schema[i].meta.encrypted {
                     return Err("Security policy forbids ORDER BY on encrypted column".into());
                 }
@@ -1137,6 +1419,10 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
         res.rows = table.rows.iter().map(|r| idx.iter().map(|&i| r[i].clone()).collect()).collect();
     }
 
+    if q.distinct {
+        let mut seen = HashSet::new();
+        res.rows.retain(|r| seen.insert(r.iter().map(distinct_key).collect::<Vec<_>>()));
+    }
     let off = q.offset.min(res.rows.len() as u64) as usize;
     res.rows.drain(..off);
     if let Some(l) = q.limit {
@@ -1285,6 +1571,39 @@ mod tests {
         assert_eq!(cells(&r), vec![vec!["4", "2.25", "3.333333333"]]);
         let r = execute(&wb, "SELECT s.Region, r.Manager, SUM(s.Qty) FROM Sheet1 s LEFT JOIN Regions r ON s.Region = r.Region GROUP BY s.Region", &o).unwrap();
         assert_eq!(cells(&r), vec![vec!["East", "Kim", "5"], vec!["North", "", "0"], vec!["West", "Lee", "5"]]);
+    }
+
+    #[test]
+    fn korean_names_and_wider_syntax() {
+        let mut wb = Workbook::new();
+        let mut sheet = |name: &str, rows: &[&str]| {
+            wb.add_sheet(name).unwrap();
+            for (r, line) in rows.iter().enumerate() {
+                for (c, t) in line.split('|').enumerate().filter(|(_, t)| !t.is_empty()) {
+                    wb.set(name, CellCoord::new(r as u64, c as u32), t).unwrap();
+                }
+            }
+        };
+        // a header row above the data, columns still named A, B, ...
+        sheet("매출", &["지역|단가 표|수량|날짜", "서울|10|3|2026-01-05", "부산|20|5|2026-02-10", "서울|30|2|2026-03-15", "대구||1|2026-03-20"]);
+        wb.recalc();
+        let o = SqlOptions::default();
+        let q = |s: &str| execute(&wb, s, &o).map(|r| cells(&r).iter().map(|r| r.join(",")).collect::<Vec<_>>().join(";")).unwrap_or_else(|e| e);
+        assert_eq!(q("SELECT 지역, 수량 FROM 매출 WHERE 수량 >= 3 ORDER BY 수량 DESC"), "부산,5;서울,3");
+        assert_eq!(q("SELECT 매출.[단가 표] FROM 매출 WHERE `단가 표` BETWEEN 15 AND 40"), "20;30");
+        assert_eq!(q("SELECT DISTINCT 지역 FROM 매출"), "서울;부산;대구");
+        assert_eq!(q("SELECT COUNT(DISTINCT 지역) FROM 매출"), "3");
+        assert_eq!(q("SELECT 수량 FROM 매출 WHERE 지역 IN ('서울', '대구')"), "3;2;1");
+        assert_eq!(q("SELECT 수량 FROM 매출 WHERE 지역 NOT IN ('서울') AND 지역 NOT LIKE '대_'"), "5");
+        assert_eq!(q("SELECT 지역 FROM 매출 WHERE 날짜 > '2026-02-28'"), "서울;대구");
+        assert_eq!(q("SELECT MIN(날짜), MAX(날짜) FROM 매출"), "2026-01-05,2026-03-20");
+        assert_eq!(q("SELECT 지역 FROM 매출 GROUP BY 지역 HAVING SUM(수량) >= 5 ORDER BY SUM(수량), 지역 DESC"), "서울;부산");
+        assert_eq!(q("SELECT 지역, SUM(수량) AS 합 FROM 매출 GROUP BY 지역 HAVING 합 > 1 ORDER BY 2 DESC, 지역"), "부산,5;서울,5");
+        assert_eq!(q("SELECT 수량 AS n FROM 매출 ORDER BY n LIMIT 2"), "1;2");
+        assert_eq!(q("SELECT 없는열 FROM 매출"), "Unknown SQL column reference: 없는열");
+        assert_eq!(q("SELECT 지역 FROM 매출 WHERE 지역 NOT 3"), "Expected LIKE, IN or BETWEEN after NOT");
+        // letters still work and then the header is a row like any other
+        assert_eq!(q("SELECT A FROM 매출 LIMIT 1"), "지역");
     }
 
     #[test]

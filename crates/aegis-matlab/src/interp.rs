@@ -224,6 +224,9 @@ impl<'a> Interp<'a> {
                     };
                     let stop = self.eval(b)?.to_scalar()?;
                     let count = range_len(start, inc, stop);
+                    if count == 0 {
+                        self.set_var(var, MValue::empty());
+                    }
                     for k in 0..count {
                         self.step()?;
                         self.set_var(var, MValue::scalar(start + inc * k as f64));
@@ -237,6 +240,9 @@ impl<'a> Interp<'a> {
                 }
                 let v = self.eval(over)?;
                 let (rows, cols) = v.dims();
+                if rows == 0 || cols == 0 {
+                    self.set_var(var, MValue::empty());
+                }
                 for c in 0..if rows == 0 { 0 } else { cols } {
                     self.step()?;
                     let column = index::index_value(&v, &[Index::All, Index::List { pos: vec![c], rows: 1, cols: 1, mask: false }])?;

@@ -364,6 +364,11 @@ impl Unit {
         self.same_dimensions(o)
     }
 
+    /// Factor converting a value in `self` into coherent SI (or currency) units.
+    pub fn base_factor(&self) -> f64 {
+        self.scale_or_one()
+    }
+
     /// Factor converting a value in `self` into `target` units.
     pub fn factor_to(&self, target: &Unit) -> f64 {
         self.scale_or_one() / target.scale_or_one()

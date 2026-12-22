@@ -56,6 +56,11 @@ fn part_text(p: &RefPart, whole_col: bool) -> String {
 /// Formula text of a reference.
 pub fn ref_text(r: &RefExpr) -> String {
     let mut s = r.sheet.as_deref().map(sheet_prefix).unwrap_or_default();
+    if let Some(e) = r.end.filter(|e| !r.whole_col && r.start.col == 0 && e.col == LAST_COL && r.start.col_abs && e.col_abs) {
+        // whole rows: 1:3
+        let row = |p: &RefPart| format!("{}{}", if p.row_abs { "$" } else { "" }, p.row + 1);
+        return s + &row(&r.start) + ":" + &row(&e);
+    }
     s.push_str(&part_text(&r.start, r.whole_col));
     if let Some(e) = &r.end {
         s.push(':');

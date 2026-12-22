@@ -104,6 +104,52 @@ impl IsoDate {
         Some(IsoDate { year: y as i32, month: m as u8, day: d as u8, secs })
     }
 
+    /// Dates people type with a four-digit year first: `2024/5/6`, `2024.5.6`, `2024-5-6`,
+    /// `2024년 5월 6일`, with an optional time. Used where a function is asked to read a date;
+    /// typed-in cells stay strict.
+    pub fn parse_loose(text: &str) -> Option<IsoDate> {
+        let t = text.trim();
+        if let Some(d) = IsoDate::parse(t) {
+            return Some(d);
+        }
+        let mut nums: Vec<i64> = Vec::new();
+        let mut seps: Vec<String> = vec![String::new()];
+        let mut digit = false;
+        for c in t.chars() {
+            if let Some(v) = c.to_digit(10).filter(|_| c.is_ascii_digit()) {
+                if !digit {
+                    nums.push(0);
+                    seps.push(String::new());
+                }
+                let n = nums.last_mut()?;
+                *n = n.checked_mul(10)?.checked_add(i64::from(v))?;
+                digit = true;
+            } else {
+                digit = false;
+                seps.last_mut()?.push(c);
+            }
+        }
+        let sep: Vec<&str> = seps.iter().map(|s| s.trim()).collect();
+        if !(3..=6).contains(&nums.len()) || !sep[0].is_empty() || !(1000..=9999).contains(&nums[0]) {
+            return None;
+        }
+        let korean = sep[1] == "년" && sep[2] == "월" && sep[3] == "일";
+        let plain = matches!(sep[1], "/" | "." | "-") && sep[2] == sep[1] && (sep[3].is_empty() || sep[3] == "." || sep[3] == "T");
+        if !(korean || plain) || !(1..=12).contains(&nums[1]) || nums[2] < 1 || nums[2] > i64::from(days_in_month(nums[0], nums[1] as u8)) {
+            return None;
+        }
+        let mut out = IsoDate::ymd(nums[0] as i32, nums[1] as u8, nums[2] as u8);
+        if nums.len() > 3 {
+            let clock = nums.len() > 4 && sep[4] == ":" && (nums.len() < 6 || sep[5] == ":") && sep[nums.len()].is_empty();
+            let (h, m, s) = (nums[3], nums.get(4).copied().unwrap_or(0), nums.get(5).copied().unwrap_or(0));
+            if !clock || h > 23 || m > 59 || s > 59 {
+                return None;
+            }
+            out.secs = (h * 3600 + m * 60 + s) as i32;
+        }
+        Some(out)
+    }
+
     /// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
     pub fn to_days(&self) -> i64 {
         let m = self.month as i64;
@@ -202,6 +248,13 @@ mod tests {
         assert!(IsoDate::parse("2024-02-29").is_some());
         assert!(IsoDate::parse("1-2").is_none());
         assert!(IsoDate::parse("2026/03/15").is_none());
+        for t in ["2024/5/6", "2024.05.06", "2024. 5. 6.", "2024-5-6", "2024년 5월 6일"] {
+            assert_eq!(IsoDate::parse_loose(t), Some(IsoDate::ymd(2024, 5, 6)), "{t}");
+        }
+        assert_eq!(IsoDate::parse_loose("2024/5/6 7:08").unwrap().secs, 7 * 3600 + 8 * 60);
+        for t in ["5/6/2024", "2024/13/1", "2024/2/30", "2024-5", "010-1234-5678", "2024/5/6 25:00", "1.2.3"] {
+            assert!(IsoDate::parse_loose(t).is_none(), "{t}");
+        }
         let dt = IsoDate::parse("2026-03-15 18:30").unwrap();
         assert_eq!(dt.secs, 18 * 3600 + 30 * 60);
         assert_eq!(dt.to_string(), "2026-03-15 18:30");

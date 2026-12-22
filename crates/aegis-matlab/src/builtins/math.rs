@@ -79,6 +79,129 @@ fn is_prime(n: f64) -> bool {
     true
 }
 
+/// Bit operations on whole numbers from 0 to 2^53 - 1.
+fn bits(args: &[MValue], f: fn(u64, u64) -> u64) -> Outputs {
+    let whole = |m: &Matrix| m.re.iter().all(|&x| (0.0..9_007_199_254_740_992.0).contains(&x) && x.fract() == 0.0);
+    if !whole(matrix(args, 0)?) || !whole(matrix(args, 1)?) {
+        return Err("bit operations need whole numbers from 0 to 2^53-1".into());
+    }
+    real_zip(args, |a, b| f(a as u64, b as u64) as f64)
+}
+
+/// x >= 0 with cdf(x) = p for a rising cdf.
+fn invert(cdf: impl Fn(f64) -> f64, p: f64) -> f64 {
+    if !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
+    }
+    if p == 0.0 || p == 1.0 {
+        return if p == 0.0 { 0.0 } else { f64::INFINITY };
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    while cdf(hi) < p && hi < 1e300 {
+        hi *= 2.0;
+    }
+    for _ in 0..2000 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if cdf(mid) < p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// Distribution functions of a first argument of any shape and scalar parameters.
+fn distribution(name: &str, args: &[MValue]) -> Outputs {
+    let par = |i: usize, default: Option<f64>| match (args.get(i), default) {
+        (None, Some(d)) => Ok(d),
+        _ => scalar(args, i),
+    };
+    let positive = |v: f64| if v > 0.0 { Ok(v) } else { Err(format!("{name}: the parameters must be positive")) };
+    let ln_choose = |n: f64, k: f64| special::ln_gamma(n + 1.0) - special::ln_gamma(k + 1.0) - special::ln_gamma(n - k + 1.0);
+    let ln_power = |k: f64, p: f64| if k == 0.0 { 0.0 } else { k * p.ln() };
+    match name {
+        "tcdf" | "tpdf" | "tinv" => {
+            let v = positive(par(1, None)?)?;
+            match name {
+                "tcdf" => real_map(args, |x| special::t_cdf(x, v)),
+                "tpdf" => real_map(args, |x| special::t_pdf(x, v)),
+                _ => real_map(args, |p| special::t_inv(p, v)),
+            }
+        }
+        "chi2cdf" | "chi2pdf" | "chi2inv" => {
+            let k = positive(par(1, None)?)?;
+            match name {
+                "chi2cdf" => real_map(args, |x| if x <= 0.0 { 0.0 } else { special::chi2_cdf(x, k) }),
+                "chi2pdf" => real_map(args, |x| {
+                    if x < 0.0 {
+                        0.0
+                    } else {
+                        (ln_power(k / 2.0 - 1.0, x) - x / 2.0 - k / 2.0 * std::f64::consts::LN_2 - special::ln_gamma(k / 2.0)).exp()
+                    }
+                }),
+                _ => real_map(args, |p| invert(|x| special::chi2_cdf(x, k), p)),
+            }
+        }
+        "fcdf" | "finv" => {
+            let (a, b) = (positive(par(1, None)?)?, positive(par(2, None)?)?);
+            if name == "fcdf" {
+                real_map(args, |x| if x <= 0.0 { 0.0 } else { special::f_cdf(x, a, b) })
+            } else {
+                real_map(args, |p| invert(|x| special::f_cdf(x, a, b), p))
+            }
+        }
+        "expcdf" | "exppdf" | "expinv" => {
+            let mu = positive(par(1, Some(1.0))?)?;
+            match name {
+                "expcdf" => real_map(args, |x| if x <= 0.0 { 0.0 } else { -(-x / mu).exp_m1() }),
+                "exppdf" => real_map(args, |x| if x < 0.0 { 0.0 } else { (-x / mu).exp() / mu }),
+                _ => real_map(args, |p| if (0.0..=1.0).contains(&p) { -mu * (-p).ln_1p() } else { f64::NAN }),
+            }
+        }
+        "unifcdf" | "unifpdf" => {
+            let (a, b) = (par(1, Some(0.0))?, par(2, Some(1.0))?);
+            positive(b - a)?;
+            if name == "unifcdf" {
+                real_map(args, |x| ((x - a) / (b - a)).clamp(0.0, 1.0))
+            } else {
+                real_map(args, |x| if (a..=b).contains(&x) { 1.0 / (b - a) } else { 0.0 })
+            }
+        }
+        "binopdf" | "binocdf" => {
+            let (n, p) = (par(1, None)?, par(2, None)?);
+            if n < 0.0 || n.fract() != 0.0 || !(0.0..=1.0).contains(&p) {
+                return Err(format!("{name}: n must be a whole number and p between 0 and 1"));
+            }
+            if name == "binopdf" {
+                real_map(args, |k| if k < 0.0 || k > n || k.fract() != 0.0 { 0.0 } else { (ln_choose(n, k) + ln_power(k, p) + ln_power(n - k, 1.0 - p)).exp() })
+            } else {
+                real_map(args, |k| {
+                    let k = k.floor();
+                    if k < 0.0 {
+                        0.0
+                    } else if k >= n {
+                        1.0
+                    } else {
+                        special::beta_inc(n - k, k + 1.0, 1.0 - p)
+                    }
+                })
+            }
+        }
+        _ => {
+            let l = positive(par(1, None)?)?;
+            if name == "poisspdf" {
+                real_map(args, |k| if k < 0.0 || k.fract() != 0.0 { 0.0 } else { (k * l.ln() - l - special::ln_gamma(k + 1.0)).exp() })
+            } else {
+                real_map(args, |k| if k < 0.0 { 0.0 } else { special::gamma_q(k.floor() + 1.0, l) })
+            }
+        }
+    }
+}
+
 pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Handled {
     use std::f64::consts::PI;
     let always = |_: f64| true;
@@ -245,6 +368,19 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Ha
                 _ => real_map(args, |p| mu + s * special::norm_inv(p)),
             }
         })(),
+        "tcdf" | "tpdf" | "tinv" | "chi2cdf" | "chi2pdf" | "chi2inv" | "fcdf" | "finv" | "expcdf" | "exppdf" | "expinv" | "unifcdf" | "unifpdf" | "binopdf"
+        | "binocdf" | "poisspdf" | "poisscdf" => distribution(name, args),
+        "bitand" => bits(args, |a, b| a & b),
+        "bitor" => bits(args, |a, b| a | b),
+        "bitxor" => bits(args, |a, b| a ^ b),
+        "bitshift" => real_zip(args, |a, k| {
+            let r = if k.abs() > 63.0 { 0.0 } else { (a * 2f64.powi(k as i32)).floor() };
+            if a < 0.0 || a.fract() != 0.0 || k.fract() != 0.0 {
+                f64::NAN
+            } else {
+                r % 9_007_199_254_740_992.0
+            }
+        }),
         "isnan" => flags(args, |z| z.re.is_nan() || z.im.is_nan()),
         "isinf" => flags(args, |z| z.re.is_infinite() || z.im.is_infinite()),
         "isfinite" => flags(args, |z| z.re.is_finite() && z.im.is_finite()),

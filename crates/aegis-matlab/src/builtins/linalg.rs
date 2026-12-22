@@ -475,6 +475,60 @@ fn trapezoid(args: &[MValue], cumulative: bool) -> Outputs {
     }
 }
 
+/// The magic squares MATLAB gives (rows, columns and diagonals have one sum).
+fn magic(n: usize) -> Result<Matrix, String> {
+    if n > 2000 {
+        return Err("magic is limited to 2000".into());
+    }
+    let mut m = Matrix::new(n, n, vec![0.0; n * n]);
+    let odd = |n: usize, r: usize, c: usize| {
+        let (i, j) = (r + 1, c + 1);
+        let a = (i + j + (3 * n - 3) / 2 - n) % n;
+        let b = (i + 2 * j + 2 * n - 2) % n;
+        (n * a + b + 1) as f64
+    };
+    if n % 2 == 1 {
+        for c in 0..n {
+            for r in 0..n {
+                m.re[c * n + r] = odd(n, r, c);
+            }
+        }
+    } else if n.is_multiple_of(4) {
+        for c in 0..n {
+            for r in 0..n {
+                let v = (r * n + c + 1) as f64;
+                let keep = ((r + 1) % 4 / 2) == ((c + 1) % 4 / 2);
+                m.re[c * n + r] = if keep { (n * n + 1) as f64 - v } else { v };
+            }
+        }
+    } else if n > 2 {
+        // four odd squares, then rows are exchanged between the halves
+        let p = n / 2;
+        for c in 0..p {
+            for r in 0..p {
+                let v = odd(p, r, c);
+                let q = (p * p) as f64;
+                m.re[c * n + r] = v;
+                m.re[(c + p) * n + r + p] = v + q;
+                m.re[(c + p) * n + r] = v + 2.0 * q;
+                m.re[c * n + r + p] = v + 3.0 * q;
+            }
+        }
+        let k = (n - 2) / 4;
+        for r in 0..p {
+            for c in (0..k).chain(n + 1 - k..n) {
+                m.re.swap(c * n + r, c * n + r + p);
+            }
+        }
+        for c in [0, k] {
+            m.re.swap(c * n + k, c * n + k + p);
+        }
+    } else if n == 2 {
+        m.re = vec![1.0, 4.0, 3.0, 2.0];
+    }
+    Ok(m)
+}
+
 pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
     Some(match name {
         // ---- array manipulation ----
@@ -692,6 +746,29 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         })(),
         "eig" => matrix(args, 0).and_then(|a| eigen(a, nargout)),
         "svd" => svd(args, nargout),
+        "magic" => arg(args, 0).and_then(MValue::to_count).and_then(magic).and_then(one),
+        "null" => (|| {
+            // right singular vectors whose singular value is zero
+            let a = matrix(args, 0)?.clone();
+            let (rows, cols) = (a.rows, a.cols);
+            // extra zero rows give the full set of right vectors
+            let a = if rows < cols {
+                let mut re = vec![0.0; cols * cols];
+                for c in 0..cols {
+                    re[c * cols..c * cols + rows].copy_from_slice(&a.re[c * rows..(c + 1) * rows]);
+                }
+                Matrix::new(cols, cols, re)
+            } else {
+                a
+            };
+            let parts = svd(&[a.clone().into()], 3)?;
+            let (s, v) = (parts[1].num()?.clone(), parts[2].num()?.clone());
+            let sigma: Vec<f64> = (0..cols).map(|i| s.at(i, i)).collect();
+            let tol = a.rows.max(cols) as f64 * sigma.iter().fold(0.0f64, |m, x| m.max(*x)) * f64::EPSILON;
+            let keep: Vec<usize> = (0..cols).filter(|&i| sigma[i] <= tol).collect();
+            let re: Vec<f64> = keep.iter().flat_map(|&c| v.re[c * cols..(c + 1) * cols].to_vec()).collect();
+            one(Matrix::new(cols, keep.len(), re))
+        })(),
         "linsolve" => matrix(args, 0).and_then(|a| ops::left_divide(a, matrix(args, 1)?).and_then(one)),
         "lscov" => matrix(args, 0).and_then(|a| ops::left_divide(a, matrix(args, 1)?).and_then(one)),
 

@@ -51,7 +51,8 @@ pub fn visible_names_in(reg: &FunctionRegistry) -> Vec<String> {
 }
 
 fn ident(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '.' || c == '_'
+    // Korean names count too: `매출SU` is one word, not a start of SUM
+    c.is_alphanumeric() || c == '.' || c == '_'
 }
 
 /// Characters before `caret` outside string literals and quoted sheet names.

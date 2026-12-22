@@ -414,14 +414,15 @@ impl Workbook {
     }
 
     /// What a formula typed on `sheet` would read: (sheet name, first column, last column) of
-    /// every reference (defined names expanded), plus the functions it calls. `None` when the
-    /// text does not parse.
+    /// every reference (defined names expanded), plus the functions it and those names call.
+    /// `None` when the text does not parse.
     pub fn formula_footprint(&self, sheet: &str, text: &str) -> Option<(Vec<(String, u32, u32)>, Vec<String>)> {
         let expr = crate::formula::parse_formula(text).ok()?;
         let si = self.sheet_index(sheet).unwrap_or(0);
         let mut rects = Vec::new();
         let mut spills = Vec::new();
         let mut reads = Vec::new();
+        let mut names = Vec::new();
         // references to sheets that do not exist are reported by name
         expr.visit_refs(&mut |r, _| {
             if let Some(n) = &r.sheet {
@@ -432,13 +433,16 @@ impl Workbook {
             }
         });
         if !self.sheets.is_empty() {
-            self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+            self.collect_refs(&expr, si, &mut rects, &mut spills, &mut names);
         }
         let name = |i: usize| self.sheets[i].name.clone();
         reads.extend(rects.into_iter().map(|(rs, _, c0, _, c1)| (name(rs), c0, c1)));
         reads.extend(spills.into_iter().map(|(rs, a)| (name(rs), a.col, u32::MAX)));
         let mut calls = Vec::new();
         expr.visit_calls(&mut |c| calls.push(c.to_string()));
+        for e in names.iter().filter_map(|n| crate::formula::parser::parse_name_formula(&self.names.get(n)?.formula).ok()) {
+            e.visit_calls(&mut |c| calls.push(c.to_string()));
+        }
         Some((reads, calls))
     }
 
@@ -524,6 +528,8 @@ fn trace_expr(ev: &mut Evaluator, e: &Expr, out: &mut Vec<TraceStep>, truncated:
         *truncated = true;
         return v;
     }
+    // several areas are not one value
+    let areas = ev.areas(e).map(|a| a.map_or_else(|c| show(&Value::Error(c)), |a| format!("{{{} areas}}", a.len())));
     let (opcode, detail) = match e {
         Expr::Lit(x) => ("PushConst".to_string(), show(x)),
         Expr::Missing => ("PushMissing".into(), String::new()),
@@ -552,10 +558,11 @@ fn trace_expr(ev: &mut Evaluator, e: &Expr, out: &mut Vec<TraceStep>, truncated:
             (name.into(), sym.into())
         }
         Expr::Call(n, args) if n == "WASM" || n.starts_with("WASM.") => ("CallWasm".into(), format!("{n}/{} -> {}", args.len(), show(&v))),
+        Expr::Call(n, args) if n == crate::formula::parser::UNION => ("MakeAreas".into(), args.len().to_string()),
         Expr::Call(n, args) => ("Call".into(), format!("{n}/{}", args.len())),
         Expr::Array(rows) => ("MakeArray".into(), format!("{}x{}", rows.len(), rows.first().map_or(0, Vec::len))),
     };
-    out.push(TraceStep { pc: out.len(), opcode, detail, stack_top: show(&v) });
+    out.push(TraceStep { pc: out.len(), opcode, detail, stack_top: areas.unwrap_or_else(|| show(&v)) });
     v
 }
 

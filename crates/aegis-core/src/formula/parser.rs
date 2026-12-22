@@ -78,6 +78,12 @@ pub struct StructRef {
 /// Name of the call node `LAMBDA(x, x*2)(5)` parses to: the callee, then the arguments.
 pub const INVOKE: &str = "#INVOKE";
 
+/// Name of the call node a computed range parses to: `A1:INDEX(A:A,5)`.
+pub const RANGE: &str = "#RANGE";
+
+/// Name of the call node several areas in parentheses parse to: `(A1:A4,D1:D4)`.
+pub const UNION: &str = "#UNION";
+
 /// Strips Excel's `_xlpm.` prefix from a LAMBDA parameter name.
 pub fn strip_xlpm(name: &str) -> &str {
     if name.len() > 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"_xlpm.") {
@@ -146,6 +152,10 @@ pub enum Tok {
     LBrace,
     RBrace,
     Hash,
+    /// `:` between computed references
+    Colon,
+    /// `@`: implicit intersection
+    At,
     /// `Table[...]` or `[...]`: table and the text inside the outer brackets
     Struct(Option<String>, String),
     End,
@@ -200,6 +210,16 @@ pub fn parse_cell_part(s: &str) -> Option<RefPart> {
     Some(RefPart { row: row - 1, col, row_abs, col_abs })
 }
 
+const LAST_COL: u32 = 16_383;
+
+fn parse_row_part(s: &str) -> Option<(u64, bool)> {
+    let (abs, digits) = s.strip_prefix('$').map_or((false, s), |r| (true, r));
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|r| *r <= 1 << 40).map(|r| (r - 1, abs))
+}
+
 fn parse_col_part(s: &str) -> Option<(u32, bool)> {
     let (abs, letters) = match s.strip_prefix('$') {
         Some(r) => (true, r),
@@ -238,6 +258,22 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
             return Err(ParseError { message: "unterminated [ in a structured reference".into(), position: pos(k) });
         }
         Ok((chars[k + 1..j - 1].iter().map(|c| c.1).collect(), j))
+    };
+    // `first` is followed by `:` and a row number at k: the reference and the index after it
+    let row_range = |first: &str, k: usize| -> Option<(RefExpr, usize)> {
+        if at(k) != ':' {
+            return None;
+        }
+        let mut j = k + 1;
+        while j < n && is_word_char(at(j)) {
+            j += 1;
+        }
+        let second: String = chars[k + 1..j].iter().map(|c| c.1).collect();
+        let (a, abs_a) = parse_row_part(first)?;
+        let (b, abs_b) = parse_row_part(&second)?;
+        let part = |row, col, row_abs| RefPart { row, col, row_abs, col_abs: true };
+        let (start, end) = if a <= b { (part(a, 0, abs_a), part(b, LAST_COL, abs_b)) } else { (part(b, 0, abs_b), part(a, LAST_COL, abs_a)) };
+        Some((RefExpr { sheet: None, start, end: Some(end), whole_col: false }, j))
     };
     let mut k = 0;
     while k < n {
@@ -320,7 +356,12 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
                     k += 1;
                 }
             }
-            // whole-row reference like 1:3 is not supported; plain number
+            // whole rows: 1:3
+            if let Some((r, j)) = row_range(&s, k) {
+                k = j;
+                out.push(Spanned { tok: Tok::Ref(r), start: pos(start), end: pos(k) });
+                continue;
+            }
             out.push(Spanned { tok: Tok::Num(s), start: pos(start), end: pos(k) });
             continue;
         }
@@ -418,6 +459,12 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
                     }
                 }
             }
+            if let Some((mut r, j)) = row_range(&word, k) {
+                r.sheet = sheet;
+                k = j;
+                out.push(Spanned { tok: Tok::Ref(r), start: pos(start), end: pos(k) });
+                continue;
+            }
             if sheet.is_some() {
                 return Err(ParseError { message: format!("'{word}' is not a cell reference"), position: pos(start) });
             }
@@ -456,6 +503,8 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
             ';' => Tok::Semi,
             '{' => Tok::LBrace,
             '}' => Tok::RBrace,
+            ':' => Tok::Colon,
+            '@' => Tok::At,
             _ => return Err(ParseError { message: format!("unexpected character '{c}'"), position: pos(k) }),
         };
         out.push(Spanned { tok, start: pos(k), end: pos(k + 1) });
@@ -463,6 +512,16 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
     }
     out.push(Spanned { tok: Tok::End, start: src.len(), end: src.len() });
     Ok(out)
+}
+
+/// What may stand on either side of a computed `:`.
+fn is_range_end(e: &Expr) -> bool {
+    matches!(e, Expr::Ref(_) | Expr::Name(_)) || matches!(e, Expr::Call(n, _) if matches!(n.as_str(), "INDEX" | "OFFSET" | "INDIRECT" | RANGE))
+}
+
+/// What may be one of the areas of `(A1:A4,D1:D4)`.
+fn is_area(e: &Expr) -> bool {
+    matches!(e, Expr::Ref(_) | Expr::Name(_) | Expr::Struct(_) | Expr::Spill(_)) || matches!(e, Expr::Call(n, _) if n != "LAMBDA")
 }
 
 struct Parser {
@@ -570,7 +629,7 @@ impl Parser {
         match self.peek() {
             Tok::Op("-") => {
                 self.next();
-                let e = self.unary()?;
+                let e = self.signed()?;
                 Ok(match e {
                     Expr::Lit(Value::Int(v, None)) if v != i64::MIN => Expr::Lit(Value::Int(-v, None)),
                     Expr::Lit(Value::Decimal(d, None)) => Expr::Lit(Value::Decimal(d.neg(), None)),
@@ -580,10 +639,25 @@ impl Parser {
             }
             Tok::Op("+") => {
                 self.next();
-                self.unary()
+                self.signed()
+            }
+            Tok::At => {
+                self.next();
+                Ok(Expr::Call("SINGLE".into(), vec![self.signed()?]))
             }
             _ => self.postfix(),
         }
+    }
+
+    /// The operand of a prefix operator (a long run of signs must not exhaust the stack).
+    fn signed(&mut self) -> Result<Expr, ParseError> {
+        self.depth += 1;
+        if self.depth > 200 {
+            return self.err("formula nested too deeply");
+        }
+        let r = self.unary();
+        self.depth -= 1;
+        r
     }
 
     fn postfix(&mut self) -> Result<Expr, ParseError> {
@@ -606,6 +680,14 @@ impl Parser {
                     let mut args = vec![e];
                     args.extend(self.args()?);
                     e = Expr::Call(INVOKE.into(), args);
+                }
+                Tok::Colon if is_range_end(&e) => {
+                    self.next();
+                    let end = self.primary()?;
+                    if !is_range_end(&end) {
+                        return self.err("':' must join two references");
+                    }
+                    e = Expr::Call(RANGE.into(), vec![e, end]);
                 }
                 _ => return Ok(e),
             }
@@ -633,6 +715,22 @@ impl Parser {
         }
     }
 
+    /// The areas after `first`, when a comma follows it.
+    fn areas(&mut self, first: Expr) -> Result<Expr, ParseError> {
+        if *self.peek() != Tok::Comma {
+            return Ok(first);
+        }
+        let mut areas = vec![first];
+        while *self.peek() == Tok::Comma {
+            self.next();
+            areas.push(self.expr()?);
+        }
+        if !areas.iter().all(is_area) {
+            return self.err("only cell references can be listed with ',' in parentheses");
+        }
+        Ok(Expr::Call(UNION.into(), areas))
+    }
+
     fn primary(&mut self) -> Result<Expr, ParseError> {
         match self.next() {
             Tok::Num(s) => Ok(Expr::Lit(number_literal(&s).ok_or(ParseError { message: format!("bad number '{s}'"), position: self.pos() })?)),
@@ -645,6 +743,7 @@ impl Parser {
                     let args = self.args()?;
                     let up = name.to_ascii_uppercase();
                     let up = up.strip_prefix("_XLFN.").map(str::to_string).unwrap_or(up);
+                    let up = up.strip_prefix("_XLWS.").map(str::to_string).unwrap_or(up);
                     let up = up.strip_prefix("_XLPM.").map(str::to_string).unwrap_or(up);
                     Ok(Expr::Call(up, args))
                 } else {
@@ -661,6 +760,7 @@ impl Parser {
             },
             Tok::LParen => {
                 let e = self.expr()?;
+                let e = self.areas(e)?;
                 if self.next() != Tok::RParen {
                     return self.err("missing ')'");
                 }
@@ -717,11 +817,24 @@ pub fn number_literal(s: &str) -> Option<Value> {
 
 /// Parses formula text (with or without the leading `=`).
 pub fn parse_formula(src: &str) -> Result<Expr, ParseError> {
+    parse(src, false)
+}
+
+/// Parses the formula of a defined name, which may also be a bare list of areas
+/// (`Sheet1!$A$1:$A$4,Sheet1!$D$1:$D$4`, as Excel stores it).
+pub fn parse_name_formula(src: &str) -> Result<Expr, ParseError> {
+    parse(src, true)
+}
+
+fn parse(src: &str, list: bool) -> Result<Expr, ParseError> {
     let body = src.trim_start();
     let body = body.strip_prefix('=').unwrap_or(body);
     let toks = lex(body)?;
     let mut p = Parser { toks, i: 0, depth: 0 };
-    let e = p.expr()?;
+    let mut e = p.expr()?;
+    if list {
+        e = p.areas(e)?;
+    }
     if *p.peek() != Tok::End {
         return p.err(format!("unexpected {:?} after the end of the formula", p.peek()));
     }
@@ -742,6 +855,22 @@ impl Expr {
             Expr::Call(_, args) => args.iter().for_each(|a| a.visit_refs(f)),
             Expr::Array(rows) => rows.iter().flatten().for_each(|a| a.visit_refs(f)),
             Expr::Lit(_) | Expr::Name(_) | Expr::Missing | Expr::Struct(_) => {}
+        }
+    }
+
+    /// `visit_refs` without the references whose cells are not read: `ROW(A1)` in A1 is no cycle.
+    pub fn visit_read_refs(&self, f: &mut dyn FnMut(&RefExpr, bool)) {
+        match self {
+            Expr::Call(n, args) if matches!(n.as_str(), "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "SHEET" | "ISREF") => {
+                args.iter().filter(|a| !matches!(a, Expr::Ref(_))).for_each(|a| a.visit_read_refs(f));
+            }
+            Expr::Neg(a) | Expr::Percent(a) => a.visit_read_refs(f),
+            Expr::Bin(_, a, b) => {
+                a.visit_read_refs(f);
+                b.visit_read_refs(f);
+            }
+            Expr::Call(_, args) => args.iter().for_each(|a| a.visit_read_refs(f)),
+            e => e.visit_refs(f),
         }
     }
 

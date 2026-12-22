@@ -246,6 +246,63 @@ const FUTURE: &[&str] = &[
     "SECH",
     "CSCH",
     "ACOTH",
+    "SINGLE",
+    "ISFORMULA",
+    "FORMULATEXT",
+    "SHEET",
+    "SHEETS",
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "BYROW",
+    "BYCOL",
+    "MAKEARRAY",
+    "EXPAND",
+    "MODE.MULT",
+    "NUMBERVALUE",
+    "COMBINA",
+    "PERMUTATIONA",
+    "BITAND",
+    "BITOR",
+    "BITXOR",
+    "BITLSHIFT",
+    "BITRSHIFT",
+    "RANK.AVG",
+    "RANK.EQ",
+    "PERCENTRANK.INC",
+    "PERCENTRANK.EXC",
+    "T.DIST.RT",
+    "T.DIST.2T",
+    "CHISQ.DIST.RT",
+    "CHISQ.INV",
+    "CHISQ.INV.RT",
+    "F.DIST",
+    "F.DIST.RT",
+    "F.INV",
+    "F.INV.RT",
+    "GAMMA.DIST",
+    "GAMMA.INV",
+    "BETA.DIST",
+    "BETA.INV",
+    "LOGNORM.DIST",
+    "LOGNORM.INV",
+    "WEIBULL.DIST",
+    "HYPGEOM.DIST",
+    "NEGBINOM.DIST",
+    "BINOM.INV",
+    "CONFIDENCE.NORM",
+    "CONFIDENCE.T",
+    "CHISQ.TEST",
+    "F.TEST",
+    "T.TEST",
+    "Z.TEST",
+    "RRI",
+    "PDURATION",
+    "UNICHAR",
+    "UNICODE",
+    "SKEW.P",
+    "CEILING.PRECISE",
+    "FLOOR.PRECISE",
 ];
 
 /// Engine formula text -> Excel file-format text (`_xlfn.` for post-2007 functions,
@@ -263,13 +320,13 @@ pub fn formula_to_ooxml(f: &str) -> String {
             i = e;
             continue;
         }
-        let word_start = c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'\'';
-        if word_start && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'.' || b[i - 1] == b'_')) {
+        let word_start = c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'\'' || c >= 0x80;
+        if word_start && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'.' || b[i - 1] == b'_' || b[i - 1] >= 0x80)) {
             let mut j = i;
             if c == b'\'' {
                 j = quoted_end(b, i);
             }
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'$' | b'!' | b':')) {
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] >= 0x80 || matches!(b[j], b'_' | b'.' | b'$' | b'!' | b':')) {
                 if b[j] == b'\'' {
                     j = quoted_end(b, j);
                     continue;
@@ -319,7 +376,7 @@ pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
             i = e;
             continue;
         }
-        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.' | b'$'));
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] >= 0x80 || matches!(b[i - 1], b'_' | b'.' | b'$'));
         if boundary && (c == b'$' || c.is_ascii_alphabetic()) {
             // [$]letters[$]digits not followed by a name character or '('
             let mut j = i;
@@ -339,7 +396,7 @@ pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
                 k += 1;
             }
             let digits = &f[ds..k];
-            let ends = k >= b.len() || !(b[k].is_ascii_alphanumeric() || matches!(b[k], b'_' | b'(' | b'.'));
+            let ends = k >= b.len() || !(b[k].is_ascii_alphanumeric() || b[k] >= 0x80 || matches!(b[k], b'_' | b'(' | b'.' | b'!'));
             if (1..=3).contains(&letters.len()) && !digits.is_empty() && ends {
                 if let (Some(col), Ok(row)) = (aegis_core::value::col_index(&letters.to_ascii_uppercase()), digits.parse::<i64>()) {
                     let nc = if col_abs { col as i64 } else { col as i64 + dc };
@@ -358,7 +415,7 @@ pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
             }
             // not a reference: copy the whole word
             let mut e = i + 1;
-            while e < b.len() && (b[e].is_ascii_alphanumeric() || matches!(b[e], b'_' | b'.')) {
+            while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] >= 0x80 || matches!(b[e], b'_' | b'.')) {
                 e += 1;
             }
             out.push_str(&f[i..e]);
@@ -403,6 +460,13 @@ fn is_date_format(code: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Dates show as `yyyy-mm-dd [hh:mm[:ss]]` without a pattern; other date patterns are kept.
+fn plain_date_format(code: &str) -> bool {
+    let c = code.to_ascii_lowercase().replace([' ', '\\'], "");
+    let c = c.strip_suffix(";@").unwrap_or(&c);
+    matches!(c, "yyyy-mm-dd" | "yyyy-mm-ddhh:mm" | "yyyy-mm-ddh:mm" | "yyyy-mm-ddhh:mm:ss" | "yyyy-mm-ddh:mm:ss")
 }
 
 fn unit_from_format(code: &str) -> Option<Unit> {
@@ -599,7 +663,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut dxfs: Vec<CellStyle> = Vec::new();
     let styles_part = wb_rels.values().find(|t| t.to_ascii_lowercase().ends_with("styles.xml")).cloned().unwrap_or_else(|| format!("{wb_dir}/styles.xml"));
     if let Some(t) = x.text(&styles_part)? {
-        xf_looks = xlsx_style::parse_styles(&t, &|c| !is_date_format(c) && unit_from_format(c).is_none())?;
+        xf_looks = xlsx_style::parse_styles(&t, &|c| !plain_date_format(c) && unit_from_format(c).is_none())?;
         dxfs = xlsx_style::parse_dxfs(&t)?;
         let mut fmts: HashMap<u32, String> = HashMap::new();
         let mut r = Reader::new(&t);
@@ -1431,6 +1495,9 @@ mod tests {
         assert_eq!(shift_formula("A1*$B$2+B$3+$C4+SUM(A1:A3)+LOG10(A1)+\"A1\"", 2, 1), "B3*$B$2+C$3+$C6+SUM(B3:B5)+LOG10(B3)+\"A1\"");
         assert_eq!(shift_formula("Sheet2!A1+'My Sheet'!B2", 1, 0), "Sheet2!A2+'My Sheet'!B3");
         assert_eq!(shift_formula("A1", -1, 0), "#REF!");
+        // Korean names that end like a cell address
+        assert_eq!(shift_formula("매출A1+매출!A1+A1월", 1, 0), "매출A1+매출!A2+A1월");
+        assert!(plain_date_format("yyyy\\-mm\\-dd;@") && !plain_date_format("m\"월\" d\"일\""));
         // non-ASCII text right before a prefix check must not split a character
         for f in ["\"없음\"&A1", "대시보드!A1+_xlfn.SUM(1)", "\"값없\"&ANCHORARRAY(A1)", "IF(A1=\"없\",1,2)"] {
             let _ = formula_from_ooxml(f);

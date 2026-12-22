@@ -16,7 +16,7 @@ AegisSheet 1.x(C++20, 약 5만 줄)를 단계별로 Rust로 다시 작성하면�
 | 크레이트 | 내용 |
 |---|---|
 | `crates/aegis-stem` | 수치 해석 엔진. 식 파서·컴파일러·기호 미분, ODE(Euler·Heun·RK4·Dormand–Prince RK45·암시적 사다리꼴), PDE(Crank–Nicolson 반응-확산, 파동), 선형대수(LU·QR·Cholesky·SVD·고유값·행렬 지수), Monte Carlo(xoshiro256**, 결정적 병렬), 금융공학, 최적화(Nelder–Mead·BFGS·차분 진화·GA·벌점 제약), 선형계획(2단계 심플렉스), 수치 미적분, 회귀·곡선 맞춤, 민감도(토네이도·Sobol), 트러스 FEM |
-| `crates/aegis-core` | Decimal128(소수 9자리 정확 계산), SI·ISO 4217 단위, ISO 날짜, 엄격한 입력 해석, 엑셀 호환 수식 파서·평가기(동적 배열), 함수 약 230개, STEM 함수 62개, 통합 문서(의존성 순서 재계산·순환 검출·spill), 버전 관리(해시 체인 커밋·검토용 draft 브랜치·시나리오 브랜치·3-way 병합), SQL 엔진, tidy 변환, 데이터 프로파일, 수식 X-Ray(계보·순환 경로·평가 추적), WASM 샌드박스 |
+| `crates/aegis-core` | Decimal128(소수 9자리 정확 계산), SI·ISO 4217 단위, ISO 날짜, 엄격한 입력 해석, 엑셀 호환 수식 파서·평가기(동적 배열), 함수 약 385개, STEM 함수 62개, 통합 문서(의존성 순서 재계산·순환 검출·spill), 버전 관리(해시 체인 커밋·검토용 draft 브랜치·시나리오 브랜치·3-way 병합), SQL 엔진, tidy 변환, 데이터 프로파일, 수식 X-Ray(계보·순환 경로·평가 추적), WASM 샌드박스 |
 | `crates/aegis-security` | AES-256-GCM 열 암호화와 키 저장소(PBKDF2-HMAC-SHA256, 키 확인값, 셀별 AAD), PII 탐지(주민·법인등록번호, 카드, 계좌, 전화, 이메일, API 키 등), 수식 주입·ZIP 폭탄·경로 조작·XML 엔티티 방어, 원자적 파일 쓰기, CP949→UTF-8, SHA-256 |
 | `crates/aegis-io` | `.aegis` v2(JSON)·v3(ZIP) 읽기/쓰기, xlsx 가져오기/내보내기, CSV, JSONL, 감사 기록 내보내기, DEFLATE 압축·해제, ZIP, XML, JSON |
 | `crates/aegis-mcp` | `aegis-mcp` 서버: JSON-RPC 2.0(MCP 2024-11-05), stdio(줄 단위·Content-Length)·named pipe·Unix 소켓, 게이트키퍼(권한 토큰, 변경 셀 수 상한, 프롬프트 주입 표시, 암호화 값 가림, 해시 체인 감사 기록), 사람의 승인·부분 승인 |

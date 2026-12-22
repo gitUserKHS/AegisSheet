@@ -584,7 +584,7 @@ impl Parser<'_> {
 
     /// The rows of `[ ... ]` or `{ ... }`.
     fn rows(&mut self, close: Tok) -> Result<Vec<Vec<Expr>>, String> {
-        let saved = std::mem::replace(&mut self.index_depth, 0);
+        // `end` keeps its meaning inside an index: A([1 end])
         let mut rows = Vec::new();
         let mut row = Vec::new();
         loop {
@@ -608,7 +608,6 @@ impl Parser<'_> {
         if !row.is_empty() {
             rows.push(row);
         }
-        self.index_depth = saved;
         Ok(rows)
     }
 }

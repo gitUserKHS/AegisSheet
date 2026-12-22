@@ -72,22 +72,24 @@
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y`로 편집, 서식, 정렬, 행·열·시트 편집, 피벗, 가져오기, BI·DB 지정과 해제를 되돌리거나 다시 실행합니다. 암호화·키 잠금 뒤에는 평문이 남지 않도록 되돌리기 기록을 비웁니다. |
 | 자동 저장 | 저장하지 않은 문서를 5분마다 복구용으로 저장하고, 비정상 종료 뒤 다음 실행에서 복구를 묻습니다. |
 
-### 지원 함수 (스프레드시트 함수 231개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
+### 지원 함수 (스프레드시트 함수 386개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
 
-- **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
+- **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, VSTACK/HSTACK, TAKE/DROP, WRAPROWS/WRAPCOLS, EXPAND, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
 - **집계**: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, PRODUCT, MEDIAN, SUMPRODUCT, LARGE, SMALL, STDEV(.S/.P), VAR(.S/.P)
 - **조건부**: SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS, MINIFS — `">=2000"`, `"<>서울"`, `"*과일*"` 같은 조건과 와일드카드 지원
-- **찾기/참조**: VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, ROW(S), COLUMN(S), CHOOSE
+- **찾기/참조**: VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, XMATCH, LOOKUP, OFFSET, INDIRECT, ADDRESS, ROW(S), COLUMN(S), CHOOSE, FORMULATEXT, HYPERLINK. `A1:INDEX(A:A,5)`처럼 계산으로 정한 범위도 됩니다
 - **논리/정보**: IF, IFS, IFERROR, IFNA, SWITCH, AND, OR, NOT, XOR, ISBLANK, ISNUMBER, ISTEXT, ISERROR, ISNA
-- **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
-- **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI
-- **날짜·시간**: TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS, WORKDAY. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)
+- **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, NUMBERVALUE, TEXTSPLIT, TEXTBEFORE, TEXTAFTER, CLEAN, FIXED, DOLLAR, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
+- **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI, FACT, COMBIN, GCD, LCM, SUMX2MY2, SERIESSUM, 비트 연산(BITAND …), 진법 변환(DEC2BIN, BASE …)
+- **통계 분포·검정**: NORM, T, CHISQ, F, BINOM, POISSON, GAMMA, BETA, LOGNORM, WEIBULL 등의 `.DIST`/`.INV`, T.TEST, F.TEST, CHISQ.TEST, Z.TEST, LINEST, LOGEST, TREND, GROWTH, FREQUENCY, PERCENTRANK, TRIMMEAN, SKEW.P, 글자를 0으로 세는 STDEVA·VARA 계열
+- **여러 범위 묶음**: `=SUM((A1:A4,D1:D4))`, `=LARGE((A1:A4,D1:D4),2)`, `=INDEX((A1:B4,D1:E4),1,2,2)`, AREAS — `=A1:A4,D1:D4`처럼 정의한 이름도 됩니다
+- **날짜·시간**: TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS(.INTL), WORKDAY(.INTL), WEEKNUM, ISOWEEKNUM, YEARFRAC, DAYS360. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)
 - **필터 연동 집계**: SUBTOTAL(1–11, 101–111), AGGREGATE(1–19, 옵션 0–7) — 필터로 숨긴 행, 직접 숨긴 행, 중첩 부분합, 오류 값을 골라서 제외. 그 밖에 MODE(.SNGL), PERCENTILE(.INC/.EXC), QUARTILE(.INC/.EXC)
-- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR (Excel과 같은 배정밀도)
-- **이름과 함수 만들기**: LET(이름, 값, …, 계산), LAMBDA(매개변수, …, 계산) — `=LAMBDA(x, x*2)(5)`, `=LET(f, LAMBDA(x, x+1), f(f(1)))`. **수식 → 이름 정의 / 이름 관리자**로 범위·상수·수식에 이름을 붙이고(`=SUM(매출)*세율`), `=LAMBDA(…)`로 정의하면 함수처럼 부릅니다(`=부가세(100)`)
+- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR, MIRR, SLN, SYD, DB, DDB, EFFECT, NOMINAL, CUMIPMT, CUMPRINC (Excel과 같은 배정밀도)
+- **이름과 함수 만들기**: LET(이름, 값, …, 계산), LAMBDA(매개변수, …, 계산) — `=LAMBDA(x, x*2)(5)`, `=LET(f, LAMBDA(x, x+1), f(f(1)))`. MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY와 함께 씁니다. **수식 → 이름 정의 / 이름 관리자**로 범위·상수·수식에 이름을 붙이고(`=SUM(매출)*세율`), `=LAMBDA(…)`로 정의하면 함수처럼 부릅니다(`=부가세(100)`)
 - **구조적 열 참조**: `=SUM(Sales[Revenue])`, 같은 시트에서 `=[@수량]*[@단가]`. 열 이름으로 찾으므로 열을 끼워 넣어도 깨지지 않고, 열 이름을 바꾸면 수식도 함께 바뀝니다. Excel로 내보낼 때는 `Sales!$C:$C`와 같은 행의 셀 주소로 바뀝니다
-- **연산자/참조**: `+ - * / ^ & %`, 비교 연산, `A1`, `$A$1`, `A1:C10`, `A:A`(열 전체), `시트!A1`, `'시트 이름'!A1`, `#N/A` 같은 오류 값
+- **연산자/참조**: `+ - * / ^ & %`, 비교 연산, `A1`, `$A$1`, `A1:C10`, `A:A`(열 전체), `1:3`(행 전체), `시트!A1`, `'시트 이름'!A1`, `#N/A` 같은 오류 값
 
 ### 과학·공학·경제 계산 (STEM)
 

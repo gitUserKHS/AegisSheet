@@ -821,7 +821,8 @@ pub fn smoke_live(hwnd: HWND) -> Result<(), String> {
 // ---- formula entry: F4 and pointing ---------------------------------------------------------
 
 fn ref_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '$'
+    // a Korean letter makes it a name such as `매출A1`, not a reference
+    c.is_alphanumeric() || c == '$' || c == '_'
 }
 
 /// `$A$1` → (column absolute, letters, row absolute, digits).

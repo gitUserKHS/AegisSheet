@@ -393,3 +393,56 @@ fn readtable_uses_names_from_the_column_settings() {
     assert_eq!(out.error, None);
     assert_eq!(out.output.trim(), "32");
 }
+
+#[test]
+fn end_works_inside_brackets_of_an_index() {
+    ok(r#"
+        A = [10 20 30 40; 50 60 70 80];
+        assert(isequal(A(1, [1 end]), [10 40]))
+        assert(isequal(A([1 end], end), [40; 80]))
+        A(:, [2 end]) = [];
+        assert(isequal(A, [10 30; 50 70]))
+        c = {1, 'two', 3};
+        assert(isequal(c{end}, 3))
+    "#);
+    err("x = [1 end]");
+}
+
+#[test]
+fn magic_bits_and_histc() {
+    ok(r#"
+        assert(isequal(magic(3), [8 1 6; 3 5 7; 4 9 2]))
+        assert(isequal(magic(4), [16 2 3 13; 5 11 10 8; 9 7 6 12; 4 14 15 1]))
+        assert(isequal(magic(6), [35 1 6 26 19 24; 3 32 7 21 23 25; 31 9 2 22 27 20; 8 28 33 17 10 15; 30 5 34 12 14 16; 4 36 29 13 18 11]))
+        for n = [5 8 10 12]
+            M = magic(n); s = n * (n^2 + 1) / 2;
+            assert(all(sum(M) == s) && all(sum(M, 2) == s) && trace(M) == s && isequal(sort(M(:))', 1:n^2))
+        end
+        assert(bitand(12, 10) == 8 && bitor(12, 10) == 14 && bitxor(12, 10) == 6)
+        assert(bitshift(1, 4) == 16 && bitshift(20, -2) == 5)
+        assert(isequal(histc([1 2 2 3 5], 1:5), [1 2 1 0 1]))
+        N = null([1 1; 1 1]);
+        assert(numel(N) == 2 && norm([1 1; 1 1] * N) < 1e-12)
+        assert(isequal(size(null([1 2 3])), [3 2]) && isempty(null(eye(2))))
+        assert(str2num('3+4') == 7 && isequal(str2num('1:3'), 1:3) && isempty(str2num('abc')))
+        for k = 1:0, end
+        assert(isempty(k))
+    "#);
+    err("bitand(-1, 2)");
+}
+
+#[test]
+fn distribution_functions() {
+    // reference values: SciPy
+    ok(r#"
+        near = @(a, b) abs(a - b) < 1e-9 * max(1, abs(b));
+        assert(near(tcdf(2.1, 7), 0.9630644018935387) && near(tinv(0.975, 10), 2.2281388519862744))
+        assert(near(chi2cdf(5, 3), 0.8282028557032668) && near(chi2inv(0.95, 3), 7.814727903251179))
+        assert(near(fcdf(3, 2, 10), 0.904632568359375) && near(finv(0.95, 2, 10), 4.1028210151304))
+        assert(near(binopdf(3, 10, 0.4), 0.21499084800000001) && near(binocdf(3, 10, 0.4), 0.3822806016))
+        assert(near(poisspdf(2, 3), 0.22404180765538775) && near(poisscdf(2, 3), 0.42319008112684364))
+        assert(near(expcdf(2, 4), 1 - exp(-0.5)) && near(unifcdf(3, 2, 6), 0.25))
+        assert(isequal(binocdf([-1 10], 10, 0.4), [0 1]))
+    "#);
+    err("tcdf(1)");
+}

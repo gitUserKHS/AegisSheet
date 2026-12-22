@@ -1,7 +1,7 @@
 //! Tree-walking formula evaluator over a `Host` (the workbook), with argument helpers shared
 //! by the function library.
 
-use super::parser::{parse_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INVOKE};
+use super::parser::{parse_name_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INVOKE, RANGE, UNION};
 use super::registry::FunctionRegistry;
 use super::{functions, ops};
 use crate::date::IsoDate;
@@ -19,6 +19,21 @@ pub trait Host {
     /// Number of used rows (for whole-column references).
     fn used_rows(&self, sheet: &str) -> u64;
     fn has_sheet(&self, sheet: &str) -> bool;
+    /// Number of used columns (for whole-row references).
+    fn used_cols(&self, _sheet: &str) -> u32 {
+        16_384
+    }
+    /// Position of a sheet in the workbook (0-based).
+    fn sheet_number(&self, _sheet: &str) -> Option<usize> {
+        None
+    }
+    fn sheet_count(&self) -> usize {
+        1
+    }
+    /// Formula text of a cell, with the leading `=`.
+    fn formula_text(&self, _sheet: &str, _at: CellCoord) -> Option<String> {
+        None
+    }
     fn is_aggregate_cell(&self, _sheet: &str, _at: CellCoord) -> bool {
         false
     }
@@ -47,6 +62,11 @@ pub trait Host {
     fn is_encrypted(&self, _sheet: &str, _col: u32) -> bool {
         false
     }
+
+    /// Whether any column from `c0` to `c1` is encrypted.
+    fn any_encrypted(&self, sheet: &str, c0: u32, c1: u32) -> bool {
+        (c0..=c1).any(|c| self.is_encrypted(sheet, c))
+    }
     /// The workbook's exchange rates (`CONVERT_FX`); hosts without a table give #N/A.
     fn fx(&self) -> Option<&crate::fx::FxTable> {
         None
@@ -68,6 +88,9 @@ pub struct Evaluator<'h> {
     lambdas: Vec<(String, Arc<Expr>, usize)>,
     names_in_use: Vec<String>,
     depth: usize,
+    /// areas read through computed references (OFFSET, INDIRECT ...), which the formula text
+    /// does not show; recalculation orders cells by them
+    dynamic: Vec<Rect>,
 }
 
 /// Resolved rectangular range.
@@ -91,7 +114,7 @@ impl Rect {
 
 impl<'h> Evaluator<'h> {
     pub fn new(host: &'h dyn Host, sheet: &str, cell: Option<CellCoord>) -> Evaluator<'h> {
-        Evaluator { host, sheet: sheet.to_string(), cell, locals: Vec::new(), lambdas: Vec::new(), names_in_use: Vec::new(), depth: 0 }
+        Evaluator { host, sheet: sheet.to_string(), cell, locals: Vec::new(), lambdas: Vec::new(), names_in_use: Vec::new(), depth: 0, dynamic: Vec::new() }
     }
 
     /// Evaluates an expression; the result may be an array.
@@ -180,10 +203,21 @@ impl<'h> Evaluator<'h> {
                 },
                 None => Value::err(ErrorCode::Value),
             },
+            Expr::Call(name, args) if name == RANGE => match self.computed_range(args) {
+                Ok(r) => self.read_rect(&r),
+                Err(e) => Value::Error(e),
+            },
+            // several areas have no value of their own; `spread` hands them to functions
+            Expr::Call(name, _) if name == UNION => Value::err(ErrorCode::Value),
             Expr::Call(name, args) => {
                 if let Some(lam) = self.local_lambda(name) {
                     return self.invoke(&lam, args);
                 }
+                let spread = match self.spread(name, args) {
+                    Ok(s) => s,
+                    Err(e) => return Value::Error(e),
+                };
+                let args = spread.as_deref().unwrap_or(args);
                 if let Some(reg) = self.host.registry() {
                     if let Some(v) = reg.call(self, name, args) {
                         return v;
@@ -197,6 +231,110 @@ impl<'h> Evaluator<'h> {
                 Value::err(ErrorCode::Name)
             }
         }
+    }
+
+    /// The areas of `(A1:A4,D1:D4)` or of a name defined as such a list; None for anything else.
+    pub fn areas(&self, e: &Expr) -> Option<Result<Vec<Expr>, ErrorCode>> {
+        if !self.is_union(e) {
+            return None;
+        }
+        let mut out = Vec::new();
+        Some(self.collect_areas(e, 0, &mut out).map(|()| out))
+    }
+
+    fn is_union(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Call(n, _) => n == UNION,
+            Expr::Name(_) => self.union_name(e).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The list of areas a defined name stands for.
+    fn union_name(&self, e: &Expr) -> Option<Expr> {
+        let Expr::Name(n) = e else { return None };
+        let up = n.to_uppercase();
+        if self.locals.iter().any(|(k, _)| *k == up) {
+            return None;
+        }
+        let text = self.host.name_formula(&up).filter(|t| t.contains(','))?;
+        let list = parse_name_formula(&text).ok()?;
+        let Expr::Call(n, areas) = &list else { return None };
+        // its areas are evaluated outside the name, so they must not lead back to it
+        let safe = |a: &Expr| {
+            let (mut known, mut calls, mut names) = (true, false, false);
+            a.visit_calls(&mut |c| {
+                calls |= !matches!(c, UNION | RANGE);
+                known &= matches!(c, UNION | RANGE | "OFFSET" | "INDEX" | "MATCH" | "COUNT" | "COUNTA" | "ROWS" | "COLUMNS");
+            });
+            a.visit_names(&mut |_| names = true);
+            known && !(calls && names)
+        };
+        (n == UNION && areas.iter().all(safe)).then_some(list)
+    }
+
+    fn collect_areas(&self, e: &Expr, depth: usize, out: &mut Vec<Expr>) -> Result<(), ErrorCode> {
+        if depth > 8 {
+            return Err(ErrorCode::Cycle);
+        }
+        let named = self.union_name(e);
+        match named.as_ref().unwrap_or(e) {
+            Expr::Call(n, areas) if n == UNION => areas.iter().try_for_each(|a| self.collect_areas(a, depth + 1, out)),
+            _ if out.len() >= 4096 => Err(ErrorCode::Value),
+            e => {
+                out.push(e.clone());
+                Ok(())
+            }
+        }
+    }
+
+    /// The arguments of a function that accepts several areas as one argument, with those areas
+    /// spread out (`SUM((A1:A4,D1:D4))`), joined (`LARGE`) or picked (`INDEX`). None when there
+    /// is nothing to change.
+    fn spread(&mut self, name: &str, args: &[Expr]) -> Result<Option<Vec<Expr>>, ErrorCode> {
+        if name == "INDEX" {
+            return self.index_area(args);
+        }
+        let join = match name {
+            "SUM" | "AVERAGE" | "AVG" | "AVERAGEA" | "MIN" | "MAX" | "MINA" | "MAXA" | "COUNT" | "COUNTA" | "PRODUCT" | "SUMSQ" | "MEDIAN" | "MODE"
+            | "MODE.SNGL" | "MODE.MULT" | "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "STDEVA" | "STDEVPA" | "VAR" | "VAR.S" | "VAR.P" | "VARP" | "VARA"
+            | "VARPA" | "DEVSQ" | "AVEDEV" | "GEOMEAN" | "HARMEAN" | "SKEW" | "SKEW.P" | "KURT" | "AND" | "OR" | "XOR" | "NPV" => false,
+            "LARGE" | "SMALL" | "RANK" | "RANK.EQ" | "RANK.AVG" | "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
+            | "QUARTILE.EXC" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "TRIMMEAN" | "FREQUENCY" | "IRR" => true,
+            _ => return Ok(None),
+        };
+        if !args.iter().any(|a| self.is_union(a)) {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(args.len() + 4);
+        for a in args {
+            match self.areas(a).transpose()? {
+                None => out.push(a.clone()),
+                Some(areas) if join => {
+                    let mut values = Vec::new();
+                    for x in &areas {
+                        match self.eval(x) {
+                            Value::Array(m) => values.extend(m.data.iter().cloned()),
+                            v => values.push(v),
+                        }
+                    }
+                    out.push(Expr::Lit(Value::array(Array::column(values))));
+                }
+                Some(areas) => out.extend(areas),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `INDEX((A1:B4,D1:E4), row, column, area)` as INDEX over that one area.
+    pub fn index_area(&mut self, args: &[Expr]) -> Result<Option<Vec<Expr>>, ErrorCode> {
+        let Some(first) = args.first().filter(|a| args.len() == 4 || self.is_union(a)) else { return Ok(None) };
+        let areas = self.areas(first).unwrap_or_else(|| Ok(vec![first.clone()]))?;
+        let k = self.int_or(args, 3, 1)?;
+        let area = usize::try_from(k - 1).ok().and_then(|k| areas.get(k)).ok_or(if k < 1 { ErrorCode::Value } else { ErrorCode::Ref })?;
+        let mut out = vec![area.clone()];
+        out.extend(args.iter().skip(1).take(2).cloned());
+        Ok(Some(out))
     }
 
     /// `=WASM("module", "func", args...)`, `=WASM.NAME(args...)` or `=WASM.MOD.FUNC(args...)`.
@@ -235,7 +373,7 @@ impl<'h> Evaluator<'h> {
             return Value::err(ErrorCode::Cycle);
         }
         let Some(text) = self.host.name_formula(&up) else { return Value::err(ErrorCode::Name) };
-        let Ok(expr) = parse_formula(&text) else { return Value::err(ErrorCode::Name) };
+        let Ok(expr) = parse_name_formula(&text) else { return Value::err(ErrorCode::Name) };
         self.names_in_use.push(up);
         let v = self.eval(&expr);
         self.names_in_use.pop();
@@ -277,7 +415,7 @@ impl<'h> Evaluator<'h> {
                 if self.locals.iter().any(|(k, _)| *k == up) {
                     return None;
                 }
-                let e = parse_formula(&self.host.name_formula(&up)?).ok()?;
+                let e = parse_name_formula(&self.host.name_formula(&up)?).ok()?;
                 matches!(&e, Expr::Call(n, _) if n == "LAMBDA").then(|| Arc::new(e))
             }
             _ => None,
@@ -319,6 +457,75 @@ impl<'h> Evaluator<'h> {
         v
     }
 
+    /// Calls a LAMBDA (or a function given by name, as in `BYROW(A1:C3, SUM)`) with values.
+    pub fn call_lambda(&mut self, f: &Expr, args: Vec<Value>) -> R {
+        let args: Vec<Expr> = args.into_iter().map(Expr::Lit).collect();
+        if matches!(f, Expr::Call(n, _) if n == "LAMBDA") {
+            return Ok(self.invoke(f, &args));
+        }
+        if let Some(l) = self.lambda_of(f) {
+            return Ok(self.invoke(&l, &args));
+        }
+        match f {
+            Expr::Name(n) => Ok(self.eval(&Expr::Call(n.to_uppercase(), args))),
+            _ => Err(ErrorCode::Value),
+        }
+    }
+
+    /// The cells an expression refers to, or None when it is a value: references, names of
+    /// references, and OFFSET, INDIRECT and INDEX over references.
+    pub fn as_ref(&mut self, e: &Expr) -> Option<Result<Rect, ErrorCode>> {
+        match e {
+            Expr::Ref(r) => Some(self.rect(r)),
+            Expr::Spill(r) => Some(self.spill_rect(r)),
+            Expr::Struct(s) => Some(self.struct_ref(s).and_then(|r| self.rect(&r))),
+            Expr::Name(n) => {
+                let up = n.to_uppercase();
+                if self.locals.iter().any(|(k, _)| *k == up) || self.names_in_use.contains(&up) || self.names_in_use.len() > 32 {
+                    return None;
+                }
+                let e = parse_name_formula(&self.host.name_formula(&up)?).ok()?;
+                self.names_in_use.push(up);
+                let r = self.as_ref(&e);
+                self.names_in_use.pop();
+                r
+            }
+            Expr::Call(n, args) if n == RANGE => Some(self.computed_range(args)),
+            Expr::Call(n, args) => super::functions_more::computed_ref(self, n, args),
+            _ => None,
+        }
+    }
+
+    /// `A1:INDEX(A:A, 5)`: the smallest area around both ends.
+    fn computed_range(&mut self, ends: &[Expr]) -> Result<Rect, ErrorCode> {
+        let [a, b] = ends else { return Err(ErrorCode::Value) };
+        let a = self.as_ref(a).ok_or(ErrorCode::Value)??;
+        let b = self.as_ref(b).ok_or(ErrorCode::Value)??;
+        if !a.sheet.eq_ignore_ascii_case(&b.sheet) {
+            return Err(ErrorCode::Value);
+        }
+        let r = Rect { r0: a.r0.min(b.r0), c0: a.c0.min(b.c0), r1: a.r1.max(b.r1), c1: a.c1.max(b.c1), sheet: a.sheet };
+        self.note_dynamic(&r)?;
+        Ok(r)
+    }
+
+    /// Records an area the formula reads that its text does not show. Such an area may not
+    /// touch an encrypted column: whoever checks a formula by its text could not see it.
+    pub fn note_dynamic(&mut self, r: &Rect) -> Result<(), ErrorCode> {
+        if self.host.any_encrypted(&r.sheet, r.c0, r.c1) {
+            return Err(ErrorCode::Ref);
+        }
+        if !self.dynamic.contains(r) {
+            self.dynamic.push(r.clone());
+        }
+        Ok(())
+    }
+
+    /// The areas read through computed references so far.
+    pub fn take_dynamic(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.dynamic)
+    }
+
     /// The reference a structured reference stands for: the whole column, or with `@` the
     /// formula's own row.
     pub fn struct_ref(&self, s: &StructRef) -> Result<RefExpr, ErrorCode> {
@@ -351,6 +558,8 @@ impl<'h> Evaluator<'h> {
         if r.whole_col {
             r0 = 0;
             r1 = self.host.used_rows(&sheet).saturating_sub(1);
+        } else if r.start.col == 0 && r.end.is_some_and(|e| e.col == 16_383) {
+            c1 = self.host.used_cols(&sheet).clamp(1, 16_384) - 1;
         }
         if r1 < r0 {
             std::mem::swap(&mut r0, &mut r1);
@@ -372,7 +581,7 @@ impl<'h> Evaluator<'h> {
 
     pub fn read_rect(&self, rect: &Rect) -> Value {
         let (rows, cols) = (rect.rows(), rect.cols() as u64);
-        if rows * cols > MAX_RANGE_CELLS {
+        if rows.saturating_mul(cols) > MAX_RANGE_CELLS {
             return Value::err(ErrorCode::Num);
         }
         let mut data = Vec::with_capacity((rows * cols) as usize);
@@ -469,7 +678,22 @@ impl<'h> Evaluator<'h> {
     /// Flattened argument values for aggregates. Values that come from references or arrays
     /// skip text, booleans and blanks (Excel); directly typed arguments are coerced.
     pub fn aggregate_values(&mut self, args: &[Expr], keep_errors: bool) -> Result<Vec<Value>, ErrorCode> {
+        self.collect_values(args, keep_errors).map(|(v, _)| v)
+    }
+
+    /// `aggregate_values` without errors, and whether every value was a date (MIN and MAX of
+    /// dates are dates).
+    pub fn aggregate_values_dates(&mut self, args: &[Expr]) -> Result<(Vec<Value>, bool), ErrorCode> {
+        self.collect_values(args, false).map(|(v, dates)| {
+            let all = !v.is_empty() && dates == v.len();
+            (v, all)
+        })
+    }
+
+    /// The values and how many of them were dates.
+    fn collect_values(&mut self, args: &[Expr], keep_errors: bool) -> Result<(Vec<Value>, usize), ErrorCode> {
         let mut out = Vec::new();
+        let mut dates = 0;
         for a in args {
             if matches!(a, Expr::Missing) {
                 continue;
@@ -480,7 +704,10 @@ impl<'h> Evaluator<'h> {
                         match v {
                             Value::Error(e) if !keep_errors => return Err(*e),
                             v if v.is_numeric() => out.push(v.clone()),
-                            Value::Date(d) => out.push(Value::num(d.to_excel_serial())),
+                            Value::Date(d) => {
+                                dates += 1;
+                                out.push(Value::num(d.to_excel_serial()));
+                            }
                             Value::Error(_) => out.push(v.clone()),
                             _ => {}
                         }
@@ -494,10 +721,13 @@ impl<'h> Evaluator<'h> {
                     }
                 }
                 v => {
-                    let is_ref = matches!(a, Expr::Ref(_) | Expr::Spill(_) | Expr::Name(_) | Expr::Struct(_));
+                    let is_ref = functions::is_reference(a) || matches!(a, Expr::Name(_));
                     match v {
                         v if v.is_numeric() => out.push(v),
-                        Value::Date(d) => out.push(Value::num(d.to_excel_serial())),
+                        Value::Date(d) => {
+                            dates += 1;
+                            out.push(Value::num(d.to_excel_serial()));
+                        }
                         Value::Bool(b) if !is_ref => out.push(Value::int(i64::from(b))),
                         Value::Text(s) if !is_ref => {
                             let p = ops::coerce_numeric_text(&Value::Text(s));
@@ -512,7 +742,7 @@ impl<'h> Evaluator<'h> {
                 }
             }
         }
-        Ok(out)
+        Ok((out, dates))
     }
 
     /// Plain f64 numbers of an aggregate argument list.

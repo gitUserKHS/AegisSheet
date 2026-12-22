@@ -41,6 +41,10 @@ pub fn coerce_numeric_text(v: &Value) -> Value {
         if p.is_numeric() {
             return p;
         }
+        // "1,234", "(500)"
+        if let Some(n) = super::functions::text_number(s) {
+            return n;
+        }
     }
     v.clone()
 }

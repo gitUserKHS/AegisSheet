@@ -1,6 +1,8 @@
 //! Access SQL written for SQLite: `TOP n`, `#date#` literals, `&`, `LIKE 'a*'`, Access function
 //! names that clash with SQL keywords, `PARAMETERS` clauses and `TRANSFORM ... PIVOT`.
 
+use std::collections::HashSet;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Word,
@@ -185,6 +187,9 @@ fn function_name(name: &str) -> Option<&'static str> {
         "mid" => "substr",
         "format" => "access_format",
         "int" => "access_int",
+        "instr" => "access_instr",
+        "string" => "access_string",
+        "mod" => "access_mod",
         _ => return None,
     })
 }
@@ -271,6 +276,7 @@ fn rewrite_concat(tokens: &mut [Token]) -> Result<(), String> {
                     | "is"
                     | "in"
                     | "like"
+                    | "glob"
                     | "between"
                     | "when"
                     | "then"
@@ -317,7 +323,281 @@ fn rewrite_concat(tokens: &mut [Token]) -> Result<(), String> {
     Ok(())
 }
 
+// ---- Access operators -----------------------------------------------------------------------------
+
+/// Words that cannot be an operand of an arithmetic operator.
+fn is_keyword(t: &Token) -> bool {
+    const WORDS: &str =
+        " select distinct distinctrow all as from where on by having limit offset and or not is in like glob between when then else union order \
+        group asc desc collate returning except intersect set values into insert update delete join inner left right full outer cross natural using with \
+        recursive exists partition rows range filter over top ";
+    t.kind == Kind::Word && WORDS.contains(&format!(" {} ", t.text.to_ascii_lowercase()))
+}
+
+fn previous_solid(tokens: &[Token], before: usize) -> Option<usize> {
+    (0..before).rev().find(|&i| tokens[i].kind != Kind::Space)
+}
+
+fn is_parameter(t: &Token) -> bool {
+    t.kind == Kind::Punct && t.text.len() > 1 && t.text.starts_with(':')
+}
+
+fn starts_operand(tokens: &[Token], i: usize) -> bool {
+    let t = &tokens[i];
+    let call = t.kind == Kind::Word && tokens.get(i + 1).is_some_and(|n| n.is("(")) && !["and", "or", "not", "in", "exists"].iter().any(|w| t.is_word(w));
+    match t.kind {
+        Kind::Punct => t.is("(") || is_parameter(t) || matches!(t.text.as_str(), ":" | "@" | "$" | "?"),
+        Kind::Space => false,
+        _ => call || !is_keyword(t),
+    }
+}
+
+fn ends_operand(t: &Token) -> bool {
+    match t.kind {
+        Kind::Punct => t.is(")") || is_parameter(t) || t.is("?"),
+        Kind::Space => false,
+        _ => !is_keyword(t),
+    }
+}
+
+/// Last token of the operand that starts at or after `from`: a sign, a name with its call, a
+/// literal, a parenthesis or a CASE.
+fn operand_end(tokens: &[Token], from: usize) -> Option<usize> {
+    let mut i = next_solid(tokens, from)?;
+    while tokens[i].is("-") || tokens[i].is("+") {
+        i = next_solid(tokens, i + 1)?;
+    }
+    if !starts_operand(tokens, i) {
+        return None;
+    }
+    if tokens[i].is_word("case") {
+        let mut depth = 0;
+        return (i..tokens.len()).find(|&k| {
+            depth += i32::from(tokens[k].is_word("case")) - i32::from(tokens[k].is_word("end"));
+            depth == 0
+        });
+    }
+    if matches!(tokens[i].text.as_str(), ":" | "@" | "$") {
+        i += 1;
+    }
+    let mut end = if tokens.get(i)?.is("(") { matching(tokens, i)? } else { i };
+    while let Some(k) = next_solid(tokens, end + 1) {
+        if tokens[k].is("(") && tokens[end].kind == Kind::Word {
+            end = matching(tokens, k)?;
+        } else if tokens[k].is(".") {
+            end = next_solid(tokens, k + 1)?;
+        } else if (tokens[k].is_word("over") || tokens[k].is_word("filter")) && tokens[end].is(")") {
+            let open = next_solid(tokens, k + 1)?;
+            end = if tokens[open].is("(") { matching(tokens, open)? } else { open };
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+/// First token of the operand whose last token is before `before` (without its sign).
+fn operand_start(tokens: &[Token], before: usize) -> Option<usize> {
+    let end = previous_solid(tokens, before)?;
+    if !ends_operand(&tokens[end]) {
+        return None;
+    }
+    if tokens[end].is_word("end") {
+        let mut depth = 0;
+        return (0..=end).rev().find(|&k| {
+            depth += i32::from(tokens[k].is_word("end")) - i32::from(tokens[k].is_word("case"));
+            depth == 0
+        });
+    }
+    let mut start = end;
+    if tokens[end].is(")") {
+        let mut depth = 0;
+        start = (0..=end).rev().find(|&k| {
+            depth += i32::from(tokens[k].is(")")) - i32::from(tokens[k].is("("));
+            depth == 0
+        })?;
+        if let Some(p) = previous_solid(tokens, start) {
+            if tokens[p].is_word("over") || tokens[p].is_word("filter") {
+                return operand_start(tokens, p);
+            }
+            if tokens[p].kind == Kind::Word && starts_operand(tokens, p) {
+                start = p;
+            }
+        }
+    } else if let Some(p) = previous_solid(tokens, end).filter(|&p| tokens[p].is_word("over")) {
+        return operand_start(tokens, p);
+    }
+    while let Some(p) = previous_solid(tokens, start) {
+        if tokens[p].is(".") {
+            start = previous_solid(tokens, p)?;
+        } else if p + 1 == start && matches!(tokens[p].text.as_str(), ":" | "@" | "$") {
+            start = p;
+        } else {
+            break;
+        }
+    }
+    Some(start)
+}
+
+/// Binding strength of the arithmetic operators of Access, strongest last.
+fn strength(t: &Token) -> Option<u8> {
+    if t.is_word("mod") {
+        return Some(2);
+    }
+    match (t.kind == Kind::Punct).then_some(t.text.as_str())? {
+        "+" | "-" => Some(1),
+        "%" => Some(2),
+        "\\" => Some(3),
+        "*" | "/" => Some(4),
+        "^" => Some(5),
+        "||" => Some(6),
+        _ => None,
+    }
+}
+
+/// The tokens an operator at `at` applies to: operands joined by stronger operators.
+fn operands(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
+    let level = strength(&tokens[at])?;
+    let stronger = |k: usize| strength(&tokens[k]).is_some_and(|s| s > level);
+    let mut start = operand_start(tokens, at)?;
+    while let Some(p) = previous_solid(tokens, start).filter(|&p| stronger(p)) {
+        start = operand_start(tokens, p)?;
+    }
+    let mut end = operand_end(tokens, at + 1)?;
+    while let Some(p) = next_solid(tokens, end + 1).filter(|&p| stronger(p)) {
+        end = operand_end(tokens, p + 1)?;
+    }
+    Some((start, end))
+}
+
+/// Does the expression mention a date: a literal, a date function or a date column?
+fn mentions_date(tokens: &[Token], dates: &HashSet<String>) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| {
+        t.kind == Kind::Date
+            || t.name().is_some_and(|n| {
+                let n = n.to_lowercase();
+                dates.contains(&n)
+                    || (matches!(n.as_str(), "date" | "now" | "datevalue" | "dateserial" | "dateadd" | "cdate" | "access_add" | "access_sub")
+                        && next_solid(tokens, i + 1).is_some_and(|k| tokens[k].is("(")))
+            })
+    })
+}
+
+/// `\`, `Mod` and `^` do not exist in SQLite, `/` would cut whole numbers, and dates are text
+/// there, so `+` and `-` on them need a function.
+fn rewrite_operators(tokens: &mut Vec<Token>, dates: &HashSet<String>) {
+    for pass in ["^", "\\", "mod", "+-"] {
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            let function = match pass {
+                "^" if t.is("^") => "access_power",
+                "\\" if t.is("\\") => "access_idiv",
+                "mod" if t.is_word("mod") => "access_mod",
+                "+-" if t.is("+") => "access_add",
+                "+-" if t.is("-") => "access_sub",
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let Some((start, end)) = operands(tokens, i) else {
+                i += 1;
+                continue;
+            };
+            if pass == "+-" && !mentions_date(&tokens[start..=end], dates) {
+                i += 1;
+                continue;
+            }
+            tokens.insert(end + 1, Token::new(Kind::Punct, ")"));
+            tokens[i] = Token::new(Kind::Punct, ",");
+            tokens.splice(start..start, [Token::new(Kind::Word, function), Token::new(Kind::Punct, "(")]);
+            i += 3;
+        }
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is("/") {
+            tokens[i].text = DIVIDE.into();
+        }
+        i += 1;
+    }
+}
+
+/// How a division is written for SQLite, which would cut the quotient of two whole numbers.
+const DIVIDE: &str = " * 1.0 / ";
+
+/// A column heading without the names used inside the engine.
+pub fn heading(text: &str) -> String {
+    let text = text.replace(DIVIDE, "/");
+    if text.contains('(') {
+        text.replace("access_", "")
+    } else {
+        text
+    }
+}
+
+/// Names given to date expressions with `AS`, so that arithmetic on them works too.
+pub fn date_aliases(sql: &str, dates: &HashSet<String>) -> Result<Vec<String>, String> {
+    let tokens = tokenize(sql)?;
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if tokens[i].is_word("as") {
+            let name = next_solid(&tokens, i + 1).and_then(|k| tokens[k].name());
+            if let (Some(name), Some(start)) = (name, operand_start(&tokens, i)) {
+                if mentions_date(&tokens[start..i], dates) {
+                    out.push(name.to_lowercase());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An Access pattern with `#` or `[a-z]` as a GLOB pattern that ignores the case of letters.
+fn glob_pattern(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut set = false;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' if !set => {
+                set = true;
+                out.push('[');
+                if chars.peek() == Some(&'!') {
+                    chars.next();
+                    out.push('^');
+                }
+                // both cases of everything in the brackets
+                let inner: String = chars.clone().take_while(|c| *c != ']').collect();
+                if inner.to_lowercase() != inner.to_uppercase() && !inner.is_empty() {
+                    out.push_str(&inner.to_lowercase());
+                    out.push_str(&inner.to_uppercase());
+                    for _ in inner.chars() {
+                        chars.next();
+                    }
+                }
+            }
+            ']' if set => {
+                set = false;
+                out.push(']');
+            }
+            '#' if !set => out.push_str("[0-9]"),
+            c if !set && c.is_ascii_alphabetic() => {
+                out.extend(['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn translate(sql: &str) -> Result<Translated, String> {
+    translate_with(sql, &HashSet::new())
+}
+
+/// `dates` holds the lower-case names of the date columns.
+pub fn translate_with(sql: &str, dates: &HashSet<String>) -> Result<Translated, String> {
     let mut tokens = tokenize(sql)?;
     let declared = parameters(&mut tokens)?;
     // Access allows `DELETE * FROM t` and `DELETE t.* FROM t`
@@ -347,10 +627,11 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
         };
         let count = next_solid(&tokens, top + 1).filter(|&k| tokens[k].kind == Kind::Number).ok_or("TOP needs a number")?;
         let n: u64 = tokens[count].text.parse().map_err(|_| "TOP needs a whole number")?;
-        if next_solid(&tokens, count + 1).is_some_and(|k| tokens[k].is_word("percent")) {
-            return Err("TOP ... PERCENT is not supported".into());
+        let percent = next_solid(&tokens, count + 1).filter(|&k| tokens[k].is_word("percent"));
+        if percent.is_some() && n > 100 {
+            return Err("TOP n PERCENT needs a number from 0 to 100".into());
         }
-        tokens.drain(top..=count);
+        tokens.drain(top..=percent.unwrap_or(count));
         let mut depth = 0i32;
         let mut end = tokens.len();
         for (k, t) in tokens.iter().enumerate().skip(i + 1) {
@@ -364,9 +645,23 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
                 break;
             }
         }
-        tokens.insert(end, Token::new(Kind::Punct, format!(" LIMIT {n} ")));
+        if percent.is_some() {
+            // that share of the rows the same query gives, rounded up
+            let body = tokens[i..end].to_vec();
+            if tokens.len() + body.len() > 100_000 {
+                return Err("the query is too long".into());
+            }
+            let count = format!("SELECT (COUNT(*) * {n} + 99) / 100 FROM ");
+            let mut limit: Vec<Token> = [" LIMIT ", "(", count.as_str(), "("].map(|t| Token::new(Kind::Punct, t)).into();
+            limit.extend(body);
+            limit.extend([")", ")"].map(|t| Token::new(Kind::Punct, t)));
+            tokens.splice(end..end, limit);
+        } else {
+            tokens.insert(end, Token::new(Kind::Punct, format!(" LIMIT {n} ")));
+        }
         i += 1;
     }
+    rewrite_operators(&mut tokens, dates);
     let mut i = 0;
     while i < tokens.len() {
         let call = tokens[i].kind == Kind::Word && next_solid(&tokens, i + 1).is_some_and(|k| tokens[k].is("("));
@@ -377,7 +672,11 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
                 let t = &tokens[k];
                 if matches!(t.kind, Kind::Str | Kind::Quoted) && !t.text.starts_with('[') {
                     let body = &t.text[1..t.text.len() - 1];
-                    if body.contains(['*', '?']) && !body.contains('%') {
+                    if body.contains(['[', '#']) && !body.contains(['%', '_']) {
+                        let body = if t.text.starts_with('"') { body.replace('\'', "''") } else { body.to_string() };
+                        tokens[k] = Token::new(Kind::Str, format!("'{}'", glob_pattern(&body)));
+                        tokens[i] = Token::new(Kind::Word, "GLOB");
+                    } else if body.contains(['*', '?']) && !body.contains('%') {
                         let body = body.replace('*', "%").replace('?', "_");
                         let body = if t.text.starts_with('"') { body.replace('\'', "''") } else { body };
                         tokens[k] = Token::new(Kind::Str, format!("'{body}'"));
