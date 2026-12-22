@@ -223,7 +223,7 @@ pub fn define_table(wb: &mut Workbook, def: TableDef) -> Result<(), String> {
     // A CSV import keeps its names in the column settings: make room for the header row a table
     // needs instead of taking the first record for it.
     if wb.sheet(&def.sheet).is_some_and(|s| s.schema_header().is_some()) {
-        wb.insert_rows(&def.sheet, 0, 1)?;
+        wb.insert_title_row(&def.sheet)?;
     }
     // Synchronize sheet column names & header row (row 0)
     for (ci, col) in def.columns.iter().enumerate() {
@@ -694,15 +694,17 @@ pub fn create_report(
 ) -> Result<String, String> {
     let src = wb.sheet(source_sheet).ok_or_else(|| format!("no sheet '{source_sheet}'"))?;
     let (rows, cols) = src.used_size();
-    if rows < 2 || cols == 0 {
+    let names_as_titles = src.names_are_titles();
+    if rows < 1 + u64::from(!names_as_titles) || cols == 0 {
         return Err(format!("source sheet '{source_sheet}' has no data rows"));
     }
     let area = Area::new(CellCoord::new(0, 0), CellCoord::new(rows - 1, cols - 1));
-    let val_hdr = src.value(CellCoord::new(0, value_col)).display();
+    let val_hdr = if names_as_titles { src.column_title(value_col) } else { src.value(CellCoord::new(0, value_col)).display() };
     let pivot = PivotTable {
         name: format!("{source_sheet}_report"),
         source_sheet: source_sheet.to_string(),
         source: area,
+        names_as_titles,
         output: Area::new(CellCoord::new(0, 0), CellCoord::new(0, 1)),
         group_col,
         value_col,

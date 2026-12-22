@@ -1,89 +1,20 @@
-//! Painting: the toolbar, the formula bar strip, headers, cells with their formats (fills, fonts,
-//! borders, data bars, merged blocks, notes, links, filter buttons), charts, sheet tabs and the
-//! status bar.
+//! Painting the sheet: headers, cells with their formats (fills, fonts, borders, data bars, merged
+//! blocks, notes, links, filter buttons) and charts. What surrounds them is painted by `frame`,
+//! `ribbon`, `findbar`, `pop` and `start`, in the order given in [`App::paint`].
 
+use super::frame::with_separators;
 use super::gfx::{Dash, Font, Gfx, Palette, TextSpec};
-use super::inspect::{Hit, ID_INSPECTOR};
-use super::menus::{Glyph, ID_ZOOM_100, ID_ZOOM_IN, ID_ZOOM_OUT, TOOLS};
-use super::{App, Lay, Mode, COL_HDR_H, NAME_W, SB, STATUS_H, TAB_H, TOOL_H, TOP};
-use super::{ID_SHEET_LIST, ID_STATUS_DETAILS, ID_TOOL_MORE};
+use super::inspect::Hit;
+use super::{App, Lay, Mode, COL_HDR_H, SB};
 use crate::model::Align;
-use aegis_core::present::{Area, CellStyle, Chart, ChartData, ChartKind, HAlign, Look, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
+use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
 use aegis_core::{CellCoord, LOCKED_TEXT};
 use std::collections::{HashMap, HashSet};
 
-pub const FONT_BOX_W: f32 = 150.0;
-pub const SIZE_BOX_W: f32 = 50.0;
-const TOOL_W: f32 = 30.0;
-const TOOL_TEXT_W: f32 = 34.0;
-const SEP_W: f32 = 9.0;
 /// Width of the filter and list buttons drawn in cells
 pub const CELL_BUTTON_W: f32 = 16.0;
 
 const SERIES_COLORS: [u32; 10] = [0x3466C2, 0xF5914B, 0x168378, 0xF4C654, 0x8861C5, 0x66C3D1, 0x264478, 0xBB4F73, 0x657083, 0x997300];
-
-/// Toolbar buttons with their horizontal extent: (command, glyph, tooltip, x0, x1).
-pub fn tool_layout() -> Vec<(usize, Glyph, &'static str, f32, f32)> {
-    let mut x = 6.0 + FONT_BOX_W + 6.0 + SIZE_BOX_W + 10.0;
-    let mut out = Vec::new();
-    for &(id, glyph, tip) in TOOLS.iter() {
-        let w = match glyph {
-            Glyph::Sep => SEP_W,
-            Glyph::Text(t) if t.chars().count() > 2 => TOOL_TEXT_W,
-            _ => TOOL_W,
-        };
-        if glyph != Glyph::Sep {
-            out.push((id, glyph, tip, x, x + w));
-        }
-        x += w + 1.0;
-    }
-    out
-}
-
-/// Painting and pointer input use exactly the same visible commands.
-pub fn toolbar(width: f32) -> Vec<(usize, Glyph, &'static str, f32, f32)> {
-    let mut tools = tool_layout();
-    let inspector = width >= 760.0;
-    let end = width - if inspector { 86.0 } else { 6.0 };
-    if tools.last().is_some_and(|t| t.4 > end) {
-        tools.retain(|t| t.4 <= end - 60.0);
-        tools.push((ID_TOOL_MORE, Glyph::Text("더보기 ▾"), "숨겨진 도구 보기", end - 56.0, end));
-    }
-    if inspector {
-        tools.push((ID_INSPECTOR, Glyph::Text("검사기"), "검사기 열기 또는 닫기 (Ctrl+Shift+I)", width - 76.0, width - 8.0));
-    }
-    tools
-}
-
-/// Reserve fixed space for the list and add buttons. Anchor at the
-/// active tab, then fit its neighbours without measuring the whole book.
-fn sheet_tabs(count: usize, active: usize, end: f32, width: impl Fn(usize) -> f32) -> Vec<(usize, f32, f32)> {
-    let room = end - 100.0;
-    if room < 32.0 || active >= count {
-        return Vec::new();
-    }
-    let mut first = active;
-    let mut used = width(active).min(room);
-    while first > 0 {
-        let w = width(first - 1) + 2.0;
-        if used + w > room {
-            break;
-        }
-        first -= 1;
-        used += w;
-    }
-    let mut x = 62.0;
-    let mut tabs = Vec::new();
-    for i in first..count {
-        let w = width(i).min(room);
-        if x + w > end - 38.0 + 0.01 {
-            break;
-        }
-        tabs.push((i, x, x + w));
-        x += w + 2.0;
-    }
-    tabs
-}
 
 fn luminance(rgb: u32) -> f32 {
     let (r, g, b) = (((rgb >> 16) & 0xFF) as f32, ((rgb >> 8) & 0xFF) as f32, (rgb & 0xFF) as f32);
@@ -109,17 +40,34 @@ fn pen_look(pattern: u8) -> (f32, Dash) {
     }
 }
 
+/// How the text of a cell with this style is written.
+fn cell_spec(st: &CellStyle, align: Align, link: bool, zoom: f32) -> TextSpec<'_> {
+    TextSpec {
+        family: &st.font_name,
+        size: if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 * 4.0 / 3.0 } else { 13.0 } * zoom,
+        bold: st.bold,
+        italic: st.italic,
+        underline: st.underline || link,
+        align: match align {
+            Align::Left => 0,
+            Align::Center => 1,
+            Align::Right => 2,
+        },
+        wrap: st.wrap,
+    }
+}
+
 fn is_plain(st: &CellStyle) -> bool {
     st.font_name.is_empty() && st.font_tenths == 0 && !st.bold && !st.italic && !st.underline && !st.wrap
 }
 
-/// Axis labels: whole numbers plainly, others with at most four decimals.
+/// Axis labels: whole numbers with thousands separators, others with at most four decimals.
 fn tick_label(t: f64) -> String {
     if t.abs() >= 1e9 || (t != 0.0 && t.abs() < 1e-4) {
         return format!("{t:.2e}");
     }
     if (t - t.round()).abs() < 1e-9 {
-        return format!("{}", t.round() as i64);
+        return with_separators(&(t.round() as i64).to_string());
     }
     format!("{t:.4}").trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -139,6 +87,30 @@ fn nice_step(range: f64) -> f64 {
     } else {
         10.0
     }
+}
+
+/// What `draw_cell` keeps for the whole sheet.
+#[derive(Default)]
+struct Pass {
+    /// colour scale ranges
+    extents: HashMap<usize, (f64, f64, f64)>,
+    /// long texts that run over empty cells beside them; drawn after all cells
+    long: Vec<Long>,
+}
+
+struct Long {
+    text: String,
+    style: CellStyle,
+    /// the box the text may use, and the right edge of its own cell
+    bounds: [f32; 4],
+    own: f32,
+    rgb: u32,
+}
+
+/// A number is never cut: digits that do not fit would read as another number.
+fn too_wide(g: &Gfx, text: &str, size: f32, room: f32, measure: impl Fn(&Gfx) -> f32) -> bool {
+    // digits are 0.54 em wide; most cells need no measuring
+    text.chars().count() as f32 * size * 0.56 > room && measure(g) > room + 1.0
 }
 
 impl App {
@@ -224,12 +196,12 @@ impl App {
 
     /// One cell (or merged block) with its fill, data bar, text, borders and note marker.
     #[allow(clippy::too_many_arguments)]
-    fn draw_cell(&self, at: CellCoord, x0: f32, y0: f32, w: f32, h: f32, ext: &mut HashMap<usize, (f64, f64, f64)>, merged: bool) {
+    fn draw_cell(&self, at: CellCoord, x0: f32, y0: f32, w: f32, h: f32, pass: &mut Pass, merged: bool) {
         let g = &self.gfx;
         let v = &self.view;
         let p = &self.pal;
         let look = v.look();
-        let (st, bar) = v.paint_style(at, ext);
+        let (st, bar) = v.paint_style(at, &mut pass.extents);
         if let Some(f) = st.fill_color {
             g.fill(x0, y0, x0 + w, y0 + h, f, 1.0);
         } else if merged {
@@ -240,13 +212,37 @@ impl App {
             g.fill(x0 + 2.0, y0 + 3.0, x0 + 2.0 + bw, y0 + h - 3.0, b.color, 0.55);
         }
         if !(self.mode != Mode::Ready && at == v.cursor) {
-            let (text, align) = v.shown(at);
+            let (mut text, align) = v.shown(at);
             if !text.is_empty() {
                 let link = look.links.contains_key(&at);
                 let color = if text == LOCKED_TEXT { p.muted } else { self.text_color(&st, at, link) };
                 // room for the filter button in a title cell
-                let right = if self.filter_button(at) { x0 + w - CELL_BUTTON_W - 2.0 } else { x0 + w - 4.0 };
-                if is_plain(&st) && !link {
+                let filter = self.filter_button(at);
+                let right = if filter { x0 + w - CELL_BUTTON_W - 2.0 } else { x0 + w - 4.0 };
+                let plain = is_plain(&st) && !link;
+                let spec = cell_spec(&st, align, link, v.zoom);
+                let measure = |g: &Gfx, t: &str| if plain { g.measure(t, Font::CellLeft) } else { g.measure_styled(t, &spec) };
+                let value = v.sheet().value(at);
+                if (value.is_numeric() || matches!(value, aegis_core::Value::Date(_))) && !st.wrap {
+                    if too_wide(g, &text, spec.size, right - x0 - 4.0, |g| measure(g, &text)) {
+                        let n = ((right - x0 - 4.0) / (spec.size * 0.6)).floor().max(1.0) as usize;
+                        text = "#".repeat(n.min(200));
+                    }
+                } else if align == Align::Left && !st.wrap && !merged && !filter && !text.contains('\n') && text.chars().count() as f32 * spec.size > right - x0
+                {
+                    let need = measure(g, &text) + 8.0;
+                    let room = self.empty_room(at, w, need);
+                    if need > w && room > w {
+                        pass.long.push(Long {
+                            text: std::mem::take(&mut text),
+                            style: st.clone(),
+                            bounds: [x0 + 4.0, y0, x0 + room - 3.0, y0 + h],
+                            own: x0 + w,
+                            rgb: color,
+                        });
+                    }
+                }
+                if plain {
                     let font = match align {
                         Align::Left => Font::CellLeft,
                         Align::Center => Font::CellCenter,
@@ -254,20 +250,6 @@ impl App {
                     };
                     g.text(&text, font, x0 + 4.0, y0, right, y0 + h, color);
                 } else {
-                    let size = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 * 4.0 / 3.0 } else { 13.0 } * v.zoom;
-                    let spec = TextSpec {
-                        family: &st.font_name,
-                        size,
-                        bold: st.bold,
-                        italic: st.italic,
-                        underline: st.underline || link,
-                        align: match align {
-                            Align::Left => 0,
-                            Align::Center => 1,
-                            Align::Right => 2,
-                        },
-                        wrap: st.wrap,
-                    };
                     g.styled_text(&text, &spec, x0 + 4.0, y0 + 1.0, right, y0 + h - 1.0, color);
                 }
             }
@@ -312,36 +294,96 @@ impl App {
         }
     }
 
-    /// True when a cell is a title of the AutoFilter (it shows a drop-down button).
-    pub(super) fn filter_button(&self, at: CellCoord) -> bool {
-        self.view.look().filter.as_ref().is_some_and(|f| at.row == f.header_row && (f.c0..=f.c1).contains(&at.col))
+    /// How wide the text of a cell can get: its own width and that of the empty cells to its right,
+    /// up to `need`.
+    fn empty_room(&self, at: CellCoord, w: f32, need: f32) -> f32 {
+        let v = &self.view;
+        let mut room = w;
+        let mut c = at.col + 1;
+        while room < need && c < crate::model::MAX_COLS {
+            let next = CellCoord::new(at.row, c);
+            let editing = self.mode != Mode::Ready && next == v.cursor;
+            if v.filled(next) || v.merge_at(next).is_some() || self.filter_button(next) || editing || self.view.style(next).fill_color.is_some() {
+                break;
+            }
+            // the last column of the frozen part ends the text too
+            if v.frozen().1 == c && v.left > c {
+                break;
+            }
+            room += v.col_w(c);
+            c += 1;
+        }
+        room
     }
 
+    /// Draws the texts that run over their neighbours and hides the grid lines under them.
+    fn draw_long(&self, l: &Lay, cols: &[(u32, f32, f32)], long: &[Long]) {
+        let (g, p) = (&self.gfx, self.pal);
+        for t in long {
+            let [x0, y0, x1, y1] = t.bounds;
+            let plain = is_plain(&t.style);
+            let spec = cell_spec(&t.style, Align::Left, false, self.view.zoom);
+            let end = x0 + if plain { g.measure(&t.text, Font::CellLeft) } else { g.measure_styled(&t.text, &spec) };
+            for &(_, x, w) in cols {
+                let edge = l.cells_x + x + w;
+                if edge > t.own - 1.0 && edge < end.min(x1) && t.style.borders & BORDER_RIGHT == 0 {
+                    g.fill(edge - 1.0, y0, edge, y1 - 1.0, p.bg, 1.0);
+                }
+            }
+            if plain {
+                g.text(&t.text, Font::CellLeft, x0, y0, x1, y1, t.rgb);
+            } else {
+                g.styled_text(&t.text, &spec, x0, y0 + 1.0, x1, y1 - 1.0, t.rgb);
+            }
+        }
+    }
+
+    /// True when a cell is a title of the AutoFilter (it shows a drop-down button).
+    pub(super) fn filter_button(&self, at: CellCoord) -> bool {
+        self.view.look().filter.as_ref().is_some_and(|f| !f.names_as_titles && at.row == f.header_row && (f.c0..=f.c1).contains(&at.col))
+    }
+
+    /// The button that opens the filter of a column; filled while the column is filtered.
+    fn filter_mark(&self, f: &AutoFilter, col: u32, b: [f32; 4]) {
+        let (g, p) = (&self.gfx, self.pal);
+        let active = f.criteria.contains_key(&col) || f.values.contains_key(&col);
+        g.rounded(b, 4.0, if active { p.accent } else { p.header });
+        if !active {
+            g.rounded_frame(b, 4.0, if self.hover == Some(Hit::Filter(col)) { p.accent } else { p.strong }, 1.0);
+        }
+        g.icon(if active { 0xE71C } else { 0xE70D }, b, if active { 9.0 } else { 7.0 }, if active { p.on_accent } else { p.muted });
+    }
+
+    /// One frame. Later parts lie over earlier ones, for the eye and for the mouse.
     pub(super) fn paint(&mut self) -> windows::core::Result<()> {
         self.gfx.begin(self.hwnd)?;
         let l = self.lay();
+        self.gfx.clear(self.pal.bg);
+        self.ui.hits.borrow_mut().clear();
+        if self.start.is_none() {
+            self.paint_sheet(&l);
+            self.paint_tabs(&l);
+            self.paint_panel(&l);
+            self.paint_ribbon(&l);
+            self.paint_bar(&l);
+            self.paint_find(&l);
+        }
+        self.paint_strip(&l);
+        self.paint_status(&l);
+        self.paint_start(&l);
+        self.paint_assist(&l);
+        self.paint_pop(&l);
+        self.paint_tip(&l);
+        self.gfx.end()
+    }
+
+    /// The bars over the sheet, the headers, the cells and what floats over them.
+    fn paint_sheet(&self, l: &Lay) {
         let p = self.pal;
         let g = &self.gfx;
         let v = &self.view;
-        g.clear(p.bg);
-        self.ui.hits.borrow_mut().clear();
-
-        self.paint_toolbar(&l);
-        // formula bar strip
-        g.fill(0.0, TOOL_H, l.w, TOP, p.panel, 1.0);
-        let fx = 6.0 + NAME_W;
-        g.styled_text(
-            "fx",
-            &TextSpec { family: "Segoe UI", size: 14.0, bold: true, italic: true, underline: false, align: 1, wrap: false },
-            fx + 4.0,
-            TOOL_H + 6.0,
-            fx + 30.0,
-            TOOL_H + 30.0,
-            p.sel_border,
-        );
-        g.line(0.0, TOP - 0.5, l.w, TOP - 0.5, p.strong, 1.0);
-        self.paint_kpi(&l);
-        self.paint_banner(&l);
+        self.paint_kpi(l);
+        self.paint_banner(l);
 
         let cols = v.visible_cols(l.cells_w);
         let rows = v.visible_rows(l.cells_h);
@@ -370,8 +412,17 @@ impl App {
                     label.push_str(" 🔒");
                 }
             }
-            g.text(&label, Font::Header, x0 + 2.0, top, x0 + w - 2.0, hdr1, if on { p.text } else { p.muted });
-            self.paint_profile_header(&l, c, x0, w);
+            let mut x1 = x0 + w - 2.0;
+            if let Some(f) = v.look().filter.as_ref().filter(|f| f.names_as_titles && (f.c0..=f.c1).contains(&c)) {
+                // clear of the edge, which resizes the column
+                x1 = x0 + w - 5.0;
+                let b = [(x1 - CELL_BUTTON_W).max(x0), top + (COL_HDR_H - CELL_BUTTON_W) / 2.0, x1, top + (COL_HDR_H + CELL_BUTTON_W) / 2.0];
+                self.filter_mark(f, c, b);
+                self.ui.hit(b[0], b[1], b[2].min(gx1), b[3], Hit::Filter(c));
+                x1 = b[0] - 2.0;
+            }
+            g.text(&label, Font::Header, x0 + 2.0, top, x1, hdr1, if on { p.text } else { p.muted });
+            self.paint_profile_header(l, c, x0, w);
             // a hidden column before this one
             let hidden_before = c > 0 && v.col_hidden(c - 1) && (i == 0 || cols[i - 1].0 != c - 1);
             g.line(x0 + w - 0.5, top + 4.0, x0 + w - 0.5, l.cells_y, p.strong, 1.0);
@@ -405,7 +456,7 @@ impl App {
                     p.muted
                 },
             );
-            g.line(4.0, y0 + rh - 0.5, l.cells_x, y0 + rh - 0.5, p.strong, 1.0);
+            g.line(0.0, y0 + rh - 0.5, l.cells_x, y0 + rh - 0.5, p.strong, 1.0);
             let hidden_before = r > 0 && v.row_hidden(r - 1) && (i == 0 || rows[i - 1].0 != r - 1);
             if hidden_before {
                 g.line(4.0, y0 + 1.0, l.cells_x - 4.0, y0 + 1.0, p.accent, 2.0);
@@ -413,7 +464,7 @@ impl App {
         }
         g.line(l.cells_x - 0.5, top, l.cells_x - 0.5, l.grid_bottom, p.strong, 1.0);
         g.line(0.0, l.cells_y - 0.5, gx1, l.cells_y - 0.5, p.strong, 1.0);
-        self.paint_outline(&l, &rows, false);
+        self.paint_outline(l, &rows, false);
 
         // cells
         let (cx1, cy1) = (l.cells_x + l.cells_w, l.cells_y + l.cells_h);
@@ -443,12 +494,12 @@ impl App {
                 }
             }
         }
-        let mut ext = HashMap::new();
+        let mut pass = Pass::default();
         for &(r, y, rh) in &rows {
             for &(c, x, w) in &cols {
                 let at = CellCoord::new(r, c);
                 if !covered.contains(&at) {
-                    self.draw_cell(at, l.cells_x + x, l.cells_y + y, w, rh, &mut ext, false);
+                    self.draw_cell(at, l.cells_x + x, l.cells_y + y, w, rh, &mut pass, false);
                 }
             }
         }
@@ -460,33 +511,37 @@ impl App {
                 let x0 = l.cells_x + if a.0 == m.c0 { a.1 } else { self.col_x(m.c0) };
                 let y0 = l.cells_y + if c.0 == m.r0 { c.1 } else { self.row_y(m.r0).unwrap_or(c.1) };
                 let (x1, y1) = (l.cells_x + b.1 + b.2, l.cells_y + d.1 + d.2);
-                self.draw_cell(m.start(), x0, y0, x1 - x0, y1 - y0, &mut ext, true);
+                self.draw_cell(m.start(), x0, y0, x1 - x0, y1 - y0, &mut pass, true);
                 g.line(x1 - 0.5, y0, x1 - 0.5, y1, p.grid, 1.0);
                 g.line(x0, y1 - 0.5, x1, y1 - 0.5, p.grid, 1.0);
             }
         }
+        self.draw_long(l, &cols, &pass.long);
         // filter buttons on the title row
-        if let Some(f) = &look.filter {
+        if let Some(f) = look.filter.as_ref().filter(|f| !f.names_as_titles) {
             if let Some(&(_, y, rh)) = rows.iter().find(|r| r.0 == f.header_row) {
                 for &(c, x, w) in cols.iter().filter(|c| c.0 >= f.c0 && c.0 <= f.c1) {
                     let (bx1, by0) = (l.cells_x + x + w - 2.0, l.cells_y + y + (rh - CELL_BUTTON_W) / 2.0);
-                    let active = f.criteria.contains_key(&c) || f.values.contains_key(&c);
-                    g.fill(bx1 - CELL_BUTTON_W, by0, bx1, by0 + CELL_BUTTON_W, if active { p.header_sel } else { p.header }, 1.0);
-                    g.frame(bx1 - CELL_BUTTON_W + 0.5, by0 + 0.5, bx1 - 0.5, by0 + CELL_BUTTON_W - 0.5, p.strong, 1.0);
-                    g.text(
-                        if active { "▼" } else { "▾" },
-                        Font::UiCenter,
-                        bx1 - CELL_BUTTON_W,
-                        by0,
-                        bx1,
-                        by0 + CELL_BUTTON_W,
-                        if active { p.accent } else { p.muted },
+                    self.filter_mark(f, c, [bx1 - CELL_BUTTON_W, by0, bx1, by0 + CELL_BUTTON_W]);
+                }
+            }
+        }
+        self.paint_outline(l, &rows, true);
+        self.paint_outliers(l, &rows, &cols);
+        if let Some(find) = &self.find {
+            for &(r, y, rh) in &rows {
+                for &(c, x, w) in cols.iter().filter(|c| find.marks(CellCoord::new(r, c.0))) {
+                    g.fill(
+                        l.cells_x + x,
+                        l.cells_y + y,
+                        l.cells_x + x + w - 1.0,
+                        l.cells_y + y + rh - 1.0,
+                        0xF5B301,
+                        if c == v.cursor.col && r == v.cursor.row { 0.42 } else { 0.24 },
                     );
                 }
             }
         }
-        self.paint_outline(&l, &rows, true);
-        self.paint_outliers(&l, &rows, &cols);
         // selection tint (not over the active cell or its merged block)
         let active = v.merge_at(v.cursor).unwrap_or(Area::cell(v.cursor));
         for &(r, y, rh) in rows.iter().filter(|r| r.0 >= sel.r0 && r.0 <= sel.r1) {
@@ -537,210 +592,38 @@ impl App {
         if self.mode == Mode::Ready && self.view.list_choices(v.cursor).is_some() {
             if let Some((ax, ay, aw, ah)) = self.cell_rect(v.cursor) {
                 let bx = ax + aw + 1.0;
-                g.fill(bx, ay, bx + CELL_BUTTON_W, ay + ah.min(22.0), p.header, 1.0);
-                g.frame(bx + 0.5, ay + 0.5, bx + CELL_BUTTON_W - 0.5, ay + ah.min(22.0) - 0.5, p.strong, 1.0);
-                g.text("▾", Font::UiCenter, bx, ay, bx + CELL_BUTTON_W, ay + ah.min(22.0), p.text);
+                let b = [bx, ay + 1.0, bx + CELL_BUTTON_W, ay + ah.min(22.0) - 1.0];
+                g.rounded(b, 4.0, p.header);
+                g.rounded_frame(b, 4.0, p.strong, 1.0);
+                g.icon(0xE70D, b, 7.0, p.text);
             }
         }
         // charts float over the cells
-        let value = |c: CellCoord| v.sheet().value(c);
         for (i, ch) in look.charts.iter().enumerate() {
             if let Some((x, y, w, h)) = self.chart_rect(i) {
                 if x > cx1 || y > cy1 || x + w < l.cells_x || y + h < l.cells_y {
                     continue;
                 }
-                let data = Look::chart_data(ch, &value);
+                let data = v.chart_data(ch);
                 draw_chart(g, &p, ch, &data, x, y, w, h, self.chart_sel == Some(i));
             }
         }
-        super::packages_ui::paint_bi_dashboard(self, g, &l);
-        self.paint_xray(&l);
-        self.paint_focus(&l);
-        self.paint_tag(&l);
+        super::packages_ui::paint_bi_dashboard(self, g, l);
+        self.paint_xray(l);
+        self.paint_focus(l);
+        self.paint_typing(l);
+        self.paint_tag(l);
         g.pop_clip();
+        self.paint_scroll_bar(l, true);
         // corner box
         g.fill(0.0, top, l.cells_x, l.cells_y, p.header, 1.0);
         g.line(l.cells_x - 0.5, top, l.cells_x - 0.5, l.cells_y, p.strong, 1.0);
         if self.painter.is_some() {
-            g.text("🖌", Font::UiCenter, 0.0, top, l.cells_x, l.cells_y, p.accent);
-        }
-
-        // sheet tabs
-        let ty = l.grid_bottom;
-        g.fill(0.0, ty, l.w, ty + TAB_H, p.panel, 1.0);
-        g.line(0.0, ty + 0.5, l.w, ty + 0.5, p.strong, 1.0);
-        let tabs = sheet_tabs(v.wb.sheets().len(), v.sheet, l.tabs_w, |i| (g.measure(&v.wb.sheets()[i].name, Font::UiBold) + 26.0).clamp(64.0, 220.0));
-        g.text("시트 ▾", Font::UiBold, 4.0, ty, 58.0, ty + TAB_H, p.text);
-        self.ui.hit(4.0, ty, 58.0, ty + TAB_H, Hit::Cmd(ID_SHEET_LIST));
-        for &(i, x, end) in &tabs {
-            let s = &v.wb.sheets()[i];
-            let w = end - x;
-            let active = i == v.sheet;
-            if active {
-                g.rounded([x, ty + 4.0, x + w, ty + TAB_H - 3.0], 5.0, p.bg);
-                g.fill(x, ty + TAB_H - 5.0, x + w, ty + TAB_H - 3.0, p.sel_border, 1.0);
-            }
-            g.text(
-                &s.name,
-                if active { Font::UiBold } else { Font::UiCenter },
-                x + 6.0,
-                ty + 1.0,
-                x + w - 6.0,
-                ty + TAB_H - 4.0,
-                if active { p.sel_border } else { p.text },
-            );
-            g.line(x + w + 0.5, ty + 7.0, x + w + 0.5, ty + TAB_H - 7.0, p.strong, 1.0);
-        }
-        let x = tabs.last().map_or(58.0, |t| t.2);
-        let plus = (x + 4.0, x + 32.0);
-        g.rounded([plus.0, ty + 6.0, plus.1, ty + TAB_H - 6.0], 5.0, p.header_sel);
-        g.text("＋", Font::UiBold, plus.0, ty, plus.1, ty + TAB_H, p.sel_border);
-
-        self.paint_panel(&l);
-        // status bar
-        let sy = l.h - STATUS_H;
-        g.fill(0.0, sy, l.w, l.h, p.panel, 1.0);
-        g.line(0.0, sy + 0.5, l.w, sy + 0.5, p.strong, 1.0);
-        let mode = match self.mode {
-            Mode::Ready => "준비",
-            Mode::Enter => "입력",
-            Mode::Edit => "편집",
-        };
-        g.rounded([6.0, sy + 4.0, 56.0, l.h - 4.0], 5.0, p.header_sel);
-        g.text(mode, Font::UiBold, 6.0, sy, 56.0, l.h, p.sel_border);
-        let mut message_x = 66.0;
-        if !self.ui.xray_summary.borrow().is_empty() && (l.panel_x == l.w || self.ui.tab != super::inspect::Tab::Dag) {
-            g.rounded([62.0, sy + 4.0, 122.0, l.h - 4.0], 5.0, p.bg);
-            g.text("X-Ray", Font::UiBold, 62.0, sy, 122.0, l.h, p.sel_border);
-            self.ui.hit(62.0, sy, 122.0, l.h, Hit::Cmd(super::ID_XRAY_DETAILS));
-            message_x = 130.0;
-        }
-        let zoom = format!("{}%", (v.zoom * 100.0).round());
-        let z = l.w - 112.0;
-        for (a, b, label, id) in [(0.0, 28.0, "−", ID_ZOOM_OUT), (28.0, 78.0, zoom.as_str(), ID_ZOOM_100), (78.0, 106.0, "＋", ID_ZOOM_IN)] {
-            g.text(label, Font::UiBold, z + a, sy, z + b, l.h, p.text);
-            self.ui.hit(z + a, sy, z + b, l.h, Hit::Cmd(id));
-        }
-        g.line(z - 4.5, sy + 6.0, z - 4.5, l.h - 6.0, p.strong, 1.0);
-        let mut stats = v.stats().unwrap_or_default();
-        if v.filtered_count() > 0 {
-            stats = format!("필터로 {}행 숨김    {stats}", v.filtered_count());
-        }
-        let tip = self.hover_tool.and_then(|id| toolbar(l.w).into_iter().find(|t| t.0 == id).map(|t| t.2));
-        let message = if self.status_err { self.status.as_str() } else { tip.unwrap_or(&self.status) };
-        let mut right = z - 14.0;
-        let sw = g.measure(&stats, Font::UiRight) + 6.0;
-        if sw > 6.0 && right - sw >= message_x + if message.is_empty() { 0.0 } else { 120.0 } {
-            g.text(&stats, Font::UiRight, right - sw, sy, right, l.h, p.text);
-            right -= sw + 16.0;
-        }
-        let color = if self.status_err { p.red } else { p.muted };
-        if (tip.is_none() || self.status_err) && (g.measure(message, Font::Ui) > right - message_x - 2.0 || message.contains('\n')) {
-            g.text("자세히", Font::UiBold, right - 48.0, sy, right, l.h, p.sel_border);
-            self.ui.hit(right - 48.0, sy, right, l.h, Hit::Cmd(ID_STATUS_DETAILS));
-            right -= 52.0;
-        }
-        g.text(message.lines().next().unwrap_or(""), Font::Ui, message_x, sy, right, l.h, color);
-        self.paint_assist(&l);
-        self.gfx.end()?;
-        self.tabs = tabs;
-        self.plus_tab = plus;
-        Ok(())
-    }
-
-    fn paint_toolbar(&self, l: &Lay) {
-        let g = &self.gfx;
-        let p = self.pal;
-        g.fill(0.0, 0.0, l.w, TOOL_H, p.panel, 1.0);
-        g.line(0.0, TOOL_H - 0.5, l.w, TOOL_H - 0.5, p.grid, 1.0);
-        let st = self.view.style(self.view.cursor);
-        let (y0, y1) = (5.0, TOOL_H - 5.0);
-        let mut prev = 222.0;
-        for (id, glyph, _, x0, x1) in toolbar(l.w) {
-            if x0 - prev > 6.0 && id != ID_INSPECTOR && id != ID_TOOL_MORE {
-                g.line(x0 - 5.5, 10.0, x0 - 5.5, TOOL_H - 10.0, p.strong, 1.0);
-            }
-            prev = x1;
-            if x1 > l.w {
-                break;
-            }
-            let on = match id {
-                ID_INSPECTOR => self.ui.inspector,
-                super::menus::ID_BOLD => st.bold,
-                super::menus::ID_ITALIC => st.italic,
-                super::menus::ID_UNDERLINE => st.underline,
-                super::menus::ID_ALIGN_LEFT => st.align == HAlign::Left,
-                super::menus::ID_ALIGN_CENTER => st.align == HAlign::Center,
-                super::menus::ID_ALIGN_RIGHT => st.align == HAlign::Right,
-                super::menus::ID_WRAP => st.wrap,
-                super::menus::ID_MERGE => self.view.merge_at(self.view.cursor).is_some(),
-                super::menus::ID_FILTER => self.view.look().filter.is_some(),
-                super::assist::ID_PAINTER => self.painter.is_some(),
-                _ => false,
-            };
-            if on {
-                g.rounded([x0, y0, x1, y1], 5.0, p.header_sel);
-            } else if self.hover_tool == Some(id) {
-                g.rounded([x0, y0, x1, y1], 5.0, p.grid);
-            } else if matches!(id, ID_INSPECTOR | ID_TOOL_MORE) {
-                g.rounded([x0, y0, x1, y1], 5.0, p.bg);
-            }
-            let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-            let spec = |bold, italic, underline| TextSpec { family: "Segoe UI", size: 14.0, bold, italic, underline, align: 1, wrap: false };
-            match glyph {
-                Glyph::Bold => g.styled_text("B", &spec(true, false, false), x0, y0, x1, y1, p.text),
-                Glyph::Italic => g.styled_text("I", &spec(false, true, false), x0, y0, x1, y1, p.text),
-                Glyph::Underline => g.styled_text("U", &spec(false, false, true), x0, y0, x1, y1, p.text),
-                Glyph::AlignLeft | Glyph::AlignCenter | Glyph::AlignRight => {
-                    for (k, len) in [14.0, 9.0, 14.0, 9.0].iter().enumerate() {
-                        let y = cy - 6.0 + k as f32 * 4.0;
-                        let (a, b) = match glyph {
-                            Glyph::AlignLeft => (cx - 7.0, cx - 7.0 + len),
-                            Glyph::AlignRight => (cx + 7.0 - len, cx + 7.0),
-                            _ => (cx - len / 2.0, cx + len / 2.0),
-                        };
-                        g.line(a, y, b, y, p.text, 1.5);
-                    }
-                }
-                Glyph::Borders => {
-                    g.frame(cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0, p.text, 1.0);
-                    g.line_dashed(cx, cy - 7.0, cx, cy + 7.0, p.muted, 1.0, Dash::Dotted);
-                    g.line_dashed(cx - 7.0, cy, cx + 7.0, cy, p.muted, 1.0, Dash::Dotted);
-                    g.line(cx - 7.0, cy + 7.0, cx + 7.0, cy + 7.0, p.text, 2.0);
-                }
-                Glyph::FillColor => {
-                    g.polygon(&[(cx - 6.0, cy - 3.0), (cx, cy - 9.0), (cx + 6.0, cy - 3.0), (cx, cy + 3.0)], p.muted, 1.0);
-                    g.fill(cx - 8.0, cy + 5.0, cx + 8.0, cy + 9.0, self.last_fill, 1.0);
-                }
-                Glyph::FontColor => {
-                    g.styled_text("A", &spec(true, false, false), x0, y0 - 3.0, x1, y1 - 3.0, p.text);
-                    g.fill(cx - 8.0, cy + 5.0, cx + 8.0, cy + 9.0, self.last_font, 1.0);
-                }
-                Glyph::Chart => {
-                    for (k, hgt) in [6.0, 12.0, 9.0].iter().enumerate() {
-                        let bx = cx - 7.0 + k as f32 * 5.5;
-                        g.fill(bx, cy + 7.0 - hgt, bx + 4.0, cy + 7.0, SERIES_COLORS[k], 1.0);
-                    }
-                }
-                Glyph::Painter => {
-                    // a paint brush: the bristles, the ferrule and the handle
-                    g.fill(cx - 7.0, cy - 8.0, cx + 5.0, cy - 2.0, self.last_fill, 1.0);
-                    g.frame(cx - 7.0, cy - 8.0, cx + 5.0, cy - 2.0, p.text, 1.0);
-                    g.line(cx + 5.0, cy - 5.0, cx + 8.0, cy - 5.0, p.text, 1.2);
-                    g.line(cx + 8.0, cy - 5.0, cx + 8.0, cy, p.text, 1.2);
-                    g.line(cx + 8.0, cy, cx - 1.0, cy + 1.0, p.text, 1.2);
-                    g.fill(cx - 2.5, cy + 1.0, cx + 0.5, cy + 9.0, p.text, 1.0);
-                }
-                Glyph::Text(t) => {
-                    let enabled = match id {
-                        super::menus::ID_NAV_BACK => self.view.nav.back_label().is_some(),
-                        super::menus::ID_NAV_FORWARD => self.view.nav.forward_label().is_some(),
-                        _ => true,
-                    };
-                    g.text(t, Font::UiCenter, x0, y0, x1, y1, if enabled { p.text } else { p.muted })
-                }
-                Glyph::Sep => {}
-            }
+            g.icon(0xE771, [0.0, top, l.cells_x, l.cells_y], 13.0, p.accent);
+        } else {
+            // a click on the corner selects everything
+            let (x, y) = (l.cells_x - 6.0, l.cells_y - 5.0);
+            g.polygon(&[(x, y - 9.0), (x, y), (x - 9.0, y)], p.strong, 1.0);
         }
     }
 }
@@ -748,10 +631,10 @@ impl App {
 /// Draws a chart into a box.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f32, w: f32, h: f32, selected: bool) {
-    g.fill(x, y, x + w, y + h, p.bg, 1.0);
-    g.frame(x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, if selected { p.sel_border } else { p.strong }, if selected { 2.0 } else { 1.0 });
+    g.rounded([x, y, x + w, y + h], 7.0, p.bg);
+    g.rounded_frame([x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5], 7.0, if selected { p.sel_border } else { p.strong }, if selected { 2.0 } else { 1.0 });
     if selected {
-        g.fill(x + w - 8.0, y + h - 8.0, x + w - 1.0, y + h - 1.0, p.sel_border, 1.0);
+        g.rounded([x + w - 10.0, y + h - 10.0, x + w + 1.0, y + h + 1.0], 3.0, p.sel_border);
     }
     let pie = matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut);
     let title = if !ch.title.is_empty() {
@@ -772,11 +655,11 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         let lx = x + w - legend_w;
         for (i, n) in names.iter().enumerate().take(((h - (top - y) - 10.0) / 18.0).max(0.0) as usize) {
             let ly = top + 4.0 + i as f32 * 18.0;
-            g.fill(lx, ly + 4.0, lx + 10.0, ly + 14.0, SERIES_COLORS[i % SERIES_COLORS.len()], 1.0);
+            g.rounded([lx, ly + 4.0, lx + 10.0, ly + 14.0], 2.5, SERIES_COLORS[i % SERIES_COLORS.len()]);
             g.text(n, Font::Ui, lx + 14.0, ly, x + w - 6.0, ly + 18.0, p.text);
         }
     }
-    let (px0, px1) = (x + if pie { 12.0 } else { 52.0 }, x + w - 12.0 - legend_w);
+    let (mut px0, px1) = (x + if pie { 12.0 } else { 52.0 }, x + w - 12.0 - legend_w);
     let headroom = if ch.labels && !pie && ch.kind != ChartKind::Bar { 16.0 } else { 4.0 };
     let (py0, py1) = (top + headroom, y + h - if pie { 12.0 } else { 26.0 });
     if px1 - px0 < 30.0 || py1 - py0 < 30.0 {
@@ -844,6 +727,13 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
     let step = nice_step((hi - lo) / 5.0);
     let (lo, hi) = ((lo / step).floor() * step, (hi / step).ceil() * step);
     let horizontal = ch.kind == ChartKind::Bar;
+    // room for the labels left of the plot
+    let widest = if horizontal {
+        d.categories.iter().take(n.min(60)).map(|c| g.measure(c, Font::Ui)).fold(0.0, f32::max)
+    } else {
+        g.measure(&tick_label(lo), Font::Ui).max(g.measure(&tick_label(hi), Font::Ui))
+    };
+    px0 = (x + (widest + 16.0).clamp(36.0, w * 0.35)).min(px1 - 20.0);
     // value -> pixel along the value axis
     let vpos = |v: f64| -> f32 {
         let t = ((v - lo) / (hi - lo)) as f32;
@@ -1066,29 +956,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_layout_keeps_actions_and_active_sheet_visible() {
-        for width in [320.0, 460.0, 759.0, 760.0, 980.0, 1280.0] {
-            let tools = toolbar(width);
-            assert!(tools.windows(2).all(|w| w[0].4 <= w[1].3));
-            assert!(tools.iter().all(|t| t.3 >= 212.0 && t.4 <= width));
-            assert_eq!(tools.iter().any(|t| t.0 == ID_TOOL_MORE), width < 1100.0);
-            for active in [0, 5, 99] {
-                let tabs = sheet_tabs(100, active, width * 0.6, |i| if i % 2 == 0 { 64.0 } else { 220.0 });
-                assert!(tabs.iter().any(|t| t.0 == active));
-                assert!(tabs.last().unwrap().2 + 32.0 <= width * 0.6);
-            }
-        }
-    }
-
-    #[test]
     fn axis_helpers() {
         assert_eq!(nice_step(23.0), 50.0);
         assert_eq!(nice_step(1.7), 2.0);
         assert_eq!(tick_label(20.0), "20");
+        assert_eq!((tick_label(-1234567.0).as_str(), tick_label(400000.0).as_str(), tick_label(999.0).as_str()), ("-1,234,567", "400,000", "999"));
         assert_eq!(tick_label(0.25), "0.25");
         assert_eq!(pen_look(5), (3.0, Dash::Solid));
         assert!(luminance(0xFFFFFF) > 0.99 && luminance(0) < 0.01);
-        let tools = tool_layout();
-        assert!(tools.windows(2).all(|w| w[0].4 <= w[1].3), "buttons do not overlap");
     }
 }

@@ -35,8 +35,6 @@ fn parse_range(text: &str) -> Option<(u64, u32, u64, u32)> {
 }
 
 fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec<String>), String> {
-    // a whole sheet imported from CSV has its names in the column settings, not in row 1
-    let names = if range.is_none() { sheet.schema_header() } else { None };
     let (top, left, rows, cols) = match range {
         Some(text) => {
             let (r0, c0, r1, c1) = parse_range(text).ok_or_else(|| format!("invalid cell range {text}"))?;
@@ -46,6 +44,11 @@ fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec
             let (rows, cols) = sheet.used_size();
             (0, 0, rows, cols)
         }
+    };
+    // a sheet imported from CSV has its names in the column settings, not in row 1
+    let names = match range {
+        None => sheet.schema_header(),
+        Some(_) => sheet.titled_by_names(top, left, left + cols - 1).then(|| (left..left + cols).map(|c| sheet.column_title(c)).collect()),
     };
     if rows.saturating_mul(u64::from(cols)) > 5_000_000 || rows > MAX_OBS as u64 + 1 {
         return Err("the sheet is too large to load".into());
@@ -369,7 +372,7 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     for col in previously_owned {
         let kept = columns.contains(&col);
         let from = if kept { kept_rows } else { 0 };
-        if !kept && !source.header {
+        if !kept && !source.header && source.top == 0 {
             ctx.changes.column_names.push((source.sheet.clone(), col, aegis_core::value::col_name(col)));
         }
         for r in from..source.rows {

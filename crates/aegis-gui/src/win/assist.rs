@@ -17,7 +17,7 @@ pub const ID_PAINTER: usize = 848;
 pub const ID_BORDER_COLOR: usize = 849;
 const ID_TAG_PASTE: usize = 870;
 const MAX_ITEMS: usize = 10;
-const ITEM_H: f32 = 22.0;
+const ITEM_H: f32 = 24.0;
 
 /// Function names matching the word before the caret.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,7 +87,10 @@ pub fn completions_in(reg: &FunctionRegistry, text: &str, caret: usize) -> Optio
         return None;
     }
     let word: String = chars[start..caret].iter().collect::<String>().to_ascii_uppercase();
-    let items: Vec<String> = visible_names_in(reg).into_iter().filter(|n| n.starts_with(&word)).take(200).collect();
+    let mut items: Vec<String> = visible_names_in(reg).into_iter().filter(|n| n.starts_with(&word)).collect();
+    // the name that is typed out, then what most people look for
+    items.sort_by_key(|n| (*n != word, super::pop::common_rank(n)));
+    items.truncate(200);
     if items.is_empty() || (items.len() == 1 && items[0] == word) {
         return None;
     }
@@ -165,12 +168,14 @@ pub fn param_index(params: &[&str], arg: usize) -> usize {
     }
 }
 
-fn caret_chars(a: &App) -> (String, usize) {
-    let text = super::window_text(a.editor);
+/// The text being typed (in the cell or in the formula bar) and the characters before the caret.
+pub(super) fn caret(a: &App) -> (String, usize) {
+    let edit = a.typing_in();
+    let text = super::window_text(edit);
     let mut start = 0u32;
     let mut end = 0u32;
     unsafe {
-        SendMessageW(a.editor, 0x00B0 /* EM_GETSEL */, WPARAM(&mut start as *mut u32 as usize), LPARAM(&mut end as *mut u32 as isize));
+        SendMessageW(edit, 0x00B0 /* EM_GETSEL */, WPARAM(&mut start as *mut u32 as usize), LPARAM(&mut end as *mut u32 as isize));
     }
     let n = utf16_to_chars(&text, end as usize);
     (text, n)
@@ -191,11 +196,11 @@ fn utf16_to_chars(text: &str, units: usize) -> usize {
 
 /// After the editor text changed: the completion list follows the word being typed.
 pub(super) fn update(a: &mut App) {
-    if a.mode == Mode::Ready || a.bar_editing {
+    if a.mode == Mode::Ready {
         a.suggest = None;
         return;
     }
-    let (text, caret) = caret_chars(a);
+    let (text, caret) = caret(a);
     let keep = a.suggest.as_ref().and_then(|s| s.items.get(s.sel).cloned());
     a.suggest = completions_in(&a.view.wb.registry, &text, caret).map(|mut s| {
         if let Some(name) = keep {
@@ -209,13 +214,15 @@ pub(super) fn update(a: &mut App) {
 pub(super) fn accept(a: &mut App) -> bool {
     let Some(s) = a.suggest.take() else { return false };
     let Some(name) = s.items.get(s.sel) else { return false };
-    let text = super::window_text(a.editor);
+    let text = super::window_text(a.typing_in());
     let chars: Vec<char> = text.chars().collect();
     let mut out: String = chars[..s.start.min(chars.len())].iter().collect();
     out.push_str(name);
     out.push('(');
     let caret = out.chars().count();
-    out.extend(chars[s.end.min(chars.len())..].iter());
+    let rest = &chars[s.end.min(chars.len())..];
+    // replacing the name of a call keeps its bracket
+    out.extend(rest.strip_prefix(&['(']).unwrap_or(rest));
     extra::set_editor_text(a, &out, caret);
     a.suggest = None;
     true
@@ -240,16 +247,20 @@ pub(super) fn key(a: &mut App, vk: windows::Win32::UI::Input::KeyboardAndMouse::
 }
 
 impl App {
-    /// The completion list and the argument hint under the cell being edited.
+    /// The completion list and the argument hint under the cell or the formula bar being edited.
     pub(super) fn paint_assist(&self, l: &Lay) {
-        if self.mode == Mode::Ready || self.bar_editing {
+        if self.mode == Mode::Ready || self.pop.is_some() {
             return;
         }
-        let Some((cx, cy, _, ch)) = self.cell_rect(self.view.cursor) else { return };
         let (g, p) = (&self.gfx, self.pal);
-        let lines = super::window_text(self.editor).matches('\n').count() as f32;
-        let mut y = cy + ch + lines * 18.0 + 2.0;
-        let (text, caret) = caret_chars(self);
+        let (text, caret) = caret(self);
+        let (cx, mut y) = if self.bar_editing {
+            let b = self.bar_boxes(l).field;
+            (b[0], b[3] + 3.0)
+        } else {
+            let Some((cx, cy, _, ch)) = self.cell_rect(self.view.cursor) else { return };
+            (cx, cy + ch + text.matches('\n').count() as f32 * 18.0 * self.view.zoom + 3.0)
+        };
         if let Some((name, arg)) = call_at(&text, caret) {
             let sig = signature_in(&self.view.wb.registry, &name).unwrap_or_else(|| "...".into());
             let params: Vec<&str> = sig.split(", ").collect();
@@ -262,42 +273,49 @@ impl App {
             let widths: Vec<f32> = pieces.iter().map(|(t, b)| g.measure(t, if *b { Font::UiBold } else { Font::Ui }) + if *b { 2.0 } else { 0.0 }).collect();
             let w: f32 = widths.iter().sum::<f32>() + 16.0;
             let x0 = cx.min(l.w - w - 4.0).max(2.0);
-            g.fill(x0 + 1.0, y + 2.0, x0 + w + 1.0, y + 24.0, 0x000000, 0.12);
-            g.fill(x0, y, x0 + w, y + 22.0, if self.settings.dark { 0x1F2937 } else { 0xFFFFE8 }, 1.0);
-            g.frame(x0 + 0.5, y + 0.5, x0 + w - 0.5, y + 21.5, p.strong, 1.0);
+            g.floating([x0, y, x0 + w, y + 24.0], 5.0, &p);
             let mut x = x0 + 8.0;
             for ((t, b), wd) in pieces.iter().zip(&widths) {
                 if *b {
-                    bold(g, t, x, y, x + wd + 4.0, y + 22.0, p.text);
+                    bold(g, t, x, y, x + wd + 4.0, y + 24.0, p.accent);
                 } else {
-                    g.text(t, Font::Ui, x, y, x + wd + 2.0, y + 22.0, p.muted);
+                    g.text(t, Font::Ui, x, y, x + wd + 2.0, y + 24.0, p.muted);
                 }
                 x += wd;
             }
-            y += 24.0;
+            y += 28.0;
         }
         let Some(s) = &self.suggest else { return };
         let first = s.sel.saturating_sub(MAX_ITEMS - 1);
         let shown: Vec<(usize, &String)> = s.items.iter().enumerate().skip(first).take(MAX_ITEMS).collect();
-        let w = 240.0;
+        let w = 400.0f32.min(l.w - 12.0);
         let x0 = cx.min(l.w - w - 4.0).max(2.0);
-        let h = shown.len() as f32 * ITEM_H + 4.0;
-        g.fill(x0 + 2.0, y + 3.0, x0 + w + 2.0, y + h + 3.0, 0x000000, 0.14);
-        g.fill(x0, y, x0 + w, y + h, p.bg, 1.0);
-        g.frame(x0 + 0.5, y + 0.5, x0 + w - 0.5, y + h - 0.5, p.strong, 1.0);
+        let about = s.items.get(s.sel).and_then(|n| self.view.wb.registry.info(n)).map(super::pop::about_function);
+        let list_h = shown.len() as f32 * ITEM_H + 8.0;
+        let h = list_h + if about.is_some() { 26.0 } else { 0.0 };
+        g.floating([x0, y, x0 + w, y + h], 7.0, &p);
         for (k, (i, name)) in shown.iter().enumerate() {
-            let iy = y + 2.0 + k as f32 * ITEM_H;
+            let iy = y + 4.0 + k as f32 * ITEM_H;
+            let r = [x0 + 4.0, iy, x0 + w - 4.0, iy + ITEM_H];
             if *i == s.sel {
-                g.fill(x0 + 2.0, iy, x0 + w - 2.0, iy + ITEM_H, p.header_sel, 1.0);
+                g.rounded(r, 4.0, p.soft);
+            } else if self.hover == Some(Hit::Suggest(*i)) {
+                g.rounded(r, 4.0, p.hover);
             }
-            g.text(name, Font::Ui, x0 + 10.0, iy, x0 + 120.0, iy + ITEM_H, p.text);
+            let nw = (g.measure(name, Font::UiBold) + 14.0).min(w * 0.6);
+            bold(g, name, x0 + 12.0, iy, x0 + 12.0 + nw, iy + ITEM_H, p.text);
             if let Some(sig) = signature_in(&self.view.wb.registry, name) {
-                g.text(&sig, Font::Ui, x0 + 110.0, iy, x0 + w - 6.0, iy + ITEM_H, p.muted);
+                g.text(&sig, Font::Ui, x0 + 12.0 + nw, iy, x0 + w - 8.0, iy + ITEM_H, p.muted);
             }
-            self.ui.hits.borrow_mut().push(([x0, iy, x0 + w, iy + ITEM_H], Hit::Suggest(*i)));
+            self.ui.hit(r[0], r[1], r[2], r[3], Hit::Suggest(*i));
         }
-        if s.items.len() > MAX_ITEMS {
-            g.text(&format!("{}/{}", s.sel + 1, s.items.len()), Font::UiRight, x0, y + h, x0 + w - 4.0, y + h + 16.0, p.muted);
+        if let Some(t) = about {
+            let ay = y + list_h;
+            g.line(x0 + 8.0, ay, x0 + w - 8.0, ay, p.grid, 1.0);
+            let count = format!("{} / {}", s.sel + 1, s.items.len());
+            let cw = g.measure(&count, Font::Ui) + 12.0;
+            g.text(t.lines().next().unwrap_or(""), Font::Ui, x0 + 12.0, ay, x0 + w - cw - 4.0, ay + 26.0, p.text);
+            g.text(&count, Font::UiRight, x0 + w - cw - 4.0, ay, x0 + w - 8.0, ay + 26.0, p.muted);
         }
     }
 
@@ -314,7 +332,7 @@ impl App {
         g.fill(x, y, x + 26.0, y + 18.0, p.bg, 1.0);
         g.frame(x + 0.5, y + 0.5, x + 25.5, y + 17.5, p.strong, 1.0);
         g.frame(x + 4.0, y + 4.0, x + 12.0, y + 14.0, p.muted, 1.0);
-        g.text("▾", Font::UiCenter, x + 12.0, y, x + 26.0, y + 18.0, p.text);
+        g.icon(0xE70D, [x + 13.0, y, x + 25.0, y + 18.0], 7.0, p.text);
         self.ui.hits.borrow_mut().push(([x, y, x + 26.0, y + 18.0], Hit::OptionTag));
     }
 
@@ -416,6 +434,7 @@ mod tests {
         assert_eq!((s.start, s.end), (1, 3));
         assert!(s.items.iter().any(|x| x == "SUM") && s.items.iter().any(|x| x == "SUMIF"));
         assert!(s.items.iter().all(|n| n.starts_with("SU")));
+        assert_eq!(s.items[0], "SUM");
         assert!(completions_in(&reg, "=A1+vl", 6).unwrap().items.iter().any(|x| x == "VLOOKUP"));
         assert!(completions_in(&reg, "SU", 2).is_none(), "not a formula");
         assert!(completions_in(&reg, "=\"SU", 4).is_none(), "inside a string");

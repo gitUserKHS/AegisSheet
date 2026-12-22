@@ -132,17 +132,20 @@ pub fn sheet_menu_items(a: &App) -> Vec<Item> {
     items
 }
 
-pub fn enable_sheet_commands(a: &App, enable: impl Fn(usize, bool)) {
+/// Whether a DB or BI command applies to the active sheet; None for other commands.
+pub fn sheet_command_enabled(a: &App, id: usize) -> Option<bool> {
     let sheet = a.view.sheet_name();
-    let spec = aegis_bi::load_dashboard(&a.view.wb, &sheet);
-    enable(ID_BI_NEW_DASHBOARD, !a.view.sheet().extensions.contains_key(aegis_bi::BI_EXT_KEY));
-    enable(ID_BI_REMOVE, spec.is_some());
-    enable(ID_BI_AUTO_REFRESH, spec.is_some());
-    enable(ID_BI_APPLY_SLICER, spec.as_ref().is_some_and(|d| !d.slicers.is_empty()));
-    enable(ID_BI_REMOVE_ITEM, spec.as_ref().is_some_and(|d| !d.slicers.is_empty() || !d.kpi_cards.is_empty()));
-    enable(ID_BI_RESET_SLICERS, spec.is_some_and(|d| d.slicers.iter().any(|s| !s.selected.is_empty())));
-    enable(ID_BI_REFRESH, a.view.wb.sheets().iter().any(|s| s.extensions.contains_key(aegis_bi::BI_EXT_KEY)));
-    enable(ID_DB_UNREGISTER, aegis_db::load_schema(&a.view.wb).table(&sheet).is_some());
+    let dashboard = |test: &dyn Fn(&DashboardSpec) -> bool| aegis_bi::load_dashboard(&a.view.wb, &sheet).is_some_and(|d| test(&d));
+    Some(match id {
+        ID_BI_NEW_DASHBOARD => !a.view.sheet().extensions.contains_key(aegis_bi::BI_EXT_KEY),
+        ID_BI_REMOVE | ID_BI_AUTO_REFRESH => dashboard(&|_| true),
+        ID_BI_APPLY_SLICER => dashboard(&|d| !d.slicers.is_empty()),
+        ID_BI_REMOVE_ITEM => dashboard(&|d| !d.slicers.is_empty() || !d.kpi_cards.is_empty()),
+        ID_BI_RESET_SLICERS => dashboard(&|d| d.slicers.iter().any(|s| !s.selected.is_empty())),
+        ID_BI_REFRESH => a.view.wb.sheets().iter().any(|s| s.extensions.contains_key(aegis_bi::BI_EXT_KEY)),
+        ID_DB_UNREGISTER => aegis_db::load_schema(&a.view.wb).table(&sheet).is_some(),
+        _ => return None,
+    })
 }
 
 /// Dispatches package manager, DB, BI and Economics commands. Returns `true` if handled.
@@ -215,12 +218,9 @@ pub fn paint_bi_dashboard(a: &App, g: &Gfx, l: &Lay) {
     let Some((ox, oy)) = bi_origin(a, l) else { return };
     let p = &a.pal;
     let z = a.view.zoom;
-    let card_bg = if a.settings.dark { 0x1A2230 } else { 0xFFFFFF };
-    let card_shadow = if a.settings.dark { 0x070B12 } else { 0xCBD5E1 };
-    let pill_bg = if a.settings.dark { 0x243044 } else { 0xEFF6FF };
-    let pos_green = if a.settings.dark { 0x34D399 } else { 0x059669 };
+    // on the dark theme the cards are a little lighter than the sheet
+    let (card_bg, rising) = if a.settings.dark { (p.panel, 0x34D399) } else { (p.bg, 0x047857) };
     let hdr_left = TextSpec { family: "Segoe UI", size: (11.5 * z).clamp(9.0, 18.0), bold: true, italic: false, underline: false, align: 0, wrap: false };
-    let hdr_right = TextSpec { family: "Segoe UI", size: (11.0 * z).clamp(9.0, 16.0), bold: true, italic: false, underline: false, align: 2, wrap: false };
     let val_spec = TextSpec { family: "Segoe UI", size: (19.0 * z).clamp(11.0, 32.0), bold: true, italic: false, underline: false, align: 0, wrap: false };
     let sel_spec = TextSpec { family: "Segoe UI", size: (12.0 * z).clamp(9.0, 18.0), bold: true, italic: false, underline: false, align: 0, wrap: false };
 
@@ -229,16 +229,15 @@ pub fn paint_bi_dashboard(a: &App, g: &Gfx, l: &Lay) {
         if x > l.cells_x + l.cells_w || y > l.cells_y + l.cells_h || x + w < l.cells_x || y + h < l.cells_y {
             continue;
         }
-        g.fill(x + 2.0, y + 3.0, x + w + 2.0, y + h + 3.0, card_shadow, 0.45);
-        g.fill(x, y, x + w, y + h, card_bg, 1.0);
-        g.fill(x, y, x + w, y + 4.0 * z, card.accent_rgb, 1.0);
-        g.frame(x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, p.strong, 1.0);
+        g.rounded([x, y, x + w, y + h], 7.0, card_bg);
+        g.rounded_frame([x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5], 7.0, p.strong, 1.0);
+        g.rounded([x + 12.0 * z, y + 14.0 * z, x + 16.0 * z, y + 26.0 * z], 2.0, card.accent_rgb);
 
-        g.text(&card.title, Font::Ui, x + 12.0 * z, y + 10.0 * z, x + w - 12.0 * z, y + 28.0 * z, p.muted);
+        g.text(&card.title, Font::Ui, x + 22.0 * z, y + 10.0 * z, x + w - 12.0 * z, y + 28.0 * z, p.muted);
         let val_text = if card.cached_value.is_empty() { "-" } else { card.cached_value.as_str() };
         g.styled_text(val_text, &val_spec, x + 12.0 * z, y + 30.0 * z, x + w - 12.0 * z, y + 68.0 * z, p.text);
         if let Some(delta) = &card.cached_delta {
-            let dc = if delta.starts_with('▲') { pos_green } else { p.red };
+            let dc = if delta.starts_with('▲') { rising } else { p.red };
             g.text(delta, Font::Ui, x + 12.0 * z, y + 70.0 * z, x + w - 12.0 * z, y + h - 6.0 * z, dc);
         }
     }
@@ -248,17 +247,17 @@ pub fn paint_bi_dashboard(a: &App, g: &Gfx, l: &Lay) {
         if x > l.cells_x + l.cells_w || y > l.cells_y + l.cells_h || x + w < l.cells_x || y + h < l.cells_y {
             continue;
         }
-        g.fill(x + 2.0, y + 3.0, x + w + 2.0, y + h + 3.0, card_shadow, 0.45);
-        g.fill(x, y, x + w, y + h, card_bg, 1.0);
-        g.fill(x, y, x + w, y + 26.0 * z, p.accent, 1.0);
-        g.frame(x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, p.strong, 1.0);
-        g.styled_text(&sl.title, &hdr_left, x + 10.0 * z, y + 2.0 * z, x + w - 68.0 * z, y + 24.0 * z, 0xFFFFFF);
-        g.styled_text("필터 ▾", &hdr_right, x + w - 66.0 * z, y + 2.0 * z, x + w - 10.0 * z, y + 24.0 * z, 0xFFFFFF);
+        g.rounded([x, y, x + w, y + h], 7.0, card_bg);
+        g.rounded_frame([x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5], 7.0, p.strong, 1.0);
+        g.icon(0xE71C, [x + 8.0 * z, y + 7.0 * z, x + 28.0 * z, y + 27.0 * z], 12.0 * z, p.accent);
+        g.styled_text(&sl.title, &hdr_left, x + 32.0 * z, y + 5.0 * z, x + w - 12.0 * z, y + 29.0 * z, p.text);
 
         let sel_label = if sl.selected.is_empty() { "전체 표시".to_string() } else { sl.selected.join(", ") };
-        g.fill(x + 10.0 * z, y + 34.0 * z, x + w - 10.0 * z, y + 62.0 * z, pill_bg, 1.0);
-        g.frame(x + 10.5 * z, y + 34.5 * z, x + w - 10.5 * z, y + 61.5 * z, p.strong, 1.0);
-        g.styled_text(&sel_label, &sel_spec, x + 18.0 * z, y + 36.0 * z, x + w - 18.0 * z, y + 60.0 * z, p.text);
+        let pill = [x + 10.0 * z, y + 34.0 * z, x + w - 10.0 * z, y + 62.0 * z];
+        g.rounded(pill, 5.0, p.bg);
+        g.rounded_frame(pill, 5.0, p.strong, 1.0);
+        g.icon(0xE70D, [pill[2] - 24.0 * z, pill[1], pill[2] - 4.0 * z, pill[3]], 8.0 * z, p.muted);
+        g.styled_text(&sel_label, &sel_spec, x + 18.0 * z, y + 36.0 * z, x + w - 34.0 * z, y + 60.0 * z, p.text);
 
         let hint = format!("원본: {} · 연동 차트 {}개", sl.source_sheet, sl.target_charts.len());
         g.text(&hint, Font::Ui, x + 10.0 * z, y + 68.0 * z, x + w - 10.0 * z, y + h - 6.0 * z, p.muted);

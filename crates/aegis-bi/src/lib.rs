@@ -283,7 +283,7 @@ pub fn registry_with_bi() -> FunctionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aegis_core::Workbook;
+    use aegis_core::{CellCoord, Workbook};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     #[test]
@@ -334,6 +334,24 @@ mod tests {
         apply_slicer(&mut wb, "Dashboard", "region", Vec::new()).unwrap();
         assert_eq!(load_dashboard(&wb, "Dashboard").unwrap().kpi_cards[0].cached_value, "730,000원");
         assert!(wb.sheet("SalesData").unwrap().look.hidden_rows.is_empty());
+    }
+
+    #[test]
+    fn a_slicer_covers_the_first_record_of_a_sheet_with_named_columns() {
+        let mut wb = bi_template();
+        // the sample's titles move from row 1 to the column names, as a CSV file has them
+        let titles: Vec<String> = (0..wb.sheet("SalesData").unwrap().used_size().1).map(|c| wb.value("SalesData", CellCoord::new(0, c)).display()).collect();
+        wb.delete_rows("SalesData", 0, 1).unwrap();
+        for (c, t) in titles.iter().enumerate() {
+            wb.sheet_mut("SalesData").unwrap().column_mut(c as u32).name = t.clone();
+        }
+        let slicer = load_dashboard(&wb, "Dashboard").unwrap().slicers[0].clone();
+        let first = wb.value("SalesData", CellCoord::new(0, slicer.source_col)).display();
+        assert!(dashboard::slicer_options(&wb, &slicer).unwrap().contains(&first));
+        let other = dashboard::slicer_options(&wb, &slicer).unwrap().into_iter().find(|o| *o != first).unwrap();
+        apply_slicer(&mut wb, "Dashboard", "region", vec![other]).unwrap();
+        let sales = wb.sheet("SalesData").unwrap();
+        assert!(sales.look.filtered_rows(5, &|at| sales.value(at)).contains(&0));
     }
 
     #[test]

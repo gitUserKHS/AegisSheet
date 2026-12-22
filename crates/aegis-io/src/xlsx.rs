@@ -977,7 +977,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         let Some(sh) = wb.sheet(&name) else { continue };
         let cols = sh.used_size().1.max(sh.columns.len() as u32);
         let headers: Vec<String> = (0..cols).map(|c| sh.value(CellCoord::new(0, c)).display().trim().to_string()).collect();
-        if let Err(e) = wb.delete_rows(&name, 0, 1) {
+        if let Err(e) = wb.delete_title_row(&name) {
             rep.warnings.push(format!("Sheet '{name}': the header row was kept as data ({e})"));
             continue;
         }
@@ -987,6 +987,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             }
         }
     }
+    rep.warnings.splice(0..0, crate::adopt_column_titles(&mut wb));
     wb.recalc();
     Ok((wb, rep))
 }
@@ -1084,7 +1085,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         let mut w = wb.clone();
         for n in named {
             let frozen = w.sheet(&n).map_or(0, |s| s.frozen_rows);
-            if let Err(e) = w.insert_rows(&n, 0, 1) {
+            if let Err(e) = w.insert_title_row(&n) {
                 rep.warnings.push(format!("{n}: column names not written as a header row ({e})"));
                 continue;
             }
@@ -1307,7 +1308,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             let mut drels = String::new();
             for (k, ch) in look.charts.iter().enumerate() {
                 charts += 1;
-                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, &sh.name, &|at| sh.value(at))));
+                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, sh)));
                 extra_types.push_str(&format!(
                     r#"<Override PartName="/xl/charts/chart{charts}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#
                 ));
@@ -1553,6 +1554,84 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_over_named_columns_round_trips() {
+        let mut wb = Workbook::new();
+        crate::csv::import(&mut wb, "Sheet1", "지역,매출\n서울,3\n부산,5\n".as_bytes(), &Default::default()).unwrap();
+        let name = wb.sheets()[0].name.clone();
+        let filter = AutoFilter { names_as_titles: true, c1: 1, ..Default::default() };
+        wb.sheet_mut(&name).unwrap().look.filter = Some(filter.clone());
+        let (bytes, _) = export(&wb, &ExportOptions::default()).unwrap();
+        // Excel sees the names as a title row with the buttons on it
+        let parts = crate::zip::unpack(&bytes, &Default::default()).unwrap();
+        let xml = String::from_utf8(crate::zip::find(&parts, "xl/worksheets/sheet1.xml").unwrap().data.clone()).unwrap();
+        assert!(xml.contains(r#"<autoFilter ref="A1:B3"/>"#), "{xml}");
+        let (back, _) = import(&bytes, &ImportOptions::default()).unwrap();
+        let sh = back.sheet(&name).unwrap();
+        assert_eq!((sh.look.filter.as_ref(), sh.used_size().0), (Some(&filter), 2));
+    }
+
+    #[test]
+    fn a_pivot_and_a_chart_over_named_columns_round_trip() {
+        use aegis_core::pivot::{pivots, PivotOp, PivotTable};
+        use aegis_core::present::{Area, Chart, ChartKind};
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let mut wb = Workbook::new();
+        crate::csv::import(&mut wb, "Sheet1", "지역,매출\n부산,5\n서울,7\n".as_bytes(), &Default::default()).unwrap();
+        let name = wb.sheets()[0].name.clone();
+        let p = PivotTable {
+            name: String::new(),
+            source_sheet: name.clone(),
+            source: Area::new(at("A1"), at("B2")),
+            names_as_titles: true,
+            output: Area::cell(at("A1")),
+            group_col: 0,
+            value_col: 1,
+            op: PivotOp::Sum,
+            caption: String::new(),
+        };
+        wb.create_pivot("Pivot", p.clone()).unwrap();
+        wb.sheet_mut(&name).unwrap().look.charts.push(Chart::new(ChartKind::Column, Area::new(at("A1"), at("B2")), at("D1")));
+        let plotted = |wb: &Workbook| {
+            let sh = wb.sheet(&name).unwrap();
+            let d = sh.chart_data(&sh.look.charts[0]);
+            (d.categories.join(","), d.series)
+        };
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // Excel reads the titles from the row they were written to
+        let parts = crate::zip::unpack(&bytes, &Default::default()).unwrap();
+        let part = |n: &str| String::from_utf8(crate::zip::find(&parts, n).unwrap().data.clone()).unwrap();
+        let cache = parts.iter().find(|e| e.name.contains("pivotCacheDefinition") && e.name.ends_with(".xml")).unwrap().name.clone();
+        assert!(part(&cache).contains(r#"ref="A1:B3""#) && part(&cache).contains(r#"name="매출""#), "{}", part(&cache));
+        let chart = part("xl/charts/chart1.xml");
+        assert!(chart.contains("$B$1:$B$1</c:f>") || chart.contains("$B$1</c:f>"), "{chart}");
+        assert!(chart.contains("$B$2:$B$3"), "{chart}");
+
+        let (mut back, _) = import(&bytes, &ImportOptions::default()).unwrap();
+        let q = pivots(back.sheet("Pivot").unwrap());
+        assert_eq!((q[0].names_as_titles, q[0].source), (true, Area::new(at("A1"), at("B2"))));
+        assert_eq!(plotted(&back), plotted(&wb));
+        assert_eq!(plotted(&back).1[0], ("매출".to_string(), vec![Some(5.0), Some(7.0)]));
+        back.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!(back.value_a1("Pivot", "B4").display(), "12");
+
+        // 2.2 wrote such a pivot with its first record as the titles
+        let mut old = wb.clone();
+        old.delete_sheet("Pivot").unwrap();
+        old.create_pivot("Pivot", PivotTable { names_as_titles: false, ..p }).unwrap();
+        assert_eq!(old.value_a1("Pivot", "B1").display(), "합계: 5");
+        let (bytes, _) = export(&old, &ExportOptions::default()).unwrap();
+        let (mut back, rep) = import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(rep.warnings.iter().any(|w| w.contains("첫 데이터 행")), "{:?}", rep.warnings);
+        back.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!((back.value_a1("Pivot", "B1").display(), back.value_a1("Pivot", "B4").display()), ("합계: 매출".into(), "12".into()));
+
+        // without the names as a row Excel has no titles to read: only the results are written
+        let (_, rep) = export(&wb, &ExportOptions { header_row_for_named_columns: false, ..Default::default() }).unwrap();
+        assert!(rep.warnings.iter().any(|w| w.contains("written as values")), "{:?}", rep.warnings);
+    }
+
+    #[test]
     fn formatting_round_trip() {
         use aegis_core::present::{Area, HAlign, Validation};
         let at = |a: &str| CellCoord::from_a1(a).unwrap();
@@ -1600,6 +1679,7 @@ mod tests {
             name: String::new(),
             source_sheet: "Data".into(),
             source: Area::new(at("A1"), at("B4")),
+            names_as_titles: false,
             output: Area::cell(at("A1")),
             group_col: 0,
             value_col: 1,

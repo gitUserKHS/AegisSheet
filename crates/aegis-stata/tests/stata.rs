@@ -536,6 +536,17 @@ fn sheet_with_names_in_the_column_settings() {
     assert_eq!(wb.sheet(&s).unwrap().schema_header(), Some(vec!["x".to_string(), "y".into(), "z".into()]));
     let shown: Vec<String> = ["A1", "C1", "A2", "C2", "A3", "C3"].iter().map(|a| wb.value_a1(&s, a).display()).collect();
     assert_eq!(shown, ["1", "4", "3", "10", "", ""]);
+
+    // a block of such a sheet has the names too, in scripts and in STATA.RUN
+    let (mut wb, s) = book(&["1,3", "2,5", "3,7"]);
+    for (c, name) in ["x", "y"].iter().enumerate() {
+        wb.sheet_mut(&s).unwrap().column_mut(c as u32).name = name.to_string();
+    }
+    let v = values(&wb, &s, &format!("use {s}!A2:B3, clear"), &["_N", "y[1]"]);
+    assert_eq!(v, [2.0, 5.0]);
+    wb.register_provider(aegis_stata::provider());
+    let v = wb.evaluate(&s, "=STATA.RUN(A1:B3, \"count\")").unwrap();
+    assert!(v.display().trim().starts_with('3'), "{}", v.display());
 }
 
 #[test]

@@ -157,7 +157,7 @@ impl FunctionProvider for StataProvider {
                 set_message("STATA.RUN needs a data range and a command");
                 return Err(ErrorCode::Value);
             }
-            let range = ev.array(&args[0])?;
+            let range = ev.table(&args[0])?;
             let code = ev.text(&args[1])?;
             run_formula(&range, &code).map_err(|m| {
                 set_message(m);

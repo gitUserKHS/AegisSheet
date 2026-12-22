@@ -4,10 +4,13 @@
 // off Windows only the tests use the model, files and updater modules
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod about;
 mod files;
 mod model;
 mod nav;
+mod refs;
 mod reports;
+mod search;
 mod settings;
 mod updater;
 

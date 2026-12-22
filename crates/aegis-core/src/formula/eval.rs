@@ -58,6 +58,15 @@ pub trait Host {
     fn column_index(&self, _sheet: &str, _name: &str) -> Option<u32> {
         None
     }
+    /// Whether the titles of the block from `row` down in columns `c0..=c1` are the names of those
+    /// columns (a CSV file), so that its first row is a record.
+    fn titled_by_names(&self, _sheet: &str, _row: u64, _c0: u32, _c1: u32) -> bool {
+        false
+    }
+    /// The name of a column, or its letter.
+    fn column_title(&self, _sheet: &str, col: u32) -> String {
+        crate::value::col_name(col)
+    }
     /// Whether `col` on `sheet` is an encrypted column (formula providers that scan sheets must refuse it).
     fn is_encrypted(&self, _sheet: &str, _col: u32) -> bool {
         false
@@ -736,6 +745,18 @@ impl<'h> Evaluator<'h> {
             Value::Error(x) => Err(x),
             v => Ok(Arc::new(Array::new(1, 1, vec![v]))),
         }
+    }
+
+    /// `array` for a range that is a table with its titles in the first row. Titles that are the
+    /// names of the sheet's columns instead are put on top of it.
+    pub fn table(&mut self, e: &Expr) -> Result<Arc<Array>, ErrorCode> {
+        let a = self.array(e)?;
+        let Some(Ok(r)) = self.as_ref(e) else { return Ok(a) };
+        if r.cols() as usize != a.cols || !self.host.titled_by_names(&r.sheet, r.r0, r.c0, r.c1) {
+            return Ok(a);
+        }
+        let titles = (r.c0..=r.c1).map(|c| Value::text(self.host.column_title(&r.sheet, c)));
+        Ok(Arc::new(Array::new(a.rows + 1, a.cols, titles.chain(a.data.iter().cloned()).collect())))
     }
 
     /// Flattened argument values for aggregates. Values that come from references or arrays

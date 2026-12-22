@@ -18,6 +18,7 @@ use aegis_core::formula::registry::{register_default_provider, set_message, Func
 use aegis_core::value::{Array, CellCoord, ErrorCode, Value};
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use engine::QueryResult;
@@ -58,7 +59,7 @@ impl TableSource {
         let v = ev.eval(expr);
         match v {
             Value::Error(e) => Err(e),
-            Value::Array(arr) => Ok(TableSource::Inline(arr)),
+            Value::Array(_) => Ok(TableSource::Inline(ev.table(expr)?)),
             other => {
                 let name = other.display();
                 if !ev.host.has_sheet(&name) {
@@ -128,6 +129,16 @@ impl TableSource {
         }
     }
 
+    /// The rows of records: below the title row, or all of them when the titles are the names of
+    /// the sheet's columns.
+    fn records(&self, ev: &Evaluator) -> Range<u64> {
+        let first = match self {
+            TableSource::Sheet(sheet) if ev.host.titled_by_names(sheet, 0, 0, ev.host.used_cols(sheet).saturating_sub(1)) => 0,
+            _ => 1,
+        };
+        first..self.row_count(ev)
+    }
+
     fn cell(&self, ev: &Evaluator, row: u64, col: u32) -> Value {
         match self {
             TableSource::Sheet(sheet) => ev.host.cell(sheet, CellCoord::new(row, col)),
@@ -176,8 +187,7 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 }
             };
             let key_str = key_val.display();
-            let used = src.row_count(ev);
-            for r in 1..used {
+            for r in src.records(ev) {
                 let cell = src.cell(ev, r, pk_c);
                 if cell.display().eq_ignore_ascii_case(&key_str) {
                     return Ok(src.cell(ev, r, ret_c));
@@ -198,9 +208,8 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 }
             };
             let filter_val = present(a, 2).map(|e| ev.scalar(e).display());
-            let used = src.row_count(ev);
             let mut count = 0i64;
-            for r in 1..used {
+            for r in src.records(ev) {
                 match (filter_col, &filter_val) {
                     (Some(fc), Some(fv)) => {
                         if src.cell(ev, r, fc).display().eq_ignore_ascii_case(fv) {
@@ -233,9 +242,8 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 None => None,
             };
             let filter_val = present(a, 3).map(|e| ev.scalar(e).display());
-            let used = src.row_count(ev);
             let mut total = 0.0;
-            for r in 1..used {
+            for r in src.records(ev) {
                 if let (Some(fc), Some(fv)) = (filter_col, &filter_val) {
                     if !src.cell(ev, r, fc).display().eq_ignore_ascii_case(fv) {
                         continue;
@@ -265,8 +273,7 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 }
             };
             let key_str = key_val.display();
-            let used = src.row_count(ev);
-            for r in 1..used {
+            for r in src.records(ev) {
                 if src.cell(ev, r, pk_c).display().eq_ignore_ascii_case(&key_str) {
                     return Ok(Value::Bool(true));
                 }
@@ -277,11 +284,10 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             let src = TableSource::from_expr(ev, arg(a, 0)?)?;
             let col_name = ev.text(arg(a, 1)?)?;
             let ci = src.find_col(ev, &col_name)?;
-            let used = src.row_count(ev);
             let mut seen = std::collections::HashSet::new();
             let mut dupes = 0i64;
             let mut blanks = 0i64;
-            for r in 1..used {
+            for r in src.records(ev) {
                 let v = src.cell(ev, r, ci);
                 if v.is_empty() {
                     blanks += 1;
@@ -305,12 +311,12 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             }
             let mut tables = Vec::new();
             for i in 1..a.len() {
-                tables.push(rows_of(&*ev.array(arg(a, i)?)?));
+                tables.push(rows_of(&*ev.table(arg(a, i)?)?));
             }
             table_value(query_ranges(&sql, &tables).map_err(val_err)?)
         })(),
         "DB.CROSSTAB" => (|| {
-            let table = rows_of(&*ev.array(arg(a, 0)?)?);
+            let table = rows_of(&*ev.table(arg(a, 0)?)?);
             let name = |s: String| format!("\"{}\"", s.trim().replace('"', "\"\""));
             let row = name(ev.text(arg(a, 1)?)?);
             let column = name(ev.text(arg(a, 2)?)?);
@@ -559,5 +565,42 @@ mod tests {
         }
         assert!(wb.evaluate("Orders", "=DB.LOOKUP(\"Customers\", 1, \"Name\", \"CustomerID\")").unwrap().is_error());
         assert!(wb.evaluate("Orders", "=DB.COUNT(\"Customers\", \"Name\", \"한빛상사\")").unwrap().is_error());
+    }
+
+    #[test]
+    fn titles_in_the_column_names_leave_the_first_row_a_record() {
+        let mut wb = aegis_core::Workbook::with_registry(registry_with_db());
+        for (a, t) in [("A1", "부산"), ("B1", "김"), ("C1", "5"), ("A2", "서울"), ("B2", "이"), ("C2", "7"), ("A3", "서울"), ("B3", "이"), ("C3", "1")]
+        {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        for (c, n) in ["지역", "담당", "매출"].iter().enumerate() {
+            wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = n.to_string();
+        }
+        let v = |f: &str| match wb.evaluate("Sheet1", f).unwrap() {
+            Value::Array(a) => a.data.iter().map(Value::display).collect::<Vec<_>>().join(","),
+            v => v.display(),
+        };
+        for t in ["\"Sheet1\"", "A1:C3"] {
+            assert_eq!(v(&format!("=DB.COUNT({t})")), "3", "{t}");
+            assert_eq!(v(&format!("=DB.SUM({t}, \"매출\")")), "13", "{t}");
+            assert_eq!(v(&format!("=DB.LOOKUP({t}, \"부산\", \"매출\")")), "5", "{t}");
+            assert_eq!(v(&format!("=DB.EXISTS({t}, \"부산\")")), "TRUE", "{t}");
+            assert!(v(&format!("=DB.UNIQUE_CHECK({t}, \"지역\")")).contains("unique_values,2,duplicates,1"), "{t}");
+        }
+        assert_eq!(v("=DB.SQL(\"SELECT 지역, SUM(매출) AS 합 FROM t1 GROUP BY 지역 ORDER BY 지역\", A1:C3)"), "지역,합,부산,5,서울,8");
+        assert_eq!(v("=DB.SQL(\"SELECT SUM(매출) AS 합 FROM t1\", A2:C3)"), "합,8", "a block further down");
+        assert_eq!(v("=DB.CROSSTAB(A1:C3, \"지역\", \"담당\", \"매출\")"), "지역,김,이,부산,5,,서울,,8");
+
+        create_report(&mut wb, "Sheet1", 0, 2, "R", ChartKind::Column).unwrap();
+        assert_eq!((wb.value_a1("R", "B1").display(), wb.value_a1("R", "B4").display()), ("합계: 매출".into(), "13".into()));
+        // made a database table, the names become its title row and the report follows
+        let column =
+            |n: &&str| DbColumnDef { name: n.to_string(), ty: aegis_core::StrongType::Any, not_null: false, unique: false, default_value: String::new() };
+        let columns = ["지역", "담당", "매출"].iter().map(column).collect();
+        define_table(&mut wb, TableDef { sheet: "Sheet1".into(), columns, primary_key: Vec::new(), foreign_keys: Vec::new() }).unwrap();
+        wb.refresh_pivot("R", 0).unwrap();
+        assert_eq!((wb.value_a1("Sheet1", "C1").display(), wb.value_a1("R", "B4").display()), ("매출".into(), "13".into()));
+        assert_eq!(wb.evaluate("Sheet1", "=DB.COUNT(\"Sheet1\")").unwrap().display(), "3");
     }
 }

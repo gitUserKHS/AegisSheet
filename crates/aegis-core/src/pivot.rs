@@ -42,8 +42,10 @@ impl PivotOp {
 pub struct PivotTable {
     pub name: String,
     pub source_sheet: String,
-    /// title row and data rows
+    /// title row and data rows; data rows alone when the titles are the names of the columns
     pub source: Area,
+    /// the titles are the names of the source columns, so `source` starts with a record
+    pub names_as_titles: bool,
     /// result block: labels and values (two columns)
     pub output: Area,
     /// absolute columns of the source sheet
@@ -52,6 +54,18 @@ pub struct PivotTable {
     pub op: PivotOp,
     /// title of the value column ("합계: 매출")
     pub caption: String,
+}
+
+impl PivotTable {
+    /// The first record of the source.
+    pub fn first_row(&self) -> u64 {
+        self.source.r0 + u64::from(!self.names_as_titles)
+    }
+
+    /// The caption a pivot gets when it is made without one.
+    fn default_caption(&self, title: &str) -> String {
+        format!("{}: {title}", self.op.label())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,7 +105,8 @@ pub fn pivots(sh: &Sheet) -> Vec<PivotTable> {
         };
         let num = |k: &str| t.get(k).and_then(Json::as_i64).unwrap_or(-1);
         let (g, v, op) = (num("group"), num("value"), num("op"));
-        if a.row >= b.row
+        let names_as_titles = t.get("names_as_titles").and_then(Json::as_bool).unwrap_or(false);
+        if a.row + u64::from(!names_as_titles) > b.row
             || b.col > LAST_COL
             || y.col != x.col + 1
             || y.row < x.row
@@ -107,6 +122,7 @@ pub fn pivots(sh: &Sheet) -> Vec<PivotTable> {
             name: t.str_of("name").unwrap_or_default().to_string(),
             source_sheet: t.str_of("sheet").unwrap_or_default().to_string(),
             source: Area::new(a, b),
+            names_as_titles,
             output: Area::new(x, y),
             group_col: g as u32,
             value_col: v as u32,
@@ -132,6 +148,9 @@ pub fn set_pivots(sh: &mut Sheet, list: &[PivotTable]) {
             t.set("group", Json::Int(p.group_col as i64));
             t.set("value", Json::Int(p.value_col as i64));
             t.set("op", Json::Int(p.op as i64));
+            if p.names_as_titles {
+                t.set("names_as_titles", Json::Bool(true));
+            }
             t
         })
         .collect();
@@ -214,20 +233,20 @@ impl Workbook {
     /// grand total.
     pub fn pivot_rows(&self, p: &PivotTable) -> Result<(Vec<(Value, Value)>, Value), String> {
         let src = self.sheet(&p.source_sheet).ok_or_else(|| format!("pivot source sheet '{}' is missing", p.source_sheet))?;
-        let s = p.source;
-        if s.r0 >= s.r1 || p.group_col == p.value_col || !(s.c0..=s.c1).contains(&p.group_col) || !(s.c0..=s.c1).contains(&p.value_col) {
+        let (s, first) = (p.source, p.first_row());
+        if first > s.r1 || p.group_col == p.value_col || !(s.c0..=s.c1).contains(&p.group_col) || !(s.c0..=s.c1).contains(&p.value_col) {
             return Err("Invalid pivot source or fields".into());
         }
         if (s.c0..=s.c1).any(|c| src.is_encrypted(c)) {
             return Err("Pivot sources must use unencrypted columns".into());
         }
-        if (s.r1 - s.r0) * (s.c1 - s.c0 + 1) as u64 > PIVOT_MAX_CELLS {
+        if (s.r1 - first + 1) * (s.c1 - s.c0 + 1) as u64 > PIVOT_MAX_CELLS {
             return Err("Pivot cache exceeds 2,000,000 source cells".into());
         }
         let mut groups: Vec<Group> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut grand = Group::new(Value::Empty);
-        for r in s.r0 + 1..=s.r1 {
+        for r in first..=s.r1 {
             let label = src.value(CellCoord::new(r, p.group_col));
             let v = src.value(CellCoord::new(r, p.value_col));
             let key = if label.is_numeric() { format!("n{}", label.display()) } else { format!("{}{}", label.type_name(), label.storage_string()) };
@@ -298,8 +317,11 @@ impl Workbook {
             return Err("Choose a new pivot sheet name".into());
         }
         if p.caption.is_empty() {
-            let title = self.value(&p.source_sheet, CellCoord::new(p.source.r0, p.value_col)).display();
-            p.caption = format!("{}: {title}", p.op.label());
+            let title = match self.sheet(&p.source_sheet) {
+                Some(s) if p.names_as_titles => s.column_title(p.value_col),
+                _ => self.value(&p.source_sheet, CellCoord::new(p.source.r0, p.value_col)).display(),
+            };
+            p.caption = p.default_caption(&title);
         }
         if p.name.is_empty() {
             p.name = format!("피벗 테이블{}", self.sheets().iter().map(|s| pivots(s).len()).sum::<usize>() + 1);
@@ -345,6 +367,38 @@ impl Workbook {
             }
         }
         (n, errs)
+    }
+
+    /// Versions up to 2.2 took the first record of a sheet whose titles are the names of its columns
+    /// (a CSV file) for the titles of its filter and pivot tables. Marks those a file still has the
+    /// way new ones are; returns the names of the pivot tables marked: their results lack that
+    /// record until they are refreshed.
+    pub fn adopt_column_titles(&mut self) -> Vec<String> {
+        let by_names = |s: &Sheet, a: &Area| a.r0 == 0 && s.titled_by_names(0, a.c0, a.c1) && !s.looks_like_titles(0, a.c0, a.c1);
+        let mut found = Vec::new();
+        for i in 0..self.sheets.len() {
+            let sh = &self.sheets[i];
+            let old_filter = sh.look.filter.as_ref().filter(|f| !f.names_as_titles && f.header_row == 0);
+            let named = old_filter.is_some_and(|f| by_names(sh, &Area { r0: 0, c0: f.c0, r1: 0, c1: f.c1 }));
+            let mut list = pivots(sh);
+            let before = found.len();
+            for p in list.iter_mut().filter(|p| !p.names_as_titles) {
+                let Some(src) = self.sheet(&p.source_sheet).filter(|s| by_names(s, &p.source)) else { continue };
+                if p.caption == p.default_caption(&src.value(CellCoord::new(0, p.value_col)).display()) {
+                    p.caption = p.default_caption(&src.column_title(p.value_col));
+                }
+                p.names_as_titles = true;
+                found.push(if p.name.is_empty() { sh.name.clone() } else { p.name.clone() });
+            }
+            let sh = &mut self.sheets[i];
+            if found.len() > before {
+                set_pivots(sh, &list);
+            }
+            if let Some(f) = sh.look.filter.as_mut().filter(|_| named) {
+                f.names_as_titles = true;
+            }
+        }
+        found
     }
 
     /// The pivot whose result block contains `at` on `sheet`.
@@ -418,6 +472,7 @@ mod tests {
         }
         let p = PivotTable {
             name: String::new(),
+            names_as_titles: false,
             source_sheet: "Sheet1".into(),
             source: Area::new(at("A1"), at("B5")),
             output: Area::cell(at("A1")),
@@ -454,5 +509,105 @@ mod tests {
         assert_eq!(edits, vec![(at("D5"), "Total".to_string()), (at("E5"), "=SUM(E6:E7)".to_string())]);
         assert_eq!(macros(wb.sheet("Sheet1").unwrap()).len(), 1);
         assert!(wb.macro_edits("Sheet1", "nope", at("A1")).is_err());
+    }
+
+    /// A sheet as a CSV file leaves it: titles in the names of the columns, records from row 1.
+    fn csv_book(rows: &[&[&str]]) -> Workbook {
+        let mut wb = Workbook::new();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|x| !x.1.is_empty()) {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        for (c, n) in ["지역", "매출"].iter().enumerate() {
+            wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = n.to_string();
+        }
+        wb
+    }
+
+    fn over(area: &str, names_as_titles: bool, op: PivotOp) -> PivotTable {
+        let (a, b) = area.split_once(':').unwrap();
+        PivotTable {
+            name: "P".into(),
+            source_sheet: "Sheet1".into(),
+            source: Area::new(at(a), at(b)),
+            names_as_titles,
+            output: Area::cell(at("A1")),
+            group_col: 0,
+            value_col: 1,
+            op,
+            caption: String::new(),
+        }
+    }
+
+    fn shown(wb: &Workbook) -> Vec<String> {
+        let sh = wb.sheet("Pivot").unwrap();
+        (0..sh.used_size().0).map(|r| format!("{}={}", sh.value(CellCoord::new(r, 0)).display(), sh.value(CellCoord::new(r, 1)).display())).collect()
+    }
+
+    #[test]
+    fn titles_in_the_column_names_leave_the_first_row_a_record() {
+        let mut wb = csv_book(&[&["부산", "5"], &["서울", "7"], &["서울", ""]]);
+        wb.create_pivot("Pivot", over("A1:B3", true, PivotOp::Sum)).unwrap();
+        assert_eq!(shown(&wb), ["행 레이블=합계: 매출", "부산=5", "서울=7", "총합계=12"]);
+
+        // a row on top is a record too, and only the last record cannot go
+        wb.insert_rows("Sheet1", 0, 1).unwrap();
+        wb.set_a1("Sheet1", "A1", "대구").unwrap();
+        wb.set_a1("Sheet1", "B1", "1").unwrap();
+        wb.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!(shown(&wb), ["행 레이블=합계: 매출", "대구=1", "부산=5", "서울=7", "총합계=13"]);
+        wb.delete_rows("Sheet1", 0, 2).unwrap();
+        wb.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!(shown(&wb), ["행 레이블=합계: 매출", "서울=7", "총합계=7"]);
+        assert!(wb.delete_rows("Sheet1", 0, 2).is_err());
+        wb.delete_rows("Sheet1", 1, 1).unwrap();
+        let p = &pivots(wb.sheet("Pivot").unwrap())[0];
+        assert_eq!((p.names_as_titles, p.source), (true, Area::new(at("A1"), at("B1"))), "one record is enough");
+
+        // the titles go into a row and back
+        wb.insert_title_row("Sheet1").unwrap();
+        let p = &pivots(wb.sheet("Pivot").unwrap())[0];
+        assert_eq!((p.names_as_titles, p.source), (false, Area::new(at("A1"), at("B2"))));
+        wb.delete_title_row("Sheet1").unwrap();
+        let p = &pivots(wb.sheet("Pivot").unwrap())[0];
+        assert_eq!((p.names_as_titles, p.source), (true, Area::new(at("A1"), at("B1"))));
+    }
+
+    #[test]
+    fn a_title_row_keeps_a_record_below_it() {
+        let mut wb = csv_book(&[&["지역", "매출"], &["서울", "3"], &["부산", "5"]]);
+        wb.create_pivot("Pivot", over("A1:B3", false, PivotOp::Sum)).unwrap();
+        assert!(wb.delete_rows("Sheet1", 0, 1).is_err(), "the titles");
+        assert!(wb.delete_rows("Sheet1", 1, 2).is_err(), "every record");
+        wb.delete_rows("Sheet1", 1, 1).unwrap();
+        wb.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!(shown(&wb), ["행 레이블=합계: 매출", "부산=5", "총합계=5"]);
+    }
+
+    #[test]
+    fn what_older_versions_saved_over_column_names_is_marked() {
+        use crate::present::AutoFilter;
+        let old = |rows: &[&[&str]]| {
+            let mut wb = csv_book(rows);
+            wb.create_pivot("Pivot", over("A1:B3", false, PivotOp::Count)).unwrap();
+            wb.sheet_mut("Sheet1").unwrap().look.filter = Some(AutoFilter { c1: 1, ..Default::default() });
+            wb
+        };
+        let mut wb = old(&[&["부산", "5"], &["서울", "7"], &["서울", ""]]);
+        assert_eq!(shown(&wb), ["행 레이블=개수: 5", "서울=1", "총합계=1"], "as 2.2 made it");
+        assert_eq!(wb.adopt_column_titles(), ["P"]);
+        assert!(wb.sheet("Sheet1").unwrap().look.filter.as_ref().unwrap().names_as_titles);
+        assert_eq!(shown(&wb)[2], "총합계=1", "numbers change when the pivot is refreshed, not on opening");
+        wb.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!(shown(&wb), ["행 레이블=개수: 매출", "부산=1", "서울=1", "총합계=2"]);
+        assert!(wb.adopt_column_titles().is_empty());
+
+        // a title row stays one, whether it repeats the names or not
+        for titles in [["지역", "매출"], ["Region", "Sales"]] {
+            let mut wb = old(&[&titles, &["부산", "5"], &["서울", "7"]]);
+            assert!(wb.adopt_column_titles().is_empty(), "{titles:?}");
+            assert!(!wb.sheet("Sheet1").unwrap().look.filter.as_ref().unwrap().names_as_titles);
+        }
     }
 }

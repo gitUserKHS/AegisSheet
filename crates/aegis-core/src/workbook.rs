@@ -10,6 +10,7 @@ use crate::formula::eval::{Evaluator, Host};
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
 use crate::packages::{ExtensionMap, PackageRequirement};
+use crate::present::{Chart, ChartData, Look};
 use crate::unit::Unit;
 use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -121,15 +122,66 @@ impl Sheet {
     /// is already data then. `None` when there are no such names, or when row 0 repeats them (an
     /// ordinary header row).
     pub fn schema_header(&self) -> Option<Vec<String>> {
-        let (rows, cols) = self.used_size();
         let named = |c: u32| self.column(c).map(|s| s.name.as_str()).filter(|n| !n.is_empty() && *n != crate::value::col_name(c));
+        // most sheets have no names, and the used area takes a look at every cell
+        if !(0..self.columns.len() as u32).any(|c| named(c).is_some()) {
+            return None;
+        }
+        let (rows, cols) = self.used_size();
         if rows == 0 || !(0..cols).any(|c| named(c).is_some()) {
             return None;
         }
         let first: Vec<(u32, Value)> = (0..cols).filter(|&c| !self.is_encrypted(c)).map(|c| (c, self.value(CellCoord::new(0, c)))).collect();
-        let repeats = first.iter().any(|(_, v)| !v.is_empty())
-            && first.iter().all(|(c, v)| v.is_empty() || matches!(v, Value::Text(t) if named(*c).is_some_and(|n| n.eq_ignore_ascii_case(t))));
+        let same = |c: u32, v: &Value| matches!(v, Value::Text(t) if named(c).is_some_and(|n| n.eq_ignore_ascii_case(t)));
+        // a title over a column without a name does not make the row a record
+        let repeats = first.iter().any(|(c, v)| same(*c, v))
+            && first.iter().all(|(c, v)| v.is_empty() || same(*c, v) || (named(*c).is_none() && matches!(v, Value::Text(_))));
         (!repeats).then(|| (0..cols).map(|c| named(c).map_or_else(|| crate::value::col_name(c), str::to_string)).collect())
+    }
+
+    /// True when the titles of the sheet's table are the names of its columns and row 0 is a record
+    /// like any other. Stricter than `schema_header`: where some columns have no title of their
+    /// own, a row 0 that looks like titles is taken for them.
+    pub fn names_are_titles(&self) -> bool {
+        let Some(names) = self.schema_header() else { return false };
+        let cols = names.len() as u32;
+        (0..cols).all(|c| self.has_title(c) || self.value(CellCoord::new(0, c)).is_empty()) || !self.looks_like_titles(0, 0, cols.saturating_sub(1))
+    }
+
+    /// True when the block from `row` down in columns `c0..=c1` has its titles in the names of its
+    /// columns (see `names_are_titles`): its first row is a record then.
+    pub fn titled_by_names(&self, row: u64, c0: u32, c1: u32) -> bool {
+        self.names_title_block(self.names_are_titles(), row, c0, c1)
+    }
+
+    /// A block beside the table, over columns without names, has its titles in cells.
+    fn names_title_block(&self, names_are_titles: bool, row: u64, c0: u32, c1: u32) -> bool {
+        let named = |c: u32| self.column(c).is_some_and(|s| !s.name.is_empty() && s.name != col_name(c));
+        names_are_titles && (c0..=c1.min(self.columns.len() as u32)).any(named) && (row == 0 || !self.looks_like_titles(row, c0, c1))
+    }
+
+    /// What a chart of this sheet plots.
+    pub fn chart_data(&self, chart: &Chart) -> ChartData {
+        self.chart_data_with(chart, self.names_are_titles())
+    }
+
+    /// `chart_data` for callers that know whether `names_are_titles`.
+    pub fn chart_data_with(&self, chart: &Chart, names_are_titles: bool) -> ChartData {
+        let a = chart.data;
+        let name = |c: u32| self.column_title(c);
+        let named = self.names_title_block(names_are_titles, a.r0, a.c0, a.c1);
+        Look::chart_data(chart, named.then_some(&name as &dyn Fn(u32) -> String), &|at| self.value(at))
+    }
+
+    /// True when a column has a name of its own: not its letter, nor the "Col3" that a file without
+    /// titles gets.
+    pub fn has_title(&self, col: u32) -> bool {
+        self.column(col).is_some_and(|c| !c.name.is_empty() && c.name != col_name(col) && c.name != format!("Col{}", col + 1))
+    }
+
+    /// The name of a column, or its letter.
+    pub fn column_title(&self, col: u32) -> String {
+        self.column(col).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| col_name(col))
     }
 
     /// Mutable schema of a column, defining default columns up to it.
@@ -238,6 +290,12 @@ impl Sheet {
             }
         }
         Value::Empty
+    }
+
+    /// True when a row has only text and the row below it does not.
+    pub fn looks_like_titles(&self, row: u64, c0: u32, c1: u32) -> bool {
+        let text = |r: u64, c: u32| matches!(self.value(CellCoord::new(r, c)), Value::Text(_) | Value::Empty);
+        (c0..=c1).all(|c| text(row, c)) && (c0..=c1).any(|c| !text(row + 1, c))
     }
 
     /// (rows, cols) of the used area including spills.
@@ -1057,6 +1115,14 @@ impl Host for Workbook {
         self.sheet(sheet)?.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|i| i as u32)
     }
 
+    fn titled_by_names(&self, sheet: &str, row: u64, c0: u32, c1: u32) -> bool {
+        self.sheet(sheet).is_some_and(|s| s.titled_by_names(row, c0, c1))
+    }
+
+    fn column_title(&self, sheet: &str, col: u32) -> String {
+        self.sheet(sheet).map_or_else(|| col_name(col), |s| s.column_title(col))
+    }
+
     fn is_encrypted(&self, sheet: &str, col: u32) -> bool {
         self.sheet(sheet).is_some_and(|s| s.is_encrypted(col))
     }
@@ -1073,6 +1139,59 @@ impl Host for Workbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_in_the_names_or_in_the_first_row() {
+        let sheet = |names: &[&str], cells: &[&str]| {
+            let mut wb = Workbook::new();
+            for (a1, v) in ["A1", "B1", "A2", "B2"].iter().zip(cells) {
+                wb.set("Sheet1", CellCoord::from_a1(a1).unwrap(), v).unwrap();
+            }
+            for (c, n) in names.iter().enumerate() {
+                wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = n.to_string();
+            }
+            wb.sheet("Sheet1").unwrap().names_are_titles()
+        };
+        assert!(sheet(&["지역", "매출"], &["서울", "3", "부산", "5"]), "a CSV file with titles");
+        assert!(sheet(&["지역", "담당"], &["서울", "김", "부산", "이"]), "a CSV file with text only");
+        assert!(sheet(&["지역", "매출"], &["서울", "미정", "부산", "5"]), "a record without its number");
+        assert!(sheet(&["Col1", "Col2"], &["서울", "3", "부산", "5"]), "a CSV file without titles");
+        assert!(!sheet(&["Col1", "Col2"], &["지역", "매출", "부산", "5"]), "titles kept as a row");
+        assert!(!sheet(&["A", "B"], &["지역", "매출", "부산", "5"]), "an ordinary sheet");
+        assert!(!sheet(&["지역", "매출"], &["지역", "매출", "부산", "5"]), "names repeated in the first row");
+        assert!(!sheet(&["A", "Sales"], &["지역", "매출", "부산", "5"]), "one column renamed");
+        assert!(!sheet(&["지역"], &["지역", "비고", "부산", "좋음"]), "a title over a column without a name");
+    }
+
+    #[test]
+    fn charts_over_column_names_plot_the_first_record() {
+        use crate::present::{Area, Chart, ChartKind};
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        // a table with its titles in cells stands beside the records
+        let mut wb = book(&[("A1", "부산"), ("B1", "5"), ("A2", "서울"), ("B2", "7"), ("E1", "월"), ("F1", "목표"), ("E2", "1월"), ("F2", "9")]);
+        for (c, n) in ["지역", "매출"].iter().enumerate() {
+            wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = n.to_string();
+        }
+        let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
+        look.charts.push(Chart::new(ChartKind::Column, Area::new(at("A1"), at("B2")), at("H1")));
+        look.charts.push(Chart::new(ChartKind::Column, Area::new(at("E1"), at("F2")), at("H9")));
+        let plotted = |wb: &Workbook, i: usize| {
+            let sh = wb.sheet("Sheet1").unwrap();
+            let d = sh.chart_data(&sh.look.charts[i]);
+            (d.categories, d.series)
+        };
+        assert_eq!(plotted(&wb, 0), (vec!["부산".into(), "서울".into()], vec![("매출".into(), vec![Some(5.0), Some(7.0)])]));
+        assert_eq!(plotted(&wb, 1), (vec!["1월".into()], vec![("목표".into(), vec![Some(9.0)])]));
+        // a record typed into a new row on top is plotted too
+        wb.insert_rows("Sheet1", 0, 1).unwrap();
+        wb.set_a1("Sheet1", "A1", "대구").unwrap();
+        wb.set_a1("Sheet1", "B1", "1").unwrap();
+        assert_eq!(plotted(&wb, 0).1[0].1, [Some(1.0), Some(5.0), Some(7.0)]);
+        // an ordinary sheet: the first row has the titles
+        let mut wb = book(&[("A1", "지역"), ("B1", "매출"), ("A2", "서울"), ("B2", "7")]);
+        wb.sheet_mut("Sheet1").unwrap().look.charts.push(Chart::new(ChartKind::Column, Area::new(at("A1"), at("B2")), at("H1")));
+        assert_eq!(plotted(&wb, 0), (vec!["서울".into()], vec![("매출".into(), vec![Some(7.0)])]));
+    }
 
     #[test]
     fn lambda_structured_refs_avg_and_fx() {

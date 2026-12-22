@@ -14,7 +14,7 @@ use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
 use aegis_core::packages::ExtensionMap;
 use aegis_core::pivot::PivotTable;
-use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartKind, CondRule, DataBar, HAlign, Look, Validation, ValidationKind};
+use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, CondRule, DataBar, HAlign, Look, Validation, ValidationKind};
 use aegis_core::sql::{SqlOptions, SqlResult};
 use aegis_core::structure::Layout;
 use aegis_core::tidy::TidyResult;
@@ -49,6 +49,12 @@ pub struct Formats {
 
 /// A change of the presentation made together with cell edits.
 type LookFn<'a> = &'a dyn Fn(&mut Look) -> Result<(), String>;
+
+/// The most different values the list of a filter shows.
+pub const FILTER_VALUES: usize = 10_000;
+
+/// Revision, sheet and the rows and columns in use then.
+type UsedSize = (u64, usize, (u64, u32));
 
 /// A rectangle of cells, corners included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +189,10 @@ pub struct View {
     filtered: BTreeSet<u64>,
     /// Changes with every edit; views and caches of the data key on it
     pub rev: u64,
+    /// the used size of a sheet at a revision, for painting
+    used: std::cell::Cell<Option<UsedSize>>,
+    /// whether the names of a sheet's columns are its titles at a revision, for painting charts
+    named: std::cell::Cell<Option<(u64, usize, bool)>>,
     /// Smart Outline (runs of one column folded into summary rows) of one sheet
     pub outline: Option<SmartOutline>,
     /// Colour new borders get (None = automatic)
@@ -275,6 +285,8 @@ impl View {
             positions: HashMap::new(),
             filtered: BTreeSet::new(),
             rev: next_rev(),
+            used: Default::default(),
+            named: Default::default(),
             outline: None,
             border_rgb: None,
             nav: Nav::default(),
@@ -480,6 +492,29 @@ impl View {
         self.outline.as_ref().filter(|o| o.sheet == self.sheet().name)
     }
 
+    /// The used size of the sheet as painted last: counting goes through every cell, so it is done
+    /// once per change.
+    pub fn used_size(&self) -> (u64, u32) {
+        if let Some((rev, sheet, size)) = self.used.get() {
+            if (rev, sheet) == (self.rev, self.sheet) {
+                return size;
+            }
+        }
+        let size = self.sheet().used_size();
+        self.used.set(Some((self.rev, self.sheet, size)));
+        size
+    }
+
+    /// What a chart of the sheet plots.
+    pub fn chart_data(&self, chart: &Chart) -> ChartData {
+        let named = match self.named.get() {
+            Some((rev, sheet, named)) if (rev, sheet) == (self.rev, self.sheet) => named,
+            _ => self.sheet().names_are_titles(),
+        };
+        self.named.set(Some((self.rev, self.sheet, named)));
+        self.sheet().chart_data_with(chart, named)
+    }
+
     /// After an edit: marks the workbook changed, moves the revision on and regroups the outline.
     pub fn touch(&mut self) {
         self.modified = true;
@@ -503,7 +538,7 @@ impl View {
         let mut row = (b.row as i64 + dr).clamp(0, MAX_ROWS as i64 - 1) as u64;
         let mut col = (b.col as i64 + dc).clamp(0, MAX_COLS as i64 - 1) as u32;
         // step over hidden rows and columns
-        for _ in 0..100_000 {
+        loop {
             if dr != 0 && self.row_hidden(row) {
                 let n = row as i64 + dr.signum();
                 if n < 0 || n >= MAX_ROWS as i64 {
@@ -550,7 +585,8 @@ impl View {
         self.focus = self.cursor;
     }
 
-    fn filled(&self, at: CellCoord) -> bool {
+    /// A cell with content of any kind.
+    pub fn filled(&self, at: CellCoord) -> bool {
         let s = self.sheet();
         s.cell(at).is_some() || s.blob(at).is_some() || !s.value(at).is_empty()
     }
@@ -602,28 +638,24 @@ impl View {
             return self.clip_rect(sel);
         }
         let mut r = Rect::of(self.cursor, self.cursor);
-        let filled_row = |row: u64, c0: u32, c1: u32| (c0..=c1).any(|c| self.filled(CellCoord::new(row, c)));
-        let filled_col = |col: u32, r0: u64, r1: u64| (r0..=r1.min(r0 + 100_000)).any(|row| self.filled(CellCoord::new(row, col)));
-        for _ in 0..10_000 {
-            let mut grown = r;
-            if grown.r0 > 0 && filled_row(grown.r0 - 1, grown.c0.saturating_sub(1), grown.c1 + 1) {
-                grown.r0 -= 1;
+        let filled_row = |row: u64, r: &Rect| (r.c0.saturating_sub(1)..=(r.c1 + 1).min(MAX_COLS - 1)).any(|c| self.filled(CellCoord::new(row, c)));
+        let filled_col = |col: u32, r: &Rect| (r.r0..=r.r1).any(|row| self.filled(CellCoord::new(row, col)));
+        loop {
+            // rows as far as they go, then a column on each side, until neither finds anything
+            while r.r0 > 0 && filled_row(r.r0 - 1, &r) {
+                r.r0 -= 1;
             }
-            if grown.r1 + 1 < MAX_ROWS && filled_row(grown.r1 + 1, grown.c0.saturating_sub(1), grown.c1 + 1) {
-                grown.r1 += 1;
+            while r.r1 + 1 < MAX_ROWS && filled_row(r.r1 + 1, &r) {
+                r.r1 += 1;
             }
-            if grown.c0 > 0 && filled_col(grown.c0 - 1, grown.r0, grown.r1) {
-                grown.c0 -= 1;
+            let left = r.c0 > 0 && filled_col(r.c0 - 1, &r);
+            let right = r.c1 + 1 < MAX_COLS && filled_col(r.c1 + 1, &r);
+            if !left && !right {
+                return r;
             }
-            if grown.c1 + 1 < MAX_COLS && filled_col(grown.c1 + 1, grown.r0, grown.r1) {
-                grown.c1 += 1;
-            }
-            if grown == r {
-                break;
-            }
-            r = grown;
+            r.c0 -= u32::from(left);
+            r.c1 += u32::from(right);
         }
-        r
     }
 
     // ---- geometry (device-independent pixels, zoom applied) ----------------------------------
@@ -1579,22 +1611,36 @@ impl View {
     /// The next cell after the active one (row by row, wrapping) whose shown text or formula
     /// contains `needle`, ignoring case.
     pub fn find(&self, needle: &str, back: bool) -> Option<CellCoord> {
-        let n = needle.to_lowercase();
-        if n.is_empty() {
-            return None;
-        }
-        let s = self.sheet();
-        let hits: Vec<CellCoord> = s
-            .cells()
-            .map(|(at, _)| *at)
-            .filter(|at| !self.locked(*at))
-            .filter(|at| self.shown(*at).0.to_lowercase().contains(&n) || self.input(*at).to_lowercase().contains(&n))
-            .collect();
+        let hits = self.find_all(needle, usize::MAX);
         if back {
             hits.iter().rev().find(|a| **a < self.cursor).or(hits.last()).copied()
         } else {
             hits.iter().find(|a| **a > self.cursor).or(hits.first()).copied()
         }
+    }
+
+    /// The cells whose shown text or formula contains `needle`, ignoring case (the first `most`).
+    pub fn find_all(&self, needle: &str, most: usize) -> Vec<CellCoord> {
+        let n = needle.to_lowercase();
+        if n.is_empty() {
+            return Vec::new();
+        }
+        let cells = self.sheet().cells().map(|(at, _)| *at).filter(|at| !self.locked(*at));
+        cells.filter(|at| self.shown(*at).0.to_lowercase().contains(&n) || self.input(*at).to_lowercase().contains(&n)).take(most).collect()
+    }
+
+    /// Replaces `needle` (ignoring case) in the active cell; false when it is not in its input.
+    pub fn replace_here(&mut self, needle: &str, with: &str) -> Result<bool, String> {
+        let at = self.cursor;
+        if needle.is_empty() || self.sheet().is_encrypted(at.col) {
+            return Ok(false);
+        }
+        let old = self.input(at);
+        let new = replace_ignore_case(&old, needle, with);
+        if new == old {
+            return Ok(false);
+        }
+        self.apply(vec![(at, new)], &format!("Replace '{needle}'")).map(|_| true)
     }
 
     /// Replaces `needle` (ignoring case) in every cell's input; returns the number of cells changed.
@@ -1614,13 +1660,75 @@ impl View {
         self.apply(edits, &format!("Replace '{needle}'"))
     }
 
+    /// AutoSum. For one cell: the formula to offer in it, over the numbers right above or, when
+    /// there are none, to the left. For a block: totals of its columns (of its row when it is one
+    /// row) in its empty last row or in the row below; returns None then.
+    pub fn autosum(&mut self, function: &str) -> Result<Option<String>, String> {
+        let number = |v: &View, r: u64, c: u32| v.sheet().value(CellCoord::new(r, c)).is_numeric();
+        let sel = self.selection();
+        if sel.cell_count() == 1 {
+            let at = self.cursor;
+            let (mut r, mut c) = (at.row, at.col);
+            while r > 0 && number(self, r - 1, at.col) {
+                r -= 1;
+            }
+            while c > 0 && number(self, at.row, c - 1) {
+                c -= 1;
+            }
+            let numbers = if r < at.row {
+                Rect { r0: r, c0: at.col, r1: at.row - 1, c1: at.col }.label()
+            } else if c < at.col {
+                Rect { r0: at.row, c0: c, r1: at.row, c1: at.col - 1 }.label()
+            } else {
+                String::new()
+            };
+            return Ok(Some(format!("={function}({numbers})")));
+        }
+        let b = self.clip_rect(sel);
+        let mut edits = Vec::new();
+        if b.r0 == b.r1 && b.c1 > b.c0 && sel.rows() == 1 {
+            let last = if self.filled(CellCoord::new(b.r0, sel.c1)) { sel.c1 } else { sel.c1.saturating_sub(1).min(b.c1) };
+            let to = CellCoord::new(b.r0, if last == sel.c1 { last + 1 } else { sel.c1 });
+            if last >= b.c0 && to.col < MAX_COLS && (b.c0..=last).any(|c| number(self, b.r0, c)) {
+                edits.push((to, format!("={function}({})", Rect { c1: last, ..b }.label())));
+            }
+        } else {
+            let empty_last = sel.r1 < MAX_ROWS - 1 && (sel.c0..=b.c1).all(|c| !self.filled(CellCoord::new(sel.r1, c)));
+            let last = if empty_last { (sel.r1.max(1) - 1).min(b.r1) } else { b.r1 };
+            let row = if empty_last { sel.r1 } else { b.r1 + 1 };
+            if last >= b.r0 && row < MAX_ROWS {
+                for c in (b.c0..=b.c1).filter(|c| (b.r0..=last).any(|r| number(self, r, *c))) {
+                    edits.push((CellCoord::new(row, c), format!("={function}({})", Rect { r0: b.r0, r1: last, c0: c, c1: c }.label())));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Err("선택한 영역에 숫자가 없습니다".into());
+        }
+        if let Some((at, _)) = edits.iter().find(|(at, _)| self.filled(*at)) {
+            return Err(format!("{}에 이미 값이 있어 합계를 넣지 않았습니다", at.to_a1()));
+        }
+        self.apply(edits, "AutoSum").map(|_| None)
+    }
+
+    /// How far a double-click on the fill handle fills: down along the data in the column beside
+    /// the selection, and not over anything that is there already.
+    pub fn fill_extent(&self) -> Option<Rect> {
+        let sel = self.selection();
+        let below = |r: u64, c: u32| self.filled(CellCoord::new(r, c));
+        if sel.r1 + 1 >= MAX_ROWS {
+            return None;
+        }
+        let side = [sel.c0.checked_sub(1), Some(sel.c1 + 1).filter(|c| *c < MAX_COLS)].into_iter().flatten().find(|c| below(sel.r1 + 1, *c))?;
+        let end = (sel.r1 + 1..MAX_ROWS.min(sel.r1 + 1_000_000)).take_while(|r| below(*r, side) && (sel.c0..=sel.c1).all(|c| !below(*r, c))).last()?;
+        Some(Rect { r1: end, ..sel })
+    }
+
     /// Sorts the rows of the current region by the active column. A first row of titles stays put.
     pub fn sort(&mut self, ascending: bool) -> Result<usize, String> {
         let region = self.current_region();
         let key = self.cursor.col.clamp(region.c0, region.c1);
-        let header = region.r1 > region.r0
-            && (region.c0..=region.c1).all(|c| matches!(self.sheet().value(CellCoord::new(region.r0, c)), Value::Text(_) | Value::Empty))
-            && (region.c0..=region.c1).any(|c| !matches!(self.sheet().value(CellCoord::new(region.r0 + 1, c)), Value::Text(_) | Value::Empty));
+        let header = region.r1 > region.r0 && self.starts_with_titles(&region);
         let r0 = if header { region.r0 + 1 } else { region.r0 };
         if r0 >= region.r1 {
             return Ok(0);
@@ -1686,15 +1794,25 @@ impl View {
 
     // ---- filter ------------------------------------------------------------------------------
 
+    /// True when the first row of a block holds its titles.
+    fn starts_with_titles(&self, r: &Rect) -> bool {
+        let s = self.sheet();
+        if r.r0 == 0 && s.titled_by_names(0, r.c0, r.c1) {
+            return false;
+        }
+        let filter = s.look.filter.as_ref();
+        filter.is_some_and(|f| !f.names_as_titles && f.header_row == r.r0 && f.c0 <= r.c1 && r.c0 <= f.c1) || s.looks_like_titles(r.r0, r.c0, r.c1)
+    }
+
     /// Recomputes the rows the AutoFilter hides.
     pub fn refilter(&mut self) {
         let s = self.sheet();
         self.filtered = match &s.look.filter {
-            Some(_) => {
+            Some(_) if s.cells().next().is_some() => {
                 let last = s.used_size().0.saturating_sub(1);
                 s.look.filtered_rows(last, &|c| s.value(c))
             }
-            None => BTreeSet::new(),
+            _ => BTreeSet::new(),
         };
     }
 
@@ -1702,7 +1820,8 @@ impl View {
         self.filtered.len()
     }
 
-    /// Turns the AutoFilter on over the current region (titles in its first row), or off.
+    /// Turns the AutoFilter on over the current region (titles in its first row, or in the names of
+    /// the columns), or off.
     pub fn toggle_filter(&mut self) -> Result<bool, String> {
         if self.look().filter.is_some() {
             self.change_look("Turn off filter", |look| {
@@ -1712,8 +1831,10 @@ impl View {
             return Ok(false);
         }
         let r = self.current_region();
+        let s = self.sheet();
+        let names_as_titles = s.titled_by_names(r.r0, r.c0, r.c1);
         self.change_look("Turn on filter", |look| {
-            look.filter = Some(AutoFilter { header_row: r.r0, c0: r.c0, c1: r.c1, ..Default::default() });
+            look.filter = Some(AutoFilter { header_row: if names_as_titles { 0 } else { r.r0 }, names_as_titles, c0: r.c0, c1: r.c1, ..Default::default() });
             Ok(())
         })?;
         Ok(true)
@@ -1757,22 +1878,43 @@ impl View {
                 }
             }
             Ok(())
-        })
+        })?;
+        // the active cell stays in sight
+        let mut at = self.cursor;
+        while self.filtered.contains(&at.row) {
+            at.row += 1;
+        }
+        if at != self.cursor {
+            self.set_cursor(at, false);
+        }
+        Ok(())
     }
 
-    /// Distinct shown values of a filter column (at most 500), sorted.
+    /// True when the filter can be opened from a cell: on its title, or anywhere in the column when
+    /// no row holds the titles.
+    pub fn filter_opens_at(&self, at: CellCoord) -> bool {
+        self.look().filter.as_ref().is_some_and(|f| (f.c0..=f.c1).contains(&at.col) && (f.names_as_titles || f.header_row == at.row))
+    }
+
+    /// Distinct shown values of a filter column (at most `FILTER_VALUES`), sorted.
     pub fn filter_values(&self, col: u32) -> Vec<String> {
         let Some(f) = &self.look().filter else { return Vec::new() };
         let s = self.sheet();
         let last = s.used_size().0;
         let mut set = BTreeSet::new();
-        for r in f.header_row + 1..last {
+        for r in f.first_row()..last {
             set.insert(s.value(CellCoord::new(r, col)).display());
-            if set.len() >= 500 {
+            if set.len() >= FILTER_VALUES {
                 break;
             }
         }
-        set.into_iter().collect()
+        let mut out: Vec<(Option<f64>, String)> = set.into_iter().map(|v| (v.replace(',', "").parse().ok().filter(|n: &f64| n.is_finite()), v)).collect();
+        // numbers by size and before text; the set already put the text in order
+        out.sort_by(|a, b| match (a.0, b.0) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (x, y) => y.is_some().cmp(&x.is_some()),
+        });
+        out.into_iter().map(|v| v.1).collect()
     }
 
     // ---- pivot summary and charts ------------------------------------------------------------
@@ -1781,7 +1923,8 @@ impl View {
     /// `value_col` summed, counted or averaged); returns the sheet's name.
     pub fn pivot(&mut self, group_col: u32, value_col: u32, op: PivotOp) -> Result<String, String> {
         let r = self.current_region();
-        if r.rows() < 2 {
+        let names_as_titles = self.sheet().titled_by_names(r.r0, r.c0, r.c1);
+        if r.rows() < 1 + u64::from(!names_as_titles) {
             return Err("Select a block with a title row and data below it".into());
         }
         if !(r.c0..=r.c1).contains(&group_col) || !(r.c0..=r.c1).contains(&value_col) {
@@ -1792,6 +1935,7 @@ impl View {
             name: String::new(),
             source_sheet: self.sheet_name(),
             source: Area::new(CellCoord::new(r.r0, r.c0), CellCoord::new(r.r1, r.c1)),
+            names_as_titles,
             output: Area::cell(CellCoord::new(0, 0)),
             group_col,
             value_col,
@@ -2238,7 +2382,7 @@ impl View {
 
     /// Groups the rows below the title row by runs of equal values in the active cell's column.
     pub fn outline_by_column(&mut self) -> Result<String, String> {
-        let header = self.look().filter.as_ref().map_or(1, |f| f.header_row + 1);
+        let header = self.look().filter.as_ref().map_or_else(|| u64::from(!self.sheet().names_are_titles()), |f| f.first_row());
         let o = SmartOutline::build(&self.wb, &self.sheet_name(), self.cursor.col, header)?;
         let msg = format!("{} 열 기준 그룹 {}개 (행 머리글의 ▼/▶로 접고 펼칩니다)", aegis_core::value::col_name(o.group_col), o.groups.len());
         self.outline = Some(o);
@@ -2359,16 +2503,18 @@ impl View {
 
     // ---- status bar --------------------------------------------------------------------------
 
-    /// "Average  Count  Sum" of the numbers in a multi-cell selection.
-    pub fn stats(&self) -> Option<String> {
+    /// Average, count, sum, least and greatest of a multi-cell selection.
+    pub fn stats(&self) -> Vec<(&'static str, String)> {
         let sel = self.selection();
         if sel.cell_count() < 2 {
-            return None;
+            return Vec::new();
         }
         let s = self.sheet();
         let (mut count, mut nums) = (0u64, 0u64);
         let mut sum = Decimal128::default();
         let mut exact = true;
+        let (mut least, mut most): (Option<Value>, Option<Value>) = (None, None);
+        let number = |v: &Option<Value>| v.as_ref().and_then(Value::as_f64);
         for (at, _) in s.cells().filter(|(at, _)| sel.contains(**at) && !self.row_hidden(at.row)) {
             if s.is_encrypted(at.col) && self.input(*at) == LOCKED_TEXT {
                 count += 1;
@@ -2385,16 +2531,25 @@ impl View {
                     Some(t) => sum = t,
                     None => exact = false,
                 }
+                let x = v.as_f64().unwrap_or(0.0);
+                if number(&least).is_none_or(|l| x < l) {
+                    least = Some(v.clone());
+                }
+                if number(&most).is_none_or(|m| x > m) {
+                    most = Some(v);
+                }
             }
         }
         if count == 0 {
-            return None;
+            return Vec::new();
         }
+        let counted = ("개수", count.to_string());
         if nums == 0 || !exact {
-            return Some(format!("개수 {count}"));
+            return vec![counted];
         }
         let avg = sum.checked_div(&Decimal128::from_i64(nums as i64)).map_or_else(|| format!("{}", sum.to_f64() / nums as f64), |d| d.to_string());
-        Some(format!("평균 {avg}    개수 {count}    합계 {sum}"))
+        let shown = |v: Option<Value>| v.map(|v| v.display()).unwrap_or_default();
+        vec![("평균", avg), counted, ("합계", sum.to_string()), ("최소", shown(least)), ("최대", shown(most))]
     }
 
     pub fn mark_saved(&mut self, path: PathBuf) {
@@ -2497,6 +2652,72 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
 mod tests {
     use super::*;
 
+    fn filled_view(cells: &[(&str, &str)]) -> View {
+        let mut v = View::new(Workbook::new());
+        let edits = cells.iter().map(|(a, t)| (CellCoord::from_a1(a).unwrap(), t.to_string())).collect();
+        v.apply(edits, "test").unwrap();
+        v
+    }
+
+    fn at(a: &str) -> CellCoord {
+        CellCoord::from_a1(a).unwrap()
+    }
+
+    #[test]
+    fn autosum_finds_the_numbers() {
+        let mut v = filled_view(&[("A1", "매출"), ("A2", "1"), ("A3", "2"), ("B2", "10"), ("B3", "20"), ("D3", "5")]);
+        v.set_cursor(at("A4"), false);
+        assert_eq!(v.autosum("SUM").unwrap().as_deref(), Some("=SUM(A2:A3)"));
+        v.set_cursor(at("C3"), false);
+        assert_eq!(v.autosum("AVERAGE").unwrap().as_deref(), Some("=AVERAGE(A3:B3)"));
+        v.set_cursor(at("H9"), false);
+        assert_eq!(v.autosum("SUM").unwrap().as_deref(), Some("=SUM()"));
+        // a block: totals below it, or in its own empty last row
+        v.select(at("A2"), at("B3"));
+        assert_eq!(v.autosum("SUM").unwrap(), None);
+        assert_eq!((v.input(at("A4")).as_str(), v.shown(at("B4")).0.as_str()), ("=SUM(A2:A3)", "30"));
+        assert!(v.autosum("SUM").is_err(), "the totals are there already");
+        v.undo().unwrap();
+        v.select(at("A2"), at("B5"));
+        v.autosum("MAX").unwrap();
+        assert_eq!(v.input(at("B5")), "=MAX(B2:B3)");
+        // one row: the total goes to its right
+        v.select(at("A2"), at("B2"));
+        v.autosum("SUM").unwrap();
+        assert_eq!(v.input(at("C2")), "=SUM(A2:B2)");
+        v.select(at("F1"), at("G4"));
+        assert!(v.autosum("SUM").is_err());
+    }
+
+    #[test]
+    fn double_click_fill_follows_the_neighbour() {
+        let mut v = filled_view(&[("A1", "a"), ("A2", "b"), ("A3", "c"), ("A5", "e"), ("B1", "=A1"), ("C3", "x")]);
+        v.set_cursor(at("B1"), false);
+        assert_eq!(v.fill_extent().map(|r| r.label()), Some("B1:B3".into()));
+        v.set_cursor(at("C1"), false);
+        assert_eq!(v.fill_extent(), None, "nothing beside it");
+        v.set_cursor(at("B3"), false);
+        assert_eq!(v.fill_extent(), None, "the neighbour ends here");
+    }
+
+    #[test]
+    fn finding_and_replacing_one_by_one() {
+        let mut v = filled_view(&[("A1", "Apple"), ("B1", "pineapple"), ("A2", "=A1&\"!\""), ("A3", "pear")]);
+        assert_eq!(v.find_all("apple", 10), [at("A1"), at("B1"), at("A2")]);
+        assert_eq!(v.find_all("apple", 2).len(), 2);
+        assert!(v.find_all("", 10).is_empty());
+        v.set_cursor(at("B1"), false);
+        assert!(v.replace_here("APPLE", "tree").unwrap());
+        assert_eq!(v.input(at("B1")), "pinetree");
+        assert!(!v.replace_here("apple", "x").unwrap());
+        v.select(at("A1"), at("B3"));
+        assert_eq!(v.stats(), [("개수", "4".to_string())]);
+        v.apply(vec![(at("C1"), "3".into()), (at("C2"), "8".into())], "n").unwrap();
+        v.select(at("C1"), at("C2"));
+        let s: Vec<String> = v.stats().into_iter().map(|(k, x)| format!("{k} {x}")).collect();
+        assert_eq!(s, ["평균 5.5", "개수 2", "합계 11", "최소 3", "최대 8"]);
+    }
+
     #[test]
     fn script_changes_are_one_step_and_reach_the_history() {
         let mut v = View::new(Workbook::new());
@@ -2515,10 +2736,6 @@ mod tests {
         assert_eq!(commits(&v), start + 2);
         v.redo().unwrap();
         assert_eq!(v.wb.value_a1("Out", "A1").display(), "10");
-    }
-
-    fn at(a1: &str) -> CellCoord {
-        CellCoord::from_a1(a1).unwrap()
     }
 
     fn view() -> View {
@@ -2675,7 +2892,8 @@ mod tests {
         // one value fills the selection
         v.select(at("F1"), at("F3"));
         assert_eq!(v.paste("7").unwrap(), 3);
-        assert_eq!(v.stats().unwrap(), "평균 7    개수 3    합계 21");
+        let shown: Vec<String> = v.stats().into_iter().map(|(k, x)| format!("{k} {x}")).collect();
+        assert_eq!(shown[..3], ["평균 7", "개수 3", "합계 21"]);
         v.clear_selection().unwrap();
         assert_eq!(v.input(at("F2")), "");
         assert_eq!(parse_tsv("a\nb\n"), vec![vec!["a".to_string()], vec!["b".to_string()]]);
@@ -2835,6 +3053,63 @@ mod tests {
         assert_eq!(t.filtered_count(), 2);
         assert!(t.row_hidden(3) || t.row_hidden(2));
         assert_eq!(t.filter_values(0), vec!["East", "North", "South"]);
+        // a CSV file keeps its titles in the column names: its first record is filtered and sorted too
+        let mut wb = Workbook::new();
+        let csv = "지역,담당,매출\n서울,김,\n부산,이,5\n서울,박,7\n".as_bytes();
+        aegis_io::csv::import(&mut wb, "Sheet1", csv, &Default::default()).unwrap();
+        let mut c = View::new(wb);
+        c.toggle_filter().unwrap();
+        assert!(c.look().filter.as_ref().is_some_and(|f| f.names_as_titles && f.header_row == 0));
+        assert_eq!(c.filter_values(1), ["김", "박", "이"]);
+        c.filter_column(0, None, Some(["부산".to_string()].into())).unwrap();
+        assert!(c.row_hidden(0) && !c.row_hidden(1) && c.row_hidden(2));
+        assert_eq!(c.cursor, at("A2"), "the active cell stays in sight");
+        c.filter_column(0, None, None).unwrap();
+        c.filter_column(2, Some(">=7"), None).unwrap();
+        assert!(c.row_hidden(0) && c.row_hidden(1) && !c.row_hidden(2));
+        c.set_cursor(at("A1"), false);
+        c.insert_rows().unwrap();
+        assert!(c.look().filter.as_ref().is_some_and(|f| f.header_row == 0), "a row on top is a record, not a title");
+        c.undo().unwrap();
+        c.clear_filters().unwrap();
+        c.set_cursor(at("A1"), false);
+        c.sort(true).unwrap();
+        assert_eq!((c.input(at("A1")), c.input(at("A3"))), ("부산".into(), "서울".into()));
+        // ... summarized, plotted and checked too
+        let sheet = c.sheet;
+        let name = c.pivot(0, 2, PivotOp::Sum).unwrap();
+        let shown = |c: &View, a: &str| c.wb.value_a1(&name, a).display();
+        assert_eq!((shown(&c, "B1"), shown(&c, "A2"), shown(&c, "B2"), shown(&c, "B4")), ("합계: 매출".into(), "부산".into(), "5".into(), "12".into()));
+        c.select_sheet(sheet);
+        c.set_cursor(at("A1"), false);
+        let i = c.add_chart(ChartKind::Column).unwrap();
+        let plotted = c.chart_data(&c.look().charts[i]);
+        assert_eq!((plotted.categories.len(), plotted.series.last().unwrap().0.as_str()), (3, "매출"));
+        c.wb.sheet_mut("Sheet1").unwrap().column_mut(1).set_contract(&aegis_core::contract::Contract { regex: "김|박".into(), ..Default::default() });
+        assert_eq!(c.check_contracts(1, false).unwrap().rows[0].source_row, 1);
+        // a title row above text only stays on top when the filter says it is one
+        let mut words = filled_view(&[("A1", "이름"), ("A2", "나"), ("A3", "가")]);
+        words.toggle_filter().unwrap();
+        words.set_cursor(at("A2"), false);
+        words.sort(true).unwrap();
+        assert_eq!((words.input(at("A1")), words.input(at("A2"))), ("이름".into(), "가".into()));
+        // a table longer than 10,000 rows is one table
+        let mut long = View::new(Workbook::new());
+        let cells = (0..12_000u64).flat_map(|r| {
+            [(CellCoord::new(r, 0), if r == 0 { "Title".to_string() } else { (12_000 - r).to_string() }), (CellCoord::new(r, 1), format!("row {r}"))]
+        });
+        long.apply(cells.collect(), "seed").unwrap();
+        long.set_cursor(at("A1"), false);
+        let r = long.current_region();
+        assert_eq!((r.r0, r.r1, r.c0, r.c1), (0, 11_999, 0, 1));
+        long.set_cursor(at("A2"), false);
+        long.sort(true).unwrap();
+        assert_eq!((long.input(at("A2")), long.input(at("B2")), long.input(at("A12000"))), ("1".into(), "row 11999".into(), "11999".into()));
+        let mut mixed = View::new(Workbook::new());
+        let cells = ["Title", "10", "9", "b", "-2", "100", "a"];
+        mixed.apply(cells.iter().enumerate().map(|(r, v)| (CellCoord::new(r as u64, 0), v.to_string())).collect(), "seed").unwrap();
+        mixed.toggle_filter().unwrap();
+        assert_eq!(mixed.filter_values(0), ["-2", "9", "10", "100", "a", "b"], "numbers by size, then text");
         t.filter_column(1, Some(">8"), None).unwrap();
         let prior = t.look().filter.clone();
         t.clear_filters().unwrap();

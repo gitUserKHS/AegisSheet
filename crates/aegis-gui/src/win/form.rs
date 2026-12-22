@@ -118,6 +118,9 @@ unsafe fn reveal_field(dlg: HWND, control: HWND) {
 }
 
 unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(answer) = super::theme::dialog_message(hwnd, msg, wp) {
+        return answer;
+    }
     match msg {
         WM_MOUSEWHEEL => {
             let delta = (wp.0 >> 16) as i16 as i32;
@@ -374,6 +377,7 @@ fn run_form(owner: HWND, title: &str, fields: &mut [Field], ok_label: &str, font
         }
         child(w!("BUTTON"), ok_label, WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), w - 40.0 - 176.0 + 14.0, by, 84.0, 28.0, ID_OK);
         let cancel = child(w!("BUTTON"), "취소", WS_TABSTOP, WINDOW_EX_STYLE(0), w - 40.0 - 84.0 + 14.0, by, 84.0, 28.0, ID_CANCEL);
+        super::theme::apply(dlg);
         if hidden {
             let mut button = RECT::default();
             let _ = GetWindowRect(cancel, &mut button);

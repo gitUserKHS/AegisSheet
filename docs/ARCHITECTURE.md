@@ -39,7 +39,7 @@ aegis-core + aegis-stem ──► aegis-stem-fns (STEM 함수 패키지)
 
 | 빌드 이름 | 설치 이름 | 설명 |
 |---|---|---|
-| `aegis-gui.exe` | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로도 실행. `--smoke-test`(숨은 창), `--snapshot 그림.png` |
+| `aegis-gui.exe` | `aegis_gui.exe` | 데스크톱 앱. `AegisSheet.bat`로도 실행. `--smoke-test`(숨은 창), `--snapshot 그림.png [파일] [--dark] [--width=N] [--show=부분]` |
 | `aegis.exe` | `aegis_cli.exe` | 명령줄 도구(`aegis help`): 수식 계산, 변환, 암호화, PII, 감사, 열 계약, 최적화, 벤치마크, 브랜치·diff·병합, SQL, tidy, 프로파일, X-Ray, WASM |
 | `aegis-mcp.exe` | `aegis_mcp_server.exe` | MCP 서버. `--stdio`, `--pipe 이름`, 실행 중인 창에 연결하는 `--connect-live <pid>` |
 
@@ -183,6 +183,7 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - **JSONL·SQL 바인딩**: 한 줄씩 읽어 중첩 객체를 점 표기(`user.id`)로 펼칩니다. 문자열(`"00123"`)은 변환하지 않습니다. SQL 결과를 시트에 묶으면(`--bind`, **데이터 → SQL 시트 모두 새로 고침**) `.aegis`에 저장됩니다.
 - **WASM UDF**: `.aegis`에 모듈 바이너리와 SHA-256, UDF 바인딩을 저장하고, 읽을 때 해시가 하나라도 맞지 않으면 파일을 열지 않습니다.
 - **시나리오 브랜치·3-way 병합**: 같은 셀을 다르게 고친 충돌은 해결안이 주어지기 전까지 원본을 바꾸지 않습니다. 암호화 열은 양쪽의 키 ID·열 고유 ID가 같을 때만 병합합니다.
+- **필터와 피벗의 제목**: 제목이 열 이름에만 있는 시트(CSV·JSONL 가져오기)의 자동 필터는 `filter`에 `names_as_titles: true`를 저장하고 1행부터 거릅니다. `header_row`는 0으로 남으므로 이 키를 모르는 이전 버전은 예전처럼 1행을 제목으로 봅니다. xlsx로 내보내면 필터가 머리글 행에 붙고, 다시 가져오면 돌아옵니다. 피벗도 `pivots` 항목에 같은 키를 쓰며, 원본 범위(`from`)가 데이터 행에서 시작합니다. 차트는 저장하지 않고 그릴 때 판단합니다. 이 키가 없는 예전 파일은 열 때 `Workbook::adopt_column_titles`가 채웁니다.
 - **xlsx 머리글 행**: 열 이름이 있는 시트는 첫 행에 머리글을 넣고 숨은 이름 `_AegisSchemaHeader`로 표시합니다. 다시 가져오면 머리글이 열 이름으로 돌아갑니다.
 - **피벗 테이블**: 원본 범위·그룹 열·값 열·집계(합계·개수·평균)를 시트에 저장하는 라이브 피벗입니다. **데이터 → 피벗 테이블 모두 새로 고침**으로 다시 계산하고, xlsx에는 피벗 정의와 캐시를 써서 Excel에서도 새로 고칠 수 있습니다.
 - **설정·복구 파일**: `%LOCALAPPDATA%\AegisSheet`에 `settings.txt`(테마·확대·검사기 패널과 너비·KPI 바), `recent.txt`, `recovery\`(5분마다 자동 저장, 정상 저장·종료 시 삭제)를 둡니다. 복구 사본도 `.aegis`라 암호화된 열은 암호문 그대로입니다.
