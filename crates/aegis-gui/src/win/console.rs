@@ -390,7 +390,23 @@ fn create(owner: HWND, font: HFONT, scale: f32) -> Option<Controls> {
         let controls = Controls { window, owner, lang, run, clear, reset, to_sheet, output, code, mono, scale };
         WINDOW.set(Some(controls));
         layout(&controls);
+        super::theme::apply(window);
         Some(controls)
+    }
+}
+
+/// Gives the window the theme chosen in the app.
+pub fn apply_theme() {
+    if let Some(c) = WINDOW.get() {
+        super::theme::apply(c.window);
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                c.window,
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_ERASE | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            );
+        }
     }
 }
 
@@ -488,6 +504,9 @@ pub fn pre_translate(msg: &MSG) -> bool {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let controls = WINDOW.get().filter(|c| c.window == hwnd);
+    if let Some(answer) = super::theme::dialog_message(hwnd, msg, wp) {
+        return answer;
+    }
     match (msg, controls) {
         (WM_SIZE, Some(c)) => {
             layout(&c);

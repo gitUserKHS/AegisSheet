@@ -38,6 +38,10 @@ pub struct Settings {
     pub inspector: bool,
     pub inspector_ratio: f32,
     pub kpi_bar: bool,
+    /// only the tabs of the ribbon show
+    pub ribbon_folded: bool,
+    /// recent files and samples show when the app starts without a file
+    pub start_screen: bool,
     /// Enabled (visible) feature packages; saved as `packages=core,stem,...`
     pub packages: PackageSet,
     /// lines this app does not use, written back unchanged
@@ -53,6 +57,8 @@ impl Default for Settings {
             inspector: false,
             inspector_ratio: 0.66,
             kpi_bar: false,
+            ribbon_folded: false,
+            start_screen: true,
             packages: PackageSet::default(),
             other: Vec::new(),
         }
@@ -72,6 +78,10 @@ impl Settings {
                 "inspector=closed" => s.inspector = false,
                 "kpi_bar=on" => s.kpi_bar = true,
                 "kpi_bar=off" => s.kpi_bar = false,
+                "ribbon=open" => s.ribbon_folded = false,
+                "ribbon=folded" => s.ribbon_folded = true,
+                "start_screen=on" => s.start_screen = true,
+                "start_screen=off" => s.start_screen = false,
                 _ => {
                     let num = |p: &str| l.strip_prefix(p).and_then(|z| z.parse::<f32>().ok()).filter(|z| z.is_finite());
                     if let Some(z) = num("zoom=") {
@@ -97,6 +107,8 @@ impl Settings {
             if self.inspector { "inspector=open" } else { "inspector=closed" }.to_string(),
             format!("inspector_ratio={}", self.inspector_ratio),
             if self.kpi_bar { "kpi_bar=on" } else { "kpi_bar=off" }.to_string(),
+            if self.ribbon_folded { "ribbon=folded" } else { "ribbon=open" }.to_string(),
+            if self.start_screen { "start_screen=on" } else { "start_screen=off" }.to_string(),
             format!("packages={}", self.packages.to_setting_value()),
         ];
         lines.extend(self.other.iter().cloned());

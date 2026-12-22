@@ -89,7 +89,7 @@ impl TidyRecipe {
             match k.as_str() {
                 "header_start_row" => r.header_start_row = int(k)? as u64,
                 "header_row_count" => {
-                    r.header_row_count = v.as_i64().filter(|x| (1..=10).contains(x)).ok_or("Invalid header_row_count")? as u32;
+                    r.header_row_count = v.as_i64().filter(|x| (0..=10).contains(x)).ok_or("Invalid header_row_count")? as u32;
                 }
                 "data_start_row" => r.data_start_row = int(k)? as u64,
                 "unmerge_and_fill_down" => r.unmerge_and_fill_down = boolean(k)?,
@@ -409,8 +409,12 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
     }
     let mut out = TidyAnalysis { source_sheet: sh.name.clone(), ..Default::default() };
 
+    // a CSV file leaves its titles in the names of the columns: then every row is data (one with a
+    // banner on top does not name all of them)
+    let named = sh.titled_by_names(0, 0, ncols - 1) && !sh.looks_like_titles(0, 0, ncols - 1) && (0..ncols).all(|c| sh.has_title(c));
+
     // 1. skip blank, banner and key-value metadata rows above the table
-    let max_scan = nrows.min(20);
+    let max_scan = if named { 0 } else { nrows.min(20) };
     let max_distinct = (0..max_scan).map(|r| rep.distinct(r)).max().unwrap_or(0);
     let mut hdr_start = 0;
     for r in 0..max_scan {
@@ -440,8 +444,8 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
     }
 
     // 2. header depth (1..3 rows)
-    let mut hdr_count = 1u32;
-    while hdr_count < 3 && hdr_start + (hdr_count as u64) < nrows {
+    let mut hdr_count = u32::from(!named);
+    while !named && hdr_count < 3 && hdr_start + (hdr_count as u64) < nrows {
         let next = hdr_start + hdr_count as u64;
         if rep.blank(next) || rep.looks_like_data(next) {
             break;
@@ -930,5 +934,33 @@ mod tests {
         assert_eq!(wb.value_a1("_Tidy_Sheet1", "E2").display(), "10.5");
         assert_eq!(wb.value_a1("_Digest_Sheet1", "C9").display(), "EXACT MATCH (error = 0)");
         assert!(wb.sheet("Sheet1").unwrap().extras.iter().any(|(k, v)| k == "layer_link" && v.contains("\"read_only\":true")));
+    }
+
+    #[test]
+    fn titles_in_the_column_names_leave_every_row_data() {
+        let mut wb = Workbook::new();
+        for (r, row) in [["서울", "1", "2", "3"], ["부산", "4", "5", "6"]].iter().enumerate() {
+            for (c, t) in row.iter().enumerate() {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        for (c, n) in ["지역", "1월", "2월", "3월"].iter().enumerate() {
+            wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = n.to_string();
+        }
+        let recipe = analyze(&wb, "Sheet1").unwrap().recipe;
+        assert_eq!((recipe.header_row_count, recipe.data_start_row, recipe.unpivot), (0, 0, true));
+        assert_eq!(TidyRecipe::from_json(&recipe.to_json()).unwrap(), recipe, "the recipe can be kept for next month");
+        let res = wb.tidy_auto("Sheet1").unwrap();
+        assert_eq!((res.source_data_rows, res.tidy_rows_written, res.tidy_grand_total.to_string()), (2, 6, "21".into()));
+        assert_eq!(wb.value_a1("_Tidy_Sheet1", "B2").display(), "서울");
+        // a banner above the titles leaves columns without names: that is still looked for
+        let sh = wb.sheet_mut("Sheet1").unwrap();
+        for c in 1..4 {
+            sh.column_mut(c).name = format!("Col{}", c + 1);
+        }
+        for (c, n) in ["지역", "1월", "2월", "3월"].iter().enumerate() {
+            sh.put_value(CellCoord::new(0, c as u32), n.to_string(), Value::text(*n));
+        }
+        assert_eq!(analyze(&wb, "Sheet1").unwrap().recipe.header_row_count, 1);
     }
 }

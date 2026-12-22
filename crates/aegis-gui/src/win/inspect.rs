@@ -69,6 +69,21 @@ pub enum Hit {
     OptionTag,
     /// a precedent or dependent in the formula graph (index into the drawn nodes)
     DagNode(usize),
+    /// a tab of the ribbon
+    Ribbon(super::ribbon::Tab),
+    /// a part of the open list
+    Pop(super::pop::Part),
+    /// the surface of something that covers the sheet
+    Shield,
+    /// the name box and the formula bar
+    Name,
+    Bar,
+    SheetTab(usize),
+    /// the filter button in a column header
+    Filter(u32),
+    Scroll {
+        vertical: bool,
+    },
 }
 
 /// The precedent or dependent picked in the formula graph: highlighted on the sheet and
@@ -126,9 +141,13 @@ impl Ui {
         self.hits.borrow_mut().push(([x0, y0, x1, y1], h));
     }
 
-    /// What the last paint drew under the point (the topmost first).
+    /// What the last paint drew under the point (the topmost first), with its box.
+    pub fn hit_box_at(&self, x: f32, y: f32) -> Option<([f32; 4], Hit)> {
+        self.hits.borrow().iter().rev().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).copied()
+    }
+
     pub fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hits.borrow().iter().rev().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|h| h.1)
+        self.hit_box_at(x, y).map(|h| h.1)
     }
 }
 
@@ -198,7 +217,7 @@ impl App {
         if c.0 != v.rev || c.1 != v.sheet().name {
             *c = (v.rev, v.sheet().name.clone(), HashMap::new());
         }
-        let (rows, cols) = v.sheet().used_size();
+        let (rows, cols) = v.used_size();
         if rows == 0 || col >= cols.max(v.sheet().columns.len() as u32) {
             return None;
         }
@@ -302,7 +321,7 @@ impl App {
         let (g, p) = (&self.gfx, self.pal);
         if primary {
             g.rounded([x, y, x + w, y + h], 5.0, p.accent);
-            g.text(label, Font::UiCenter, x, y, x + w, y + h, 0xFFFFFF);
+            g.text(label, Font::UiCenter, x, y, x + w, y + h, p.on_accent);
         } else {
             g.rounded([x, y, x + w, y + h], 5.0, p.strong);
             g.rounded([x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0], 4.0, p.bg);
@@ -380,15 +399,21 @@ impl App {
                 if grp.collapsed {
                     let x1 = l.cells_x + l.cells_w;
                     g.fill(l.cells_x, y0, x1, y0 + h, p.header_sel, 1.0);
-                    bold(g, &format!("▶ {}", grp.summary()), l.cells_x + 10.0, y0, x1 - 8.0, y0 + h, p.text);
+                    bold(g, &grp.summary(), l.cells_x + 10.0, y0, x1 - 8.0, y0 + h, p.text);
                     g.line(l.cells_x, y0 + h - 0.5, x1, y0 + h - 0.5, p.strong, 1.0);
                 }
                 continue;
             }
-            let (bx0, by0, bx1, by1) = (3.0, y0 + 3.0, 20.0, y0 + h - 3.0);
-            g.fill(bx0, by0, bx1, by1, if grp.collapsed { p.accent } else { p.bg }, 1.0);
-            g.frame(bx0 + 0.5, by0 + 0.5, bx1 - 0.5, by1 - 0.5, p.strong, 1.0);
-            g.text(if grp.collapsed { "▶" } else { "▼" }, Font::UiCenter, bx0, by0, bx1, by1, if grp.collapsed { 0xFFFFFF } else { p.text });
+            let (cy, hit) = (y0 + h / 2.0, Hit::Outline(r));
+            let (bx0, by0, bx1, by1) = (3.0, (cy - 9.0).max(y0 + 1.0), 21.0, (cy + 9.0).min(y0 + h - 1.0));
+            let b = [bx0, by0, bx1, by1];
+            if grp.collapsed {
+                g.rounded(b, 4.0, p.accent);
+            } else if self.hover == Some(hit) {
+                g.rounded(b, 4.0, p.hover);
+            }
+            // chevrons: right when folded, down when open
+            g.icon(if grp.collapsed { 0xE76C } else { 0xE70D }, b, 8.0, if grp.collapsed { p.on_accent } else { p.muted });
             self.ui.hit(bx0, by0, bx1, by1, Hit::Outline(r));
         }
     }
@@ -408,7 +433,7 @@ impl App {
     }
 
     /// Cell box anywhere on the sheet relative to the window (None far off screen).
-    fn any_cell_box(&self, l: &Lay, a: CellCoord, b: CellCoord) -> Option<(f32, f32, f32, f32)> {
+    pub(super) fn any_cell_box(&self, l: &Lay, a: CellCoord, b: CellCoord) -> Option<(f32, f32, f32, f32)> {
         let v = &self.view;
         let b = CellCoord::new(b.row.min(a.row.max(v.top) + 400), b.col.min(a.col + 200));
         let x0 = l.cells_x + self.col_x(a.col);
@@ -1066,6 +1091,8 @@ pub(super) fn on_down(a: &mut App, x: f32, y: f32, double: bool) -> bool {
         }
         Hit::OptionTag => post_command(a.hwnd, super::assist::ID_TAG_MENU),
         Hit::DagNode(i) => pick_node(a, i, double),
+        // the window takes these before it asks here
+        Hit::Ribbon(_) | Hit::Pop(_) | Hit::Shield | Hit::Name | Hit::Bar | Hit::SheetTab(_) | Hit::Filter(_) | Hit::Scroll { .. } => {}
     }
     a.invalidate();
     true

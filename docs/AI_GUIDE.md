@@ -84,7 +84,7 @@ propose_batch_patch {"description":"Raise alpha to 1.2 to test faster prey growt
 ```
 
 Tell the person what you proposed and that it waits for their approval
-(desktop app menu **검토 > AI 초안 검토**, or the *AI 제안* tab of the inspector panel).
+(desktop app: ribbon tab **검토 > AI 초안 검토**, or the *AI 제안* tab of the inspector panel).
 
 ### Database queries and scripts
 
@@ -185,7 +185,9 @@ Call `list_functions` with `category` set to a package ID (`stem`, `econ`, `db`,
   `ECON.LAG`, `ECON.DIFF`, `ECON.ACF`, `ECON.PACF`.
 - **Database (`db`, 7 functions)**: `DB.LOOKUP`, `DB.COUNT`, `DB.SUM`, `DB.EXISTS`,
   `DB.UNIQUE_CHECK`, `DB.SQL`, `DB.CROSSTAB`. Relational schemas (PK/FK/types) and saved queries
-  live in `Workbook.extensions["db"]` and show under `database` in `get_schema`.
+  live in `Workbook.extensions["db"]` and show under `database` in `get_schema`. A range passed as a
+  table has its titles in its first row; on a CSV sheet, whose titles are the column names, those
+  names are the titles and the first row is a record (also for `STATA.RUN`).
 - **Stata (`stata`)**: `STATA.RUN(range, "command")` and the tool `run_stata`.
 - **MATLAB (`matlab`)**: `MATLAB.EVAL(code, x1, ...)` and the tool `run_matlab`.
 - **BI (`bi`, 6 functions)**: `BI.GROWTH`, `BI.SHARE`, `BI.KPI_STATUS`, `BI.FILTERED_SUM`,

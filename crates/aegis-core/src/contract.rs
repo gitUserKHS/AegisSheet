@@ -422,7 +422,8 @@ impl Workbook {
         Ok(())
     }
 
-    /// Checks every row of `sheet` below `header_rows` against `contract` (or the sheet's own
+    /// Checks every row of `sheet` below `header_rows` (every row when the titles are the names of
+    /// its columns) against `contract` (or the sheet's own
     /// column contracts); with `move_violations` the bad rows move to the quarantine sheet.
     pub fn enforce_contract(
         &mut self,
@@ -437,7 +438,7 @@ impl Workbook {
         let (nrows, ucols) = sh.used_size();
         let ncols = ucols.max(sh.columns.len() as u32);
         let col_name = |c: u32| sh.columns.get(c as usize).map(|s| s.name.clone()).unwrap_or_else(|| crate::value::col_name(c));
-        let mut header_rows = header_rows;
+        let mut header_rows = if header_rows == 1 && sh.names_are_titles() { 0 } else { header_rows };
         let mut headers: Vec<String> = (0..ncols)
             .map(|c| {
                 let h = if header_rows > 0 { sh.value(CellCoord::new(0, c)).display() } else { String::new() };
@@ -583,5 +584,22 @@ mod tests {
         let mut cs = ColumnSchema::new(0);
         cs.set_contract(&Contract { unique: true, regex: "x+".into(), ..Default::default() });
         assert_eq!(cs.contract(), Contract { unique: true, regex: "x+".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn titles_in_the_column_names_leave_the_first_row_to_check() {
+        let mut wb = Workbook::new();
+        for (a, t) in [("A1", "김"), ("B1", "없음"), ("A2", "이"), ("B2", "5")] {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        let sh = wb.sheet_mut("Sheet1").unwrap();
+        sh.column_mut(0).name = "이름".into();
+        sh.column_mut(1).name = "점수".into();
+        sh.column_mut(1).set_contract(&Contract { regex: "[0-9]+".into(), ..Default::default() });
+        // the desktop asks for one title row
+        let rep = wb.enforce_contract("Sheet1", 1, true, None).unwrap();
+        assert_eq!((rep.checked, rep.quarantined, rep.rows[0].source_row), (2, 1, 1));
+        assert!(rep.rows[0].reason.starts_with("점수"), "{}", rep.rows[0].reason);
+        assert_eq!(wb.value_a1("Sheet1", "A1").display(), "이");
     }
 }

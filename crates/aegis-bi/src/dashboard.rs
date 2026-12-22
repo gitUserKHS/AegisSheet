@@ -220,7 +220,7 @@ pub fn slicer_options(wb: &Workbook, slicer: &Slicer) -> Result<Vec<String>, Str
     }
     let (rows, _) = sh.used_size();
     let mut vals = BTreeSet::new();
-    for r in 1..rows {
+    for r in u64::from(!sh.names_are_titles())..rows {
         let v = sh.value(CellCoord::new(r, slicer.source_col)).display();
         if !v.is_empty() {
             vals.insert(v);
@@ -437,20 +437,18 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
             }
             // AutoFilter already drives row visibility. Duplicating its rows into
             // hidden_rows makes them indistinguishable from manual user choices.
-            let mut af = sh.look.filter.take().unwrap_or_else(|| AutoFilter {
-                header_row: 0,
-                c0: 0,
-                c1: used_c - 1,
-                criteria: Default::default(),
-                second: Default::default(),
-                values: Default::default(),
-            });
+            let mut af = sh.look.filter.take().unwrap_or_else(|| AutoFilter { c1: used_c - 1, ..Default::default() });
+            // a filter made here (the user's own have criteria) follows where the titles are
+            if af.header_row == 0 && af.criteria.is_empty() {
+                af.names_as_titles = sh.names_are_titles();
+            }
             for (col, set) in col_sets {
                 if sh.is_encrypted(col) || col >= used_c || af.criteria.get(&col).is_some_and(String::is_empty) {
                     continue;
                 }
                 // AutoFilter compares exact display strings, BI selections ignore ASCII case.
-                let labels = (1..used_r).map(|r| sh.value(CellCoord::new(r, col)).display()).filter(|s| set.contains(&s.to_ascii_lowercase())).collect();
+                let labels =
+                    (af.first_row()..used_r).map(|r| sh.value(CellCoord::new(r, col)).display()).filter(|s| set.contains(&s.to_ascii_lowercase())).collect();
                 af.c0 = af.c0.min(col);
                 af.c1 = af.c1.max(col);
                 af.values.insert(col, labels);

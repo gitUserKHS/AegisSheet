@@ -248,6 +248,7 @@ fn containers() {
             name: String::new(),
             source_sheet: "Data".into(),
             source: aegis_core::present::Area::new(CellCoord::new(0, 0), CellCoord::new(3, 1)),
+            names_as_titles: false,
             output: aegis_core::present::Area::cell(CellCoord::new(0, 0)),
             group_col: 0,
             value_col: 1,

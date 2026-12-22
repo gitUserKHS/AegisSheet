@@ -2,64 +2,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{w, Interface, Result, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+pub use super::theme::Palette;
+
 const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
-
-/// Colours of one theme (0xRRGGBB).
-#[derive(Clone, Copy)]
-pub struct Palette {
-    pub bg: u32,
-    pub panel: u32,
-    pub header: u32,
-    pub header_sel: u32,
-    pub grid: u32,
-    pub strong: u32,
-    pub sel: u32,
-    pub sel_alpha: f32,
-    pub sel_border: u32,
-    pub accent: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub red: u32,
-}
-
-pub const LIGHT: Palette = Palette {
-    bg: 0xFFFFFF,
-    panel: 0xF1F5F9,
-    header: 0xF8FAFC,
-    header_sel: 0xD4F1EA,
-    grid: 0xE2E7EE,
-    strong: 0xCBD5E1,
-    sel: 0x00766A,
-    sel_alpha: 0.11,
-    sel_border: 0x00766A,
-    accent: 0x0F766E,
-    text: 0x111827,
-    muted: 0x52657C,
-    red: 0xDC2626,
-};
-
-pub const DARK: Palette = Palette {
-    bg: 0x10151D,
-    panel: 0x161D28,
-    header: 0x1B2331,
-    header_sel: 0x154C48,
-    grid: 0x232E40,
-    strong: 0x334155,
-    sel: 0x10B981,
-    sel_alpha: 0.18,
-    sel_border: 0x5EEAD4,
-    accent: 0x0F766E,
-    text: 0xF1F5F9,
-    muted: 0xB2C1D4,
-    red: 0xF87171,
-};
+/// Windows 11 and Windows 10 name their icon fonts differently; the code points are the same.
+const ICON_FONTS: [(PCWSTR, &str); 2] = [(w!("Segoe Fluent Icons"), "Segoe Fluent Icons"), (w!("Segoe MDL2 Assets"), "Segoe MDL2 Assets")];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Font {
@@ -71,6 +25,8 @@ pub enum Font {
     UiCenter,
     UiRight,
     UiBold,
+    /// what is typed in the boxes around the sheet; the same size as in the native edit boxes
+    Field,
 }
 
 /// family, size in tenths of a DIP, bold, italic, alignment, wrap
@@ -91,7 +47,11 @@ pub struct Gfx {
     styled: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     /// dashed and dotted pens
     strokes: Vec<ID2D1StrokeStyle>,
+    icon_font: &'static str,
 }
+
+/// A part of a text in its own colour: start and length in UTF-16 units.
+pub type Run = (u32, u32, u32);
 
 /// Font and layout of a styled cell's text.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,11 +101,51 @@ impl Gfx {
                 };
                 strokes.push(d2d.CreateStrokeStyle(&props, None)?);
             }
-            let mut g =
-                Gfx { d2d, dw, rt: None, hwnd_rt: None, offscreen: None, brush: None, formats: Vec::new(), dpi, styled: RefCell::new(HashMap::new()), strokes };
+            let mut fonts = None;
+            dw.GetSystemFontCollection(&mut fonts, false)?;
+            let installed = |name: PCWSTR| {
+                let (mut at, mut found) = (0, BOOL(0));
+                fonts.as_ref().is_some_and(|f| f.FindFamilyName(name, &mut at, &mut found).is_ok() && found.as_bool())
+            };
+            let icon_font = ICON_FONTS.iter().find(|f| installed(f.0)).unwrap_or(&ICON_FONTS[1]).1;
+            let mut g = Gfx {
+                d2d,
+                dw,
+                rt: None,
+                hwnd_rt: None,
+                offscreen: None,
+                brush: None,
+                formats: Vec::new(),
+                dpi,
+                styled: RefCell::new(HashMap::new()),
+                strokes,
+                icon_font,
+            };
             g.make_formats(zoom)?;
             Ok(g)
         }
+    }
+
+    /// Whether a font family can show its own name (icon and symbol fonts cannot).
+    pub fn has_letters(&self, family: &str) -> bool {
+        if ICON_FONTS.iter().any(|f| unsafe { f.0.to_string() }.is_ok_and(|n| n == family)) {
+            return false;
+        }
+        let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+        let symbol = || unsafe {
+            let mut fonts = None;
+            self.dw.GetSystemFontCollection(&mut fonts, false).ok()?;
+            let fonts = fonts?;
+            let (mut at, mut found) = (0, BOOL(0));
+            fonts.FindFamilyName(PCWSTR(name.as_ptr()), &mut at, &mut found).ok()?;
+            if !found.as_bool() {
+                return None;
+            }
+            let font =
+                fonts.GetFontFamily(at).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?;
+            Some(font.IsSymbolFont().as_bool())
+        };
+        !symbol().unwrap_or(false)
     }
 
     /// Text formats; the cell fonts follow the zoom.
@@ -159,6 +159,7 @@ impl Gfx {
             (12.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_NORMAL),
             (12.0, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_FONT_WEIGHT_NORMAL),
             (12.0, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (14.0, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_NORMAL),
         ];
         let mut out = Vec::new();
         for (size, align, weight) in specs {
@@ -246,9 +247,62 @@ impl Gfx {
     }
 
     pub fn rounded(&self, bounds: [f32; 4], radius: f32, rgb: u32) {
+        self.rounded_alpha(bounds, radius, rgb, 1.0);
+    }
+
+    fn rounded_alpha(&self, bounds: [f32; 4], radius: f32, rgb: u32, a: f32) {
         let [x0, y0, x1, y1] = bounds;
         let shape = D2D1_ROUNDED_RECT { rect: rect(x0, y0, x1, y1), radiusX: radius, radiusY: radius };
-        unsafe { self.rt().FillRoundedRectangle(&shape, self.brush(rgb, 1.0)) };
+        unsafe { self.rt().FillRoundedRectangle(&shape, self.brush(rgb, a)) };
+    }
+
+    /// The outline of a rounded box, drawn inside `bounds`.
+    pub fn rounded_frame(&self, bounds: [f32; 4], radius: f32, rgb: u32, width: f32) {
+        let [x0, y0, x1, y1] = bounds;
+        let h = width / 2.0;
+        let shape = D2D1_ROUNDED_RECT { rect: rect(x0 + h, y0 + h, x1 - h, y1 - h), radiusX: radius - h, radiusY: radius - h };
+        unsafe { self.rt().DrawRoundedRectangle(&shape, self.brush(rgb, 1.0), width, None) };
+    }
+
+    /// Something that floats over the sheet: its shadow, surface and outline.
+    pub fn floating(&self, bounds: [f32; 4], radius: f32, p: &Palette) {
+        let [x0, y0, x1, y1] = bounds;
+        for i in (1..=6).rev() {
+            let d = i as f32 * 1.6;
+            self.rounded_alpha([x0 - d, y0 - d + 3.0, x1 + d, y1 + d + 3.0], radius + d, 0x000000, 0.028);
+        }
+        self.rounded(bounds, radius, p.panel);
+        self.rounded_frame(bounds, radius, p.strong, 1.0);
+    }
+
+    /// One character of the icon font in the middle of a box.
+    pub fn icon(&self, code: u32, bounds: [f32; 4], size: f32, rgb: u32) {
+        let Some(c) = char::from_u32(code) else { return };
+        let spec = TextSpec { family: self.icon_font, size, bold: false, italic: false, underline: false, align: 1, wrap: false };
+        self.styled_text(c.encode_utf8(&mut [0; 4]), &spec, bounds[0], bounds[1], bounds[2], bounds[3], rgb);
+    }
+
+    /// True while frames go into a picture, where native edit boxes do not show.
+    pub fn is_picture(&self) -> bool {
+        self.offscreen.is_some()
+    }
+
+    /// One line of text in which some parts have their own colour.
+    pub fn text_runs(&self, s: &str, runs: &[Run], font: Font, bounds: [f32; 4], rgb: u32) {
+        let [x0, y0, x1, y1] = bounds;
+        if s.is_empty() || x1 <= x0 {
+            return;
+        }
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&w, self.format(font), x1 - x0, y1 - y0) else { return };
+            for &(start, length, color_of) in runs {
+                if let Ok(b) = self.rt().CreateSolidColorBrush(&color(color_of, 1.0), None) {
+                    let _ = layout.SetDrawingEffect(&b, DWRITE_TEXT_RANGE { startPosition: start, length });
+                }
+            }
+            self.rt().DrawTextLayout(D2D_POINT_2F { x: x0, y: y0 }, &layout, self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     }
 
     pub fn frame(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32) {

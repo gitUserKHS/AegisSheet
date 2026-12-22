@@ -339,6 +339,8 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
         rep.warnings.push(format!("missing package '{}' (>= {}): cached formula values and extension data are preserved", req.id, req.min));
     }
     rep.warnings.extend(history_json::read_history(root, &mut wb));
+    // first: the desktop shows one note, and this one is about numbers on the sheet
+    rep.warnings.splice(0..0, crate::adopt_column_titles(&mut wb));
     Ok((wb, rep))
 }
 
@@ -764,5 +766,42 @@ mod tests {
             assert_eq!(pc_with_stem.sheet("Sheet1").unwrap().extensions, wb.sheet("Sheet1").unwrap().extensions);
             assert!(pc_with_stem.effective_requires().iter().any(|r| r.id == "stem"));
         }
+    }
+
+    #[test]
+    fn older_filters_and_pivots_over_column_names_are_marked_on_opening() {
+        use aegis_core::pivot::{pivots, PivotOp, PivotTable};
+        use aegis_core::present::{Area, AutoFilter};
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let mut wb = Workbook::new();
+        crate::csv::import(&mut wb, "Sheet1", "지역,매출\n부산,5\n서울,7\n".as_bytes(), &Default::default()).unwrap();
+        let name = wb.sheets()[0].name.clone();
+        let p = PivotTable {
+            name: "피벗".into(),
+            source_sheet: name.clone(),
+            source: Area::new(at("A1"), at("B2")),
+            names_as_titles: false,
+            output: Area::cell(at("A1")),
+            group_col: 0,
+            value_col: 1,
+            op: PivotOp::Sum,
+            caption: String::new(),
+        };
+        wb.create_pivot("Pivot", p).unwrap();
+        wb.sheet_mut(&name).unwrap().look.filter = Some(AutoFilter { c1: 1, ..Default::default() });
+        // 2.2 writes neither mark
+        let text = to_json(&wb, &KeyStore::new()).unwrap().dump();
+        assert!(!text.contains("names_as_titles"));
+        let open = |text: &str| from_json(&Json::parse(text).unwrap(), &mut KeyStore::new()).unwrap();
+        let (mut back, rep) = open(&text);
+        assert!(rep.warnings.iter().any(|w| w.contains("'피벗'") && w.contains("새로 고침")), "{:?}", rep.warnings);
+        assert!(back.sheet(&name).unwrap().look.filter.as_ref().unwrap().names_as_titles);
+        assert_eq!(back.value_a1("Pivot", "B3").display(), "7", "opening a file changes no numbers");
+        back.refresh_pivot("Pivot", 0).unwrap();
+        assert_eq!((back.value_a1("Pivot", "B1").display(), back.value_a1("Pivot", "B4").display()), ("합계: 매출".into(), "12".into()));
+        // saved with the marks, nothing is left to say
+        let (again, rep) = open(&to_json(&back, &KeyStore::new()).unwrap().dump());
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(pivots(again.sheet("Pivot").unwrap())[0].names_as_titles);
     }
 }

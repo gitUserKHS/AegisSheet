@@ -392,6 +392,11 @@ fn readtable_uses_names_from_the_column_settings() {
     let out = aegis_matlab::run(&code, Some(&wb), &sheet, aegis_core::changes::FileAccess::None);
     assert_eq!(out.error, None);
     assert_eq!(out.output.trim(), "32");
+    // a block of the sheet has them too
+    let code = format!("t = readtable('{sheet}!A1:B2'); u = readtable('{sheet}', 'Range', 'B1:B2'); disp(sum(t.y) + numel(u.y))");
+    let out = aegis_matlab::run(&code, Some(&wb), &sheet, aegis_core::changes::FileAccess::None);
+    assert_eq!(out.error, None);
+    assert_eq!(out.output.trim(), "32");
 }
 
 #[test]

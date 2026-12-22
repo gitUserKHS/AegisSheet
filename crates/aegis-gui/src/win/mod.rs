@@ -1,6 +1,7 @@
-//! The Win32 window: layout, the toolbar, mouse and keyboard, the in-cell editor and the formula
-//! bar (native EDIT controls, so IME composition such as Korean works as in any text box), menus,
-//! dialogs, files, autosave and the update check. Painting is in `paint`, menus in `menus`.
+//! The Win32 window: layout, mouse and keyboard, the in-cell editor (a native EDIT control, so IME
+//! composition such as Korean works as in any text box), dialogs, files, autosave and the update
+//! check. The cells are painted in `paint`, the bars around them in `frame` and `ribbon`, lists
+//! that open over the sheet in `pop`; the menus are in `menus`.
 //!
 //! The app lives in a thread-local `RefCell`. Win32 calls back into the window procedure while a
 //! handler is running (SetWindowText, SetFocus, modal dialogs); those nested calls find the app
@@ -11,15 +12,21 @@ mod assist;
 mod console;
 mod database_ui;
 mod extra;
+mod findbar;
 mod form;
+mod frame;
 mod gfx;
 mod inspect;
 mod menus;
 mod notice;
 mod packages_ui;
 mod paint;
+mod pop;
+mod ribbon;
 mod screen;
+mod start;
 mod sys;
+mod theme;
 
 use crate::files;
 use crate::model::{PivotOp, Rect, View, MAX_COLS, MAX_ROWS};
@@ -34,12 +41,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use sys::{pcwstr, wide, window_text, EM_SETSEL, WM_SETFONT};
+use sys::{wide, window_text, EM_SETSEL, WM_SETFONT};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, InvalidateRect, UpdateWindow, ValidateRect, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SetWindowSubclass, HDROP};
@@ -47,38 +53,36 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 // ---- layout (device-independent pixels) ----------------------------------------------------------
 
-const TOOL_H: f32 = 40.0;
-const ID_TOOL_MORE: usize = 907;
 const ID_SHEET_LIST: usize = 908;
 const ID_STATUS_DETAILS: usize = 909;
 const ID_XRAY_DETAILS: usize = 910;
-const BAR_H: f32 = 36.0;
-/// Top of the grid: below the toolbar and the formula bar
-const TOP: f32 = TOOL_H + BAR_H;
+const ID_STATS_MENU: usize = 911;
+const BAR_H: f32 = 34.0;
 const COL_HDR_H: f32 = 24.0;
 const ROW_HDR_W: f32 = 56.0;
-const TAB_H: f32 = 36.0;
-const STATUS_H: f32 = 30.0;
-const SB: f32 = 17.0;
-const NAME_W: f32 = 96.0;
+const TAB_H: f32 = 34.0;
+const STATUS_H: f32 = 28.0;
+/// Thickness of the scroll bars
+const SB: f32 = 14.0;
 
 const ID_EDITOR: usize = 900;
 const ID_BAR: usize = 901;
 const ID_NAMEBOX: usize = 902;
-const ID_VSCROLL: usize = 903;
-const ID_HSCROLL: usize = 904;
-const ID_FONTBOX: usize = 905;
-const ID_SIZEBOX: usize = 906;
+const ID_POP_EDIT: usize = 903;
+const ID_FIND_EDIT: usize = 904;
+const ID_WITH_EDIT: usize = 905;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
-/// wparam: the column whose filter button was clicked
+/// wparam: the column whose filter button was clicked; lparam 1: ask for a condition
 const WM_APP_FILTER: u32 = WM_APP + 2;
 /// wparam: the index of the clicked BI slicer card on the active sheet
 const WM_APP_SLICER: u32 = WM_APP + 3;
 const EN_CHANGE: u32 = 0x0300;
 const EM_REPLACESEL: u32 = 0x00C2;
-const EN_SETFOCUS: u32 = 0x0100;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_AUTOSAVE: usize = 73;
+/// the pointer rests on a button
+const TIMER_TIP: usize = 75;
 pub(super) const TIMER_BI_REFRESH: usize = 74;
 /// The command that shows the list of a list-validated cell
 const ID_LIST_PICK: usize = ID_DYNAMIC_BASE - 1;
@@ -121,6 +125,19 @@ enum Drag {
     Point,
     /// the divider between the grid and the inspector
     Panel,
+    /// the thumb of a scroll bar; the range stays as it was at the press
+    Scroll {
+        vertical: bool,
+        grab: f32,
+        max: i64,
+        page: i64,
+    },
+    /// a sheet tab on its way to another place
+    SheetTab {
+        i: usize,
+        x0: f32,
+        x: f32,
+    },
 }
 
 /// What a right-click landed on.
@@ -136,6 +153,9 @@ enum Ctx {
 struct Lay {
     w: f32,
     h: f32,
+    /// the formula bar, and the search row under it
+    bar_y: f32,
+    find_y: f32,
     /// top of the column headers (below the KPI bar and the PII banner)
     top: f32,
     kpi_y: f32,
@@ -160,16 +180,18 @@ struct App {
     editor: HWND,
     bar: HWND,
     namebox: HWND,
-    vscroll: HWND,
-    hscroll: HWND,
-    fontbox: HWND,
-    sizebox: HWND,
-    recent_menu: HMENU,
+    /// the search box of the open list, and the two boxes of the search row
+    pop_edit: HWND,
+    find_edit: HWND,
+    with_edit: HWND,
     gfx: Gfx,
     view: View,
     ks: KeyStore,
     mode: Mode,
+    /// typing in the formula bar instead of in the cell
     bar_editing: bool,
+    /// typing in the name box
+    name_editing: bool,
     status: String,
     status_err: bool,
     dpi: u32,
@@ -181,9 +203,23 @@ struct App {
     pal: Palette,
     settings: Settings,
     smoke: bool,
-    tabs: Vec<(usize, f32, f32)>,
-    plus_tab: (f32, f32),
-    hover_tool: Option<usize>,
+    /// the open tab of the ribbon
+    tab: ribbon::Tab,
+    /// what is under the pointer, and its explanation once the pointer has rested there
+    hover: Option<inspect::Hit>,
+    tip: Option<(String, [f32; 4])>,
+    /// the list that is open over the sheet
+    pop: Option<pop::Pop>,
+    /// the button a list or menu opens under
+    anchor: Option<[f32; 4]>,
+    find: Option<findbar::Find>,
+    start: Option<start::Start>,
+    /// installed fonts, read when they are first shown
+    fonts: Vec<String>,
+    recent_colors: Vec<u32>,
+    recent_commands: Vec<usize>,
+    /// the numbers of the selection in the status bar and what they were counted for
+    stats: frame::StatsCache,
     chart_sel: Option<usize>,
     fill_to: Option<Rect>,
     find_text: String,
@@ -260,7 +296,9 @@ impl App {
         }
         let s = self.scale();
         let (w, h) = ((rc.right - rc.left) as f32 / s, (rc.bottom - rc.top) as f32 / s);
-        let kpi_y = TOP;
+        let bar_y = ribbon::STRIP_H + if self.settings.ribbon_folded { 0.0 } else { ribbon::RIBBON_H };
+        let find_y = bar_y + BAR_H;
+        let kpi_y = find_y + findbar::height(self.find.as_ref(), w);
         let banner_y = kpi_y + if self.ui.kpi { inspect::KPI_H } else { 0.0 };
         let top = banner_y + if self.ui.pii.is_some() { inspect::BANNER_H } else { 0.0 };
         let hdr_h = if self.ui.profile { inspect::PROFILE_HDR_H } else { COL_HDR_H };
@@ -270,6 +308,8 @@ impl App {
         Lay {
             w,
             h,
+            bar_y,
+            find_y,
             top,
             kpi_y,
             banner_y,
@@ -279,18 +319,18 @@ impl App {
             cells_w: (panel_x - ROW_HDR_W - SB).max(10.0),
             cells_h: (grid_bottom - cells_y).max(10.0),
             grid_bottom,
-            tabs_w: (panel_x * 0.7).max(200.0).min(panel_x - 80.0),
+            tabs_w: (panel_x * 0.7).max(200.0).min(panel_x - 90.0),
         }
     }
 
     fn make_font(&mut self) {
         unsafe {
-            // Sheet zoom applies to the cell editor only. The formula bar,
-            // toolbar and dialogs have a fixed height in device-independent pixels.
+            // Sheet zoom applies to the cell editor only. The other boxes
+            // and dialogs have a fixed height in device-independent pixels.
             let make = |size: f32| CreateFontW(-((size * self.scale()).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
             let ui = make(14.0);
             let editor = make(13.0 * self.view.zoom);
-            for c in [self.bar, self.namebox, self.fontbox, self.sizebox] {
+            for c in [self.bar, self.namebox, self.pop_edit, self.find_edit, self.with_edit] {
                 SendMessageW(c, WM_SETFONT, WPARAM(ui.0 as usize), LPARAM(1));
             }
             SendMessageW(self.editor, WM_SETFONT, WPARAM(editor.0 as usize), LPARAM(1));
@@ -304,23 +344,10 @@ impl App {
         }
     }
 
-    /// Places the child controls; call after a resize, a DPI change or a scroll.
+    /// Places the edit boxes; call after a resize, a DPI change or when a bar comes or goes.
     fn layout(&mut self) {
-        let l = self.lay();
-        let s = self.scale();
-        let p = |v: f32| (v * s).round() as i32;
-        unsafe {
-            let _ = MoveWindow(self.fontbox, p(6.0), p(8.0), p(paint::FONT_BOX_W), p(360.0), true);
-            let _ = MoveWindow(self.sizebox, p(12.0 + paint::FONT_BOX_W), p(8.0), p(paint::SIZE_BOX_W), p(360.0), true);
-            let _ = MoveWindow(self.namebox, p(6.0), p(TOOL_H + 6.0), p(NAME_W), p(24.0), true);
-            let fx = 6.0 + NAME_W + 34.0;
-            let _ = MoveWindow(self.bar, p(fx), p(TOOL_H + 6.0), p((l.w - fx - 6.0).max(40.0)), p(24.0), true);
-            let _ = MoveWindow(self.vscroll, p(l.panel_x - SB), p(l.top), p(SB), p(l.grid_bottom - l.top), true);
-            let hy = l.grid_bottom + (TAB_H - SB) / 2.0;
-            let _ = MoveWindow(self.hscroll, p(l.tabs_w), p(hy), p((l.panel_x - l.tabs_w - SB).max(20.0)), p(SB), true);
-        }
         self.place_editor();
-        self.update_scrollbars();
+        self.place_fields();
     }
 
     /// Rectangle of a visible cell (a merged block: the whole block) in DIPs relative to the window.
@@ -336,7 +363,7 @@ impl App {
         Some((l.cells_x + x, l.cells_y + y, w, h))
     }
 
-    /// The in-cell editor sits on the active cell while editing; otherwise it is an empty
+    /// The in-cell editor sits on the active cell while editing there; otherwise it is an empty
     /// zero-size box that keeps the keyboard focus (and places IME windows at the cell).
     fn place_editor(&self) {
         let r = self.cell_rect(self.view.cursor);
@@ -349,7 +376,7 @@ impl App {
                 (Mode::Ready, None) => {
                     let _ = MoveWindow(self.editor, 0, 0, 0, 0, false);
                 }
-                (_, Some((x, y, w, h))) if !self.bar_editing => {
+                (_, Some((x, y, w, h))) if !self.bar_editing && self.pop.is_none() => {
                     let text = window_text(self.editor);
                     let need = text.split('\n').map(|line| self.gfx.measure(line.trim_end_matches('\r'), Font::CellLeft)).fold(0.0, f32::max) + 16.0;
                     let l = self.lay();
@@ -365,32 +392,6 @@ impl App {
         }
     }
 
-    fn update_scrollbars(&self) {
-        let l = self.lay();
-        let v = &self.view;
-        let (rows, cols) = v.sheet().used_size();
-        let page_r = (l.cells_h / v.default_row_h()).max(1.0) as i32;
-        let page_c = v.visible_cols(l.cells_w).len().max(1) as i32;
-        let set = |h: HWND, pos: i32, max: i32, page: i32| {
-            let si = SCROLLINFO {
-                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMin: 0,
-                nMax: max,
-                nPage: page as u32,
-                nPos: pos,
-                nTrackPos: 0,
-            };
-            unsafe {
-                SetScrollInfo(h, SB_CTL, &si, true);
-            }
-        };
-        let max_r = (rows as i64).max(v.top as i64 + page_r as i64).saturating_add(page_r as i64).min(MAX_ROWS as i64) as i32;
-        let max_c = (cols as i64).max(v.left as i64 + page_c as i64).saturating_add(page_c as i64).min(MAX_COLS as i64) as i32;
-        set(self.vscroll, v.top as i32, max_r, page_r);
-        set(self.hscroll, v.left as i32, max_c, page_c);
-    }
-
     fn update_title(&self) {
         let name = self.view.path.as_ref().and_then(|p| p.file_name()).map_or("제목 없음".into(), |n| n.to_string_lossy().into_owned());
         let t = format!("{}{name} - AegisSheet", if self.view.modified { "* " } else { "" });
@@ -403,22 +404,8 @@ impl App {
         }
     }
 
-    /// Font name and size of the active cell in the toolbar boxes (unless one is being typed in).
-    fn update_font_boxes(&self) {
-        let focus = unsafe { GetFocus() };
-        let inside = |h: HWND| focus == h || unsafe { IsChild(h, focus).as_bool() };
-        let st = self.view.style(self.view.cursor);
-        if !inside(self.fontbox) {
-            sys::set_window_text(self.fontbox, if st.font_name.is_empty() { "Segoe UI" } else { &st.font_name });
-        }
-        if !inside(self.sizebox) {
-            let pt = if st.font_tenths > 0 { st.font_tenths as f32 / 10.0 } else { 10.0 };
-            sys::set_window_text(self.sizebox, &format!("{pt}"));
-        }
-    }
-
     /// After the selection or the data changed: scroll, the name box, the formula bar, the
-    /// editor, the scrollbars and the title follow.
+    /// editor, the search row and the title follow.
     fn refresh(&mut self, follow: bool) {
         // every sheet switch and long jump becomes a place to go back to
         self.view.note_place();
@@ -429,7 +416,9 @@ impl App {
         if self.chart_sel.is_some_and(|i| i >= self.view.look().charts.len()) {
             self.chart_sel = None;
         }
-        sys::set_window_text(self.namebox, &self.view.selection_label());
+        if !self.name_editing {
+            sys::set_window_text(self.namebox, &self.view.selection_label());
+        }
         if !self.bar_editing && self.mode == Mode::Ready {
             sys::set_window_text(self.bar, &crlf(&self.view.input(self.view.cursor)));
             let sh = self.view.sheet_name();
@@ -448,9 +437,8 @@ impl App {
                 }
             }
         }
-        self.update_font_boxes();
+        findbar::sync(self, false);
         self.place_editor();
-        self.update_scrollbars();
         self.update_title();
         self.invalidate();
     }
@@ -483,6 +471,7 @@ impl App {
         self.chart_sel = None;
         self.mode = mode;
         self.bar_editing = false;
+        self.start = None;
         self.point = None;
         self.suggest = None;
         let text = if keep { crlf(&input) } else { String::new() };
@@ -492,7 +481,7 @@ impl App {
         unsafe {
             SendMessageW(self.editor, EM_SETSEL, WPARAM(n), LPARAM(n as isize));
         }
-        self.place_editor();
+        self.layout();
         self.invalidate();
         true
     }
@@ -502,7 +491,7 @@ impl App {
         if self.mode == Mode::Ready {
             return true;
         }
-        let text = window_text(if self.bar_editing { self.bar } else { self.editor }).replace("\r\n", "\n");
+        let text = window_text(self.typing_in()).replace("\r\n", "\n");
         let at = self.view.cursor;
         match self.view.set_input(at, &text) {
             Ok(_) => {
@@ -528,11 +517,8 @@ impl App {
         self.bar_editing = false;
         self.suggest = None;
         sys::set_window_text(self.editor, "");
-        if !self.smoke {
-            unsafe {
-                let _ = SetFocus(self.editor);
-            }
-        }
+        self.place_fields();
+        self.focus_home();
         self.refresh(true);
     }
 
@@ -549,6 +535,9 @@ impl App {
     fn grid_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
         let l = self.lay();
+        if !ctrl && !alt && start::key(self, vk) {
+            return true;
+        }
         if self.chart_sel.is_some() && matches!(vk, VK_DELETE | VK_BACK) {
             post_command(self.hwnd, ID_CHART_DELETE);
             return true;
@@ -562,14 +551,25 @@ impl App {
             self.say("서식 복사를 취소했습니다", false);
             return true;
         }
+        if vk == VK_ESCAPE && self.find.is_some() {
+            findbar::close(self);
+            return true;
+        }
         let id = match vk {
+            VK_APPS => Some(ID_CELL_MENU),
+            VK_F10 if shift => Some(ID_CELL_MENU),
+            VK_OEM_PLUS if alt => Some(ID_AUTOSUM_BASE),
             VK_LEFT if alt => Some(ID_NAV_BACK),
             VK_RIGHT if alt => Some(ID_NAV_FORWARD),
             VK_DOWN if alt => Some(ID_LIST_PICK),
-            VK_F3 => Some(if shift { ID_FIND_PREV } else { ID_FIND_NEXT }),
+            VK_F1 if ctrl => Some(ID_RIBBON),
+            VK_F3 => Some(if shift { ID_FUNCTIONS } else { ID_FIND_NEXT }),
             VK_F2 if shift => Some(ID_NOTE),
             VK_F11 if shift => Some(ID_NEW_SHEET),
             VK_F9 => Some(ID_RECALC),
+            VK_SPACE if ctrl && shift => Some(ID_SELECT_ALL),
+            VK_SPACE if ctrl => Some(ID_SELECT_COL),
+            VK_SPACE if shift => Some(ID_SELECT_ROW),
             _ if ctrl => match vk.0 as u8 {
                 b'A' => Some(ID_SELECT_ALL),
                 b'C' => Some(ID_COPY),
@@ -583,6 +583,12 @@ impl App {
                 b'O' => Some(ID_OPEN),
                 b'N' => Some(ID_NEW),
                 b'G' => Some(ID_GOTO),
+                b'P' if shift => Some(ID_PALETTE),
+                b'1' if shift => Some(ID_NUMFMT_BASE + 1),
+                b'1' => Some(ID_MENU_BASE + 4),
+                b'5' if shift => Some(ID_NUMFMT_BASE + 3),
+                b'9' => Some(if shift { ID_UNHIDE_ROWS } else { ID_HIDE_ROWS }),
+                b'0' => Some(if shift { ID_UNHIDE_COLS } else { ID_HIDE_COLS }),
                 b'B' | b'2' => Some(ID_BOLD),
                 b'I' if shift => Some(inspect::ID_INSPECTOR),
                 b'I' | b'3' => Some(ID_ITALIC),
@@ -596,6 +602,10 @@ impl App {
                 // VK_OEM_PERIOD / VK_OEM_COMMA: '>' and '<' with Shift
                 0xBE if shift => Some(extra::ID_FONT_BIGGER),
                 0xBC if shift => Some(extra::ID_FONT_SMALLER),
+                // VK_OEM_1, VK_OEM_PLUS and VK_OEM_MINUS: ';', '=' and '-'
+                0xBA => Some(if shift { ID_NOW } else { ID_TODAY }),
+                0xBB if shift => Some(ID_INSERT_MENU),
+                0xBD if !shift => Some(ID_DELETE_MENU),
                 _ => None,
             },
             _ => None,
@@ -679,7 +689,7 @@ impl App {
         match vk {
             VK_RETURN if key_down(VK_MENU) => {
                 // Alt+Enter: a line break inside the cell
-                let target = if self.bar_editing { self.bar } else { self.editor };
+                let target = self.typing_in();
                 let crlf = wide("\r\n");
                 unsafe {
                     SendMessageW(target, EM_REPLACESEL, WPARAM(1), LPARAM(crlf.as_ptr() as isize));
@@ -710,6 +720,14 @@ impl App {
                 true
             }
             VK_F4 => extra::f4(self),
+            VK_F3 if shift => {
+                post_command(self.hwnd, ID_FUNCTIONS);
+                true
+            }
+            VK_OEM_1 if key_down(VK_CONTROL) => {
+                post_command(self.hwnd, if shift { ID_NOW } else { ID_TODAY });
+                true
+            }
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.mode == Mode::Enter => {
                 let (dr, dc) = match vk {
                     VK_LEFT => (0, -1),
@@ -730,13 +748,6 @@ impl App {
     }
 
     // ---- mouse ---------------------------------------------------------------------------------
-
-    fn tool_at(&self, x: f32, y: f32) -> Option<(usize, &'static str)> {
-        if !(4.0..TOOL_H - 4.0).contains(&y) {
-            return None;
-        }
-        paint::toolbar(self.lay().w).into_iter().find(|t| x >= t.3 && x < t.4).map(|t| (t.0, t.2))
-    }
 
     /// The bottom-right corner of the selection (the fill handle) is under the point.
     fn on_fill_handle(&self, x: f32, y: f32) -> bool {
@@ -765,14 +776,47 @@ impl App {
     }
 
     fn on_down(&mut self, x: f32, y: f32, double: bool) {
+        use inspect::Hit;
         let l = self.lay();
-        if self.ui.hit_at(x, y).is_some_and(|h| matches!(h, inspect::Hit::Suggest(_) | inspect::Hit::Cmd(ID_STATUS_DETAILS))) {
-            inspect::on_down(self, x, y, double);
-            return;
+        self.tip = None;
+        let found = self.ui.hit_box_at(x, y);
+        let hit = found.map(|f| f.1);
+        let open = self.pop.as_ref().map(|p| p.kind);
+        if open.is_some() {
+            if let Some(Hit::Pop(part)) = hit {
+                return pop::click(self, part);
+            }
+            // a click elsewhere closes the list; on its own button it does no more than that
+            let opener = match hit {
+                Some(Hit::Cmd(id)) => pop::opened_by(self, id),
+                Some(Hit::Filter(c)) => open == Some(pop::Kind::Filter(c)),
+                _ => false,
+            };
+            pop::close(self, true);
+            if opener {
+                return;
+            }
+        }
+        // what never ends the typing in a cell by itself: commands decide that in `command`
+        match (hit, found) {
+            (Some(Hit::Shield), _) => return,
+            (Some(Hit::Cmd(id)), Some((bounds, _))) => {
+                self.anchor = Some(bounds);
+                return post_command(self.hwnd, id);
+            }
+            (Some(Hit::Ribbon(tab)), Some((bounds, _))) => return self.pick_tab(tab, bounds, double),
+            (Some(Hit::Name), _) => return self.edit_name(),
+            (Some(Hit::Bar), _) => return self.edit_in_bar(Some(x)),
+            (Some(Hit::Scroll { vertical }), _) => return self.press_scroll(vertical, x, y),
+            (Some(Hit::Suggest(_)), _) => {
+                inspect::on_down(self, x, y, double);
+                return;
+            }
+            _ => {}
         }
         // a click on a cell while a formula waits for a reference puts the reference in
         let in_cells = x >= l.cells_x && x < l.cells_x + l.cells_w && y >= l.cells_y && y < l.cells_y + l.cells_h;
-        if self.mode != Mode::Ready && !self.bar_editing && in_cells && !double {
+        if self.mode != Mode::Ready && in_cells && !double {
             if let Some(at) = self.view.hit(x - l.cells_x, y - l.cells_y, l.cells_w, l.cells_h) {
                 if extra::click_ref(self, at, key_down(VK_SHIFT)) {
                     self.suggest = None;
@@ -787,32 +831,26 @@ impl App {
         if self.mode != Mode::Ready && !self.commit() {
             return;
         }
-        if inspect::on_down(self, x, y, double) {
-            return;
+        self.focus(self.editor);
+        if let (Some(Hit::Filter(col)), Some((bounds, _))) = (hit, found) {
+            return self.post_filter(col, bounds);
         }
-        unsafe {
-            let _ = SetFocus(self.editor);
-        }
-        let shift = key_down(VK_SHIFT);
-        if let Some((id, _)) = self.tool_at(x, y) {
-            post_command(self.hwnd, id);
-            return;
-        }
-        // sheet tabs
-        if y >= l.grid_bottom && y < l.grid_bottom + TAB_H && x < l.tabs_w {
-            if x >= self.plus_tab.0 && x < self.plus_tab.1 {
-                let r = self.view.add_sheet();
-                self.done(r, "");
-            } else if let Some(&(i, _, _)) = self.tabs.iter().find(|t| x >= t.1 && x < t.2) {
-                self.view.select_sheet(i);
-                self.chart_sel = None;
-                self.refresh(false);
-                if double {
-                    post_command(self.hwnd, ID_RENAME_SHEET);
-                }
+        if let Some(Hit::SheetTab(i)) = hit {
+            self.view.select_sheet(i);
+            self.chart_sel = None;
+            self.refresh(false);
+            if double {
+                post_command(self.hwnd, ID_RENAME_SHEET);
+            } else {
+                self.drag = Drag::SheetTab { i, x0: x, x };
+                unsafe { SetCapture(self.hwnd) };
             }
             return;
         }
+        if inspect::on_down(self, x, y, double) {
+            return;
+        }
+        let shift = key_down(VK_SHIFT);
         if y < l.top || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
             return;
         }
@@ -900,6 +938,9 @@ impl App {
             return;
         }
         if self.on_fill_handle(x, y) {
+            if double {
+                return self.fill_to_neighbour();
+            }
             self.drag = Drag::Fill { src: self.view.selection() };
             self.fill_to = None;
             unsafe { SetCapture(self.hwnd) };
@@ -922,10 +963,10 @@ impl App {
             if self.filter_button(at) {
                 if let Some((cx, _, cw, _)) = self.cell_rect(at) {
                     if x >= cx + cw - paint::CELL_BUTTON_W - 3.0 {
-                        unsafe {
-                            let _ = PostMessageW(self.hwnd, WM_APP_FILTER, WPARAM(at.col as usize), LPARAM(0));
+                        if open == Some(pop::Kind::Filter(at.col)) {
+                            return;
                         }
-                        return;
+                        return self.open_filter_at(at);
                     }
                 }
             }
@@ -941,6 +982,57 @@ impl App {
             unsafe { SetCapture(self.hwnd) };
             self.refresh(true);
             self.show_cell_info();
+        }
+    }
+
+    /// Opens the filter of a column under its button.
+    fn post_filter(&mut self, col: u32, button: [f32; 4]) {
+        self.anchor = Some(button);
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_APP_FILTER, WPARAM(col as usize), LPARAM(0));
+        }
+    }
+
+    /// Opens the filter of a cell's column, wherever its button is.
+    fn open_filter_at(&mut self, at: CellCoord) {
+        let in_header = self.ui.hits.borrow().iter().find(|h| h.1 == inspect::Hit::Filter(at.col)).map(|h| h.0);
+        let left = self.lay().cells_x;
+        let in_cell = || self.cell_rect(at).map(|r| [(r.0 + r.2 - paint::CELL_BUTTON_W - 2.0).max(left), r.1, r.0 + r.2, r.1 + r.3]);
+        if let Some(b) = in_header.or_else(in_cell) {
+            self.post_filter(at.col, b);
+        }
+    }
+
+    /// A click on a tab of the ribbon. A double click folds the ribbon; on a folded one a tab opens
+    /// everything it has as a menu.
+    fn pick_tab(&mut self, tab: ribbon::Tab, bounds: [f32; 4], double: bool) {
+        let again = self.tab == tab;
+        self.tab = tab;
+        self.start = None;
+        if self.settings.ribbon_folded {
+            self.anchor = Some(bounds);
+            post_command(self.hwnd, ID_TAB_MENU);
+        } else if double && again {
+            post_command(self.hwnd, ID_RIBBON);
+        }
+        self.place_fields();
+        self.invalidate();
+    }
+
+    /// A double click on the fill handle: fills down as far as the column beside goes.
+    fn fill_to_neighbour(&mut self) {
+        let src = self.view.selection();
+        match self.view.fill_extent() {
+            Some(dst) => {
+                let r = self.view.fill(src, dst);
+                if r.is_ok() {
+                    self.set_tag(assist::TagKind::Fill { src, dst });
+                    self.view.select(CellCoord::new(dst.r0, dst.c0), CellCoord::new(dst.r1, dst.c1));
+                }
+                let msg = format!("{}행까지 채웠습니다", dst.r1 + 1);
+                self.done(r, &msg);
+            }
+            None => self.say("옆 열에 이어진 데이터가 없어 채우지 않았습니다", false),
         }
     }
 
@@ -962,11 +1054,12 @@ impl App {
         let l = self.lay();
         match self.drag {
             Drag::None => {
-                let hover = self.tool_at(x, y);
-                if hover.map(|h| h.0) != self.hover_tool {
-                    self.hover_tool = hover.map(|h| h.0);
-                    self.invalidate();
-                }
+                self.hover_at(x, y);
+            }
+            Drag::Scroll { .. } => self.drag_scroll(x, y),
+            Drag::SheetTab { i, x0, .. } => {
+                self.drag = Drag::SheetTab { i, x0, x };
+                self.invalidate();
             }
             Drag::ColWidth { col, x0, w0 } => {
                 self.view.set_col_w(col, (w0 + x - x0).max(8.0));
@@ -1054,6 +1147,7 @@ impl App {
     }
 
     fn on_up(&mut self, x: f32, y: f32) {
+        let target = self.tab_target();
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         if drag == Drag::None {
             return;
@@ -1108,11 +1202,27 @@ impl App {
                 self.done(r, "");
             }
             Drag::RowHeight { .. } | Drag::ColWidth { .. } => self.refresh(false),
+            Drag::SheetTab { i, .. } => {
+                if let Some((to, _)) = target {
+                    let r = self.view.move_sheet(i, to);
+                    self.done(r, "");
+                } else {
+                    self.invalidate();
+                }
+            }
+            Drag::Scroll { .. } => self.invalidate(),
             _ => {}
         }
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: i32) {
+        self.hover_end();
+        if self.pop.is_some() {
+            return pop::wheel(self, delta);
+        }
+        if self.start.is_some() {
+            return;
+        }
         if inspect::on_wheel(self, x, y, delta) {
             return;
         }
@@ -1127,48 +1237,18 @@ impl App {
             self.view.scroll_by(-(steps * 3.0).round() as i64, 0);
         }
         self.place_editor();
-        self.update_scrollbars();
-        self.invalidate();
-    }
-
-    fn on_scroll(&mut self, bar: HWND, code: u32) {
-        let vertical = bar == self.vscroll;
-        let l = self.lay();
-        let page = if vertical { self.view.page_rows(l.cells_h) } else { (self.view.visible_cols(l.cells_w).len() as i64 - 1).max(1) };
-        let cur = if vertical { self.view.top as i64 } else { self.view.left as i64 };
-        let target = match SCROLLBAR_COMMAND(code as i32) {
-            SB_LINEUP => cur - 1,
-            SB_LINEDOWN => cur + 1,
-            SB_PAGEUP => cur - page,
-            SB_PAGEDOWN => cur + page,
-            SB_TOP => 0,
-            SB_THUMBTRACK | SB_THUMBPOSITION => {
-                let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
-                unsafe {
-                    let _ = GetScrollInfo(bar, SB_CTL, &mut si);
-                }
-                si.nTrackPos as i64
-            }
-            _ => return,
-        };
-        if vertical {
-            self.view.scroll_by(target - cur, 0);
-        } else {
-            self.view.scroll_by(0, target - cur);
-        }
-        self.place_editor();
-        self.update_scrollbars();
         self.invalidate();
     }
 
     /// Right-click: selects what is under the pointer and says which menu to show.
     fn on_right(&mut self, x: f32, y: f32) -> Option<Ctx> {
         let l = self.lay();
-        if self.mode != Mode::Ready && !self.commit() {
+        self.tip = None;
+        pop::close(self, true);
+        if self.start.is_some() || (self.mode != Mode::Ready && !self.commit()) {
             return None;
         }
-        if y >= l.grid_bottom && y < l.grid_bottom + TAB_H && x < l.tabs_w {
-            let &(i, _, _) = self.tabs.iter().find(|t| x >= t.1 && x < t.2)?;
+        if let Some(inspect::Hit::SheetTab(i)) = self.ui.hit_at(x, y) {
             self.view.select_sheet(i);
             self.chart_sel = None;
             self.refresh(false);
@@ -1213,9 +1293,14 @@ impl App {
             self.view.set_cursor(at, false);
             self.refresh(false);
         }
+        Some(self.cell_context())
+    }
+
+    /// What the context menu of the active cell offers.
+    fn cell_context(&self) -> Ctx {
         let c = self.view.cursor;
         let look = self.view.look();
-        Some(Ctx::Cell { note: look.notes.contains_key(&c), link: look.links.contains_key(&c), list: self.view.list_choices(c).is_some() })
+        Ctx::Cell { note: look.notes.contains_key(&c), link: look.links.contains_key(&c), list: self.view.list_choices(c).is_some() }
     }
 
     fn set_zoom(&mut self, z: f32) {
@@ -1290,7 +1375,10 @@ impl App {
 
     fn set_theme(&mut self, dark: bool) {
         self.settings.dark = dark;
-        self.pal = if dark { gfx::DARK } else { gfx::LIGHT };
+        self.pal = theme::palette(dark);
+        theme::set(dark);
+        theme::apply(self.hwnd);
+        console::apply_theme();
         if !self.smoke {
             self.settings.save();
         }
@@ -1351,10 +1439,140 @@ impl App {
                 Ok(())
             }
             ID_GOTO => {
-                unsafe {
-                    let _ = SetFocus(self.namebox);
-                    SendMessageW(self.namebox, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                self.edit_name();
+                return true;
+            }
+            ID_BAR_OK => {
+                self.commit();
+                return true;
+            }
+            ID_BAR_CANCEL => {
+                self.cancel_edit();
+                return true;
+            }
+            ID_SELECT_ROW | ID_SELECT_COL => {
+                let s = v.selection();
+                let (top, left) = (v.top, v.left);
+                if id == ID_SELECT_ROW {
+                    v.select(CellCoord::new(s.r0, 0), CellCoord::new(s.r1, MAX_COLS - 1));
+                } else {
+                    v.select(CellCoord::new(0, s.c0), CellCoord::new(MAX_ROWS - 1, s.c1));
                 }
+                (v.top, v.left) = (top, left);
+                self.refresh(false);
+                return true;
+            }
+            ID_TODAY | ID_NOW => {
+                self.insert_now(id == ID_TODAY);
+                return true;
+            }
+            _ if (ID_AUTOSUM_BASE..ID_AUTOSUM_BASE + AUTOSUM.len()).contains(&id) => {
+                self.autosum(AUTOSUM[id - ID_AUTOSUM_BASE].0);
+                return true;
+            }
+            ID_INSERT_MENU | ID_DELETE_MENU if v.selection().rows() == MAX_ROWS || v.selection().cols() == MAX_COLS => {
+                match (id == ID_INSERT_MENU, v.selection().cols() == MAX_COLS) {
+                    (true, true) => v.insert_rows(),
+                    (true, false) => v.insert_cols(),
+                    (false, true) => v.delete_rows(),
+                    (false, false) => v.delete_cols(),
+                }
+            }
+            ID_RIBBON => {
+                self.settings.ribbon_folded = !self.settings.ribbon_folded;
+                self.layout();
+                self.refresh(false);
+                return true;
+            }
+            _ if (ID_TAB_BASE..ID_TAB_BASE + ribbon::TABS.len()).contains(&id) => {
+                self.tab = ribbon::TABS[id - ID_TAB_BASE].0;
+                self.invalidate();
+                return true;
+            }
+            ID_START => {
+                start::toggle(self);
+                return true;
+            }
+            start::ID_START_ON_OPEN => {
+                self.settings.start_screen = !self.settings.start_screen;
+                if !self.smoke {
+                    self.settings.save();
+                }
+                self.invalidate();
+                return true;
+            }
+            ID_SHOW_HISTORY | ID_GRAPH => {
+                self.ui.inspector = true;
+                self.ui.tab = if id == ID_GRAPH { inspect::Tab::Dag } else { inspect::Tab::History };
+                self.ui.scroll.set(0.0);
+                self.layout();
+                self.refresh(false);
+                if self.lay().panel_x >= self.lay().w {
+                    self.say("창이 좁아 검사기를 보일 수 없습니다. 창을 넓혀 주세요", true);
+                }
+                return true;
+            }
+            // lists over the sheet
+            ID_PALETTE => {
+                pop::open(self, pop::Kind::Palette, id);
+                return true;
+            }
+            ID_FUNCTIONS => {
+                pop::open(self, pop::Kind::Functions, id);
+                return true;
+            }
+            ID_NAME_LIST => {
+                pop::open(self, pop::Kind::Names, id);
+                return true;
+            }
+            ID_SHEET_LIST => {
+                pop::open(self, pop::Kind::Sheets, id);
+                return true;
+            }
+            ID_FONT_NAME => {
+                pop::open(self, pop::Kind::Fonts, id);
+                return true;
+            }
+            ID_FONT_SIZE => {
+                pop::open(self, pop::Kind::Sizes, id);
+                return true;
+            }
+            ID_FILL_COLOR | ID_FONT_COLOR => {
+                pop::open(self, pop::Kind::Colors { fill: id == ID_FILL_COLOR }, id);
+                return true;
+            }
+            ID_FILL_LAST | ID_FONT_LAST => {
+                let fill = id == ID_FILL_LAST;
+                pop::apply_color(self, fill, Some(if fill { self.last_fill } else { self.last_font }));
+                return true;
+            }
+            // the search row
+            ID_FIND | ID_REPLACE => {
+                if self.find.is_some() && id == ID_REPLACE {
+                    findbar::toggle_replace(self);
+                } else {
+                    findbar::open(self, id == ID_REPLACE);
+                }
+                return true;
+            }
+            findbar::ID_FIND_CLOSE => {
+                findbar::close(self);
+                return true;
+            }
+            findbar::ID_REPLACE_ONE => {
+                findbar::replace_one(self);
+                return true;
+            }
+            findbar::ID_REPLACE_ALL => {
+                findbar::replace_all(self);
+                return true;
+            }
+            ID_FIND_NEXT | ID_FIND_PREV if self.find.is_some() => {
+                findbar::step(self, id == ID_FIND_PREV);
+                return true;
+            }
+            ID_FIND_NEXT | ID_FIND_PREV if self.find_text.is_empty() => {
+                findbar::open(self, false);
                 return true;
             }
             ID_ZOOM_IN => {
@@ -1493,12 +1711,18 @@ impl App {
             },
             // data
             ID_SORT_ASC | ID_SORT_DESC => v.sort(id == ID_SORT_ASC).map(|_| ()),
-            ID_FILTER => v
-                .toggle_filter()
-                .map(|on| self.status = if on { "필터를 켰습니다: 제목 칸의 ▾를 누르세요".into() } else { "필터를 껐습니다".into() }),
+            ID_FILTER => v.toggle_filter().map(|on| {
+                let in_names = v.look().filter.as_ref().is_some_and(|f| f.names_as_titles);
+                self.status = match (on, in_names) {
+                    (true, true) => "필터를 켰습니다: 열 머리글의 ▾를 누르세요",
+                    (true, false) => "필터를 켰습니다: 제목 칸의 ▾를 누르세요",
+                    _ => "필터를 껐습니다",
+                }
+                .into();
+            }),
             ID_FILTER_CLEAR => v.clear_filters(),
             ID_FILL_DOWN | ID_FILL_RIGHT => v.fill_down_right(id == ID_FILL_DOWN).map(|_| ()),
-            ID_FIND_NEXT | ID_FIND_PREV if !self.find_text.is_empty() => {
+            ID_FIND_NEXT | ID_FIND_PREV => {
                 match v.find(&self.find_text, id == ID_FIND_PREV) {
                     Some(at) => {
                         v.set_cursor(at, false);
@@ -1573,6 +1797,61 @@ impl App {
         self.refresh(false);
     }
 
+    /// Starts a formula with `text` in the active cell; the caret goes after `caret` characters.
+    fn begin_formula(&mut self, text: &str, caret: usize) -> bool {
+        let ok = self.mode != Mode::Ready || self.begin_edit(Mode::Enter, false);
+        if ok {
+            extra::set_editor_text(self, text, caret);
+            self.focus_home();
+        }
+        ok
+    }
+
+    /// Σ: totals under a selected block, or a formula over the numbers beside the active cell
+    /// that waits for Enter (a click or the arrow keys pick another range).
+    fn autosum(&mut self, function: &str) {
+        match self.view.autosum(function) {
+            Ok(Some(formula)) => {
+                let caret = formula.chars().count() - 1;
+                if self.begin_formula(&formula, caret) {
+                    extra::pick_argument(self, function);
+                    self.say("Enter로 넣습니다. 다른 범위를 끌어 바꿀 수 있습니다", false);
+                }
+            }
+            Ok(None) => {
+                self.say("합계를 넣었습니다", false);
+                self.refresh(false);
+            }
+            Err(e) => self.say(e, true),
+        }
+    }
+
+    /// Today's date or the time now, as text that stays as it is.
+    fn insert_now(&mut self, date: bool) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let text = if date { format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) };
+        if self.mode == Mode::Ready {
+            let r = self.view.set_input(self.view.cursor, &text);
+            self.done(r, "");
+        } else {
+            let w = wide(&text);
+            unsafe {
+                SendMessageW(self.typing_in(), EM_REPLACESEL, WPARAM(1), LPARAM(w.as_ptr() as isize));
+            }
+            self.place_editor();
+            self.invalidate();
+        }
+    }
+
+    /// The files of File > Recent. Pictures and the self-test show made-up ones.
+    fn recent_files(&self) -> Vec<String> {
+        if self.smoke {
+            ["2026년 예산.aegis", "지역별 매출.xlsx", "재고 관리.aegis", "실험 결과.csv"].iter().map(|n| format!("C:\\문서\\{n}")).collect()
+        } else {
+            settings::recent()
+        }
+    }
+
     fn goto(&mut self, text: &str) {
         let mut target = text.trim().to_string();
         let mut seen = BTreeSet::new();
@@ -1611,17 +1890,6 @@ impl App {
         let vis = Some(self.settings.packages.to_visible_set(extra));
         self.view.wb.registry.set_visible_packages(vis.clone());
         aegis_core::formula::registry::set_default_visible_packages(vis);
-        unsafe {
-            if let Ok((new_bar, new_recent)) = build_menu(&self.settings.packages) {
-                let old = GetMenu(self.hwnd);
-                let _ = SetMenu(self.hwnd, new_bar);
-                if !old.is_invalid() {
-                    let _ = DestroyMenu(old);
-                }
-                self.recent_menu = new_recent;
-                let _ = DrawMenuBar(self.hwnd);
-            }
-        }
         self.invalidate();
     }
 
@@ -1643,7 +1911,10 @@ impl App {
         self.tag = None;
         self.status.clear();
         self.status_err = false;
-        self.hover_tool = None;
+        self.hover = None;
+        self.tip = None;
+        self.pop = None;
+        self.start = None;
         // A new View can reuse the old sheet name. Drop all
         // document-specific results, hit targets and caches on replacement.
         let mut ui = inspect::Ui::new(self.ui.inspector, self.ui.ratio, self.ui.kpi);
@@ -1702,6 +1973,13 @@ impl View {
             format!("{}R x {}C", sel.rows(), sel.cols())
         }
     }
+}
+
+/// Runs a command with the menus and dialogs it needs (without holding the app).
+fn command(hwnd: HWND, id: usize) {
+    run_command(hwnd, id);
+    // the button that was clicked matters for this command only
+    with(|a| a.anchor = None);
 }
 
 fn post_command(hwnd: HWND, id: usize) {
@@ -2015,57 +2293,7 @@ fn offer_recovery(hwnd: HWND) {
     }
 }
 
-/// The filter menu of a title cell.
-fn filter_menu(hwnd: HWND, col: u32) {
-    let Some((values, kept, active, header)) = with(|a| {
-        let f = a.view.look().filter.clone();
-        let header = f.as_ref().map_or(0, |f| f.header_row);
-        let kept = f.as_ref().and_then(|f| f.values.get(&col).cloned());
-        let active = f.as_ref().is_some_and(|f| f.criteria.contains_key(&col) || f.values.contains_key(&col));
-        (a.view.filter_values(col), kept, active, header)
-    }) else {
-        return;
-    };
-    let mut items = vec![
-        cmd(ID_DYNAMIC_BASE, "오름차순 정렬"),
-        cmd(ID_DYNAMIC_BASE + 1, "내림차순 정렬"),
-        Item::Sep,
-        Item::Check(ID_DYNAMIC_BASE + 2, "(모두 표시)".into(), !active),
-        cmd(ID_DYNAMIC_BASE + 3, "사용자 지정 조건..."),
-        Item::Sep,
-    ];
-    for (i, v) in values.iter().take(40).enumerate() {
-        let on = kept.as_ref().is_some_and(|k| k.contains(v));
-        let label = if v.is_empty() { "(빈 셀)".to_string() } else { v.replace('&', "&&") };
-        items.push(Item::Check(ID_DYNAMIC_BASE + 10 + i, label, on));
-    }
-    if values.len() > 40 {
-        items.push(Item::Grey(format!("… 외 {}개 (사용자 지정 조건을 쓰세요)", values.len() - 40)));
-    }
-    let Some(id) = popup_here(hwnd, &items) else { return };
-    match id - ID_DYNAMIC_BASE {
-        0 | 1 => act(|a| {
-            a.view.set_cursor(CellCoord::new(header + 1, col), false);
-            a.view.sort(id == ID_DYNAMIC_BASE).map(|_| String::new())
-        }),
-        2 => act(|a| a.view.filter_column(col, None, None).map(|_| String::new())),
-        3 => {
-            let crit = ask(hwnd, "사용자 지정 필터", "조건 (예: >=100, <0, 서울, *역*)", "");
-            if let Some(c) = crit {
-                act(|a| a.view.filter_column(col, Some(&c), None).map(|_| String::new()));
-            }
-        }
-        k if k >= 10 => {
-            if let Some(v) = values.get(k - 10) {
-                let set: BTreeSet<String> = [v.clone()].into_iter().collect();
-                act(|a| a.view.filter_column(col, None, Some(set)).map(|_| String::new()));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn context_menu(hwnd: HWND, ctx: Ctx) {
+fn context_menu(hwnd: HWND, ctx: Ctx, at_pointer: bool) {
     let items = match ctx {
         Ctx::Cell { note, link, list } => cell_menu(note, link, list),
         Ctx::Rows => header_menu(true),
@@ -2081,7 +2309,9 @@ fn context_menu(hwnd: HWND, ctx: Ctx) {
         }
         Ctx::Chart { legend, grid, labels } => chart_menu(legend, grid, labels),
     };
-    if let Some(id) = popup_here(hwnd, &items) {
+    let items = with(|a| decorate(a, items)).unwrap_or_default();
+    let chosen = if at_pointer { popup_at_pointer(hwnd, &items) } else { popup_here(hwnd, &items) };
+    if let Some(id) = chosen {
         command(hwnd, id);
     }
 }
@@ -2109,15 +2339,72 @@ fn conflict_choice(hwnd: HWND, n: usize) -> Option<aegis_core::history::MergeCho
     }
 }
 
-fn command(hwnd: HWND, id: usize) {
-    if with(|a| {
-        if a.mode != Mode::Ready && !matches!(id, ID_STATUS_DETAILS | ID_UNDO | ID_REDO | ID_ZOOM_IN | ID_ZOOM_OUT | ID_ZOOM_100 | ID_DARK) && !a.commit() {
-            return true;
+/// Commands that leave the text being typed alone.
+fn keeps_typing(id: usize) -> bool {
+    matches!(
+        id,
+        ID_STATUS_DETAILS
+            | ID_UNDO
+            | ID_REDO
+            | ID_ZOOM_IN
+            | ID_ZOOM_OUT
+            | ID_ZOOM_100
+            | ID_DARK
+            | ID_PALETTE
+            | ID_FUNCTIONS
+            | ID_BAR_OK
+            | ID_BAR_CANCEL
+            | ID_RIBBON
+            | ID_TODAY
+            | ID_NOW
+    ) || (ID_TAB_BASE..ID_TAB_BASE + ribbon::TABS.len()).contains(&id)
+}
+
+fn run_command(hwnd: HWND, id: usize) {
+    enum Next {
+        Done,
+        Menu(Vec<Item>),
+        Cell(Ctx),
+        Dialog,
+    }
+    let next = with(|a| {
+        if a.start.is_some() && !start::keeps(id) {
+            a.start = None;
+            a.layout();
+            a.invalidate();
         }
-        a.command_inline(id)
-    }) == Some(true)
-    {
-        return;
+        if a.mode != Mode::Ready && !keeps_typing(id) && !a.commit() {
+            return Next::Done;
+        }
+        if let Some(i) = id.checked_sub(ID_MENU_BASE).filter(|_| id < ID_TAB_BASE) {
+            a.anchor = Some(frame::menu_anchor(a, i));
+        }
+        // whole rows or columns need no question which of them is meant
+        if matches!(id, ID_INSERT_MENU | ID_DELETE_MENU) && a.command_inline(id) {
+            return Next::Done;
+        }
+        if id == ID_CELL_MENU {
+            return Next::Cell(a.cell_context());
+        }
+        if let Some(items) = menu_for(a, id) {
+            return Next::Menu(items);
+        }
+        if a.command_inline(id) {
+            Next::Done
+        } else {
+            Next::Dialog
+        }
+    });
+    match next {
+        Some(Next::Dialog) => {}
+        Some(Next::Menu(items)) => {
+            if let Some(chosen) = popup_here(hwnd, &items) {
+                command(hwnd, chosen);
+            }
+            return;
+        }
+        Some(Next::Cell(ctx)) => return context_menu(hwnd, ctx, false),
+        _ => return,
     }
     let cur = with(|a| (a.view.cursor, a.view.style(a.view.cursor), a.view.sheet_name())).map(|c| (c.0, c.1, c.2));
     let Some((at, style, sheet)) = cur else { return };
@@ -2152,7 +2439,7 @@ fn command(hwnd: HWND, id: usize) {
             }
         }
         _ if (ID_RECENT_BASE..ID_RECENT_BASE + settings::MAX_RECENT).contains(&id) => {
-            let Some(p) = settings::recent().get(id - ID_RECENT_BASE).map(PathBuf::from) else { return };
+            let Some(p) = with(|a| a.recent_files().get(id - ID_RECENT_BASE).map(PathBuf::from)).flatten() else { return };
             if !p.exists() {
                 sys::message(hwnd, &format!("파일을 찾을 수 없습니다:\n{}", p.display()), "최근 문서", MB_OK | MB_ICONWARNING);
                 return;
@@ -2186,93 +2473,28 @@ fn command(hwnd: HWND, id: usize) {
                 sys::message(hwnd, &text, "상태 메시지", MB_OK | if err { MB_ICONWARNING } else { MB_ICONINFORMATION });
             }
         }
-        ID_SHEET_LIST => {
-            let Some(items) = with(|a| {
-                a.view
-                    .wb
-                    .sheets()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| Item::Check(ID_DYNAMIC_BASE + i, s.name.replace('&', "&&"), i == a.view.sheet))
-                    .collect::<Vec<_>>()
-            }) else {
-                return;
-            };
-            if let Some(i) = popup_here(hwnd, &items).and_then(|id| id.checked_sub(ID_DYNAMIC_BASE)) {
-                with(|a| {
-                    a.view.select_sheet(i);
-                    a.chart_sel = None;
-                    a.refresh(false);
+        ID_STATS_MENU => {
+            let Some(stats) = with(|a| a.stats()) else { return };
+            let items: Vec<Item> = stats.iter().enumerate().map(|(i, (k, x))| cmd(ID_DYNAMIC_BASE + i, &format!("{k} 복사\t{x}"))).collect();
+            if let Some((k, x)) = popup_here(hwnd, &items).and_then(|i| stats.get(i - ID_DYNAMIC_BASE)) {
+                let r = sys::clipboard_set(hwnd, x);
+                with(|a| match r {
+                    Ok(()) => a.say(format!("{k} {x} 복사함"), false),
+                    Err(e) => a.say(e, true),
                 });
             }
         }
-        ID_TOOL_MORE => {
-            let Some(items) = with(|a| {
-                let visible = paint::toolbar(a.lay().w);
-                paint::tool_layout()
-                    .into_iter()
-                    .filter(|t| !visible.iter().any(|b| b.0 == t.0))
-                    .map(|(id, _, label, _, _)| match id {
-                        ID_BORDERS_MENU => Item::Sub(label.into(), borders_items()),
-                        ID_NUMFMT_MENU => Item::Sub(label.into(), number_items()),
-                        ID_CHART_MENU => Item::Sub(label.into(), chart_items(ID_CHART_BASE)),
-                        _ => cmd(id, label),
-                    })
-                    .collect::<Vec<_>>()
-            }) else {
-                return;
-            };
-            if let Some(c) = popup_here(hwnd, &items) {
-                command(hwnd, c);
-            }
-        }
-        // toolbar drop-downs
-        ID_BORDERS_MENU | ID_NUMFMT_MENU | ID_CHART_MENU => {
-            let items = match id {
-                ID_BORDERS_MENU => borders_items(),
-                ID_NUMFMT_MENU => number_items(),
-                _ => chart_items(ID_CHART_BASE),
-            };
-            if let Some(x) = with(|a| paint::tool_layout().iter().find(|t| t.0 == id).map(|t| (t.3, a.scale()))).flatten() {
-                let mut pt = POINT { x: (x.0 * x.1) as i32, y: (TOOL_H * x.1) as i32 };
-                unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
-                }
-                if let Some(c) = popup(hwnd, &items, pt.x, pt.y) {
-                    command(hwnd, c);
-                }
-            }
-        }
-        ID_FILL_COLOR | ID_FONT_COLOR => {
-            let fill = id == ID_FILL_COLOR;
+        // any colour, chosen in the Windows dialog
+        ID_FILL_MORE | ID_FONT_MORE => {
+            let fill = id == ID_FILL_MORE;
             let init = if fill { style.fill_color.unwrap_or(0xFFFF00) } else { style.font_color.unwrap_or(0) };
             if let Some(c) = sys::choose_color(hwnd, init) {
-                act(|a| {
-                    if fill {
-                        a.last_fill = c;
-                        a.view.format("Fill colour", |s| s.fill_color = Some(c))
-                    } else {
-                        a.last_font = c;
-                        a.view.format("Font colour", |s| s.font_color = Some(c))
-                    }
-                    .map(|_| String::new())
-                });
+                with(|a| pop::apply_color(a, fill, Some(c)));
             }
         }
         ID_NUMFMT_CUSTOM => {
             if let Some(f) = ask(hwnd, "사용자 지정 서식", "서식 (예: #,##0.00, 0.0%, yyyy-mm-dd, \"₩\"#,##0)", &style.num_format) {
                 act(|a| a.view.format("Number format", |s| s.num_format = f.trim().to_string()).map(|_| String::new()));
-            }
-        }
-        ID_FONT_NAME => {
-            if let Some(f) = ask(hwnd, "글꼴", "글꼴 이름 (예: 맑은 고딕, Consolas)", &style.font_name) {
-                act(|a| a.view.format("Font", |s| s.font_name = f.trim().to_string()).map(|_| String::new()));
-            }
-        }
-        ID_FONT_SIZE => {
-            let cur = if style.font_tenths > 0 { (style.font_tenths as f32 / 10.0).to_string() } else { "10".into() };
-            if let Some(s) = ask(hwnd, "글꼴 크기", "크기 (pt, 1~409)", &cur) {
-                act(|a| a.apply_font_size(&s));
             }
         }
         ID_ROW_HEIGHT => {
@@ -2384,40 +2606,20 @@ fn command(hwnd: HWND, id: usize) {
             }
         }
         ID_LIST_PICK => {
-            let Some(choices) = with(|a| a.view.list_choices(at)).flatten() else { return };
-            let items: Vec<Item> = choices.iter().enumerate().map(|(i, c)| cmd(ID_DYNAMIC_BASE + i, &c.replace('&', "&&"))).collect();
-            let pos = with(|a| a.cell_rect(at).map(|r| (r.0, r.1 + r.3, a.scale()))).flatten();
-            let pick = match pos {
-                Some((x, y, s)) => {
-                    let mut pt = POINT { x: (x * s) as i32, y: (y * s) as i32 };
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+            let Some(choices) = with(|a| a.view.list_choices(at)).flatten() else {
+                with(|a| {
+                    if a.view.filter_opens_at(at) {
+                        a.open_filter_at(at);
                     }
-                    popup(hwnd, &items, pt.x, pt.y)
-                }
-                None => popup_here(hwnd, &items),
+                });
+                return;
             };
+            let items: Vec<Item> = choices.iter().enumerate().map(|(i, c)| cmd(ID_DYNAMIC_BASE + i, &c.replace('&', "&&"))).collect();
+            with(|a| a.anchor = None);
+            let pick = popup_here(hwnd, &items);
             if let Some(c) = pick.and_then(|p| choices.get(p - ID_DYNAMIC_BASE)) {
                 act(|a| a.view.set_input(at, c).map(|_| String::new()));
             }
-        }
-        ID_FIND | ID_FIND_NEXT | ID_FIND_PREV => {
-            let cur = with(|a| a.find_text.clone()).unwrap_or_default();
-            if let Some(t) = ask(hwnd, "찾기", "찾을 내용 (값 또는 수식, 대소문자 무시)", &cur) {
-                with(|a| a.find_text = t);
-                if with(|a| a.command_inline(if id == ID_FIND_PREV { ID_FIND_PREV } else { ID_FIND_NEXT })) != Some(true) {
-                    with(|a| a.refresh(false));
-                }
-            }
-        }
-        ID_REPLACE => {
-            let cur = with(|a| a.find_text.clone()).unwrap_or_default();
-            let Some(find) = ask(hwnd, "바꾸기", "찾을 내용", &cur) else { return };
-            let Some(with_text) = ask(hwnd, "바꾸기", &format!("'{find}'을(를) 바꿀 내용"), "") else { return };
-            act(|a| {
-                a.find_text = find.clone();
-                a.view.replace_all(&find, &with_text).map(|n| format!("셀 {n}개를 바꿨습니다"))
-            });
         }
         ID_SQL => {
             let Some(q) = ask(hwnd, "SQL 쿼리", "SELECT ... FROM 시트이름 (결과는 새 시트에)", "SELECT * FROM ") else { return };
@@ -2611,6 +2813,9 @@ impl App {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let dip = |lp: LPARAM| with(|a| (lo(lp.0) as f32 / a.scale(), hi(lp.0) as f32 / a.scale()));
+    if let Some(answer) = theme::control_color(msg, wp) {
+        return answer;
+    }
     match msg {
         WM_PAINT => {
             let ok = with(|a| {
@@ -2660,7 +2865,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_RBUTTONUP => {
             if let Some((x, y)) = dip(lp) {
                 if let Some(ctx) = with(|a| a.on_right(x, y)).flatten() {
-                    context_menu(hwnd, ctx);
+                    context_menu(hwnd, ctx, true);
                 }
             }
             return LRESULT(0);
@@ -2677,6 +2882,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
+        WM_MOUSELEAVE => {
+            with(|a| a.hover_end());
+            return LRESULT(0);
+        }
+        // another window or a menu took the mouse during a drag
+        WM_CAPTURECHANGED => {
+            with(|a| {
+                if a.drag != Drag::None {
+                    a.drag = Drag::None;
+                    a.fill_to = None;
+                    a.invalidate();
+                }
+            });
+            return LRESULT(0);
+        }
+        // Alt or F10 alone would wait for a menu bar that is not there
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_KEYMENU && lp.0 == 0 => return LRESULT(0),
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2691,18 +2913,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     Drag::Chart { resize: true, .. } => return Some(IDC_SIZENWSE),
                     Drag::Chart { .. } => return Some(IDC_SIZEALL),
                     Drag::Panel => return Some(IDC_SIZEWE),
+                    Drag::SheetTab { .. } if a.tab_target().is_some() => return Some(IDC_SIZEALL),
                     _ => {}
                 }
-                if a.ui.hit_at(x, y) == Some(inspect::Hit::Divider) {
-                    Some(IDC_SIZEWE)
-                } else if a.ui.hit_at(x, y).is_some()
-                    || a.tool_at(x, y).is_some()
-                    || ((l.grid_bottom..l.grid_bottom + TAB_H).contains(&y)
-                        && x < l.tabs_w
-                        && (a.tabs.iter().any(|t| (t.1..t.2).contains(&x)) || (a.plus_tab.0..a.plus_tab.1).contains(&x)))
-                {
-                    Some(IDC_HAND)
-                } else if (l.top..l.cells_y).contains(&y) && a.col_border(x).is_some() {
+                use inspect::Hit;
+                match a.ui.hit_at(x, y) {
+                    Some(Hit::Divider) => return Some(IDC_SIZEWE),
+                    Some(Hit::Name | Hit::Bar) => return Some(IDC_IBEAM),
+                    // what looks like text, not like a button
+                    Some(Hit::HistRow(_) | Hit::DraftRow(_) | Hit::DagNode(_)) => return Some(IDC_HAND),
+                    Some(_) => return Some(IDC_ARROW),
+                    None => {}
+                }
+                if (l.top..l.cells_y).contains(&y) && a.col_border(x).is_some() {
                     Some(IDC_SIZEWE)
                 } else if x < l.cells_x && y > l.cells_y && a.row_border(y).is_some() {
                     Some(IDC_SIZENS)
@@ -2731,15 +2954,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEWHEEL => {
             let mut pt = POINT { x: lo(lp.0), y: hi(lp.0) };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-            with(|a| {
-                let x = pt.x as f32 / a.scale();
-                a.hover_tool = None;
-                a.on_wheel(x, pt.y as f32 / a.scale(), hi(wp.0 as isize))
-            });
+            with(|a| a.on_wheel(pt.x as f32 / a.scale(), pt.y as f32 / a.scale(), hi(wp.0 as isize)));
             return LRESULT(0);
         }
-        WM_VSCROLL | WM_HSCROLL => {
-            with(|a| a.on_scroll(HWND(lp.0 as _), (wp.0 & 0xFFFF) as u32));
+        // a wheel that tilts, or two fingers sideways on a touch pad
+        WM_MOUSEHWHEEL => {
+            with(|a| {
+                if a.pop.is_none() && a.start.is_none() {
+                    a.view.scroll_by(0, (hi(wp.0 as isize) as f32 / 40.0).round() as i64);
+                    a.place_editor();
+                    a.invalidate();
+                }
+            });
+            return LRESULT(1);
+        }
+        WM_TIMER if wp.0 == TIMER_TIP => {
+            let _ = KillTimer(hwnd, TIMER_TIP);
+            with(|a| a.show_tip());
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_AUTOSAVE => {
@@ -2756,35 +2987,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if lp.0 != 0 {
                 // notifications from the child controls
                 match (id, code) {
-                    (ID_EDITOR, EN_CHANGE) => {
+                    (ID_EDITOR | ID_BAR, EN_CHANGE) => {
                         with(|a| {
-                            if a.mode != Mode::Ready && !a.bar_editing {
-                                sys::set_window_text(a.bar, &window_text(a.editor));
+                            if a.mode != Mode::Ready && a.bar_editing == (id == ID_BAR) {
                                 assist::update(a);
                                 a.place_editor();
                                 a.invalidate();
                             }
                         });
                     }
-                    (ID_BAR, EN_SETFOCUS) => {
-                        with(|a| {
-                            if !a.bar_editing && a.view.input(a.view.cursor) != LOCKED_TEXT {
-                                a.mode = Mode::Edit;
-                                a.bar_editing = true;
-                                a.place_editor();
-                                a.invalidate();
-                            }
-                        });
+                    (ID_POP_EDIT, EN_CHANGE) => {
+                        with(pop::changed);
                     }
-                    (ID_FONTBOX | ID_SIZEBOX, sys::CBN_SELCHANGE) => {
-                        let combo = HWND(lp.0 as _);
-                        if let Some(t) = sys::combo_selected(combo) {
-                            with(|a| {
-                                let r = if id == ID_FONTBOX { a.apply_font_name(&t) } else { a.apply_font_size(&t) };
-                                a.done(r, "");
-                                let _ = SetFocus(a.editor);
-                            });
-                        }
+                    (ID_FIND_EDIT, EN_CHANGE) => {
+                        with(findbar::changed);
                     }
                     _ => {}
                 }
@@ -2794,58 +3010,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_APP_FILTER => {
-            filter_menu(hwnd, wp.0 as u32);
+            let col = wp.0 as u32;
+            if lp.0 == 1 {
+                pop::ask_condition(hwnd, col);
+            } else {
+                with(|a| pop::open(a, pop::Kind::Filter(col), 0));
+            }
             return LRESULT(0);
         }
         WM_APP_SLICER => {
             packages_ui::apply_slicer_by_index(hwnd, wp.0);
-            return LRESULT(0);
-        }
-        WM_INITMENUPOPUP => {
-            let menu = HMENU(wp.0 as _);
-            let recent = with(|a| a.recent_menu == menu).unwrap_or(false);
-            if recent {
-                fill_recent(menu, &settings::recent());
-                return LRESULT(0);
-            }
-            with(|a| {
-                let en = |id: usize, on: bool| {
-                    let _ = EnableMenuItem(menu, id as u32, if on { MF_ENABLED } else { MF_GRAYED });
-                };
-                en(ID_UNDO, a.view.can_undo());
-                en(ID_REDO, a.view.can_redo());
-                packages_ui::enable_sheet_commands(a, en);
-                for (id, verb, label, key) in
-                    [(ID_NAV_BACK, "뒤로(&B)", a.view.nav.back_label(), "Alt+←"), (ID_NAV_FORWARD, "앞으로(&N)", a.view.nav.forward_label(), "Alt+→")]
-                {
-                    let text = wide(&match &label {
-                        Some(l) => format!("{verb}: {l}\t{key}"),
-                        None => format!("{verb}\t{key}"),
-                    });
-                    let _ = ModifyMenuW(menu, id as u32, MF_BYCOMMAND | MF_STRING | if label.is_some() { MF_ENABLED } else { MF_GRAYED }, id, pcwstr(&text));
-                }
-                for (id, verb, label, key) in
-                    [(ID_UNDO, "실행 취소(&U)", a.view.undo_label(), "Ctrl+Z"), (ID_REDO, "다시 실행(&R)", a.view.redo_label(), "Ctrl+Y")]
-                {
-                    let text = wide(&match label {
-                        Some(l) => format!("{verb}: {l}\t{key}"),
-                        None => format!("{verb}\t{key}"),
-                    });
-                    let _ = ModifyMenuW(menu, id as u32, MF_BYCOMMAND | MF_STRING | if label.is_some() { MF_ENABLED } else { MF_GRAYED }, id, pcwstr(&text));
-                }
-                let _ = CheckMenuItem(menu, ID_DARK as u32, if a.settings.dark { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
-                let _ = CheckMenuItem(menu, ID_AUTO_UPDATE as u32, if a.settings.auto_update { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
-                let _ = CheckMenuItem(menu, ID_FILTER as u32, if a.view.look().filter.is_some() { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
-                let _ = CheckMenuItem(menu, extra::ID_MCP_PIPE as u32, if extra::live_running() { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
-                for (id, on) in screen::checks(a) {
-                    let _ = CheckMenuItem(menu, id as u32, if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 });
-                }
-                let frozen = a.view.frozen() != (0, 0);
-                let label = wide(if frozen { "틀 고정 취소(&F)" } else { "현재 셀에서 틀 고정(&F)" });
-                let _ = ModifyMenuW(menu, ID_FREEZE as u32, MF_BYCOMMAND | MF_STRING, ID_FREEZE, pcwstr(&label));
-                en(ID_DELETE_SHEET, a.view.wb.sheets().len() > 1);
-                en(ID_FILTER_CLEAR, a.view.look().filter.as_ref().is_some_and(|f| !f.criteria.is_empty() || !f.values.is_empty() || !f.second.is_empty()));
-            });
             return LRESULT(0);
         }
         WM_DROPFILES => {
@@ -2863,9 +3037,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_SETFOCUS => {
-            with(|a| {
-                let _ = SetFocus(a.editor);
-            });
+            with(|a| a.focus_home());
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -2901,14 +3073,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Keyboard for the in-cell editor (which holds the focus whenever the grid is active).
 unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    thread_local! {
+        /// the key was a shortcut, so the character it makes (Shift+Space, Ctrl+Space) is not typed
+        static TAKEN: Cell<bool> = const { Cell::new(false) };
+    }
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(wp.0 as u16);
-            let handled = with(|a| if a.mode == Mode::Ready { a.grid_key(vk) } else { a.edit_key(vk) });
-            if handled == Some(true) {
+            let handled = with(|a| if a.mode == Mode::Ready { a.grid_key(vk) } else { a.edit_key(vk) }) == Some(true);
+            TAKEN.set(handled);
+            if handled {
                 return LRESULT(0);
             }
         }
+        WM_CHAR if TAKEN.replace(false) => return LRESULT(0),
         WM_CHAR => {
             let ch = wp.0 as u32;
             let mode = with(|a| a.mode);
@@ -2926,9 +3104,12 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return LRESULT(0);
             }
         }
-        // Alt+Enter was handled on key-down
-        WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
+        // Alt+Enter was handled on key-down; Alt with a letter that opens no menu would only beep
+        WM_SYSCHAR if wp.0 != 0x20 => return LRESULT(0),
+        // the menu of an empty edit box: the grid shows the menu of the cell instead
+        WM_CONTEXTMENU if with(|a| a.mode) == Some(Mode::Ready) => return LRESULT(0),
         WM_KEYUP | WM_LBUTTONUP => {
+            TAKEN.set(false);
             // the argument hint follows the caret
             let r = DefSubclassProc(hwnd, msg, wp, lp);
             with(|a| {
@@ -2953,60 +3134,28 @@ fn crlf(text: &str) -> String {
     }
 }
 
-/// Enter / Escape / Tab in the formula bar, the name box and the font boxes.
-unsafe extern "system" fn field_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _data: usize) -> LRESULT {
+/// Enter, Tab and Escape in the name box.
+unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     match msg {
-        WM_KEYDOWN => {
-            let vk = VIRTUAL_KEY(wp.0 as u16);
-            if id == ID_BAR && vk == VK_S && key_down(VK_CONTROL) && !key_down(VK_MENU) {
-                with(|a| post_command(a.hwnd, if key_down(VK_SHIFT) { ID_SAVE_AS } else { ID_SAVE }));
-                return LRESULT(0);
-            }
-            if matches!(vk, VK_RETURN | VK_ESCAPE | VK_TAB) {
-                with(|a| {
-                    if id == ID_NAMEBOX {
-                        if vk == VK_RETURN {
-                            let target = window_text(a.namebox);
-                            if !a.commit() {
-                                let _ = SetFocus(if a.bar_editing { a.bar } else { a.editor });
-                                return;
-                            }
-                            a.goto(&target);
-                        }
-                        let _ = SetFocus(a.editor);
-                        a.refresh(false);
-                    } else if id == ID_FONTBOX || id == ID_SIZEBOX {
-                        let _ = SetFocus(a.editor);
-                        if vk != VK_ESCAPE {
-                            let text = window_text(hwnd);
-                            let r = if id == ID_FONTBOX { a.apply_font_name(&text) } else { a.apply_font_size(&text) };
-                            a.done(r, "");
-                        } else {
-                            a.refresh(false);
-                        }
-                    } else if vk == VK_ESCAPE {
-                        a.cancel_edit();
-                    } else if a.mode != Mode::Ready && a.commit() {
-                        let step = if key_down(VK_SHIFT) { -1 } else { 1 };
-                        if vk == VK_RETURN {
-                            a.view.step_within(step, 0);
-                        } else {
-                            a.view.step_within(0, step);
-                        }
-                        a.refresh(true);
-                    } else if a.mode == Mode::Ready {
-                        let _ = SetFocus(a.editor);
-                    }
-                });
-                return LRESULT(0);
-            }
-        }
-        WM_SYSKEYDOWN if id == ID_BAR && wp.0 == VK_RETURN.0 as usize => {
-            with(|a| a.edit_key(VK_RETURN));
+        WM_KEYDOWN if matches!(VIRTUAL_KEY(wp.0 as u16), VK_RETURN | VK_ESCAPE | VK_TAB) => {
+            with(|a| {
+                let target = window_text(a.namebox);
+                a.focus_home();
+                if wp.0 == VK_RETURN.0 as usize && a.commit() {
+                    a.goto(&target);
+                }
+                a.refresh(false);
+            });
             return LRESULT(0);
         }
-        WM_CHAR if matches!(wp.0 as u32, 0x0D | 0x09 | 0x1B | 0x13) => return LRESULT(0),
-        WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
+        WM_KILLFOCUS => {
+            with(|a| {
+                a.name_editing = false;
+                a.place_fields();
+                a.refresh(false);
+            });
+        }
+        WM_CHAR if matches!(wp.0 as u32, 0x0D | 0x09 | 0x1B) => return LRESULT(0),
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
@@ -3424,9 +3573,72 @@ fn smoke_workspace(a: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens a part of the screen for `--snapshot --show=<part>`; `text` is typed into it.
+fn show_part(a: &mut App, part: &str, text: Option<&str>) -> Result<(), String> {
+    use pop::Kind;
+    a.chart_sel = None;
+    let list = match part {
+        "palette" => Some((Kind::Palette, ID_PALETTE)),
+        "functions" => Some((Kind::Functions, ID_FUNCTIONS)),
+        "names" => Some((Kind::Names, ID_NAME_LIST)),
+        "sheets" => Some((Kind::Sheets, ID_SHEET_LIST)),
+        "fonts" => Some((Kind::Fonts, ID_FONT_NAME)),
+        "sizes" => Some((Kind::Sizes, ID_FONT_SIZE)),
+        "fill" => Some((Kind::Colors { fill: true }, ID_FILL_COLOR)),
+        "font-color" => Some((Kind::Colors { fill: false }, ID_FONT_COLOR)),
+        "filter" => Some((Kind::Filter(0), 0)),
+        _ => None,
+    };
+    if let Some((kind, id)) = list {
+        if let Kind::Filter(col) = kind {
+            if a.view.look().filter.is_none() {
+                let _ = a.view.toggle_filter();
+            }
+            // the buttons are only known once they are drawn
+            let _ = a.paint();
+            let row = a.view.look().filter.as_ref().map_or(0, |f| f.header_row);
+            a.open_filter_at(CellCoord::new(row, col));
+        } else {
+            a.anchor = a.ui.hits.borrow().iter().find(|h| h.1 == inspect::Hit::Cmd(id)).map(|h| h.0);
+        }
+        pop::open(a, kind, id);
+        if let Some(t) = text {
+            sys::set_window_text(a.pop_edit, t);
+            pop::changed(a);
+        }
+        return Ok(());
+    }
+    match part {
+        "find" | "replace" => {
+            findbar::open(a, part == "replace");
+            sys::set_window_text(a.find_edit, text.unwrap_or("0"));
+            findbar::changed(a);
+        }
+        "start" => start::toggle(a),
+        "edit" | "bar" => {
+            let text = text.unwrap_or("=SUMIF(B2:B5, ");
+            if !a.begin_formula(text, text.chars().count()) {
+                return Err(a.status.clone());
+            }
+            if part == "bar" {
+                a.edit_in_bar(None);
+            }
+            assist::update(a);
+        }
+        "tip" => {
+            let b = a.ui.hits.borrow().iter().find(|h| h.1 == inspect::Hit::Cmd(ID_MERGE)).map(|h| h.0).ok_or("no such button")?;
+            a.hover_at((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            a.show_tip();
+        }
+        _ => return Err(format!("unknown part '{part}'")),
+    }
+    Ok(())
+}
+
 fn run_app() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // --snapshot <file.png> [workbook.aegis] [--sheet <name>] [--dark]: offscreen PNG render, no window shown
+    // --snapshot <file.png> [workbook.aegis] [--sheet <name>] [--dark] [--width=N] [--tab=N] [--fold]
+    // [--select=A1:C5] [--show=<part>] [--type=<text>]: offscreen PNG render, no window shown
     let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let snap_sheet = args.iter().position(|a| a == "--sheet").and_then(|i| args.get(i + 1)).cloned();
     let snap_dark = args.iter().any(|a| a == "--dark");
@@ -3479,12 +3691,28 @@ fn run_app() -> i32 {
                             a.layout();
                         }
                         a.gfx.draw_to_bitmap(rc.right as u32, rc.bottom as u32).map_err(|e| e.to_string())?;
+                        let option = |name: &str| args.iter().find_map(|arg| arg.strip_prefix(name));
+                        if let Some(tab) = option("--tab=").and_then(|t| ribbon::TABS.get(t.parse::<usize>().ok()?)) {
+                            a.tab = tab.0;
+                        }
+                        a.settings.ribbon_folded = args.iter().any(|arg| arg == "--fold");
+                        if let Some(cells) = option("--select=") {
+                            a.goto(cells);
+                        }
                         a.layout();
                         a.paint().map_err(|e| e.to_string())?;
+                        if let Some(part) = option("--show=") {
+                            show_part(a, part, option("--type="))?;
+                            a.layout();
+                            a.paint().map_err(|e| e.to_string())?;
+                        }
                         return a.gfx.save_png(png).map_err(|e| e.to_string());
                     }
                     smoke_workspace(a)?;
-                    smoke_scene(a)
+                    smoke_scene(a)?;
+                    pop::smoke(a)?;
+                    findbar::smoke(a)?;
+                    frame::smoke(a)
                 });
                 let r = match r {
                     Some(Ok(())) if snapshot.is_none() => Some(notice::smoke(hwnd).and_then(|()| extra::smoke_live(hwnd))),
@@ -3504,7 +3732,14 @@ fn run_app() -> i32 {
             }
             match file {
                 Some(f) => open_path(hwnd, &f),
-                None => offer_recovery(hwnd),
+                None => {
+                    offer_recovery(hwnd);
+                    with(|a| {
+                        if a.settings.start_screen && !a.view.modified {
+                            start::toggle(a);
+                        }
+                    });
+                }
             }
             if with(|a| a.settings.auto_update) == Some(true) {
                 start_update_check(hwnd, false, true);
@@ -3513,6 +3748,11 @@ fn run_app() -> i32 {
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if console::pre_translate(&msg) {
+                        continue;
+                    }
+                    // Alt with a letter opens a menu from anywhere in the window
+                    if msg.message == WM_SYSKEYDOWN && GetAncestor(msg.hwnd, GA_ROOT) == hwnd && with(|a| frame::alt_key(a, msg.wParam.0 as u16)) == Some(true)
+                    {
                         continue;
                     }
                     let _ = TranslateMessage(&msg);
@@ -3546,7 +3786,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         };
         RegisterClassExW(&wc);
         let settings = if smoke { Settings::default() } else { Settings::load() };
-        let (menu, recent_menu) = build_menu(&settings.packages)?;
+        theme::set(settings.dark);
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             class,
@@ -3557,7 +3797,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             1280,
             800,
             None,
-            menu,
+            None,
             inst,
             None,
         )?;
@@ -3574,27 +3814,20 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
         // the cell editor and the formula bar take Alt+Enter line breaks
         let ml = WINDOW_STYLE((ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL) as u32);
         let editor = child(w!("EDIT"), WINDOW_EX_STYLE(0), ml, ID_EDITOR)?;
-        let bar = child(w!("EDIT"), WS_EX_CLIENTEDGE, ml, ID_BAR)?;
-        let namebox = child(w!("EDIT"), WS_EX_CLIENTEDGE, es, ID_NAMEBOX)?;
-        let vscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_VERT as u32), ID_VSCROLL)?;
-        let hscroll = child(w!("SCROLLBAR"), WINDOW_EX_STYLE(0), WINDOW_STYLE(SBS_HORZ as u32), ID_HSCROLL)?;
-        let cs = WINDOW_STYLE((CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32) | WS_VSCROLL;
-        let fontbox = child(w!("COMBOBOX"), WINDOW_EX_STYLE(0), cs, ID_FONTBOX)?;
-        let sizebox = child(w!("COMBOBOX"), WINDOW_EX_STYLE(0), cs, ID_SIZEBOX)?;
-        for f in sys::font_families() {
-            sys::combo_add(fontbox, &f);
-        }
-        for s in FONT_SIZES {
-            sys::combo_add(sizebox, s);
-        }
-        for (combo, id) in [(fontbox, ID_FONTBOX), (sizebox, ID_SIZEBOX)] {
-            if let Ok(edit) = GetWindow(combo, GW_CHILD) {
-                let _ = SetWindowSubclass(edit, Some(field_proc), id, 0);
-            }
-        }
+        let bar = child(w!("EDIT"), WINDOW_EX_STYLE(0), ml, ID_BAR)?;
+        let namebox = child(w!("EDIT"), WINDOW_EX_STYLE(0), es, ID_NAMEBOX)?;
+        let pop_edit = child(w!("EDIT"), WINDOW_EX_STYLE(0), es, ID_POP_EDIT)?;
+        let find_edit = child(w!("EDIT"), WINDOW_EX_STYLE(0), es, ID_FIND_EDIT)?;
+        let with_edit = child(w!("EDIT"), WINDOW_EX_STYLE(0), es, ID_WITH_EDIT)?;
+        theme::placeholder(find_edit, "찾을 내용");
+        theme::placeholder(with_edit, "바꿀 내용");
+        theme::apply(hwnd);
         let _ = SetWindowSubclass(editor, Some(editor_proc), ID_EDITOR, 0);
-        let _ = SetWindowSubclass(bar, Some(field_proc), ID_BAR, 0);
-        let _ = SetWindowSubclass(namebox, Some(field_proc), ID_NAMEBOX, 0);
+        let _ = SetWindowSubclass(bar, Some(editor_proc), ID_BAR, 0);
+        let _ = SetWindowSubclass(namebox, Some(name_proc), ID_NAMEBOX, 0);
+        let _ = SetWindowSubclass(pop_edit, Some(pop::edit_proc), ID_POP_EDIT, 0);
+        let _ = SetWindowSubclass(find_edit, Some(findbar::edit_proc), ID_FIND_EDIT, 0);
+        let _ = SetWindowSubclass(with_edit, Some(findbar::edit_proc), ID_WITH_EDIT, 1);
         DragAcceptFiles(hwnd, true);
 
         let mut wb = Workbook::new();
@@ -3611,16 +3844,15 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             editor,
             bar,
             namebox,
-            vscroll,
-            hscroll,
-            fontbox,
-            sizebox,
-            recent_menu,
+            pop_edit,
+            find_edit,
+            with_edit,
             gfx,
             view,
             ks: KeyStore::new(),
             mode: Mode::Ready,
             bar_editing: false,
+            name_editing: false,
             status: String::new(),
             status_err: false,
             dpi,
@@ -3628,12 +3860,20 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             editor_font: HFONT::default(),
             drag: Drag::None,
             drag_delta: (0.0, 0.0),
-            pal: if settings.dark { gfx::DARK } else { gfx::LIGHT },
+            pal: theme::palette(settings.dark),
             settings,
             smoke,
-            tabs: Vec::new(),
-            plus_tab: (0.0, 0.0),
-            hover_tool: None,
+            tab: ribbon::Tab::Home,
+            hover: None,
+            tip: None,
+            pop: None,
+            anchor: None,
+            find: None,
+            start: None,
+            fonts: Vec::new(),
+            recent_colors: Vec::new(),
+            recent_commands: Vec::new(),
+            stats: Default::default(),
             chart_sel: None,
             fill_to: None,
             find_text: String::new(),

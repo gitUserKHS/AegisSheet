@@ -10,7 +10,7 @@ use aegis_core::formula::rewrite::translate;
 use aegis_core::pivot::{PivotOp, PivotTable};
 use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look};
 use aegis_core::value::{col_name, format_roundtrip};
-use aegis_core::{CellCoord, Value, Workbook};
+use aegis_core::{CellCoord, Sheet, Value, Workbook};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const RELS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -345,10 +345,12 @@ pub(crate) fn notes_vml(notes: &BTreeMap<CellCoord, String>, n: usize) -> String
 
 // ---- charts ------------------------------------------------------------------------------------
 
-/// The chartSpace part of one chart; `value` reads the chart's sheet.
-pub(crate) fn chart_xml(ch: &Chart, sheet: &str, value: &dyn Fn(CellCoord) -> Value) -> String {
-    let (header, cat_col) = Look::chart_shape(ch, value);
-    let data = Look::chart_data(ch, value);
+/// The chartSpace part of one chart of `sh`.
+pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet) -> String {
+    let named = sh.titled_by_names(ch.data.r0, ch.data.c0, ch.data.c1);
+    let (header, cat_col) = Look::chart_shape(ch, named, &|at| sh.value(at));
+    let data = sh.chart_data(ch);
+    let sheet = sh.name.as_str();
     let a = ch.data;
     let (r0, c0) = (a.r0, a.c0);
     let first = r0 + header as u64;
@@ -700,6 +702,10 @@ impl PivotParts {
         if (a.col..=b.col).any(|c| src.is_encrypted(c)) {
             return Err(format!("pivot '{}' reads an encrypted column and was written as values", p.name));
         }
+        if p.names_as_titles {
+            // only when the names were not written as a row: Excel needs one
+            return Err(format!("pivot '{}' has no title row to read and was written as values", p.name));
+        }
         let n = self.count + 1;
         let width = (b.col - a.col + 1) as usize;
         let mut lookup: Vec<HashMap<String, usize>> = vec![HashMap::new(); width];
@@ -898,7 +904,17 @@ pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<PivotTable>, St
     if !supported || out.c1 != out.c0 + 1 || src.r1 <= src.r0 || !(0..=width).contains(g) || !(0..=width).contains(v) {
         return Ok(None);
     }
-    Ok(Some(PivotTable { name, source_sheet: sheet, source: src, output: out, group_col: src.c0 + *g as u32, value_col: src.c0 + *v as u32, op, caption }))
+    Ok(Some(PivotTable {
+        name,
+        source_sheet: sheet,
+        source: src,
+        names_as_titles: false,
+        output: out,
+        group_col: src.c0 + *g as u32,
+        value_col: src.c0 + *v as u32,
+        op,
+        caption,
+    }))
 }
 
 #[cfg(test)]
@@ -942,16 +958,18 @@ mod tests {
     fn chart_parts_read_back() {
         let mut ch = Chart::new(ChartKind::StackedColumn, Area::new(CellCoord::new(0, 0), CellCoord::new(3, 2)), CellCoord::new(5, 4));
         ch.title = "매출".into();
-        let value = |at: CellCoord| -> Value {
-            if at.row == 0 {
-                Value::text(["월", "A", "B"][at.col as usize])
-            } else if at.col == 0 {
-                Value::text(format!("{}월", at.row))
+        let mut sh = Sheet::new("Sales's");
+        for (row, col) in (0..4u64).flat_map(|r| (0..3u32).map(move |c| (r, c))) {
+            let v = if row == 0 {
+                Value::text(["월", "A", "B"][col as usize])
+            } else if col == 0 {
+                Value::text(format!("{row}월"))
             } else {
-                Value::num((at.row * 10 + at.col as u64) as f64)
-            }
-        };
-        let x = chart_xml(&ch, "Sales's", &value);
+                Value::num((row * 10 + col as u64) as f64)
+            };
+            sh.put_value(CellCoord::new(row, col), v.display(), v);
+        }
+        let x = chart_xml(&ch, &sh);
         assert!(x.contains("&apos;Sales&apos;&apos;s&apos;!$B$2:$B$4") || x.contains("'Sales''s'!$B$2:$B$4"), "{x}");
         let back = parse_chart(&x).unwrap().unwrap();
         assert_eq!(back.kind, ChartKind::StackedColumn);

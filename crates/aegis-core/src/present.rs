@@ -430,6 +430,9 @@ pub struct FilterClause {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct AutoFilter {
     pub header_row: u64,
+    /// The titles are the names of the columns, so no row holds them and row 0 is a record like
+    /// any other (`header_row` stays 0, which is all that older versions read)
+    pub names_as_titles: bool,
     pub c0: u32,
     pub c1: u32,
     /// column -> COUNTIF criterion
@@ -440,8 +443,13 @@ pub struct AutoFilter {
 }
 
 impl AutoFilter {
+    /// The first row the filter can hide.
+    pub fn first_row(&self) -> u64 {
+        self.header_row + u64::from(!self.names_as_titles)
+    }
+
     pub(crate) fn hides_row(&self, row: u64, value: &dyn Fn(CellCoord) -> Value) -> bool {
-        row > self.header_row && self.criteria.keys().chain(self.values.keys()).any(|&c| !self.keeps(c, &value(CellCoord::new(row, c))))
+        row >= self.first_row() && self.criteria.keys().chain(self.values.keys()).any(|&c| !self.keeps(c, &value(CellCoord::new(row, c))))
     }
 
     fn keeps(&self, col: u32, v: &Value) -> bool {
@@ -683,7 +691,7 @@ impl Look {
         if f.criteria.is_empty() && f.values.is_empty() {
             return out;
         }
-        for r in f.header_row + 1..=last_row {
+        for r in f.first_row()..=last_row {
             if f.hides_row(r, value) {
                 out.insert(r);
             }
@@ -784,10 +792,11 @@ impl Look {
     }
 
     /// Whether a chart's block has a header row (series names) and a first column of categories.
-    pub fn chart_shape(chart: &Chart, value: &dyn Fn(CellCoord) -> Value) -> (bool, bool) {
+    /// `named`: the titles are the names of the columns (`Sheet::titled_by_names`), so it has none.
+    pub fn chart_shape(chart: &Chart, named: bool, value: &dyn Fn(CellCoord) -> Value) -> (bool, bool) {
         let a = chart.data;
         let is_label = |v: &Value| matches!(v, Value::Text(_) | Value::Date(_));
-        let header = a.r1 > a.r0 && (a.c0..=a.c1).any(|c| is_label(&value(CellCoord::new(a.r0, c))));
+        let header = !named && a.r1 > a.r0 && (a.c0..=a.c1).any(|c| is_label(&value(CellCoord::new(a.r0, c))));
         let body0 = if header { a.r0 + 1 } else { a.r0 };
         // an XY chart always takes its x values from the first column
         let cat_col = a.c1 > a.c0 && (chart.kind.is_xy() || (body0..=a.r1).any(|r| is_label(&value(CellCoord::new(r, a.c0)))));
@@ -795,10 +804,15 @@ impl Look {
     }
 
     /// Values a chart plots: an optional header row (series names) and first column (categories);
-    /// every other column (or row, when switched) is one series.
-    pub fn chart_data(chart: &Chart, value: &dyn Fn(CellCoord) -> Value) -> ChartData {
+    /// every other column (or row, when switched) is one series. `names` gives the names of the
+    /// columns when those are the titles.
+    pub fn chart_data(chart: &Chart, names: Option<&dyn Fn(u32) -> String>, value: &dyn Fn(CellCoord) -> Value) -> ChartData {
         let a = chart.data;
-        let (header, cat_col) = Look::chart_shape(chart, value);
+        let (header, cat_col) = Look::chart_shape(chart, names.is_some(), value);
+        let title = |c: u32| match names {
+            Some(name) => Some(name(c)),
+            None => header.then(|| value(CellCoord::new(a.r0, c)).display()),
+        };
         let body0 = if header { a.r0 + 1 } else { a.r0 };
         let v0 = if cat_col { a.c0 + 1 } else { a.c0 };
         let rows: Vec<u64> = (body0..=a.r1.min(body0 + 10_000)).collect();
@@ -814,17 +828,12 @@ impl Look {
         if !chart.switch_rc || chart.kind.is_xy() {
             d.categories = rows.iter().map(|&r| if cat_col { value(CellCoord::new(r, a.c0)).display() } else { (r - body0 + 1).to_string() }).collect();
             for (i, &c) in cols.iter().enumerate() {
-                let name = chart.series_names.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                    if header {
-                        value(CellCoord::new(a.r0, c)).display()
-                    } else {
-                        format!("Series {}", i + 1)
-                    }
-                });
+                let own = chart.series_names.get(i).cloned().filter(|s| !s.is_empty());
+                let name = own.or_else(|| title(c)).unwrap_or_else(|| format!("Series {}", i + 1));
                 d.series.push((name, rows.iter().map(|&r| num(CellCoord::new(r, c))).collect()));
             }
         } else {
-            d.categories = cols.iter().map(|&c| if header { value(CellCoord::new(a.r0, c)).display() } else { (c - v0 + 1).to_string() }).collect();
+            d.categories = cols.iter().map(|&c| title(c).unwrap_or_else(|| (c - v0 + 1).to_string())).collect();
             for (i, &r) in rows.iter().enumerate() {
                 let name = chart.series_names.get(i).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| {
                     if cat_col {
@@ -889,6 +898,8 @@ impl Look {
         });
         if let Some(f) = &mut self.filter {
             let keep = match axis {
+                // no row holds the titles: rows come and go below them
+                Axis::Rows if f.names_as_titles => true,
                 Axis::Rows => match shift_line(f.header_row, at, count, LAST_ROW) {
                     Some(h) => {
                         f.header_row = h;
@@ -1027,6 +1038,7 @@ impl Look {
                 let num = |k: &str| v.get(k).and_then(Json::as_i64).unwrap_or(0).max(0);
                 let mut f = AutoFilter {
                     header_row: num("header_row") as u64,
+                    names_as_titles: v.get("names_as_titles").and_then(Json::as_bool).unwrap_or(false),
                     c0: num("c0").min(LAST_COL as i64) as u32,
                     c1: num("c1").min(LAST_COL as i64) as u32,
                     ..Default::default()
@@ -1155,6 +1167,9 @@ impl Look {
         if let Some(f) = &self.filter {
             let mut o = Json::obj();
             o.set("header_row", Json::Int(f.header_row as i64));
+            if f.names_as_titles {
+                o.set("names_as_titles", Json::Bool(true));
+            }
             o.set("c0", Json::Int(f.c0 as i64));
             o.set("c1", Json::Int(f.c1 as i64));
             let cols: BTreeSet<u32> = f.criteria.keys().chain(f.values.keys()).copied().collect();
@@ -1288,6 +1303,18 @@ mod tests {
         let hidden = look.filtered_rows(3, &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty));
         assert_eq!(hidden.into_iter().collect::<Vec<_>>(), vec![1, 3]);
 
+        // titles in the column names: the first row is filtered too, and stays so when rows move
+        let f = look.filter.as_mut().unwrap();
+        f.names_as_titles = true;
+        let hidden = look.filtered_rows(3, &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty));
+        assert_eq!(hidden.into_iter().collect::<Vec<_>>(), vec![0, 1, 3]);
+        let mut moved = look.clone();
+        moved.shift(Axis::Rows, 0, 1);
+        moved.shift(Axis::Rows, 0, -1);
+        assert_eq!(moved.filter, look.filter);
+        let mut extras: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+        assert_eq!(Look::take_from(&mut extras).filter, look.filter);
+
         look.cond_rules.push(CondRule {
             kind: CondKind::ColorScale,
             ..CondRule::highlight(Area::new(at("A2"), at("A4")), "", CellStyle { fill_color: Some(0x0000FF), ..Default::default() })
@@ -1305,8 +1332,17 @@ mod tests {
             crate::value::parse_input(s)
         };
         let ch = Chart::new(ChartKind::Column, Area::new(at("A1"), at("C3")), at("E1"));
-        let d = Look::chart_data(&ch, &value);
+        let d = Look::chart_data(&ch, None, &value);
         assert_eq!(d.categories, vec!["North", "South"]);
         assert_eq!(d.series[1], ("Feb".to_string(), vec![Some(20.0), Some(7.0)]));
+        // titles in the names of the columns: the first row is a point like the others
+        let mut ch = Chart::new(ChartKind::Column, Area::new(at("A2"), at("C3")), at("E1"));
+        let names = |c: u32| ["지역", "1월", "2월"][c as usize].to_string();
+        let d = Look::chart_data(&ch, Some(&names), &value);
+        assert_eq!(d.categories, vec!["North", "South"]);
+        assert_eq!(d.series[1], ("2월".to_string(), vec![Some(20.0), Some(7.0)]));
+        ch.switch_rc = true;
+        let d = Look::chart_data(&ch, Some(&names), &value);
+        assert_eq!((d.categories, d.series.len()), (vec!["1월".to_string(), "2월".to_string()], 2));
     }
 }

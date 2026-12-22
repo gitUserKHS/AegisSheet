@@ -53,6 +53,41 @@ impl Workbook {
         self.shift_lines(sheet, Axis::Cols, at as u64, -(count as i64))
     }
 
+    /// Inserts an empty first row for the titles of a sheet whose titles are the names of its
+    /// columns (the caller writes them); its filter, pivot tables and charts take them from there.
+    pub fn insert_title_row(&mut self, sheet: &str) -> Result<(), String> {
+        self.insert_rows(sheet, 0, 1)?;
+        self.set_names_as_titles(sheet, false);
+        Ok(())
+    }
+
+    /// Deletes the first row of a sheet, whose titles become the names of the columns (the caller
+    /// sets them); its filter and pivot tables take them from there.
+    pub fn delete_title_row(&mut self, sheet: &str) -> Result<(), String> {
+        self.set_names_as_titles(sheet, true);
+        self.delete_rows(sheet, 0, 1).inspect_err(|_| self.set_names_as_titles(sheet, false))
+    }
+
+    /// Says where the filter and the pivot tables over `sheet` that start at its top find their titles.
+    fn set_names_as_titles(&mut self, sheet: &str, on: bool) {
+        for sh in &mut self.sheets {
+            if sh.name.eq_ignore_ascii_case(sheet) {
+                if let Some(f) = sh.look.filter.as_mut().filter(|f| f.header_row == 0) {
+                    f.names_as_titles = on;
+                }
+            }
+            let mut list = pivot::pivots(sh);
+            let mut changed = false;
+            for p in list.iter_mut().filter(|p| p.source.r0 == 0 && p.names_as_titles != on && p.source_sheet.eq_ignore_ascii_case(sheet)) {
+                p.names_as_titles = on;
+                changed = true;
+            }
+            if changed {
+                pivot::set_pivots(sh, &list);
+            }
+        }
+    }
+
     fn shift_lines(&mut self, sheet: &str, axis: Axis, at: u64, count: i64) -> Result<(), String> {
         let si = self.sheet_index(sheet).ok_or_else(|| format!("Sheet not found: {sheet}"))?;
         let n = count.unsigned_abs();
@@ -76,12 +111,21 @@ impl Workbook {
         }
         self.check_pivots(&target, axis, at, count)?;
         self.shift_pivots(&target, axis, at, count);
+        // no row holds the titles: a row on top is a record like the others, also for charts
+        let on_top = axis == Axis::Rows && at == 0 && count > 0 && self.sheets[si].names_are_titles();
+        let from_top: Vec<bool> = self.sheets[si].look.charts.iter().map(|c| on_top && c.data.r0 == 0).collect();
         let move_coord = |c: CellCoord| crate::present::shift_coord(c, axis, at, count);
         let sh = &mut self.sheets[si];
         sh.cells = std::mem::take(&mut sh.cells).into_iter().filter_map(|(k, v)| Some((move_coord(k)?, v))).collect();
         sh.blobs = std::mem::take(&mut sh.blobs).into_iter().filter_map(|(k, v)| Some((move_coord(k)?, v))).collect();
         sh.ghosts.clear();
         sh.look.shift(axis, at, count);
+        if on_top {
+            // inserting removes no chart, so they are still in the same order
+            for (ch, _) in sh.look.charts.iter_mut().zip(from_top).filter(|x| x.1) {
+                ch.data.r0 = 0;
+            }
+        }
         match axis {
             Axis::Rows => {
                 if at < sh.frozen_rows {
@@ -134,7 +178,8 @@ impl Workbook {
                 if !insert && p.source_sheet.eq_ignore_ascii_case(target) {
                     let gone = |line: u64| line >= at && line < at + n;
                     let needed = match axis {
-                        Axis::Rows => gone(p.source.r0) || (p.source.r1 - p.source.r0 == 1 && gone(p.source.r1)),
+                        // the title row, or every record
+                        Axis::Rows => (!p.names_as_titles && gone(p.source.r0)) || (at <= p.first_row() && at + n > p.source.r1),
                         Axis::Cols => gone(p.group_col as u64) || gone(p.value_col as u64),
                     };
                     if needed {
@@ -155,8 +200,12 @@ impl Workbook {
             let mut changed = false;
             for p in &mut list {
                 if p.source_sheet.eq_ignore_ascii_case(target) {
+                    let on_top = p.names_as_titles && p.source.r0 == 0 && axis == Axis::Rows && at == 0 && count > 0;
                     if let Some(a) = p.source.shifted(axis, at, count) {
                         p.source = a;
+                    }
+                    if on_top {
+                        p.source.r0 = 0;
                     }
                     if axis == Axis::Cols {
                         for c in [&mut p.group_col, &mut p.value_col] {

@@ -116,7 +116,11 @@ pub fn group_report(hwnd: HWND) {
     let Some((sheet, headers, font, scale)) = with(|a| {
         let sh = a.view.sheet();
         let (_, cols) = sh.used_size();
-        let headers: Vec<String> = (0..cols).map(|c| sh.value(CellCoord::new(0, c)).display()).filter(|h| !h.is_empty()).collect();
+        let headers: Vec<String> = if sh.names_are_titles() {
+            (0..cols).map(|c| sh.column_title(c)).collect()
+        } else {
+            (0..cols).map(|c| sh.value(CellCoord::new(0, c)).display()).filter(|h| !h.is_empty()).collect()
+        };
         (a.view.sheet_name(), headers, a.font, a.scale())
     }) else {
         return;

@@ -80,8 +80,12 @@ impl<'a> Host<'a> {
         }
     }
 
-    pub fn schema_header(&self, sheet: &str) -> Option<Vec<String>> {
-        self.workbook?.sheet(sheet)?.schema_header()
+    /// The titles of a sheet, or of a block of it, that are only the names of its columns.
+    pub fn schema_header(&self, sheet: &str, address: Option<&str>) -> Option<Vec<String>> {
+        let s = self.workbook?.sheet(sheet)?;
+        let Some(address) = address else { return s.schema_header() };
+        let a = parse_area(address, s.used_size()).ok()?;
+        s.titled_by_names(a.r0, a.c0, a.c1).then(|| (a.c0..=a.c1).map(|c| s.column_title(c)).collect())
     }
 
     pub fn read_block(&self, sheet: &str, address: Option<&str>) -> Result<Block, String> {

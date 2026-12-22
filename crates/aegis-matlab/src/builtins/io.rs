@@ -147,17 +147,17 @@ fn read_cell(b: &Block) -> MValue {
     MValue::Cell(CellArray { rows: b.rows, cols: b.cols, data })
 }
 
-/// A whole sheet whose column names are only in the column settings (a CSV import) gets them as
-/// the header row `readtable` expects.
+/// A sheet or a block of it whose column names are only in the column settings (a CSV import) gets
+/// them as the header row `readtable` expects.
 fn add_schema_header(it: &Interp, args: &[MValue], b: &mut Block) {
     let Some(name) = args.first().and_then(|a| a.to_text().ok()) else { return };
-    let (sheet, address) = it.host.split_reference(&name);
-    let ranged = address.is_some() || option(args, 1, "Range").is_ok_and(|r| r.is_some());
-    let sheet = option(args, 1, "Sheet").ok().flatten().unwrap_or(sheet);
-    if ranged || is_file(&name) {
+    if is_file(&name) {
         return;
     }
-    if let Some(names) = it.host.schema_header(&sheet) {
+    let (sheet, address) = it.host.split_reference(&name);
+    let address = option(args, 1, "Range").ok().flatten().or(address);
+    let sheet = option(args, 1, "Sheet").ok().flatten().unwrap_or(sheet);
+    if let Some(names) = it.host.schema_header(&sheet, address.as_deref()) {
         if names.len() == b.cols {
             b.values.splice(0..0, names.into_iter().map(Value::text));
             b.rows += 1;

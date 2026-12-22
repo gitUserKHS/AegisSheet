@@ -524,6 +524,8 @@ pub fn detect(text: &str) -> Option<PiiKind> {
 /// Scans the plaintext, non-formula columns of a sheet.
 pub fn scan_sheet(wb: &Workbook, sheet: &str, opts: &ScanOptions) -> Vec<ColumnFinding> {
     let Some(sh) = wb.sheet(sheet) else { return Vec::new() };
+    // the titles may be the names of the columns: row 0 is a record then
+    let header_row = opts.skip_header_row && !sh.names_are_titles();
     // col -> rows in order
     let mut by_col: BTreeMap<u32, Vec<(u64, &aegis_core::workbook::Cell)>> = BTreeMap::new();
     for (at, c) in sh.cells() {
@@ -563,7 +565,7 @@ pub fn scan_sheet(wb: &Workbook, sheet: &str, opts: &ScanOptions) -> Vec<ColumnF
             continue;
         }
         let high = opts.always_flag_high_risk && counts.keys().any(|k| k.high_risk());
-        let denom = if opts.skip_header_row && row0 && !row0_hit && scanned >= 2 { scanned - 1 } else { scanned };
+        let denom = if header_row && row0 && !row0_hit && scanned >= 2 { scanned - 1 } else { scanned };
         let ratio = matched as f64 / denom as f64;
         if ratio + 1e-12 < opts.match_threshold && !high {
             continue;
@@ -623,5 +625,16 @@ mod tests {
         assert_eq!(f[0].dominant, PiiKind::Email);
         assert!((f[0].ratio - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(f[1].dominant, PiiKind::CreditCard, "one card number is enough");
+    }
+
+    #[test]
+    fn titles_in_the_column_names_leave_the_first_row_a_record() {
+        let mut wb = Workbook::new();
+        for (i, t) in ["nobody", "a1@corp.com", "b2@corp.com", "c3@corp.com"].iter().enumerate() {
+            wb.set("Sheet1", aegis_core::CellCoord::new(i as u64, 0), t).unwrap();
+        }
+        assert_eq!(scan_sheet(&wb, "Sheet1", &ScanOptions::default())[0].scanned, 3);
+        wb.sheet_mut("Sheet1").unwrap().column_mut(0).name = "메일".into();
+        assert_eq!(scan_sheet(&wb, "Sheet1", &ScanOptions::default())[0].scanned, 4);
     }
 }

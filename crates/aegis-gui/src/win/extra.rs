@@ -247,27 +247,43 @@ fn parse_column_settings(text: &str) -> Result<(StrongType, Option<Unit>, Contra
 
 /// Shortcut list for Help.
 const KEYS: &str = "\
+Ctrl+Shift+P / Alt+Q\t명령, 함수, 시트, 최근 문서 찾기
 Ctrl+N / Ctrl+O / Ctrl+S\t새로 만들기 / 열기 / 저장
 Ctrl+Shift+S\t다른 이름으로 저장
 Ctrl+Z / Ctrl+Y\t실행 취소 / 다시 실행
 Ctrl+X / Ctrl+C / Ctrl+V\t잘라내기 / 복사 / 붙여넣기
 Ctrl+Shift+V\t값만 붙여넣기
 Ctrl+D / Ctrl+R\t아래로 / 오른쪽으로 채우기
-Ctrl+F / Ctrl+H / F3\t찾기 / 바꾸기 / 다음 찾기
-Ctrl+G\t이동
+Alt+=\t자동 합계
+Ctrl+; / Ctrl+Shift+;\t오늘 날짜 / 현재 시각 넣기
+Ctrl+F / Ctrl+H\t찾기 / 바꾸기
+F3\t다음 찾기
+Shift+F3\t함수 찾기
+Ctrl+G\t이동 (셀 주소나 이름)
 Ctrl+A\t모두 선택
+Shift+Space / Ctrl+Space\t행 전체 / 열 전체 선택
+Ctrl+Shift++ / Ctrl+-\t행·열 삽입 / 삭제
+Ctrl+9 / Ctrl+0\t행 / 열 숨기기 (Shift를 함께 누르면 다시 보이기)
 Ctrl+B / Ctrl+I / Ctrl+U\t굵게 / 기울임 / 밑줄
+Ctrl+1\t셀 서식
 Ctrl+Shift+> / <\t글꼴 크기 키우기 / 줄이기
 Ctrl+K\t링크
 Shift+F2\t메모
 Ctrl+Shift+L\t필터
+Alt+↓\t셀의 목록이나 그 열의 필터 열기
 F2\t셀 편집
+F4\t수식의 참조 고정 바꾸기 (A1, $A$1, A$1, $A1)
+Alt+Enter\t셀 안에서 줄 나누기
 F9\t다시 계산
 Shift+F11\t새 시트
 Ctrl+PgUp / PgDn\t이전 / 다음 시트
 Alt+← / Alt+→\t뒤로 / 앞으로 (앞서 보던 시트·위치, 마우스 뒤로·앞으로 단추도 됨)
 Ctrl+화살표\t데이터 끝으로 이동
-Ctrl+휠\t확대 / 축소";
+Ctrl+휠\t확대 / 축소
+Ctrl+Shift+I\t검사기 패널
+Ctrl+F1\t리본 접기 / 펴기
+Alt+F, E, V, I, O, M, D, R\t파일, 편집, 보기, 삽입, 서식, 수식, 데이터, 검토 메뉴
+Shift+F10\t셀 메뉴";
 
 /// Handles the commands of this module; false for any other id.
 pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
@@ -914,101 +930,111 @@ pub fn wants_ref(text: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Point {
     prefix: String,
+    /// what follows the reference in the formula
+    suffix: String,
     anchor: CellCoord,
     end: CellCoord,
 }
 
 impl Point {
+    fn reference(&self) -> String {
+        let (a, e) = (self.anchor, self.end);
+        if a == e {
+            return e.to_a1();
+        }
+        let (r0, r1, c0, c1) = (a.row.min(e.row), a.row.max(e.row), a.col.min(e.col), a.col.max(e.col));
+        format!("{}:{}", CellCoord::new(r0, c0).to_a1(), CellCoord::new(r1, c1).to_a1())
+    }
+
+    /// The formula still is what picking this reference made of it.
+    fn made(&self, text: &str) -> bool {
+        text.strip_prefix(&self.prefix).and_then(|t| t.strip_suffix(&self.suffix)).is_some_and(|r| r == self.reference())
+    }
+
     /// The cell the reference ends at.
     pub fn end(&self) -> CellCoord {
         self.end
     }
 }
 
-fn utf16_to_chars(text: &str, units: usize) -> usize {
-    let mut n = 0;
-    let mut used = 0;
-    for c in text.chars() {
-        if used >= units {
-            break;
-        }
-        used += c.len_utf16();
-        n += 1;
-    }
-    n
-}
-
-/// F4 in the cell editor.
+/// F4 while a formula is typed.
 pub fn f4(a: &mut App) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-    let text = super::window_text(a.editor);
-    let mut start = 0u32;
-    unsafe {
-        SendMessageW(a.editor, 0x00B0 /* EM_GETSEL */, WPARAM(&mut start as *mut u32 as usize), LPARAM(0));
-    }
-    let Some((new, caret)) = cycle_ref(&text, utf16_to_chars(&text, start as usize)) else { return false };
-    set_editor(a, &new, caret);
+    let (text, caret) = super::assist::caret(a);
+    let Some((new, caret)) = cycle_ref(&text, caret) else { return false };
+    set_editor_text(a, &new, caret);
     true
 }
 
-/// Replaces the editor text and puts the caret after `caret_chars` characters.
+/// Replaces the text being typed and puts the caret after `caret_chars` characters.
 pub fn set_editor_text(a: &mut App, text: &str, caret_chars: usize) {
-    set_editor(a, text, caret_chars);
-}
-
-fn set_editor(a: &mut App, text: &str, caret_chars: usize) {
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-    sys::set_window_text(a.editor, text);
-    sys::set_window_text(a.bar, text);
+    let edit = a.typing_in();
+    sys::set_window_text(edit, text);
     let n: usize = text.chars().take(caret_chars).map(char::len_utf16).sum();
     unsafe {
-        SendMessageW(a.editor, super::EM_SETSEL, WPARAM(n), LPARAM(n as isize));
+        SendMessageW(edit, super::EM_SETSEL, WPARAM(n), LPARAM(n as isize));
     }
     a.place_editor();
     a.invalidate();
 }
 
+/// Where a reference would go: the one being picked, or a new one at the caret.
+fn pointing(a: &App) -> Option<(Point, bool)> {
+    let (text, caret) = super::assist::caret(a);
+    if let Some(p) = a.point.as_ref().filter(|p| p.made(&text)) {
+        return Some((p.clone(), true));
+    }
+    let at = text.char_indices().nth(caret).map_or(text.len(), |c| c.0);
+    let (prefix, suffix) = text.split_at(at);
+    let cell = a.view.cursor;
+    // a name or number right after the caret would run into the reference
+    let free = suffix.chars().next().is_none_or(|c| !c.is_alphanumeric() && !"$'_".contains(c));
+    (wants_ref(prefix) && free).then(|| (Point { prefix: prefix.into(), suffix: suffix.into(), anchor: cell, end: cell }, false))
+}
+
+/// The range between the brackets of `=NAME(A1:A9)` is a reference being picked: the next click
+/// or arrow key replaces it.
+pub fn pick_argument(a: &mut App, function: &str) {
+    let (text, _) = super::assist::caret(a);
+    let prefix = format!("={function}(");
+    let Some(range) = text.strip_prefix(&prefix).and_then(|t| t.strip_suffix(')')) else { return };
+    let (from, to) = range.split_once(':').unwrap_or((range, range));
+    if let (Some(anchor), Some(end)) = (CellCoord::from_a1(from), CellCoord::from_a1(to)) {
+        a.point = Some(Point { prefix, suffix: ")".into(), anchor, end });
+    }
+}
+
 /// Arrow keys while a formula waits for a reference: pick a cell (Shift: a range) next to the
 /// active cell, as in Excel. False when the key should move out of the cell instead.
 pub fn point_key(a: &mut App, dr: i64, dc: i64, shift: bool) -> bool {
-    let text = super::window_text(a.editor);
-    let (prefix, anchor, end) = match &a.point {
-        Some(p) if text.starts_with(&p.prefix) => (p.prefix.clone(), p.anchor, p.end),
-        _ if wants_ref(&text) => (text.clone(), a.view.cursor, a.view.cursor),
-        _ => return false,
-    };
+    let Some((mut p, _)) = pointing(a) else { return false };
     let step = |v: u64, d: i64, max: u64| (v as i64 + d).clamp(0, max as i64 - 1) as u64;
-    let end = CellCoord::new(step(end.row, dr, crate::model::MAX_ROWS), step(end.col as u64, dc, crate::model::MAX_COLS as u64) as u32);
-    let anchor = if shift { anchor } else { end };
-    put_ref(a, prefix, anchor, end);
+    p.end = CellCoord::new(step(p.end.row, dr, crate::model::MAX_ROWS), step(p.end.col as u64, dc, crate::model::MAX_COLS as u64) as u32);
+    if !shift {
+        p.anchor = p.end;
+    }
+    put_ref(a, p);
     true
 }
 
 /// A click on a cell (`extend`: a drag or Shift+click) while a formula waits for a reference
 /// puts that cell or range into the formula, as in Excel.
 pub fn click_ref(a: &mut App, at: CellCoord, extend: bool) -> bool {
-    let text = super::window_text(a.editor);
-    let (prefix, anchor) = match &a.point {
-        Some(p) if text.starts_with(&p.prefix) => (p.prefix.clone(), if extend { p.anchor } else { at }),
-        _ if wants_ref(&text) => (text.clone(), at),
-        _ => return false,
-    };
-    put_ref(a, prefix, anchor, at);
+    let Some((mut p, picking)) = pointing(a) else { return false };
+    if !(extend && picking) {
+        p.anchor = at;
+    }
+    p.end = at;
+    put_ref(a, p);
     true
 }
 
-fn put_ref(a: &mut App, prefix: String, anchor: CellCoord, end: CellCoord) {
-    let r = if anchor == end {
-        end.to_a1()
-    } else {
-        let (r0, r1, c0, c1) = (anchor.row.min(end.row), anchor.row.max(end.row), anchor.col.min(end.col), anchor.col.max(end.col));
-        format!("{}:{}", CellCoord::new(r0, c0).to_a1(), CellCoord::new(r1, c1).to_a1())
-    };
-    let new = format!("{prefix}{r}");
-    let n = new.chars().count();
-    set_editor(a, &new, n);
+fn put_ref(a: &mut App, p: Point) {
+    let r = p.reference();
+    let caret = p.prefix.chars().count() + r.chars().count();
+    set_editor_text(a, &format!("{}{r}{}", p.prefix, p.suffix), caret);
     a.say(format!("참조: {r} (Shift+방향키나 끌기로 범위)"), false);
-    a.point = Some(Point { prefix, anchor, end });
+    a.point = Some(p);
 }
 
 #[cfg(test)]

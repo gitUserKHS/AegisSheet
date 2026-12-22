@@ -131,6 +131,9 @@ const ID_OK: usize = 1;
 const ID_CANCEL: usize = 2;
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(answer) = super::theme::dialog_message(hwnd, msg, wp) {
+        return answer;
+    }
     match msg {
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
@@ -193,6 +196,7 @@ pub fn prompt(owner: HWND, title: &str, label: &str, initial: &str, password: bo
         let edit = child(w!("EDIT"), initial, es, WS_EX_CLIENTEDGE, 14.0, 36.0, 376.0, 26.0, 100);
         child(w!("BUTTON"), "확인", WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), 214.0, 74.0, 84.0, 28.0, ID_OK);
         child(w!("BUTTON"), "취소", WS_TABSTOP, WINDOW_EX_STYLE(0), 306.0, 74.0, 84.0, 28.0, ID_CANCEL);
+        super::theme::apply(dlg);
         PROMPT.with(|p| *p.borrow_mut() = Some(Prompt { edit, result: None, done: false }));
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
@@ -271,33 +275,6 @@ pub fn font_families() -> Vec<String> {
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
     names
-}
-
-pub const CB_ADDSTRING: u32 = 0x0143;
-pub const CB_GETCURSEL: u32 = 0x0147;
-pub const CB_GETLBTEXT: u32 = 0x0148;
-pub const CB_GETLBTEXTLEN: u32 = 0x0149;
-pub const CBN_SELCHANGE: u32 = 1;
-
-pub fn combo_add(combo: HWND, item: &str) {
-    let w = wide(item);
-    unsafe {
-        SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
-    }
-}
-
-/// The text of the list item picked in a combo box.
-pub fn combo_selected(combo: HWND) -> Option<String> {
-    unsafe {
-        let i = SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-        if i < 0 {
-            return None;
-        }
-        let n = SendMessageW(combo, CB_GETLBTEXTLEN, WPARAM(i as usize), LPARAM(0)).0.max(0) as usize;
-        let mut buf = vec![0u16; n + 1];
-        SendMessageW(combo, CB_GETLBTEXT, WPARAM(i as usize), LPARAM(buf.as_mut_ptr() as isize));
-        Some(String::from_utf16_lossy(&buf[..n]))
-    }
 }
 
 // ---- clipboard ----------------------------------------------------------------------------------

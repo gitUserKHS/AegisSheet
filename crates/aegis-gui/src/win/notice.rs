@@ -205,10 +205,14 @@ unsafe fn populate(hwnd: HWND, dialog: &Dialog<'_>) -> windows::core::Result<HWN
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(answer) = super::theme::dialog_message(hwnd, msg, wp) {
+        return answer.0;
+    }
     if msg == WM_INITDIALOG {
         let dialog = &*(lp.0 as *const Dialog<'_>);
         match populate(hwnd, dialog) {
             Ok(button) if !dialog.hidden => {
+                super::theme::apply(hwnd);
                 SendMessageW(hwnd, WM_NEXTDLGCTL, WPARAM(button.0 as usize), LPARAM(1));
             }
             Err(_) if !dialog.hidden => {

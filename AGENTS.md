@@ -31,7 +31,7 @@ code, comments and these agent docs are English.
 | `aegis-io` | `.aegis` (v2/v3 with `formula_cache`, `extensions`, `requires`), `.xlsx/.xlsm`, CSV, JSONL, ZIP/DEFLATE, XML, audit export | `aegis.rs`, `xlsx.rs` |
 | `aegis-mcp` | MCP JSON-RPC server: `gatekeeper.rs` (capability token, redaction, injection scan, drafts, audit), `server.rs` (tool list and dispatch), `help.rs` (guide + installed package docs + registry-backed function help) | `server.rs` |
 | `aegis-cli` | `aegis` command-line tool (`eval`, `template stem|db|bi`, `pkg`, `db`, `bi`, ...) | `main.rs`, `pkg_cmd.rs` |
-| `aegis-gui` | Win32 + Direct2D/DirectWrite desktop app (feature profiles, shared `FormSpec` dialogs, BI canvas cards, package manager) | `win/mod.rs`, `win/paint.rs`, `win/packages_ui.rs` |
+| `aegis-gui` | Win32 + Direct2D/DirectWrite desktop app (ribbon, command search, feature profiles, shared `FormSpec` dialogs, BI canvas cards, package manager) | `win/mod.rs`, `win/paint.rs`, `win/ribbon.rs`, `win/packages_ui.rs` |
 
 Formula pipeline: `formula/parser.rs` (text → `Expr`) → `formula/eval.rs` (`Evaluator`) →
 `FunctionRegistry` (`formula/registry.rs`, core wins collisions; visibility profile hides UI/help
@@ -74,6 +74,8 @@ GUI checks never open a visible window and never take focus (someone may be usin
 ```sh
 target/release/aegis-gui --smoke-test          # hidden window; exit code 0 = pass
 target/release/aegis-gui --snapshot out.png    # renders the screen to a PNG without a window
+target/release/aegis-gui --snapshot out.png book.xlsx --dark --width=700 --tab=3 --select=A1:C9
+target/release/aegis-gui --snapshot out.png --show=palette --type=정렬   # also filter, find, start, edit, fill, ...
 ```
 
 Do not use SendKeys, SetForegroundWindow or anything else that moves focus or the mouse.
@@ -89,6 +91,9 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
 - **Scripts and queries:** script engines never mutate a workbook. They return a
   `aegis_core::changes::ScriptOutcome` and the host applies, saves or drafts it. Only the command
   line passes `FileAccess::Within`; formulas, the desktop and MCP pass `FileAccess::None`.
+- **Titles:** never assume that row 1 holds a table's titles. CSV and JSONL imports keep them in
+  the column names, and row 1 is a record. Ask `Sheet::titled_by_names` (a block),
+  `Sheet::names_are_titles` (a sheet) or read a formula argument with `Evaluator::table`.
 - **Toolchain:** MSRV 1.87 (`rust-version` in `Cargo.toml`, required by the dependencies above).
   rustfmt `max_width = 160`. Files are UTF-8 without BOM, LF.
 - **Secrets:** passphrases come only from the `AEGIS_PASSPHRASE` environment variable or
@@ -111,6 +116,8 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
    result shape). `every_stem_function_has_a_working_example` fails until every catalogued function
    evaluates without an error cell.
 4. Document it in `docs/STEM.md` (Korean) and, if it is a new category, in `docs/AI_GUIDE.md`.
+5. Add its one-line Korean description to `crates/aegis-gui/src/about.rs` (a test fails without it;
+   the same goes for Excel functions and functions of built-in packages).
 
 **Add a built-in package / `FunctionProvider`**
 1. Create a crate `crates/aegis-<id>` implementing `aegis_core::formula::registry::FunctionProvider`
@@ -137,11 +144,18 @@ Do not use SendKeys, SetForegroundWindow or anything else that moves focus or th
    the tool list in `README.md`.
 
 **Change the desktop app:** state lives in `App` (`win/mod.rs`, thread-local, reach it with
-`with(|a| ...)`); menus in `win/menus.rs`; commands in `win/extra.rs`, `win/screen.rs` and
+`with(|a| ...)`); menus in `win/menus.rs` (the ribbon's … button, Alt+letter and the command search
+all read them, so a new command goes there first); buttons in `win/ribbon.rs::buttons`; lists that
+open over the sheet in `win/pop.rs`; formula bar, scroll bars, sheet tabs, status bar and tooltips in
+`win/frame.rs`; search row in `win/findbar.rs`; start screen in `win/start.rs`; colours (light and
+dark, checked for contrast by tests) and native-control theming in `win/theme.rs`; commands in `win/extra.rs`, `win/screen.rs` and
 `win/packages_ui.rs`; the Stata/MATLAB/SQL command window in `win/console.rs`; database
 commands in `win/database_ui.rs`; shared declarative forms in `win/form.rs::run_form_spec`; the right-hand
-inspector panel in `win/inspect.rs`; editor autocomplete in `win/assist.rs`. Extend
-`--smoke-test` (`smoke_screen` / `smoke_packages` in `win/mod.rs`) for new behaviour.
+inspector panel in `win/inspect.rs`; editor autocomplete in `win/assist.rs`. Painting
+registers what can be clicked with `self.ui.hit(..., Hit::...)`; the last one drawn wins. Native edit
+boxes are only visible while someone types, and pictures draw their text themselves. Extend
+`--smoke-test` (`smoke_screen` / `smoke_packages` in `win/mod.rs`, `smoke` in `pop.rs`,
+`findbar.rs` and `frame.rs`) for new behaviour.
 
 ## Release
 
