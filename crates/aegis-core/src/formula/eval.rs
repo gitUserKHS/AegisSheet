@@ -86,11 +86,21 @@ pub struct Evaluator<'h> {
     locals: Vec<(String, Value)>,
     /// LAMBDA bindings: name, the LAMBDA call node, index of its slot in `locals`
     lambdas: Vec<(String, Arc<Expr>, usize)>,
+    /// Lists of areas bound to names, with their position in `locals`.
+    area_lists: Vec<(Arc<Vec<Expr>>, usize)>,
     names_in_use: Vec<String>,
     depth: usize,
     /// areas read through computed references (OFFSET, INDIRECT ...), which the formula text
     /// does not show; recalculation orders cells by them
     dynamic: Vec<Rect>,
+}
+
+/// What a LET name or a LAMBDA parameter stands for.
+pub enum Bound {
+    Value(Value),
+    Lambda(Arc<Expr>),
+    /// `(A1:A4,D1:D4)`, each area already resolved
+    Areas(Arc<Vec<Expr>>),
 }
 
 /// Resolved rectangular range.
@@ -114,7 +124,17 @@ impl Rect {
 
 impl<'h> Evaluator<'h> {
     pub fn new(host: &'h dyn Host, sheet: &str, cell: Option<CellCoord>) -> Evaluator<'h> {
-        Evaluator { host, sheet: sheet.to_string(), cell, locals: Vec::new(), lambdas: Vec::new(), names_in_use: Vec::new(), depth: 0, dynamic: Vec::new() }
+        Evaluator {
+            host,
+            sheet: sheet.to_string(),
+            cell,
+            locals: Vec::new(),
+            lambdas: Vec::new(),
+            area_lists: Vec::new(),
+            names_in_use: Vec::new(),
+            depth: 0,
+            dynamic: Vec::new(),
+        }
     }
 
     /// Evaluates an expression; the result may be an array.
@@ -245,7 +265,7 @@ impl<'h> Evaluator<'h> {
     fn is_union(&self, e: &Expr) -> bool {
         match e {
             Expr::Call(n, _) => n == UNION,
-            Expr::Name(_) => self.union_name(e).is_some(),
+            Expr::Name(n) => self.local_areas(n).is_some() || self.union_name(e).is_some(),
             _ => false,
         }
     }
@@ -276,6 +296,10 @@ impl<'h> Evaluator<'h> {
     fn collect_areas(&self, e: &Expr, depth: usize, out: &mut Vec<Expr>) -> Result<(), ErrorCode> {
         if depth > 8 {
             return Err(ErrorCode::Cycle);
+        }
+        if let Some(areas) = if let Expr::Name(n) = e { self.local_areas(n) } else { None } {
+            out.extend(areas.iter().cloned());
+            return if out.len() > 4096 { Err(ErrorCode::Value) } else { Ok(()) };
         }
         let named = self.union_name(e);
         match named.as_ref().unwrap_or(e) {
@@ -384,16 +408,69 @@ impl<'h> Evaluator<'h> {
         self.locals.push((name.to_uppercase(), v));
     }
 
-    /// Binds a LET name to a LAMBDA (it can then be called like a function).
-    pub fn push_lambda(&mut self, name: &str, lambda: &Expr) {
-        self.locals.push((name.to_uppercase(), Value::err(ErrorCode::Calc)));
-        self.lambdas.push((name.to_uppercase(), Arc::new(lambda.clone()), self.locals.len() - 1));
+    /// What an argument or LET value stands for: a LAMBDA, several areas or a value.
+    pub fn bound(&mut self, e: &Expr) -> Bound {
+        let lambda = match e {
+            Expr::Call(n, _) if n == "LAMBDA" => Some(Arc::new(e.clone())),
+            Expr::Name(n) => self.local_lambda(n),
+            _ => None,
+        };
+        if let Some(l) = lambda {
+            return Bound::Lambda(l);
+        }
+        match self.areas(e) {
+            None => Bound::Value(self.eval(e)),
+            Some(Err(e)) => Bound::Value(Value::Error(e)),
+            // resolved now: names inside may mean something else where the list is used
+            Some(Ok(areas)) => Bound::Areas(Arc::new(areas.iter().map(|a| self.resolved(a)).collect())),
+        }
+    }
+
+    /// An area as a plain reference, or as its value when it is not one.
+    fn resolved(&mut self, e: &Expr) -> Expr {
+        match self.as_ref(e) {
+            Some(Ok(r)) => {
+                let part = |row: u64, col: u32| RefPart { row, col, row_abs: true, col_abs: true };
+                let end = (r.r0 != r.r1 || r.c0 != r.c1).then(|| part(r.r1, r.c1));
+                Expr::Ref(RefExpr { sheet: Some(r.sheet), start: part(r.r0, r.c0), end, whole_col: false })
+            }
+            Some(Err(c)) => Expr::Lit(Value::Error(c)),
+            None => Expr::Lit(self.eval(e)),
+        }
+    }
+
+    /// Binds a LET name or a LAMBDA parameter.
+    pub fn bind(&mut self, name: &str, b: Bound) {
+        let slot = self.locals.len();
+        match b {
+            Bound::Value(v) => self.push_local(name, v),
+            Bound::Lambda(l) => {
+                // it can then be called like a function
+                self.push_local(name, Value::err(ErrorCode::Calc));
+                self.lambdas.push((name.to_uppercase(), l, slot));
+            }
+            Bound::Areas(a) => {
+                self.push_local(name, Value::err(ErrorCode::Value));
+                self.area_lists.push((a, slot));
+            }
+        }
     }
 
     pub fn pop_locals(&mut self, n: usize) {
         let keep = self.locals.len().saturating_sub(n);
         self.locals.truncate(keep);
         self.lambdas.retain(|l| l.2 < keep);
+        self.area_lists.retain(|a| a.1 < keep);
+    }
+
+    /// The areas a LET name or a LAMBDA parameter stands for.
+    fn local_areas(&self, name: &str) -> Option<Arc<Vec<Expr>>> {
+        if self.area_lists.is_empty() {
+            return None;
+        }
+        let up = name.to_uppercase();
+        let slot = self.locals.iter().rposition(|(k, _)| *k == up)?;
+        self.area_lists.iter().rev().find(|a| a.1 == slot).map(|a| a.0.clone())
     }
 
     /// The LAMBDA a LET name is bound to, if the innermost binding of that name is one.
@@ -432,25 +509,11 @@ impl<'h> Evaluator<'h> {
         let mut bound = Vec::with_capacity(args.len());
         for (p, a) in params.iter().zip(args) {
             let Expr::Name(p) = p else { return Value::err(ErrorCode::Value) };
-            let lam = match a {
-                Expr::Call(n, _) if n == "LAMBDA" => Some(Arc::new(a.clone())),
-                Expr::Name(n) => self.local_lambda(n),
-                _ => None,
-            };
-            match lam {
-                Some(l) => bound.push((p.clone(), Err(l))),
-                None => {
-                    let v = self.eval(a);
-                    bound.push((p.clone(), Ok(v)));
-                }
-            }
+            bound.push((p, self.bound(a)));
         }
         let n = bound.len();
-        for (p, v) in bound {
-            match v {
-                Ok(v) => self.push_local(&p, v),
-                Err(l) => self.push_lambda(&p, &l),
-            }
+        for (p, b) in bound {
+            self.bind(p, b);
         }
         let v = self.eval(body);
         self.pop_locals(n);

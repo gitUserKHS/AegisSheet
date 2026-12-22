@@ -446,6 +446,24 @@ fn top_percent_takes_a_share_of_the_rows() {
     assert_eq!(one("SELECT n FROM T WHERE n IN (SELECT TOP 30 PERCENT n FROM T ORDER BY n) ORDER BY n"), "1,2,3");
     assert_eq!(one("SELECT TOP 50 PERCENT n FROM (SELECT TOP 50 PERCENT n FROM T ORDER BY n) ORDER BY n DESC"), "4,3");
     assert_eq!(one("SELECT TOP 2 n FROM T ORDER BY n"), "1,2");
+    // the share of each group: x has 2, 4, 6 and y has 1, 3, 5, 7
+    let each = |inner: &str| one(&format!("SELECT n FROM T AS a WHERE n IN ({inner}) ORDER BY n"));
+    assert_eq!(each("SELECT TOP 50 PERCENT n FROM T AS b WHERE b.g=a.g ORDER BY n"), "1,2,3,4");
+    assert_eq!(each("SELECT TOP 50 PERCENT b.n FROM T AS b WHERE b.g=a.g ORDER BY b.n DESC"), "4,5,6,7");
+    assert_eq!(each("SELECT TOP 30 PERCENT n FROM T AS b WHERE b.g=a.g ORDER BY 1"), "1,2,3");
+    assert_eq!(each("SELECT TOP 30 PERCENT n*1 AS v FROM T AS b WHERE b.g=a.g ORDER BY v DESC"), "5,6,7");
+    assert_eq!(each("SELECT DISTINCT TOP 1 PERCENT n FROM T AS b WHERE b.g=a.g ORDER BY n"), "1,2");
+    assert_eq!(each("SELECT TOP 0 PERCENT n FROM T AS b WHERE b.g=a.g"), "");
+    assert_eq!(each("SELECT TOP 50 PERCENT Max(n) FROM T AS b WHERE b.g=a.g GROUP BY n/4 ORDER BY Max(n)"), "1,2,3,4");
+    assert_eq!(one("SELECT DISTINCT g, (SELECT TOP 10 PERCENT n FROM T AS b WHERE b.g=a.g ORDER BY n DESC) AS best FROM T AS a ORDER BY g"), "x,6,y,7");
+    assert_eq!(one("SELECT Nz(NULL,(SELECT TOP 10 PERCENT n FROM T ORDER BY n DESC))"), "7");
+    assert_eq!(
+        one("SELECT n FROM T AS a WHERE n IN (SELECT TOP 100 PERCENT n FROM T AS b WHERE b.g=a.g AND n IN (SELECT TOP 50 PERCENT n FROM T AS c WHERE c.g=b.g ORDER BY n)) ORDER BY n"),
+        "1,2,3,4"
+    );
+    // tables of the FROM clause keep their column names
+    assert_eq!(one("SELECT q.n FROM T AS a, (SELECT TOP 20 PERCENT n, g FROM T ORDER BY n) AS q WHERE a.n=q.n"), "1,2");
+    assert_eq!(one("SELECT q.n FROM T AS a INNER JOIN (SELECT TOP 20 PERCENT n FROM T ORDER BY n) AS q ON a.n=q.n ORDER BY q.n"), "1,2");
     let found = run_query(&wb, "SELECT TOP 50 PERCENT n FROM T WHERE n > :least ORDER BY n", &[("least".into(), Value::int(3))]).unwrap();
     assert_eq!(grid(&found).concat(), ["4", "5"]);
     assert_eq!(found.columns, ["n"]);

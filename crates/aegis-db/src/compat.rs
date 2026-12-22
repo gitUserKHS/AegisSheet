@@ -592,6 +592,67 @@ fn glob_pattern(pattern: &str) -> String {
     out
 }
 
+/// How many columns the SELECT at `select` gives when it is a subquery used as a value (after IN,
+/// `=`, in a function...), which may refer to the query around it. None for other queries and when
+/// the list holds a `*`.
+fn value_columns(tokens: &[Token], select: usize, end: usize) -> Option<usize> {
+    let before = |i: usize| (0..i).rev().find(|&k| tokens[k].kind != Kind::Space);
+    let mut at = before(select).filter(|&k| tokens[k].is("("))?;
+    if tokens.get(end).is_none_or(|t| !t.is(")")) {
+        return None;
+    }
+    // a table of the FROM clause?
+    let mut depth = 0;
+    let mut listed = false;
+    while let Some(k) = before(at) {
+        let t = &tokens[k];
+        at = k;
+        if t.is(")") {
+            depth += 1;
+        } else if t.is("(") {
+            if depth > 0 {
+                depth -= 1;
+            } else if listed {
+                break;
+            }
+        } else if depth == 0 {
+            if t.is_word("from") || t.is_word("join") {
+                return None;
+            }
+            let clause = ["select", "where", "on", "by", "having", "set", "values"].iter().any(|w| t.is_word(w));
+            if clause || !(listed || t.is(",")) {
+                break;
+            }
+            listed = true;
+        }
+    }
+    let mut columns = 1;
+    let mut last: Option<usize> = None;
+    for k in select + 1..end {
+        let t = &tokens[k];
+        if t.kind == Kind::Space {
+            continue;
+        }
+        if t.is("(") {
+            depth += 1;
+        } else if t.is(")") {
+            depth -= 1;
+        } else if depth == 0 {
+            if t.is_word("from") {
+                break;
+            }
+            // `*` and `t.*`, not a product
+            let starts = last.is_none_or(|l| [",", "."].iter().any(|p| tokens[l].is(p)) || tokens[l].is_word("distinct") || tokens[l].is_word("all"));
+            if t.is("*") && starts {
+                return None;
+            }
+            columns += usize::from(t.is(","));
+        }
+        last = Some(k);
+    }
+    Some(columns)
+}
+
 pub fn translate(sql: &str) -> Result<Translated, String> {
     translate_with(sql, &HashSet::new())
 }
@@ -651,11 +712,23 @@ pub fn translate_with(sql: &str, dates: &HashSet<String>) -> Result<Translated, 
             if tokens.len() + body.len() > 100_000 {
                 return Err("the query is too long".into());
             }
-            let count = format!("SELECT (COUNT(*) * {n} + 99) / 100 FROM ");
-            let mut limit: Vec<Token> = [" LIMIT ", "(", count.as_str(), "("].map(|t| Token::new(Kind::Punct, t)).into();
-            limit.extend(body);
-            limit.extend([")", ")"].map(|t| Token::new(Kind::Punct, t)));
-            tokens.splice(end..end, limit);
+            let punct = |texts: &[&str]| texts.iter().map(|t| Token::new(Kind::Punct, *t)).collect::<Vec<_>>();
+            if let Some(columns) = value_columns(&tokens, i, end) {
+                // LIMIT cannot see the columns of the query around this one, so number the rows
+                let names = (1..=columns).map(|k| format!("aegis_c{k}")).collect::<Vec<_>>().join(", ");
+                let mut new = punct(&["WITH ", &format!("aegis_q({names})"), " AS ", "("]);
+                new.extend(body);
+                let numbered = format!("SELECT {names}, ROW_NUMBER() OVER () AS aegis_r, COUNT(*) OVER () AS aegis_n FROM aegis_q");
+                let wanted = format!(" WHERE aegis_r <= (aegis_n * {n} + 99) / 100 ORDER BY aegis_r");
+                // the LIMIT makes SQLite keep the order of the rows
+                new.extend(punct(&[" LIMIT -1 ", ")", &format!(" SELECT {names} FROM "), "(", &numbered, ")", &wanted]));
+                tokens.splice(i..end, new);
+            } else {
+                let mut limit = punct(&[" LIMIT ", "(", &format!("SELECT (COUNT(*) * {n} + 99) / 100 FROM "), "("]);
+                limit.extend(body);
+                limit.extend(punct(&[")", ")"]));
+                tokens.splice(end..end, limit);
+            }
         } else {
             tokens.insert(end, Token::new(Kind::Punct, format!(" LIMIT {n} ")));
         }
