@@ -345,6 +345,23 @@ pub struct Strip {
     pub fold: f32,
 }
 
+const SEARCH_KEYS: &str = "Ctrl+Shift+P";
+/// The search box has its icon before the text and a margin after the shortcut.
+const SEARCH_TEXT: f32 = 28.0;
+const SEARCH_END: f32 = 9.0;
+
+/// What the search box says, given its width: a shorter text where the shortcut would cover the
+/// long one.
+fn search_label(width: f32, measure: impl Fn(&str) -> f32) -> &'static str {
+    let long = "명령, 함수, 시트 검색";
+    let room = width - SEARCH_TEXT - SEARCH_END - measure(SEARCH_KEYS) - 10.0;
+    if measure(long) <= room {
+        long
+    } else {
+        "명령 검색"
+    }
+}
+
 pub fn strip(width: f32, active: Tab) -> Strip {
     let quick = [(ID_SAVE, 6.0), (ID_UNDO, 36.0), (ID_REDO, 66.0)];
     let file = [106.0, 154.0];
@@ -592,8 +609,10 @@ impl App {
             g.rounded(bounds, 6.0, p.bg);
             g.rounded_frame(bounds, 6.0, if hot { p.accent } else { p.strong }, 1.0);
             g.icon(0xE721, [x0 + 4.0, 6.0, x0 + 26.0, STRIP_H - 6.0], 12.0, p.muted);
-            g.text("명령, 함수, 시트 검색", Font::Ui, x0 + 28.0, 6.0, x1 - 78.0, STRIP_H - 6.0, p.muted);
-            g.text("Ctrl+Shift+P", Font::UiRight, x1 - 86.0, 6.0, x1 - 9.0, STRIP_H - 6.0, p.muted);
+            let label = search_label(x1 - x0, |t| g.measure(t, Font::Ui));
+            let keys = x1 - SEARCH_END - g.measure(SEARCH_KEYS, Font::Ui).ceil();
+            g.text(label, Font::Ui, x0 + SEARCH_TEXT, 6.0, keys - 4.0, STRIP_H - 6.0, p.muted);
+            g.text(SEARCH_KEYS, Font::Ui, keys, 6.0, x1, STRIP_H - 6.0, p.muted);
         } else {
             self.button_back([x0, y0, x1, y1], hit, false);
             g.icon(0xE721, [x0, y0, x1, y1], 14.0, p.text);
@@ -762,6 +781,22 @@ mod tests {
                 assert_eq!(s.more.is_none(), s.tabs.len() == TABS.len());
             }
         }
+    }
+
+    #[test]
+    fn the_shortcut_never_covers_the_search_text() {
+        let mut said = Vec::new();
+        for width in (600..2000).step_by(10) {
+            let s = strip(width as f32, Tab::Home);
+            if s.wide {
+                let room = s.search[1] - s.search[0];
+                let label = search_label(room, label_width);
+                assert!(SEARCH_TEXT + label_width(label) + label_width(SEARCH_KEYS) + SEARCH_END < room, "{label} at {width}");
+                said.push(label);
+            }
+        }
+        said.dedup();
+        assert_eq!(said, ["명령 검색", "명령, 함수, 시트 검색"], "the long text returns once there is room");
     }
 
     #[test]
