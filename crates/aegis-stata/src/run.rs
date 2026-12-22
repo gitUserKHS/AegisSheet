@@ -97,6 +97,14 @@ const COMMANDS: &[(&str, usize)] = &[
     ("global", 2),
     ("scalar", 3),
     ("ttest", 5),
+    ("oneway", 6),
+    ("ranksum", 7),
+    ("kwallis", 7),
+    ("signrank", 8),
+    ("xtile", 5),
+    ("input", 3),
+    ("return", 3),
+    ("ereturn", 4),
     ("ci", 2),
     ("ivregress", 6),
     ("logit", 5),
@@ -467,6 +475,10 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         let (word, rest) = first_word(line);
+        if matches!(word, "input" | "inp") {
+            self.table = None;
+            return data_cmds::input(self, rest);
+        }
         match word {
             "quietly" | "qui" | "quiet" => {
                 self.quiet += 1;
@@ -506,6 +518,7 @@ impl<'a> Ctx<'a> {
             "display" => return self.display(rest),
             "local" | "global" => return self.define_macro(name == "global", rest),
             "scalar" => return self.define_scalar(rest),
+            "return" | "ereturn" => return self.return_list(name == "ereturn", rest),
             _ => {}
         }
         let command = script::command(name, rest)?;
@@ -560,6 +573,11 @@ impl<'a> Ctx<'a> {
             "correlate" => stat_cmds::correlate(self, c),
             "pwcorr" => stat_cmds::pwcorr(self, c),
             "ttest" => stat_cmds::ttest(self, c),
+            "oneway" => stat_cmds::oneway(self, c),
+            "ranksum" => stat_cmds::ranksum(self, c),
+            "kwallis" => stat_cmds::kwallis(self, c),
+            "signrank" => stat_cmds::signrank(self, c),
+            "xtile" => data_cmds::xtile(self, c),
             "ci" => stat_cmds::ci(self, c),
             "dfuller" => stat_cmds::dfuller(self, c),
             "xtset" => model::xtset(self, c),
@@ -757,6 +775,41 @@ impl<'a> Ctx<'a> {
             return Err("too many or too long macros".into());
         }
         map.insert(name.to_string(), value);
+        Ok(())
+    }
+
+    /// `return list`, `ereturn list`: the stored results.
+    fn return_list(&mut self, estimation: bool, rest: &str) -> Result<(), String> {
+        if rest.trim() != "list" {
+            return Err("only 'return list' and 'ereturn list' are supported".into());
+        }
+        let class = if estimation { "e" } else { "r" };
+        let stored = if estimation { &self.s.e } else { &self.s.r };
+        let mut names: Vec<(String, Val)> = stored.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut table = Vec::new();
+        let mut numbers = String::new();
+        let mut texts = String::new();
+        for (name, value) in names {
+            let shown = format!("{class}({name})");
+            match value {
+                Val::Num(x) => {
+                    numbers.push_str(&format!("{shown:>20} = {}\n", macro_number(x)));
+                    table.push(vec![Value::text(shown), crate::dataset::number_value(x)]);
+                }
+                Val::Str(s) => {
+                    texts.push_str(&format!("{shown:>20} : \"{s}\"\n"));
+                    table.push(vec![Value::text(shown), Value::text(s)]);
+                }
+            }
+        }
+        if !numbers.is_empty() {
+            self.print(&format!("\nscalars:\n{numbers}"));
+        }
+        if !texts.is_empty() {
+            self.print(&format!("\nmacros:\n{texts}"));
+        }
+        self.table = Some(table);
         Ok(())
     }
 

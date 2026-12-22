@@ -1,5 +1,5 @@
 //! Descriptive statistics and tests: `summarize`, `tabulate`, `tabstat`, `correlate`, `pwcorr`,
-//! `ttest`, `ci`, `dfuller`.
+//! `ttest`, `oneway`, `ranksum`, `kwallis`, `signrank`, `ci`, `dfuller`.
 
 use crate::data_cmds::{percentile, sorted_present, statistic};
 use crate::dataset::{number_value, Column};
@@ -609,6 +609,220 @@ pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         put("mu_2", m);
         put("sd_2", s);
     }
+    ctx.table = Some(result);
+    Ok(())
+}
+
+/// The values of `variable` split by the groups of `by`: (label, values).
+fn split_by(ctx: &mut Ctx, c: &Command, variable: &str, by: &str) -> Result<Vec<(String, Vec<f64>)>, String> {
+    let rows = ctx.selection(c)?;
+    let var = ctx.s.data.index_of(variable)?;
+    let by = ctx.s.data.index_of(by.trim())?;
+    let usable: Vec<usize> = rows.into_iter().filter(|&i| !ctx.column(by).is_missing(i) && !ctx.column(var).is_missing(i)).collect();
+    let sets = groups(&ctx.s.data, &[by], &usable);
+    let x = ctx.s.data.vars[var].numbers()?;
+    Ok(sets.iter().map(|s| (ctx.s.data.display(by, s[0]), s.iter().map(|&i| x[i]).collect())).collect())
+}
+
+/// Average ranks of the values and the sum of t^3 - t over the ties.
+fn ranks(x: &[f64]) -> (Vec<f64>, f64) {
+    let mut order: Vec<usize> = (0..x.len()).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let mut out = vec![0.0; x.len()];
+    let mut ties = 0.0;
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i;
+        while j + 1 < order.len() && x[order[j + 1]] == x[order[i]] {
+            j += 1;
+        }
+        let t = (j - i + 1) as f64;
+        ties += t * t * t - t;
+        order[i..=j].iter().for_each(|&k| out[k] = (i + j) as f64 / 2.0 + 1.0);
+        i = j + 1;
+    }
+    (out, ties)
+}
+
+fn chi2_tail(x: f64, df: f64) -> f64 {
+    if x <= 0.0 {
+        1.0
+    } else {
+        special::gamma_q(df / 2.0, x / 2.0)
+    }
+}
+
+/// `oneway y group [, tabulate]`: one-way analysis of variance.
+pub fn oneway(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[("tabulate", 1)])?;
+    let words = script::words(&c.body);
+    let [y, g] = words.as_slice() else { return Err("oneway response group".into()) };
+    let sets = split_by(ctx, c, y, g)?;
+    let n: usize = sets.iter().map(|s| s.1.len()).sum();
+    if sets.len() < 2 || n <= sets.len() {
+        return Err("oneway needs at least two groups and more observations than groups".into());
+    }
+    let all: Vec<f64> = sets.iter().flat_map(|s| s.1.iter().copied()).collect();
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let grand = mean(&all);
+    let ssb: f64 = sets.iter().map(|s| s.1.len() as f64 * (mean(&s.1) - grand).powi(2)).sum();
+    let ssw: f64 = sets.iter().map(|s| s.1.iter().map(|v| (v - mean(&s.1)).powi(2)).sum::<f64>()).sum();
+    let (dfb, dfw) = ((sets.len() - 1) as f64, (n - sets.len()) as f64);
+    let f = (ssb / dfb) / (ssw / dfw);
+    let p = crate::expr::f_tail(f, dfb, dfw);
+    if c.has("tabulate", 1) {
+        let body: Vec<Vec<String>> = sets
+            .iter()
+            .map(|(label, v)| {
+                let m = moments(&sorted_present(v.iter().copied()));
+                vec![label.clone(), num(m.mean), num(m.var.sqrt()), m.n.to_string()]
+            })
+            .collect();
+        ctx.print(&render(&["Group", "Mean", "Std. dev.", "Freq."].map(String::from), &body));
+    }
+    let header = ["Source", "SS", "df", "MS", "F", "Prob > F"].map(String::from);
+    let body = vec![
+        vec!["Between groups".into(), num(ssb), num(dfb), num(ssb / dfb), fixed(f, 2), fixed(p, 4)],
+        vec!["Within groups".into(), num(ssw), num(dfw), num(ssw / dfw), String::new(), String::new()],
+        vec!["Total".into(), num(ssb + ssw), num(dfb + dfw), num((ssb + ssw) / (dfb + dfw)), String::new(), String::new()],
+    ];
+    ctx.print("\nAnalysis of variance");
+    ctx.print(&render(&header, &body));
+    // Bartlett's test needs a positive variance in every group
+    let vars: Vec<(f64, f64)> = sets.iter().map(|s| (s.1.len() as f64 - 1.0, moments(&sorted_present(s.1.iter().copied())).var)).collect();
+    if vars.iter().all(|(d, v)| *d >= 1.0 && *v > 0.0) {
+        let pooled = ssw / dfw;
+        let q = dfw * pooled.ln() - vars.iter().map(|(d, v)| d * v.ln()).sum::<f64>();
+        let k = 1.0 + (vars.iter().map(|(d, _)| 1.0 / d).sum::<f64>() - 1.0 / dfw) / (3.0 * dfb);
+        ctx.print(&format!("Bartlett's equal-variances test: chi2({}) = {}   Prob>chi2 = {}", num(dfb), fixed(q / k, 4), fixed(chi2_tail(q / k, dfb), 4)));
+        ctx.s.r.clear();
+        ctx.s.r.insert("chi2bart".into(), Val::Num(q / k));
+        ctx.s.r.insert("df_bart".into(), Val::Num(dfb));
+    } else {
+        ctx.s.r.clear();
+    }
+    for (k, v) in [("N", n as f64), ("F", f), ("df_m", dfb), ("df_r", dfw), ("mss", ssb), ("rss", ssw), ("p", p)] {
+        ctx.s.r.insert(k.into(), Val::Num(v));
+    }
+    ctx.table = Some(vec![
+        texts(&["source", "ss", "df", "ms", "F", "p"]),
+        stats_row("between", &[ssb, dfb, ssb / dfb, f, p]),
+        stats_row("within", &[ssw, dfw, ssw / dfw]),
+        stats_row("total", &[ssb + ssw, dfb + dfw, (ssb + ssw) / (dfb + dfw)]),
+    ]);
+    Ok(())
+}
+
+/// `ranksum y, by(group)`: the Wilcoxon rank-sum (Mann-Whitney) test.
+pub fn ranksum(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[("by", 2)])?;
+    let by = c.option("by", 2).ok_or("ranksum variable, by(group)")?.to_string();
+    let sets = split_by(ctx, c, c.body.trim(), &by)?;
+    let [a, b] = sets.as_slice() else { return Err(format!("{by} has {} groups; ranksum needs exactly 2", sets.len())) };
+    let all: Vec<f64> = a.1.iter().chain(&b.1).copied().collect();
+    let (rank, ties) = ranks(&all);
+    let (n1, n2) = (a.1.len() as f64, b.1.len() as f64);
+    let n = n1 + n2;
+    let sum1: f64 = rank[..a.1.len()].iter().sum();
+    let sum2: f64 = rank[a.1.len()..].iter().sum();
+    let expected = n1 * (n + 1.0) / 2.0;
+    let var = n1 * n2 / 12.0 * (n + 1.0 - ties / (n * (n - 1.0)));
+    let z = (sum1 - expected) / var.sqrt();
+    let p = 2.0 * special::norm_cdf(-z.abs());
+    let row = |label: &str, n: f64, sum: f64, e: f64| vec![label.to_string(), num(n), num(sum), num(e)];
+    let body = vec![row(&a.0, n1, sum1, expected), row(&b.0, n2, sum2, n2 * (n + 1.0) / 2.0), row("Combined", n, n * (n + 1.0) / 2.0, n * (n + 1.0) / 2.0)];
+    ctx.print("\nTwo-sample Wilcoxon rank-sum (Mann-Whitney) test");
+    ctx.print(&render(&["Group", "Obs", "Rank sum", "Expected"].map(String::from), &body));
+    ctx.print(&format!("    Adjusted variance = {}\n    z = {}\n    Prob > |z| = {}", num(var), fixed(z, 3), fixed(p, 4)));
+    ctx.s.r.clear();
+    for (k, v) in [("z", z), ("p", p), ("N_1", n1), ("N_2", n2), ("sum_obs", sum1), ("sum_exp", expected), ("Var_a", var)] {
+        ctx.s.r.insert(k.into(), Val::Num(v));
+    }
+    ctx.table = Some(vec![
+        texts(&["group", "obs", "rank sum", "expected"]),
+        stats_row(&a.0, &[n1, sum1, expected]),
+        stats_row(&b.0, &[n2, sum2, n2 * (n + 1.0) / 2.0]),
+        stats_row("z", &[z]),
+        stats_row("p", &[p]),
+    ]);
+    Ok(())
+}
+
+/// `kwallis y, by(group)`: the Kruskal-Wallis rank test.
+pub fn kwallis(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[("by", 2)])?;
+    let by = c.option("by", 2).ok_or("kwallis variable, by(group)")?.to_string();
+    let sets = split_by(ctx, c, c.body.trim(), &by)?;
+    if sets.len() < 2 {
+        return Err("kwallis needs at least two groups".into());
+    }
+    let all: Vec<f64> = sets.iter().flat_map(|s| s.1.iter().copied()).collect();
+    let n = all.len() as f64;
+    let (rank, ties) = ranks(&all);
+    let mut start = 0;
+    let mut h = 0.0;
+    let mut body = Vec::new();
+    let mut result = vec![texts(&["group", "obs", "rank sum"])];
+    for (label, v) in &sets {
+        let sum: f64 = rank[start..start + v.len()].iter().sum();
+        start += v.len();
+        h += sum * sum / v.len() as f64;
+        body.push(vec![label.clone(), v.len().to_string(), num(sum)]);
+        result.push(stats_row(label, &[v.len() as f64, sum]));
+    }
+    let h = 12.0 / (n * (n + 1.0)) * h - 3.0 * (n + 1.0);
+    let adjusted = h / (1.0 - ties / (n * n * n - n));
+    let df = (sets.len() - 1) as f64;
+    ctx.print("\nKruskal-Wallis equality-of-populations rank test");
+    ctx.print(&render(&["Group", "Obs", "Rank sum"].map(String::from), &body));
+    ctx.print(&format!("    chi2({}) = {}   Prob = {}", num(df), fixed(h, 3), fixed(chi2_tail(h, df), 4)));
+    ctx.print(&format!("    chi2({}) with ties = {}   Prob = {}", num(df), fixed(adjusted, 3), fixed(chi2_tail(adjusted, df), 4)));
+    ctx.s.r.clear();
+    for (k, v) in [("chi2", h), ("chi2_adj", adjusted), ("df", df), ("p", chi2_tail(h, df)), ("p_adj", chi2_tail(adjusted, df))] {
+        ctx.s.r.insert(k.into(), Val::Num(v));
+        result.push(stats_row(k, &[v]));
+    }
+    ctx.table = Some(result);
+    Ok(())
+}
+
+/// `signrank x = y` (or a number): the Wilcoxon matched-pairs signed-rank test.
+pub fn signrank(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[])?;
+    let (left, right) = c.body.split_once('=').ok_or("signrank variable = expression")?;
+    let rows = ctx.selection(c)?;
+    let difference = format!("({}) - ({})", left.trim(), right.trim_start_matches('=').trim());
+    let values = crate::data_cmds::evaluate_rows(ctx, &difference, &rows)?;
+    let d: Vec<f64> = values.iter().map(Val::num).collect::<Result<Vec<f64>, _>>()?.into_iter().filter(|v| !v.is_nan()).collect();
+    if d.is_empty() {
+        return Err("no observations".into());
+    }
+    let n = d.len() as f64;
+    let zeros = d.iter().filter(|v| **v == 0.0).count() as f64;
+    let (rank, ties) = ranks(&d.iter().map(|v| v.abs()).collect::<Vec<_>>());
+    let sum = |sign: f64| d.iter().zip(&rank).filter(|(v, _)| **v * sign > 0.0).map(|(_, r)| r).sum::<f64>();
+    let (positive, negative) = (sum(1.0), sum(-1.0));
+    let expected = (n * (n + 1.0) / 2.0 - zeros * (zeros + 1.0) / 2.0) / 2.0;
+    // the ties among the zeros are part of the adjustment for zeros
+    let zero_ties = zeros * zeros * zeros - zeros;
+    let var = (n * (n + 1.0) * (2.0 * n + 1.0) - zeros * (zeros + 1.0) * (2.0 * zeros + 1.0)) / 24.0 - (ties - zero_ties) / 48.0;
+    let z = (positive - expected) / var.sqrt();
+    let p = 2.0 * special::norm_cdf(-z.abs());
+    let count = |sign: f64| d.iter().filter(|v| **v * sign > 0.0).count() as f64;
+    let zero_sum = zeros * (zeros + 1.0) / 2.0;
+    let rows = [("Positive", count(1.0), positive, expected), ("Negative", count(-1.0), negative, expected), ("Zero", zeros, zero_sum, zero_sum)];
+    let body: Vec<Vec<String>> = rows.iter().map(|r| vec![r.0.to_string(), num(r.1), num(r.2), num(r.3)]).collect();
+    ctx.print("\nWilcoxon signed-rank test");
+    ctx.print(&render(&["Sign", "Obs", "Sum ranks", "Expected"].map(String::from), &body));
+    ctx.print(&format!("    Adjusted variance = {}\n    z = {}\n    Prob > |z| = {}", num(var), fixed(z, 3), fixed(p, 4)));
+    ctx.s.r.clear();
+    for (k, v) in [("z", z), ("p", p), ("N", n), ("sum_pos", positive), ("sum_neg", negative), ("Var_a", var)] {
+        ctx.s.r.insert(k.into(), Val::Num(v));
+    }
+    let mut result = vec![texts(&["sign", "obs", "sum ranks", "expected"])];
+    result.extend(rows.iter().map(|r| stats_row(r.0, &[r.1, r.2, r.3])));
+    result.push(stats_row("z", &[z]));
+    result.push(stats_row("p", &[p]));
     ctx.table = Some(result);
     Ok(())
 }

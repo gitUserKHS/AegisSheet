@@ -166,6 +166,11 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, String> {
             if at(i) == '.' && matches!(op, 'L' | 'D' | 'F') && digits.chars().all(|d| d.is_ascii_digit()) && (at(i + 1).is_alphabetic() || at(i + 1) == '_') {
                 i += 1;
                 Tok::Ts(op, if digits.is_empty() { 1 } else { digits.parse().unwrap_or(1) })
+            } else if at(i) == '(' && matches!(s.as_str(), "td" | "tm" | "tq" | "tw" | "th" | "ty") {
+                let close = (i..chars.len()).find(|&k| at(k) == ')').ok_or_else(|| format!("{s}(: missing )"))?;
+                let literal: String = chars[i + 1..close].iter().map(|c| c.1).collect();
+                i = close + 1;
+                Tok::Num(date_literal(&s, &literal).ok_or_else(|| format!("{s}({literal}) is not a date"))?)
             } else {
                 Tok::Ident(s)
             }
@@ -190,6 +195,31 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, String> {
         out.push((tok, start));
     }
     Ok(out)
+}
+
+/// The number a date literal stands for: `td(01jan2024)`, `tm(2024m3)`, `tq(2024q1)`, `ty(2024)`.
+fn date_literal(kind: &str, text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase();
+    let period = |letter: char, per_year: f64| {
+        let (y, k) = text.split_once(letter)?;
+        let (y, k): (f64, f64) = (y.trim().parse().ok()?, k.trim().parse().ok()?);
+        ((1.0..=per_year).contains(&k) && k.fract() == 0.0).then_some((y - 1960.0) * per_year + k - 1.0)
+    };
+    match kind {
+        "td" => {
+            // 01jan2024, 1 Jan 2024, 01-jan-2024
+            let month = text.find(|c: char| c.is_alphabetic())?;
+            let after = text[month..].find(|c: char| !c.is_alphabetic())? + month;
+            let v = parse_date(&format!("{} {} {}", &text[..month], &text[month..after], &text[after..]), "DMY");
+            (!v.is_nan()).then_some(v)
+        }
+        "tm" => period('m', 12.0),
+        "tq" => period('q', 4.0),
+        "tw" => period('w', 52.0),
+        "th" => period('h', 2.0),
+        "ty" => text.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Values that are fixed while a command runs: stored results, scalars and coefficients.
@@ -805,9 +835,9 @@ impl<'a> Env<'a> {
             "ttail" => num(1.0 - special::t_cdf(n(1)?, n(0)?)),
             "invttail" => num(special::t_inv(1.0 - n(1)?, n(0)?)),
             "chi2" => num(special::chi2_cdf(n(1)?, n(0)?)),
-            "chi2tail" => num(1.0 - special::chi2_cdf(n(1)?, n(0)?)),
+            "chi2tail" => num(if n(1)? <= 0.0 { 1.0 } else { special::gamma_q(n(0)? / 2.0, n(1)? / 2.0) }),
             "F" => num(special::f_cdf(n(2)?, n(0)?, n(1)?)),
-            "Ftail" => num(1.0 - special::f_cdf(n(2)?, n(0)?, n(1)?)),
+            "Ftail" => num(f_tail(n(2)?, n(0)?, n(1)?)),
             "lngamma" => num(special::ln_gamma(n(0)?)),
             "lnfactorial" => num(special::ln_gamma(n(0)? + 1.0)),
             "comb" => {
@@ -941,6 +971,15 @@ impl<'a> Env<'a> {
             "yq" => num((n(0)? - 1960.0) * 4.0 + n(1)? - 1.0),
             other => Err(format!("unknown function {other}()")),
         }
+    }
+}
+
+/// Upper tail of the F distribution, accurate for very small probabilities.
+pub fn f_tail(f: f64, d1: f64, d2: f64) -> f64 {
+    if f <= 0.0 {
+        1.0
+    } else {
+        special::beta_inc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * f))
     }
 }
 

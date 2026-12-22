@@ -66,7 +66,7 @@ fn refuse_encrypted_predicates(wb: &Workbook, sql: &str) -> Result<(), String> {
 }
 
 fn run_select(db: &Engine, sql: &str, parameters: &[(String, Value)]) -> Result<QueryResult, String> {
-    db.query(&compat::translate(sql)?, parameters)
+    db.query(&db.translate(sql)?, parameters)
 }
 
 /// The number of expressions in a comma separated list.

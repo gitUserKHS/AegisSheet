@@ -348,3 +348,108 @@ fn defining_a_table_on_a_csv_import_keeps_the_first_record() {
     let result = aegis_db::run_query(&wb, &format!("SELECT name FROM {sheet}"), &[]).unwrap();
     assert_eq!(result.rows.len(), 1);
 }
+
+#[test]
+fn access_operators_and_date_arithmetic() {
+    let wb = Workbook::new();
+    let one = |sql: &str| query(&wb, sql).remove(0);
+    assert_eq!(one("SELECT 7/2, 7\\2, 7 Mod 4, -7 Mod 3, 2^3, -2^2"), ["3.5", "3", "3", "-1", "8", "-4"]);
+    assert_eq!(one("SELECT 7/2*2, 1+6/4, 2*3^2, 17 \\ 5 * 1, 10 - 7 Mod 4, 5 & 7\\2, 1/0 Is Null"), ["7", "2.5", "18", "3", "7", "53", "1"]);
+    assert_eq!(one("SELECT CASE WHEN 1 THEN 9 END \\ 2, Mod(9,4), 1 - 2 - 3"), ["4", "1", "-4"]);
+    assert_eq!(query(&wb, "SELECT SUM(x) OVER (ORDER BY x)/2 FROM (SELECT 1 AS x UNION ALL SELECT 2)"), [["0.5"], ["1.5"]]);
+    // dates: literals, functions, aliases and columns
+    assert_eq!(one("SELECT #2024-03-01# - #2024-02-01#, #2024-03-01# + 30, Date() - 1 < Date()"), ["29", "2024-03-31", "1"]);
+    assert_eq!(one("SELECT d + 1, e - d FROM (SELECT #2024-02-28# AS d, #2024-03-01# AS e)"), ["2024-02-29", "2"]);
+    let mut wb = Workbook::new();
+    let sheet = wb.sheets()[0].name.clone();
+    for (r, line) in ["start,end", "2024-01-30,2024-03-01", "2024-02-01,2024-02-11"].iter().enumerate() {
+        for (c, v) in line.split(',').enumerate() {
+            wb.set_a1(&sheet, &format!("{}{}", ["A", "B"][c], r + 1), v).unwrap();
+        }
+    }
+    assert_eq!(query(&wb, &format!("SELECT [end] - start AS n FROM {sheet} WHERE [end] - start > 15")), [["31"]]);
+    assert_eq!(query(&wb, &format!("SELECT Avg([end] - start)/2 FROM {sheet}")), [["10.25"]]);
+    let headings = run_query(&wb, "SELECT 7/2, Left('abc', 1)", &[]).unwrap().columns;
+    assert_eq!(headings, ["7/2", "left('abc', 1)"]);
+}
+
+#[test]
+fn access_functions() {
+    let wb = Workbook::new();
+    let one = |sql: &str| query(&wb, sql).remove(0);
+    assert_eq!(
+        one("SELECT DateDiff('m',#2024-01-31#,#2024-03-01#), DateDiff('ww',#2024-05-04#,#2024-05-05#), DateDiff('h','2024-01-01 22:59','2024-01-02 01:00')"),
+        ["2", "1", "3"]
+    );
+    assert_eq!(
+        one("SELECT DateAdd('m',1,#2024-01-31#), DateAdd('yyyy',-1,#2024-02-29#), DateAdd('h',5,'2024-01-01 22:00')"),
+        ["2024-02-29", "2023-02-28", "2024-01-02 03:00"]
+    );
+    assert_eq!(
+        one("SELECT DatePart('q',#2024-05-01#), DatePart('ww',#2024-12-31#), Weekday(#2024-05-01#), Weekday(#2024-05-01#,2), WeekdayName(4), DateSerial(2024,13,1)"),
+        ["2", "53", "4", "3", "수요일", "2025-01-01"]
+    );
+    assert_eq!(one("SELECT InStr('hello','L'), InStr(4,'hello','l'), InStrRev('hello','l'), StrReverse('abc'), String(3,'x')"), ["3", "4", "4", "cba", "xxx"]);
+    assert_eq!(
+        one("SELECT Switch(1=2,'a',True,'b'), Choose(2,'x','y'), Fix(-2.5), Int(-2.5), Sgn(-3), Round(Log(10),3)"),
+        ["b", "y", "-2", "-3", "-1", "2.303"]
+    );
+    assert_eq!(
+        one("SELECT Format('2024-05-01 09:07','yyyy/m/d hh:nn'), Format(#2024-05-01#,'yyyy-q'), Format(0.256,'Percent'), Format(-5,'0;(0)')"),
+        ["2024/5/1 09:07", "2024-2", "25.60%", "(5)"]
+    );
+    assert_eq!(one("SELECT 'B12' LIKE 'b##', '가1' LIKE '가#', 'zeta' NOT LIKE '[a-c]*', 'xyz' LIKE '[!x]*'"), ["1", "1", "1", "0"]);
+    let bad = run_query(&wb, "SELECT DateDiff('zz',#2024-01-01#,#2024-01-02#)", &[]).unwrap_err();
+    assert!(bad.contains("interval"), "{bad}");
+    // every function survives odd arguments
+    let names = "DateDiff DateAdd DatePart DateSerial DateValue CDate IsDate Weekday WeekdayName MonthName Hour Minute Second InStr InStrRev StrReverse \
+        StrConv StrComp String Chr Asc Fix Sgn Log Exp Tan CBool CCur CSng CVar Choose Switch Format Left Right Mid Space Mod Val Year";
+    for name in names.split_whitespace() {
+        for arguments in
+            ["", "NULL", "'x'", "-1", "1e300", "NULL,NULL", "'d',1", "1e300,1e300", "'d',1e300,'2024-01-01'", "'ww','2024-01-01','9999-12-31',0", "1,2,3,4,5,6"]
+        {
+            let _ = run_query(&wb, &format!("SELECT {name}({arguments})"), &[]);
+        }
+    }
+    for sql in [
+        "SELECT ^",
+        "SELECT 1 \\",
+        "SELECT Mod 3",
+        "SELECT 1 Mod",
+        "SELECT (1 ^ ) - 2",
+        "SELECT END ^ 2",
+        "SELECT 9e18 ^ 99, -9e18 \\ -1, 1 - ",
+        "SELECT 1 LIKE '['",
+    ] {
+        let _ = run_query(&wb, sql, &[]);
+    }
+}
+
+#[test]
+fn top_percent_takes_a_share_of_the_rows() {
+    let mut wb = Workbook::new();
+    wb.register_provider(provider());
+    wb.add_sheet("T").unwrap();
+    wb.set_a1("T", "A1", "n").unwrap();
+    wb.set_a1("T", "B1", "g").unwrap();
+    for i in 1..=7 {
+        wb.set_a1("T", &format!("A{}", i + 1), &i.to_string()).unwrap();
+        wb.set_a1("T", &format!("B{}", i + 1), if i % 2 == 0 { "x" } else { "y" }).unwrap();
+    }
+    let one = |sql: &str| query(&wb, sql).concat().join(",");
+    assert_eq!(one("SELECT TOP 25 PERCENT n FROM T ORDER BY n DESC"), "7,6"); // 1.75 rows, rounded up
+    assert_eq!(one("SELECT TOP 100 PERCENT n FROM T ORDER BY n"), "1,2,3,4,5,6,7");
+    assert_eq!(one("SELECT TOP 0 PERCENT n FROM T"), "");
+    assert_eq!(one("SELECT DISTINCT TOP 50 PERCENT g FROM T ORDER BY g"), "x");
+    assert_eq!(one("SELECT TOP 50 PERCENT n FROM T WHERE g='y' ORDER BY n;"), "1,3");
+    assert_eq!(one("SELECT TOP 50 PERCENT g, Sum(n) AS total FROM T GROUP BY g ORDER BY Sum(n) DESC"), "y,16");
+    assert_eq!(one("SELECT n FROM T WHERE n IN (SELECT TOP 30 PERCENT n FROM T ORDER BY n) ORDER BY n"), "1,2,3");
+    assert_eq!(one("SELECT TOP 50 PERCENT n FROM (SELECT TOP 50 PERCENT n FROM T ORDER BY n) ORDER BY n DESC"), "4,3");
+    assert_eq!(one("SELECT TOP 2 n FROM T ORDER BY n"), "1,2");
+    let found = run_query(&wb, "SELECT TOP 50 PERCENT n FROM T WHERE n > :least ORDER BY n", &[("least".into(), Value::int(3))]).unwrap();
+    assert_eq!(grid(&found).concat(), ["4", "5"]);
+    assert_eq!(found.columns, ["n"]);
+    let made = make_table(&wb, "SELECT TOP 50 PERCENT n INTO Half FROM T ORDER BY n", &[]).unwrap();
+    assert_eq!(made.new_sheets, ["Half"]);
+    assert!(run_query(&wb, "SELECT TOP 101 PERCENT n FROM T", &[]).unwrap_err().contains("100"));
+}

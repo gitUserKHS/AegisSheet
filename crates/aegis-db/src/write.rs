@@ -215,7 +215,7 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
     let layout: EngineTable =
         db.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&table.sheet)).cloned().ok_or_else(|| format!("table '{}' has no columns", table.sheet))?;
     let before = db.records(&layout)?;
-    let translated = compat::translate(&sql)?;
+    let translated = db.translate(&sql)?;
     db.lock(true);
     let affected = db.execute(&translated, parameters)?;
     let after = db.records(&layout)?;

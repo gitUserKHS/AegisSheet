@@ -675,6 +675,22 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             }
             Ok(out)
         })(),
+        "histc" => (|| {
+            // edges(k) <= x < edges(k+1); the last bin counts x == edges(end)
+            let x = reals(args, 0)?;
+            let edges = reals(args, 1)?;
+            if edges.windows(2).any(|w| w[1] < w[0] || w[1].is_nan()) {
+                return Err("bin edges must increase".into());
+            }
+            let mut n = vec![0.0; edges.len()];
+            for v in x {
+                let k = edges.partition_point(|e| *e <= v);
+                if k > 0 && (k < edges.len() || v == edges[k - 1]) {
+                    n[k - 1] += 1.0;
+                }
+            }
+            one(if matrix(args, 0)?.cols == 1 { Matrix::column(n) } else { Matrix::row(n) })
+        })(),
         "cov" => correlation_matrix(args, false),
         "corrcoef" | "corr" => correlation_matrix(args, true),
         "normalize" | "zscore" => (|| {

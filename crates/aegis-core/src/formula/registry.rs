@@ -100,7 +100,7 @@ pub struct CoreProvider {
 impl CoreProvider {
     pub fn new() -> CoreProvider {
         let sig_map: HashMap<&str, &str> = SIGNATURES.iter().copied().collect();
-        let volatile = ["TODAY", "NOW", "RAND", "RANDBETWEEN"];
+        let volatile = ["TODAY", "NOW", "RAND", "RANDBETWEEN", "RANDARRAY", "OFFSET", "INDIRECT"];
         let infos = NAMES
             .iter()
             .map(|&name| {

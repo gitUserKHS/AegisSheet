@@ -120,6 +120,44 @@ fn encrypted_columns_never_leak() {
     let (d, _) = gk.debug_formula(&tok, "Sheet1", CellCoord::from_a1("B2").unwrap());
     assert_eq!(d.str_of("result"), Some("<REDACTED:ENCRYPTED>"));
     assert!(gk.propose_batch_patch(&tok, "", "", &[patch("Sheet1", "E1", "=B2")], "").1);
+    // addresses made while calculating do not reach the encrypted column either
+    for f in [
+        "=INDIRECT(\"B2\")",
+        "=INDIRECT(\"R2C2\",FALSE)",
+        "=SUM(INDIRECT(\"A1:C3\"))",
+        "=OFFSET(A2,0,1)",
+        "=SUM(OFFSET(A2,0,0,2,3))",
+        "=SUM(A2:INDEX(C2:C3,1))",
+        "=FORMULATEXT(INDIRECT(\"B2\"))",
+        "=SUMIF(A2:B3,\"*\",A2:A3)",
+        "=MAP(\"B2\",LAMBDA(x,INDIRECT(x)))",
+        "=IFERROR(INDIRECT(\"B\"&2),\"no\")",
+    ] {
+        let (r, _) = gk.simulate_proposal(&tok, "", &[patch("Sheet1", "E1", f)], "");
+        let shown = r.dump();
+        assert!(!shown.contains("100") && !shown.contains("150"), "{f}: {shown}");
+    }
+}
+
+/// A token limited to one sheet must not read another one through an address made from text.
+#[test]
+fn indirect_stays_inside_the_scope() {
+    let mut wb = book();
+    wb.set_a1("Sheet1", "F1", "A2").unwrap();
+    wb.set_a1("Sheet1", "F2", "=INDIRECT(F1)").unwrap();
+    wb.define_name("peek", "=LAMBDA(x,INDIRECT(x))").unwrap();
+    wb.recalc();
+    let mut gk = Gatekeeper::new(wb, KeyStore::new());
+    let tok = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
+    for (at, text) in [("E1", "=INDIRECT(\"Secret!A1\")"), ("E1", "=peek(\"Secret!A1\")"), ("F1", "Secret!A1")] {
+        let p = [patch("Sheet1", at, text)];
+        let (r, failed) = gk.simulate_proposal(&tok, "", &p, "");
+        assert!(failed && !r.dump().contains("42"), "{text}: {}", r.dump());
+        assert!(gk.propose_batch_patch(&tok, "", "", &p, "").1, "{text}");
+    }
+    assert!(!gk.simulate_proposal(&tok, "", &[patch("Sheet1", "E1", "=OFFSET(A1,1,0)")], "").1);
+    // without a sheet limit INDIRECT is an ordinary function
+    assert!(!gk.simulate_proposal(&CapabilityToken::default(), "", &[patch("Sheet1", "E1", "=INDIRECT(\"A2\")")], "").1);
 }
 
 #[test]

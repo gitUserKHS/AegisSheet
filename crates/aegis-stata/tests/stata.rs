@@ -537,3 +537,45 @@ fn sheet_with_names_in_the_column_settings() {
     let shown: Vec<String> = ["A1", "C1", "A2", "C2", "A3", "C3"].iter().map(|a| wb.value_a1(&s, a).display()).collect();
     assert_eq!(shown, ["1", "4", "3", "10", "", ""]);
 }
+
+#[test]
+fn input_dates_and_stored_results() {
+    let wb = Workbook::new();
+    let v = |code: &str, e: &[&str]| values(&wb, "", code, e);
+    let data = "input x str10 name double y\n1 \"김 철수\" 2.5\n2 lee .\n3 park 7\nend\n";
+    assert_eq!(v(data, &["_N", "x[3]", "y[3]", "missing(y[2])", "name[1] == \"김 철수\""]), [3.0, 3.0, 7.0, 1.0, 1.0]);
+    assert!(Session::new().run("input x\n1", None, "", FileAccess::None).error.is_some());
+    assert!(Session::new().run("input x\n1 2\nend", None, "", FileAccess::None).error.is_some());
+    let e = ["td(01jan1960)", "td(1mar2024) == mdy(3,1,2024)", "tm(2024m3)", "tq(1961q2)", "ty(2024)"];
+    assert_eq!(v(data, &e), [0.0, 1.0, 770.0, 5.0, 2024.0]);
+    let out = run(&wb, "", &format!("{data}summarize x\nreturn list"));
+    assert!(out.contains("r(mean) = 2"), "{out}");
+    let v = v("set obs 10\ngen x = _n\nxtile q = x, nq(4)", &["q[1]", "q[3]", "q[4]", "q[5]", "q[6]", "q[10]"]);
+    assert_eq!(v, [1.0, 1.0, 2.0, 2.0, 3.0, 4.0]);
+}
+
+/// Reference values from SciPy (`f_oneway`, `kruskal`, `bartlett`, `mannwhitneyu` without the
+/// continuity correction, `wilcoxon` with `zero_method="pratt"`).
+#[test]
+fn group_comparisons() {
+    let wb = Workbook::new();
+    let groups = [("a", vec![3, 5, 4, 8, 7, 5]), ("b", vec![6, 9, 5, 11, 8]), ("c", vec![2, 1, 4, 3, 3])];
+    let mut code = String::from("input str1 g y\n");
+    for (g, values) in &groups {
+        values.iter().for_each(|y| code.push_str(&format!("{g} {y}\n")));
+    }
+    code.push_str("end\n");
+    let check = |command: &str, expected: &[(&str, f64)]| {
+        let names: Vec<&str> = expected.iter().map(|e| e.0).collect();
+        for (v, (name, want)) in values(&wb, "", &format!("{code}{command}"), &names).iter().zip(expected) {
+            assert!((v - want).abs() < 1e-9 * want.abs().max(1.0), "{command} {name}: {v} {want}");
+        }
+    };
+    check("oneway y g, tabulate", &[("r(F)", 9.702205882352937), ("r(p)", 0.0026406136631086374), ("r(chi2bart)", 1.821741882461159)]);
+    check("kwallis y, by(g)", &[("r(chi2_adj)", 9.998507462686566), ("r(p_adj)", 0.006742977194446621)]);
+    check("ranksum y if g != \"c\", by(g)", &[("r(p)", 0.07934368319771502), ("r(sum_obs)", 26.5)]);
+    let pairs = "input x y\n3 2\n5 5\n4 6\n8 5\n7 3\n5 4\nend\nsignrank x = y";
+    let v = values(&wb, "", pairs, &["r(z)", "r(p)"]);
+    close(v[0], 1.2684394141960558);
+    close(v[1], 0.204641073807586);
+}

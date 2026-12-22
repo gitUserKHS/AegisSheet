@@ -98,7 +98,8 @@ run_matlab {"sheet":"Data", "code":"A = readmatrix('Data!A2:B20'); p = polyfit(A
 ```
 
 - A database table is a sheet with a header row. Access SQL forms (`TOP n`, `#date#`, `&`,
-  `TRANSFORM ... PIVOT`, `Nz`, `Mid`, `Format`) work in `db_query`.
+  `TRANSFORM ... PIVOT`, `TOP n PERCENT`, `Nz`, `Mid`, `Format`, `DateDiff`, `DateAdd`, `Switch`, `\`, `Mod`, `^`)
+  work in `db_query`. `/` never cuts whole numbers; a date minus a date is a number of days.
 - Scripts run without file access. They never edit the workbook directly: writes to cells of
   existing sheets become one draft; new sheets, charts and column renames a script would make are only
   reported.
@@ -167,7 +168,7 @@ layout.
 
 ## 6. Spreadsheet functions
 
-About 230 Excel-compatible functions (`SUM`, `XLOOKUP`, `FILTER`, `LET`, `LAMBDA`, `SUMIFS`,
+About 385 Excel-compatible functions (`SUM`, `XLOOKUP`, `FILTER`, `LET`, `LAMBDA`, `SUMIFS`,
 `TEXT`, dates, financial...) behave as in Excel. `describe_function` gives their argument list.
 AegisSheet additions: `CONVERT_FX(amount, "USD", "KRW", [date])` uses the workbook's
 exchange-rate table, and `=WASM("module", "function", args...)` calls a registered WebAssembly

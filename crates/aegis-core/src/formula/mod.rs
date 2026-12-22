@@ -3,8 +3,10 @@
 
 pub mod eval;
 pub mod functions;
+mod functions_more;
 pub mod guide;
 pub mod math;
+pub mod numfmt;
 pub mod ops;
 pub mod parser;
 pub mod registry;

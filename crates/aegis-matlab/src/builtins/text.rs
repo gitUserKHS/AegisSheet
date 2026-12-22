@@ -613,12 +613,16 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             other => one(Matrix::scalar(other.to_text().map_or(f64::NAN, |s| parse_number(&s)))),
         }),
         "str2num" => text_arg(args, 0).map(|s| {
-            let parts: Vec<f64> =
-                s.trim().trim_start_matches('[').trim_end_matches(']').split([' ', ',', ';']).filter(|p| !p.is_empty()).map(parse_number).collect();
-            if parts.is_empty() || parts.iter().any(|v| v.is_nan()) {
-                return vec![MValue::empty(), MValue::boolean(false)];
+            // the text is an expression: '3+4', '1:3', '[1 2; 3 4]'
+            let program = crate::parser::parse(&format!("[{s}]"));
+            let value = match program.as_ref().map(|p| p.body.as_slice()) {
+                Ok([crate::ast::Stmt::Expr { expr, .. }]) => it.eval(expr).ok().filter(|v| matches!(v, MValue::Num(m) if !m.is_empty() && !m.is_char_like())),
+                _ => None,
+            };
+            match value {
+                Some(v) => vec![v, MValue::boolean(true)],
+                None => vec![MValue::empty(), MValue::boolean(false)],
             }
-            vec![Matrix::row(parts).into(), MValue::boolean(true)]
         }),
         "string" => arg(args, 0).and_then(|v| match v {
             MValue::Cell(c) => Ok(vec![MValue::Cell(c.clone())]),

@@ -7,7 +7,7 @@
 //! known after evaluation, so the pass repeats until the spill layout is stable.
 
 use crate::formula::eval::{Evaluator, Host};
-use crate::formula::parser::{parse_formula, Expr, RefExpr, INVOKE};
+use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
 use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::unit::Unit;
@@ -269,6 +269,9 @@ pub struct Workbook {
     pub wasm: crate::wasm::WasmSandbox,
     /// Microseconds each formula took in the last recalculation (Formula X-Ray bottlenecks)
     pub(crate) eval_us: HashMap<(usize, CellCoord), f64>,
+    /// Areas formulas read through computed references (OFFSET, INDIRECT ...) in the last
+    /// recalculation, as (sheet index, r0, c0, r1, c1)
+    pub(crate) dynamic_refs: HashMap<(usize, CellCoord), Vec<Area>>,
     /// Exchange rates `CONVERT_FX` uses
     pub fx: crate::fx::FxTable,
     /// Extensible function provider registry (core + optional packages)
@@ -280,6 +283,9 @@ pub struct Workbook {
     /// preserved even when saved on a machine without those packages.
     pub requires: Vec<PackageRequirement>,
 }
+
+/// Sheet index and the corners r0, c0, r1, c1.
+pub(crate) type Area = (usize, u64, u32, u64, u32);
 
 /// Formula node identity in the dependency graph.
 type Node = (usize, CellCoord);
@@ -353,7 +359,7 @@ impl Workbook {
         let mut unknown = Vec::new();
         expr.visit_calls(&mut |name| {
             let up = name.to_ascii_uppercase();
-            if up == "LAMBDA" || up == INVOKE || up == "WASM" || up.starts_with("WASM.") {
+            if up == "LAMBDA" || up == INVOKE || up == RANGE || up == UNION || up == "WASM" || up.starts_with("WASM.") {
                 return;
             }
             if locals.contains(&up) || self.names.contains_key(&up) {
@@ -538,7 +544,7 @@ impl Workbook {
 
     pub fn add_sheet(&mut self, name: &str) -> Result<usize, String> {
         let n = name.trim();
-        if n.is_empty() || n.len() > 31 || n.contains(['[', ']', ':', '*', '?', '/', '\\']) {
+        if n.is_empty() || n.chars().count() > 31 || n.contains(['[', ']', ':', '*', '?', '/', '\\']) {
             return Err(format!("invalid sheet name '{n}'"));
         }
         if self.sheet_index(n).is_some() {
@@ -563,7 +569,7 @@ impl Workbook {
         if formula.trim().is_empty() {
             self.names.remove(&up);
         } else {
-            parse_formula(formula).map_err(|e| e.to_string())?;
+            parse_name_formula(formula).map_err(|e| e.to_string())?;
             let def = DefinedName { name: name.trim().to_string(), formula: formula.trim().trim_start_matches('=').to_string(), comment: comment.to_string() };
             self.names.insert(up, def);
         }
@@ -665,8 +671,10 @@ impl Workbook {
             self.sheets.iter().enumerate().flat_map(|(si, s)| s.cells.iter().filter(|(_, c)| c.formula.is_some()).map(move |(at, _)| (si, *at))).collect();
         let mut evaluations = 0;
         self.eval_us.clear();
+        self.dynamic_refs.clear();
         let mut layout = self.spill_layout();
         for _ in 0..MAX_PASSES {
+            let mut dynamic_changed = false;
             let (order, cyclic) = self.order(&nodes);
             // clear previous results, keeping cached spills for cells awaiting an uninstalled package
             for s in &mut self.sheets {
@@ -710,16 +718,23 @@ impl Workbook {
                 }
                 let name = self.sheets[si].name.clone();
                 let started = std::time::Instant::now();
-                let v = {
+                let (v, dynamic) = {
                     let mut ev = Evaluator::new(&*self, &name, Some(at));
-                    ev.eval(&expr)
+                    let v = ev.eval(&expr);
+                    let areas: Vec<Area> = ev.take_dynamic().iter().filter_map(|r| Some((self.sheet_index(&r.sheet)?, r.r0, r.c0, r.r1, r.c1))).collect();
+                    (v, areas)
                 };
+                if self.dynamic_refs.get(&(si, at)).map_or(&[][..], |d| d) != dynamic {
+                    dynamic_changed = true;
+                    self.dynamic_refs.insert((si, at), dynamic);
+                }
                 self.eval_us.insert((si, at), started.elapsed().as_secs_f64() * 1e6);
                 evaluations += 1;
                 self.store(si, at, v);
             }
             let next = self.spill_layout();
-            if next == layout {
+            // a computed reference may have read cells that were not calculated yet
+            if next == layout && !dynamic_changed {
                 break;
             }
             layout = next;
@@ -819,6 +834,7 @@ impl Workbook {
             let mut rects: Vec<(usize, u64, u32, u64, u32)> = Vec::new();
             let mut spills: Vec<(usize, CellCoord)> = Vec::new();
             self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+            rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
             for (rs, r0, c0, r1, c1) in rects {
                 for (col, rows) in by_col[rs].range(c0..=c1) {
                     let lo = rows.partition_point(|r| *r < r0);
@@ -871,6 +887,7 @@ impl Workbook {
         let mut rects = Vec::new();
         let mut spills = Vec::new();
         self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+        rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
         for (rs, a) in spills {
             let (h, w) = self.sheets[rs].cells.get(&a).and_then(|c| c.spill.as_ref()).map_or((1, 1), |arr| (arr.rows as u64, arr.cols as u32));
             rects.push((rs, a.row, a.col, a.row + h - 1, a.col + w - 1));
@@ -892,7 +909,7 @@ impl Workbook {
                 None => Some(si),
             }
         };
-        expr.visit_refs(&mut |r, spill| {
+        expr.visit_read_refs(&mut |r, spill| {
             let Some(rs) = sheet_of(r) else { return };
             if spill {
                 spills.push((rs, CellCoord::new(r.start.row, r.start.col)));
@@ -927,12 +944,14 @@ impl Workbook {
         });
         let mut names = Vec::new();
         expr.visit_names(&mut |n| names.push(n.to_uppercase()));
+        // a name defined as a LAMBDA is used as a function
+        expr.visit_calls(&mut |n| names.push(n.to_uppercase()));
         for n in names {
             if names_seen.contains(&n) || names_seen.len() > 32 {
                 continue;
             }
             if let Some(def) = self.names.get(&n) {
-                if let Ok(e) = parse_formula(&def.formula) {
+                if let Ok(e) = parse_name_formula(&def.formula) {
                     names_seen.push(n);
                     self.collect_refs(&e, si, rects, spills, names_seen);
                 }
@@ -995,6 +1014,22 @@ impl Host for Workbook {
         self.sheet_index(sheet).is_some()
     }
 
+    fn used_cols(&self, sheet: &str) -> u32 {
+        self.sheet(sheet).map_or(0, |s| s.used_size().1)
+    }
+
+    fn sheet_number(&self, sheet: &str) -> Option<usize> {
+        self.sheet_index(sheet)
+    }
+
+    fn sheet_count(&self) -> usize {
+        self.sheets.len()
+    }
+
+    fn formula_text(&self, sheet: &str, at: CellCoord) -> Option<String> {
+        self.sheet(sheet)?.cell(at).filter(|c| c.formula.is_some()).map(|c| if c.input.starts_with('=') { c.input.clone() } else { format!("={}", c.input) })
+    }
+
     fn is_aggregate_cell(&self, sheet: &str, at: CellCoord) -> bool {
         let formula = self.sheet(sheet).and_then(|s| s.cell(at)).and_then(|c| c.formula.as_deref());
         matches!(formula, Some(Expr::Call(name, _)) if matches!(name.as_str(), "SUBTOTAL" | "AGGREGATE"))
@@ -1024,6 +1059,10 @@ impl Host for Workbook {
 
     fn is_encrypted(&self, sheet: &str, col: u32) -> bool {
         self.sheet(sheet).is_some_and(|s| s.is_encrypted(col))
+    }
+
+    fn any_encrypted(&self, sheet: &str, c0: u32, c1: u32) -> bool {
+        self.sheet(sheet).is_some_and(|s| s.columns.iter().take(c1 as usize + 1).skip(c0 as usize).any(|c| c.encrypted))
     }
 
     fn registry(&self) -> Option<&FunctionRegistry> {

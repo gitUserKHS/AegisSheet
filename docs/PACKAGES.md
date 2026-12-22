@@ -66,6 +66,11 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 - **조회 쿼리**: 조인·하위 쿼리·그룹·창 함수를 포함한 `SELECT`, 저장 쿼리, `:이름` 또는 `PARAMETERS` 매개 변수 쿼리, `TRANSFORM … PIVOT` 크로스탭. `SUM`/`AVG`는 10진수로 정확히 더합니다.
 - SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
 - **Access SQL 호환**: `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
+  - 연산자: `/`는 항상 소수로 나눕니다(`7/2` = 3.5). 몫은 `\`, 나머지는 `Mod`, 거듭제곱은 `^`입니다.
+  - `TOP n`과 `TOP n PERCENT`(행 수는 올림)가 됩니다. Access와 달리 마지막 순위가 같은 행을 더 붙이지는 않습니다.
+  - 날짜: `[끝] - [시작]`은 날짜 수, `날짜 + 30`은 30일 뒤입니다. `DateDiff` `DateAdd` `DatePart` `DateSerial` `Weekday` `WeekdayName` `MonthName` `Hour` `Minute` `Second` `CDate` `IsDate`를 씁니다.
+  - 글자·값: `InStr` `InStrRev` `StrReverse` `StrConv` `StrComp` `String` `Chr` `Asc` `Fix` `Sgn` `Log`(자연로그) `Exp` `CBool` `CCur` `Choose` `Switch` `IIf`. `Format`은 셀 서식과 같은 형식과 `Percent`, `Short Date` 같은 이름을 받습니다.
+  - `LIKE`의 `#`(숫자 한 자)와 `[a-c]`, `[!a]`도 됩니다. `Round`는 Excel처럼 0.5를 올립니다(Access는 짝수 쪽으로 맞춥니다).
 - 문자열을 연결하기 전에 산술식을 계산합니다. `1 + 2 & '원'`은 `3원`입니다. `&` 양쪽이 모두 NULL이면 NULL을 반환하고 한쪽만 NULL이면 빈 문자열로 처리합니다.
 - **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
 - **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산), 피벗 + 차트 보고서.
@@ -101,11 +106,11 @@ aegis db check shop.aegis
 
 | 분류 | 명령 |
 |---|---|
-| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `set obs/seed` |
-| 기술통계·검정 | `summarize` `tabulate` `tabstat` `correlate` `pwcorr` `ttest` `ci` `dfuller` |
+| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `set obs/seed` `input … end` `xtile` |
+| 기술통계·검정 | `summarize` `tabulate` `tabstat` `correlate` `pwcorr` `ttest` `oneway` `ranksum` `kwallis` `signrank` `ci` `dfuller` `return list` |
 | 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `areg` `xtset`+`xtreg fe/re` `tsset` `arima` |
 | 추정 후 | `predict` `test` `lincom` `margins, dydx()` `estat vif/hettest/ic` `estimates store/table` |
-| 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]` |
+| 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]`, 날짜 상수 `td(01jan2024)` `tm(2024m3)` `tq(2024q1)` |
 | 그림 | `histogram` `scatter` `line` `twoway` `graph bar` → 시트 차트 |
 
 - **명령 창**: 데이터 → Stata 명령 창. 첫 명령은 지금 보는 시트를 읽습니다. 데이터는 메모리에 남으므로 시트를 고친 뒤에는 `use 시트이름, clear`로 다시 읽습니다. `save 시트이름, replace`로 시트에 다시 씁니다.
@@ -123,7 +128,7 @@ MATLAB 문법 스크립트를 실행합니다. MATLAB 프로그램은 필요 없
 | 분류 | 내용 |
 |---|---|
 | 문법 | 행렬 `[ ]`, `:` 범위, 색인·`end`·논리 색인·삭제, 요소별 연산, `if`/`for`/`while`/`switch`/`try`, 사용자 `function`, 익명 함수, 셀 배열, 구조체, 복소수 |
-| 수학 | `\` `inv` `det` `eig` `svd` `qr` `lu` `chol` `expm`, 통계, `polyfit`/`polyval`/`roots`, `interp1`/`spline`, `trapz`/`integral`, `fzero` `fminsearch` `fminbnd` `ode45`, `fft`/`ifft` |
+| 수학 | `\` `inv` `det` `eig` `svd` `qr` `lu` `chol` `expm`, 통계, `polyfit`/`polyval`/`roots`, `interp1`/`spline`, `trapz`/`integral`, `histc`, `magic`, `null`, 비트 연산(`bitand` 등), 분포 함수(`normcdf` `tcdf` `chi2cdf` `fcdf` `binocdf` `poisscdf`와 역함수·밀도), `fzero` `fminsearch` `fminbnd` `ode45`, `fft`/`ifft` |
 | 문자열 | `sprintf` `fprintf` `disp` `num2str` `strsplit` `strjoin` `regexp` `regexprep` |
 | 통합 문서 | `readmatrix` `readcell` `readtable`, `writematrix` `writecell` `writetable` (`'Sheet1!A1:C9'`) |
 | 그림 | `plot` `scatter` `bar` `histogram` `title` `xlabel` `ylabel` `legend` → 시트 차트(분산형 포함) |

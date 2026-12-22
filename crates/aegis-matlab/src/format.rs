@@ -26,6 +26,18 @@ pub fn fmt_g(v: f64, precision: usize) -> String {
     }
 }
 
+/// `1.5000e-01`: the exponent has a sign and at least two digits.
+fn exponent(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$e}");
+    match s.split_once('e') {
+        Some((m, e)) => {
+            let (sign, digits) = e.strip_prefix('-').map_or(('+', e), |d| ('-', d));
+            format!("{m}e{sign}{digits:0>2}")
+        }
+        None => s,
+    }
+}
+
 fn trim_zeros(s: &str) -> &str {
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.')
@@ -76,7 +88,7 @@ fn cells_of(m: &Matrix, long: bool) -> Vec<String> {
         } else if integers {
             format!("{v:.0}")
         } else if scientific {
-            format!("{v:.decimals$e}")
+            exponent(v, decimals)
         } else if v == 0.0 {
             "0".to_string()
         } else if long {
@@ -195,6 +207,8 @@ mod tests {
         assert_eq!(num2str(-42.0), "-42");
         assert_eq!(fmt_g(1e20, 5), "1e+20");
         assert_eq!(fmt_g(0.1 + 0.2, 15), "0.3");
+        assert_eq!(show("x", &MValue::scalar(0.00001234), false), "x = 1.2340e-05\n");
+        assert_eq!(show("x", &MValue::scalar(1234567.5), false), "x = 1.2346e+06\n");
         assert_eq!(show("x", &MValue::scalar(2.5), false), "x = 2.5000\n");
         assert_eq!(show("v", &Matrix::row(vec![1.0, 2.0]).into(), false), "v =\n     1  2\n");
     }

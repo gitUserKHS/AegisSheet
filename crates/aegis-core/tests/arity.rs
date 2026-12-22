@@ -7,7 +7,32 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[test]
 fn every_function_survives_any_argument_count() {
-    let args = ["", "1", "1,2", "1,2,3", "1,2,3,4", "A1:B2", "\"x\"", "A1:B2,\"x\"", "{1,2;3,4},0", "-1,-1,-1,-1,-1,-1,-1"];
+    let args = [
+        "0",
+        "-1",
+        "1E300",
+        "1E15,1E15,1E15,1E15",
+        "0,0,0,0,0,0",
+        "\"\",\"\",\"\",\"\"",
+        "TRUE,TRUE,TRUE,TRUE",
+        "A1:A1,A1:A1,A1:A1,A1:A1",
+        "A1:B2,1,1,1,1",
+        "A1:B2,LAMBDA(x,x)",
+        "Z9,Z9,Z9",
+        "\"2024-01-31\",\"9999-12-31\",1",
+        "",
+        "1",
+        "1,2",
+        "1,2,3",
+        "1,2,3,4",
+        "A1:B2",
+        "(A1:B2,Z9)",
+        "(A1:B2,Z9),(A1,B2),2,2",
+        "\"x\"",
+        "A1:B2,\"x\"",
+        "{1,2;3,4},0",
+        "-1,-1,-1,-1,-1,-1,-1",
+    ];
     let mut base = Workbook::new();
     base.add_sheet("S").unwrap();
     base.set("S", CellCoord::new(0, 0), "1").unwrap();

@@ -11,6 +11,9 @@ pub enum Node {
 
 /// Joins continuations and strips comments: (statement, line number).
 fn statements(code: &str) -> Result<Vec<(String, u32)>, String> {
+    let is_input = |text: &str| text.split_whitespace().next().is_some_and(|w| matches!(w, "input" | "inp"));
+    // the data lines of `input` are kept as they are, up to `end`
+    let mut reading: Option<(String, u32)> = None;
     let mut out = Vec::new();
     let mut current = String::new();
     let mut started = 0u32;
@@ -18,6 +21,15 @@ fn statements(code: &str) -> Result<Vec<(String, u32)>, String> {
     let mut semicolons = false;
     for (number, line) in code.lines().enumerate() {
         let number = number as u32 + 1;
+        if let Some((text, _)) = &mut reading {
+            if line.trim() == "end" {
+                out.extend(reading.take());
+            } else if !line.trim().is_empty() {
+                text.push('\n');
+                text.push_str(line.trim());
+            }
+            continue;
+        }
         let chars: Vec<char> = line.chars().collect();
         let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
         let mut i = 0;
@@ -80,10 +92,15 @@ fn statements(code: &str) -> Result<Vec<(String, u32)>, String> {
             current.push(' ');
             continue;
         }
-        if !current.trim().is_empty() {
+        if is_input(&current) {
+            reading = Some((current.trim().to_string(), started));
+        } else if !current.trim().is_empty() {
             out.push((current.trim().to_string(), started));
         }
         current.clear();
+    }
+    if let Some((_, line)) = reading {
+        return Err(format!("line {line}: input needs a final line 'end'"));
     }
     if !current.trim().is_empty() {
         out.push((current.trim().to_string(), started));

@@ -1,0 +1,158 @@
+//! Excel functions against known results, and the behaviour of references that are computed.
+
+use aegis_core::formula::functions::NAMES;
+use aegis_core::formula::signatures::SIGNATURES;
+use aegis_core::value::CellCoord;
+use aegis_core::workbook::Workbook;
+
+/// The displayed values of a sheet: `,` between columns, `;` between rows.
+fn shown(wb: &Workbook, sheet: &str) -> String {
+    let s = wb.sheet(sheet).unwrap();
+    let (rows, cols) = s.used_size();
+    let row = |r: u64| (0..cols).map(|c| wb.value(sheet, CellCoord::new(r, c)).display()).collect::<Vec<_>>().join(",");
+    (0..rows).map(row).collect::<Vec<_>>().join(";")
+}
+
+fn same(got: &str, want: &str) -> bool {
+    got == want || matches!((got.parse::<f64>(), want.parse::<f64>()), (Ok(a), Ok(b)) if (a - b).abs() <= 1e-7 * b.abs().max(1.0))
+}
+
+#[test]
+fn formulas_give_the_expected_results() {
+    let mut wb = Workbook::new();
+    let mut testing = false;
+    let mut bad = Vec::new();
+    let mut count = 0;
+    for line in include_str!("data/formulas.txt").lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.starts_with("# ")) {
+        match line {
+            "[data]" => {
+                wb = Workbook::new();
+                wb.add_sheet("D").unwrap();
+                testing = false;
+            }
+            "[tests]" => testing = true,
+            _ if !testing => {
+                let (at, input) = line.split_once(": ").unwrap();
+                wb.set_a1("D", at, input).unwrap();
+            }
+            _ => {
+                let (formula, want) = line.split_once(" => ").unwrap();
+                let mut wb = wb.clone();
+                wb.add_sheet("T").unwrap();
+                let got = match wb.set_a1("T", "A1", formula) {
+                    Ok(_) => {
+                        wb.recalc();
+                        shown(&wb, "T")
+                    }
+                    Err(e) => format!("not accepted: {e}"),
+                };
+                count += 1;
+                if !same(&got, want) {
+                    bad.push(format!("{formula}\n   got {got:?} want {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(count > 300);
+    assert!(bad.is_empty(), "{} of {count}:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_function_has_an_argument_hint() {
+    let missing: Vec<&&str> = NAMES.iter().filter(|n| !SIGNATURES.iter().any(|s| s.0 == **n)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    let mut names: Vec<&str> = SIGNATURES.iter().map(|s| s.0).collect();
+    names.sort_unstable();
+    let before = names.len();
+    names.dedup();
+    assert_eq!(before, names.len(), "a function is listed twice");
+}
+
+/// OFFSET and INDIRECT read cells the formula text does not name: they must be calculated first,
+/// and an edit of such a cell must reach the formula.
+#[test]
+fn computed_references_are_recalculated() {
+    let mut wb = Workbook::new();
+    let s = wb.sheets()[0].name.clone();
+    // the readers come before the cells they read
+    for (at, v) in [("A1", "=OFFSET(C1,2,-2)"), ("A2", "=INDIRECT(\"A\"&4)"), ("A3", "=A5*2"), ("A4", "=A3+1"), ("A5", "10"), ("B1", "=SUM(A5:INDEX(A5:A9,2))")]
+    {
+        wb.set_a1(&s, at, v).unwrap();
+    }
+    wb.recalc();
+    let show = |wb: &Workbook, at: &str| wb.value_a1(&s, at).display();
+    assert_eq!([show(&wb, "A1"), show(&wb, "A2"), show(&wb, "B1")], ["20", "21", "10"]);
+    wb.set_a1(&s, "A5", "50").unwrap();
+    wb.set_a1(&s, "A6", "1").unwrap();
+    wb.recalc();
+    assert_eq!([show(&wb, "A1"), show(&wb, "A2"), show(&wb, "B1")], ["100", "101", "51"]);
+}
+
+#[test]
+fn korean_sheet_names_up_to_31_characters() {
+    let mut wb = Workbook::new();
+    let name = "가".repeat(31);
+    wb.add_sheet(&name).unwrap();
+    assert!(wb.add_sheet(&"나".repeat(32)).is_err());
+    wb.set_a1(&name, "A1", "7").unwrap();
+    let first = wb.sheets()[0].name.clone();
+    wb.set_a1(&first, "A1", &format!("={name}!A1*2")).unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1(&first, "A1").display(), "14");
+}
+
+/// Cells read inside a LAMBDA with a name are inputs of the formulas that call it.
+#[test]
+fn named_functions_pass_on_their_inputs() {
+    let mut wb = Workbook::new();
+    let s = wb.sheets()[0].name.clone();
+    wb.define_name("taxed", &format!("=LAMBDA(x,x*(1+{s}!$B$2))")).unwrap();
+    for (at, v) in [("A1", "=taxed(100)"), ("B2", "=B3/100"), ("B3", "10")] {
+        wb.set_a1(&s, at, v).unwrap();
+    }
+    wb.recalc();
+    assert_eq!(wb.value_a1(&s, "A1").display(), "110");
+    let (reads, _) = wb.formula_footprint(&s, "=taxed(1)").unwrap();
+    assert!(reads.contains(&(s.clone(), 1, 1)), "{reads:?}");
+}
+
+/// Names may stand for several areas, also written the way Excel stores them.
+#[test]
+fn names_of_several_areas() {
+    let mut wb = Workbook::new();
+    let s = wb.sheets()[0].name.clone();
+    for (at, v) in [("A1", "1"), ("A2", "2"), ("C1", "10"), ("C2", "20")] {
+        wb.set_a1(&s, at, v).unwrap();
+    }
+    wb.define_name("both", &format!("={s}!$A$1:$A$2,{s}!$C$1:$C$2")).unwrap();
+    wb.define_name("more", &format!("=(both,{s}!$A$2)")).unwrap();
+    // names that lead back to themselves end in an error
+    wb.define_name("ring", &format!("=(ring,{s}!$A$2)")).unwrap();
+    wb.define_name("knot", &format!("=({s}!$A$2,SUM(knot))")).unwrap();
+    let cells = [
+        ("E1", "=SUM(both)"),
+        ("E2", "=SUM(more)"),
+        ("E3", "=AREAS(more)"),
+        ("E4", "=LARGE(both,2)"),
+        ("E5", "=SUM(ring)"),
+        ("E6", "=SUM(knot)"),
+        ("E7", "=both"),
+    ];
+    for (at, v) in cells {
+        wb.set_a1(&s, at, v).unwrap();
+    }
+    wb.recalc();
+    let at = |wb: &Workbook, a: &str| wb.value_a1(&s, a).display();
+    assert_eq!((at(&wb, "E1"), at(&wb, "E2"), at(&wb, "E3"), at(&wb, "E4")), ("33".into(), "35".into(), "3".into(), "10".into()));
+    assert!(at(&wb, "E5").starts_with('#') && at(&wb, "E6").starts_with('#'), "{} {}", at(&wb, "E5"), at(&wb, "E6"));
+    assert_eq!(at(&wb, "E7"), "#VALUE!");
+    // every area is an input
+    wb.set_a1(&s, "C2", "120").unwrap();
+    wb.recalc();
+    assert_eq!((at(&wb, "E1"), at(&wb, "E4")), ("133".into(), "10".into()));
+    let trace = wb.debug_formula(&s, CellCoord::from_a1("E2").unwrap()).unwrap();
+    assert!(trace.trace.iter().any(|t| t.stack_top == "{3 areas}"));
+    // a list needs references, and parentheses in a cell
+    assert!(wb.set_a1(&s, "G1", "=SUM((1,2))").is_err());
+    assert!(wb.set_a1(&s, "G1", "=A1,C1").is_err());
+}
