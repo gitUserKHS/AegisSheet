@@ -1777,12 +1777,8 @@ fn f_let(ev: &mut Evaluator, a: &[Expr]) -> R {
             ev.pop_locals(pushed);
             return Err(ErrorCode::Value);
         };
-        if matches!(&pair[1], Expr::Call(f, _) if f == "LAMBDA") {
-            ev.push_lambda(n, &pair[1]);
-        } else {
-            let v = ev.eval(&pair[1]);
-            ev.push_local(n, v);
-        }
+        let b = ev.bound(&pair[1]);
+        ev.bind(n, b);
         pushed += 1;
     }
     let r = ev.eval(&a[a.len() - 1]);

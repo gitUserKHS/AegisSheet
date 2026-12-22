@@ -67,7 +67,7 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 - SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
 - **Access SQL 호환**: `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
   - 연산자: `/`는 항상 소수로 나눕니다(`7/2` = 3.5). 몫은 `\`, 나머지는 `Mod`, 거듭제곱은 `^`입니다.
-  - `TOP n`과 `TOP n PERCENT`(행 수는 올림)가 됩니다. Access와 달리 마지막 순위가 같은 행을 더 붙이지는 않습니다.
+  - `TOP n`과 `TOP n PERCENT`(행 수는 올림)가 됩니다. `WHERE n IN (SELECT TOP 50 PERCENT n FROM 표 AS b WHERE b.그룹=a.그룹 ORDER BY n)`처럼 그룹마다 고를 수도 있습니다. Access와 달리 마지막 순위가 같은 행을 더 붙이지는 않습니다.
   - 날짜: `[끝] - [시작]`은 날짜 수, `날짜 + 30`은 30일 뒤입니다. `DateDiff` `DateAdd` `DatePart` `DateSerial` `Weekday` `WeekdayName` `MonthName` `Hour` `Minute` `Second` `CDate` `IsDate`를 씁니다.
   - 글자·값: `InStr` `InStrRev` `StrReverse` `StrConv` `StrComp` `String` `Chr` `Asc` `Fix` `Sgn` `Log`(자연로그) `Exp` `CBool` `CCur` `Choose` `Switch` `IIf`. `Format`은 셀 서식과 같은 형식과 `Percent`, `Short Date` 같은 이름을 받습니다.
   - `LIKE`의 `#`(숫자 한 자)와 `[a-c]`, `[!a]`도 됩니다. `Round`는 Excel처럼 0.5를 올립니다(Access는 짝수 쪽으로 맞춥니다).

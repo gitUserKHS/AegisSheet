@@ -126,6 +126,7 @@ fn names_of_several_areas() {
     }
     wb.define_name("both", &format!("={s}!$A$1:$A$2,{s}!$C$1:$C$2")).unwrap();
     wb.define_name("more", &format!("=(both,{s}!$A$2)")).unwrap();
+    wb.define_name("total", "=LAMBDA(r,SUM(r))").unwrap();
     // names that lead back to themselves end in an error
     wb.define_name("ring", &format!("=(ring,{s}!$A$2)")).unwrap();
     wb.define_name("knot", &format!("=({s}!$A$2,SUM(knot))")).unwrap();
@@ -137,6 +138,8 @@ fn names_of_several_areas() {
         ("E5", "=SUM(ring)"),
         ("E6", "=SUM(knot)"),
         ("E7", "=both"),
+        ("E8", "=LET(r,both,SUM(r))"),
+        ("E9", "=total((both,A2))"),
     ];
     for (at, v) in cells {
         wb.set_a1(&s, at, v).unwrap();
@@ -146,10 +149,12 @@ fn names_of_several_areas() {
     assert_eq!((at(&wb, "E1"), at(&wb, "E2"), at(&wb, "E3"), at(&wb, "E4")), ("33".into(), "35".into(), "3".into(), "10".into()));
     assert!(at(&wb, "E5").starts_with('#') && at(&wb, "E6").starts_with('#'), "{} {}", at(&wb, "E5"), at(&wb, "E6"));
     assert_eq!(at(&wb, "E7"), "#VALUE!");
+    assert_eq!((at(&wb, "E8"), at(&wb, "E9")), ("33".into(), "35".into()));
     // every area is an input
     wb.set_a1(&s, "C2", "120").unwrap();
     wb.recalc();
     assert_eq!((at(&wb, "E1"), at(&wb, "E4")), ("133".into(), "10".into()));
+    assert_eq!((at(&wb, "E8"), at(&wb, "E9")), ("133".into(), "135".into()));
     let trace = wb.debug_formula(&s, CellCoord::from_a1("E2").unwrap()).unwrap();
     assert!(trace.trace.iter().any(|t| t.stack_top == "{3 areas}"));
     // a list needs references, and parentheses in a cell

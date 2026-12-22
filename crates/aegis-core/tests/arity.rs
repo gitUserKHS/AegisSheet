@@ -28,6 +28,8 @@ fn every_function_survives_any_argument_count() {
         "A1:B2",
         "(A1:B2,Z9)",
         "(A1:B2,Z9),(A1,B2),2,2",
+        "r,(A1:B2,Z9),r",
+        "(A1:B2,Z9),LAMBDA(r,r)",
         "\"x\"",
         "A1:B2,\"x\"",
         "{1,2;3,4},0",
