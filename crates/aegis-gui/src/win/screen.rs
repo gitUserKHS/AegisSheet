@@ -11,10 +11,11 @@ use super::inspect::{self, *};
 use super::menus::{self, cmd, Item, ID_CHART_EDIT, ID_NAV_BACK, ID_NAV_FORWARD, ID_SETTINGS_PACKAGES};
 use super::{act, ask, sys, with};
 use crate::files;
-use crate::model::{parse_area, parse_series_names, parse_size, ChartEdit};
+use crate::model::{area_text, parse_area, parse_series_names, parse_size, parse_skip, skip_text, ChartEdit};
 use aegis_core::present::ChartKind;
 use aegis_core::CellCoord;
 use aegis_io::csv;
+use aegis_security::keystore::TitleRow;
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
@@ -345,25 +346,32 @@ fn edit_chart(hwnd: HWND) {
     let mut fields = vec![
         text("제목 (비우면 계열 이름)", ch.title.clone()),
         Field::Choice { label: "차트 종류".into(), items: kinds, sel: ChartKind::ALL.iter().position(|k| *k == ch.kind).unwrap_or(0) },
-        text("데이터 범위 (첫 행은 계열 이름, 첫 열은 항목 이름; 예: A1:C10)", ch.data.label()),
+        text("데이터 범위 (첫 행은 계열 이름, 첫 열은 항목 이름; 예: A1:C10, 매출!A1:C10)", area_text(&ch)),
         text("계열 이름 (쉼표로 구분, 비운 자리는 데이터의 머리글)", ch.series_names.join(", ")),
         text("크기 (너비 x 높이, 픽셀)", format!("{} x {}", ch.width, ch.height)),
         check("범례", ch.legend),
         check("눈금선", ch.grid),
         check("데이터 레이블", ch.labels),
         check("행/열 전환 (행마다 계열 하나)", ch.switch_rc),
+        text("그리지 않을 열 (예: C, D; 행/열을 전환했으면 행 번호)", skip_text(&ch)),
     ];
     loop {
         if !form(hwnd, "차트 편집", &mut fields, "적용", font, scale) {
             return;
         }
-        let parsed = parse_area(fields[2].text(), &sheet).and_then(|data| parse_size(fields[4].text()).map(|size| (data, size)));
+        let kind = ChartKind::ALL[fields[1].choice().min(ChartKind::ALL.len() - 1)];
+        let parsed = with(|a| parse_area(fields[2].text(), &sheet, &a.view.wb)).unwrap_or_else(|| Err("통합 문서가 없습니다".into())).and_then(|(on, data)| {
+            let skip = parse_skip(fields[9].text(), data, fields[8].on() && !kind.is_xy())?;
+            Ok((on, data, skip, parse_size(fields[4].text())?))
+        });
         match parsed {
-            Ok((data, (width, height))) => {
+            Ok((on, data, skip, (width, height))) => {
                 let e = ChartEdit {
                     title: fields[0].text().to_string(),
-                    kind: ChartKind::ALL[fields[1].choice().min(ChartKind::ALL.len() - 1)],
+                    kind,
+                    sheet: on,
                     data,
+                    skip,
                     series_names: parse_series_names(fields[3].text()),
                     width,
                     height,
@@ -414,10 +422,12 @@ fn change_key(hwnd: HWND, col: u32) {
     }
     act(|a| {
         a.ks.create_key(&new, &pass, aegis_security::keystore::DEFAULT_KDF_ITERATIONS)?;
+        // a readable title stays readable
+        let title = a.view.sheet().readable_title(col).map_or(TitleRow::None, |(row, _)| TitleRow::At(row));
         a.ks.decrypt_column(&mut a.view.wb, &sheet, col)?;
-        if let Err(e) = a.ks.encrypt_column(&mut a.view.wb, &sheet, col, &new) {
+        if let Err(e) = a.ks.encrypt_column_titled(&mut a.view.wb, &sheet, col, &new, title) {
             // never leave the column in plaintext
-            a.ks.encrypt_column(&mut a.view.wb, &sheet, col, &old)?;
+            a.ks.encrypt_column_titled(&mut a.view.wb, &sheet, col, &old, title)?;
             return Err(e);
         }
         a.view.wb.recalc();

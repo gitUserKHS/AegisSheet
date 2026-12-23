@@ -9,7 +9,7 @@ use crate::date::IsoDate;
 use crate::json::Json;
 use crate::regex::Regex;
 use crate::unit::Unit;
-use crate::value::{input_text, parse_typed, CellCoord, StrongType, Value};
+use crate::value::{excess_fraction, input_text, parse_typed, CellCoord, StrongType, Value};
 use crate::workbook::{ColumnSchema, Workbook};
 use crate::Decimal128;
 use std::collections::{BTreeMap, HashSet};
@@ -148,6 +148,14 @@ pub fn describe(col: &ColumnSchema) -> String {
     out
 }
 
+/// What a cell says, and whether a leading `'` (as in a cell) marks it as text.
+fn unquoted(raw: &str) -> (&str, bool) {
+    match raw.strip_prefix('\'') {
+        Some(rest) => (rest.trim(), true),
+        None => (raw.trim(), false),
+    }
+}
+
 struct Compiled {
     contract: Contract,
     re: Option<Regex>,
@@ -235,18 +243,29 @@ impl Validator {
         None
     }
 
-    /// Parses raw text strictly for column `col` and checks it; a formula is not judged here.
+    /// Parses raw text (as typed into a cell: a leading `'` makes the rest text) strictly for
+    /// column `col` and checks it; a formula is not judged here.
     pub fn check_value(&self, col: usize, raw: &str) -> Result<Value, String> {
         let Some(c) = self.cols.get(col) else { return Ok(Value::Empty) };
-        let text = raw.trim();
+        let (text, is_text) = unquoted(raw);
         if text.is_empty() {
-            return self.check_parsed(col, raw, &Value::Empty).map_or(Ok(Value::Empty), Err);
+            return self.check_parsed(col, text, &Value::Empty).map_or(Ok(Value::Empty), Err);
         }
-        if text.starts_with('=') {
+        if text.starts_with('=') && !is_text {
             return Ok(Value::Empty);
         }
-        let v = parse_typed(raw, c.ty, c.unit.as_ref()).map_err(|e| format!("{}: 형식 오류 - {e}", label(c)))?;
-        match self.check_parsed(col, raw, &v) {
+        let any = matches!(c.ty, StrongType::Any | StrongType::String);
+        let v = parse_typed(if any { raw } else { text }, c.ty, c.unit.as_ref()).map_err(|e| format!("{}: 형식 오류 - {e}", label(c)))?;
+        if is_text && !any {
+            // calculations skip a number or a date that is stored as text
+            let why = if c.ty == StrongType::Decimal128 && excess_fraction(text) {
+                "소수점 아래 9자리를 넘는 값입니다"
+            } else {
+                "텍스트로 저장된 값입니다"
+            };
+            return Err(format!("{}: 형식 오류 - {why} ('{}', 필요한 형식 {})", label(c), clip(text), c.ty.as_str()));
+        }
+        match self.check_parsed(col, text, &v) {
             Some(why) => Err(why),
             None => Ok(v),
         }
@@ -280,7 +299,7 @@ impl Validator {
             if self.compiled[i].contract.unique && !v.is_empty() {
                 let key = Self::unique_key(&v);
                 if self.compiled[i].seen.contains(&key) || keys.iter().any(|(j, k)| *j == i && *k == key) {
-                    reasons.push(format!("{}: 중복 값입니다 ('{}')", label(&self.cols[i]), clip(raw.trim())));
+                    reasons.push(format!("{}: 중복 값입니다 ('{}')", label(&self.cols[i]), clip(unquoted(raw).0)));
                     continue;
                 }
                 keys.push((i, key));
@@ -321,7 +340,7 @@ pub struct QuarantineRow {
     pub source_row: u64,
     /// "; "-joined violations
     pub reason: String,
-    /// original raw text, one per source column
+    /// the cells as they were (the text of a text cell, a formula as written), one per source column
     pub fields: Vec<String>,
 }
 
@@ -415,7 +434,8 @@ impl Workbook {
             q.put_value(CellCoord::new(r, 0), row.source_row.to_string(), Value::int(row.source_row as i64));
             q.put_value(CellCoord::new(r, 1), row.reason.clone(), Value::text(row.reason.clone()));
             for (c, f) in row.fields.iter().enumerate().filter(|(_, f)| !f.is_empty()) {
-                q.put_value(CellCoord::new(r, c as u32 + 2), f.clone(), Value::text(f.clone()));
+                let v = Value::text(f.clone());
+                q.put_value(CellCoord::new(r, c as u32 + 2), input_text(&v), v);
             }
         }
         q.frozen_rows = 0;
@@ -497,8 +517,12 @@ impl Workbook {
                 let at = CellCoord::new(r, c);
                 let Some(cell) = sh.cell(at) else { continue };
                 any = true;
-                raw[c as usize] = if sh.is_encrypted(c) { "****".into() } else { cell.input.clone() };
-                checked[c as usize] = if cell.formula.is_some() { input_text(&cell.value) } else { raw[c as usize].clone() };
+                let formula = cell.formula.is_some();
+                (raw[c as usize], checked[c as usize]) = match &cell.value {
+                    _ if sh.is_encrypted(c) => ("****".into(), String::new()),
+                    Value::Text(t) if !formula => (t.to_string(), input_text(&cell.value)),
+                    v => (cell.input.clone(), if formula { input_text(v) } else { cell.input.clone() }),
+                };
             }
             if !any {
                 continue;
@@ -584,6 +608,40 @@ mod tests {
         let mut cs = ColumnSchema::new(0);
         cs.set_contract(&Contract { unique: true, regex: "x+".into(), ..Default::default() });
         assert_eq!(cs.contract(), Contract { unique: true, regex: "x+".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn numbers_stored_as_text_are_checked_as_what_they_say() {
+        let schema = parse_schema(
+            r#"{"columns":[{"name":"code","type":"Text","not_null":true,"unique":true,"regex":"^\\d{4}$"},
+                {"name":"day","type":"Date"},{"name":"amount","type":"Decimal128","min":0}]}"#,
+        )
+        .unwrap();
+        let mut wb = Workbook::new();
+        let rows = [
+            ["code", "day", "amount"],
+            ["'1120", "2026-01-05", "10"],
+            ["1130", "2026-01-06", "=5*2"],
+            ["'1120", "2026-01-07", "10"],
+            ["'112", "'2026-01-08", "'500"],
+            ["'=1+1", "", "'0.12345678901"],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                wb.set_a1("Sheet1", &format!("{}{}", (b'A' + c as u8) as char, r + 1), t).unwrap();
+            }
+        }
+        wb.recalc();
+        let rep = wb.enforce_contract("Sheet1", 1, true, Some(&schema.columns)).unwrap();
+        let why: Vec<&str> = rep.rows.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!((rep.passed, rep.quarantined), (2, 3), "{why:?}");
+        assert!(why[0].contains("중복 값입니다 ('1120')"), "{why:?}");
+        assert!(why[1].contains("('112')") && why[1].contains("텍스트로 저장된 값입니다 ('2026-01-08'") && why[1].contains("('500'"), "{why:?}");
+        assert!(why[2].contains("('=1+1')") && why[2].contains("9자리를 넘는"), "{why:?}");
+        // the quarantine sheet shows the text itself, and typing it again gives the same cell
+        let q = wb.sheet("_Quarantine_Sheet1").unwrap();
+        assert_eq!(q.value(CellCoord::new(0, 2)), Value::text("1120"));
+        assert_eq!(q.cell(CellCoord::new(2, 2)).unwrap().input, "'=1+1");
     }
 
     #[test]

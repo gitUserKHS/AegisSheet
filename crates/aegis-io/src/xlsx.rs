@@ -23,9 +23,9 @@ use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
 use crate::zip::{self, Entry};
 use aegis_core::json::Json;
 use aegis_core::pivot;
-use aegis_core::present::{link_allowed, AutoFilter, CellStyle};
+use aegis_core::present::{link_allowed, AutoFilter, CellStyle, Chart};
 use aegis_core::value::{col_name, format_roundtrip, input_text};
-use aegis_core::{CellCoord, Decimal128, ErrorCode, IsoDate, Unit, Value, Workbook, LOCKED_TEXT};
+use aegis_core::{CellCoord, Decimal128, ErrorCode, IsoDate, Sheet, Unit, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::{validate_xml, ZipLimits};
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,6 +110,8 @@ fn set_extra_str(extras: &mut Vec<(String, String)>, key: &str, v: &str) {
 
 #[derive(Debug, Default)]
 pub struct ExportReport {
+    /// formulas written with functions Excel does not have (their saved values are shown there)
+    pub foreign_formulas: usize,
     pub cells: u64,
     pub warnings: Vec<String>,
 }
@@ -301,15 +303,74 @@ const FUTURE: &[&str] = &[
     "UNICHAR",
     "UNICODE",
     "SKEW.P",
+    "FORECAST.LINEAR",
     "CEILING.PRECISE",
     "FLOOR.PRECISE",
 ];
 
-/// Engine formula text -> Excel file-format text (`_xlfn.` for post-2007 functions,
-/// `A1#` -> `_xlfn.ANCHORARRAY(A1)`).
+/// Functions of the core engine that Excel does not have.
+const NOT_IN_EXCEL: &[&str] = &["CONVERT_FX", "CONVERT_UNIT", "STRIP_UNIT", "UNIT"];
+
+/// The names `LET` and `LAMBDA` calls of a formula introduce, each with the span it is known in.
+fn local_names(f: &str) -> Vec<(usize, usize, String)> {
+    let b = f.as_bytes();
+    let name_byte = |c: u8| c.is_ascii_alphanumeric() || c >= 0x80 || matches!(c, b'_' | b'.');
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b'"' | b'\'') {
+            i = quoted_end(b, i);
+            continue;
+        }
+        if !name_byte(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && name_byte(b[i]) {
+            i += 1;
+        }
+        let is_let = f[start..i].eq_ignore_ascii_case("LET");
+        if b.get(i) != Some(&b'(') || !(is_let || f[start..i].eq_ignore_ascii_case("LAMBDA")) {
+            continue;
+        }
+        // the arguments of the call
+        let (open, mut depth, mut k, mut from) = (i, 0usize, i + 1, i + 1);
+        let mut args: Vec<&str> = Vec::new();
+        while k < b.len() {
+            match b[k] {
+                b'"' | b'\'' => {
+                    k = quoted_end(b, k);
+                    continue;
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' if depth == 0 => break,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    args.push(&f[from..k]);
+                    from = k + 1;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        // the last argument, not in `args`, is what is calculated
+        for name in args.iter().step_by(if is_let { 2 } else { 1 }).map(|a| a.trim()) {
+            if !name.is_empty() && name.bytes().all(name_byte) && !name.as_bytes()[0].is_ascii_digit() {
+                out.push((open, k, name.to_lowercase()));
+            }
+        }
+        i = open + 1;
+    }
+    out
+}
+
+/// Engine formula text -> Excel file-format text (`_xlfn.` for post-2007 functions, `_xlpm.` for
+/// the names of `LET` and `LAMBDA`, `A1#` -> `_xlfn.ANCHORARRAY(A1)`).
 pub fn formula_to_ooxml(f: &str) -> String {
     let f = f.strip_prefix('=').unwrap_or(f);
     let b = f.as_bytes();
+    let locals = local_names(f);
     let mut out = String::with_capacity(f.len() + 16);
     let mut i = 0;
     while i < b.len() {
@@ -343,13 +404,27 @@ pub fn formula_to_ooxml(f: &str) -> String {
             }
             if j < b.len() && b[j] == b'(' {
                 let up = word.to_ascii_uppercase();
+                if up == "AVG" {
+                    out.push_str("AVERAGE");
+                    i = j;
+                    continue;
+                }
                 if matches!(up.as_str(), "SORT" | "FILTER") {
                     out.push_str("_xlfn._xlws.");
                 } else if FUTURE.contains(&up.as_str()) {
                     out.push_str("_xlfn.");
                 }
             }
-            out.push_str(word);
+            if locals.is_empty() || word.contains(['!', '\'']) {
+                out.push_str(word);
+            } else {
+                for (n, part) in word.split(':').enumerate() {
+                    out.push_str(if n > 0 { ":" } else { "" });
+                    let low = part.to_lowercase();
+                    out.push_str(if locals.iter().any(|(a, z, name)| *a < i && i < *z && *name == low) { "_xlpm." } else { "" });
+                    out.push_str(part);
+                }
+            }
             i = j;
             continue;
         }
@@ -696,6 +771,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut header_sheets: Vec<String> = Vec::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
     let mut pending_pivots: Vec<(String, pivot::PivotTable)> = Vec::new();
+    let mut pending_charts: Vec<(String, xlsx_extra::RawChart)> = Vec::new();
     for (k, (name, part)) in sheets.iter().enumerate() {
         let Some(text) = x.text(part)? else {
             rep.warnings.push(format!("worksheet part {part} missing; sheet '{name}' skipped"));
@@ -710,6 +786,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         }
         let mut cf_ranges: Vec<aegis_core::present::Area> = Vec::new();
         let mut widths: Vec<(u32, u32, u32)> = Vec::new();
+        let to_px = |w: f64| (w * 7.0 + 5.0).round().clamp(40.0, 1790.0) as u32;
+        let mut default_px: Option<u32> = None;
         let mut shared: HashMap<String, (String, CellCoord)> = HashMap::new();
         let mut array_ranges: Vec<(CellCoord, CellCoord)> = Vec::new();
         let mut hyperlinks: Vec<(CellCoord, String)> = Vec::new();
@@ -728,11 +806,14 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     sh.frozen_cols = attr(&a, "xSplit").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 1024.0) as u32;
                     sh.frozen_rows = attr(&a, "ySplit").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 2e6) as u64;
                 }
+                Event::Start("sheetFormatPr", a, _) => {
+                    default_px = attr(&a, "defaultColWidth").and_then(|v| v.parse::<f64>().ok()).filter(|w| *w > 0.0).map(to_px);
+                }
                 Event::Start("col", a, _) => {
                     let lo: u32 = attr(&a, "min").and_then(|v| v.parse().ok()).unwrap_or(1);
                     let hi: u32 = attr(&a, "max").and_then(|v| v.parse().ok()).unwrap_or(lo);
                     if let Some(w) = attr(&a, "width").and_then(|v| v.parse::<f64>().ok()) {
-                        widths.push((lo.max(1) - 1, hi.clamp(lo, 16_384) - 1, (w * 7.0 + 5.0).round().clamp(40.0, 1790.0) as u32));
+                        widths.push((lo.max(1) - 1, hi.clamp(lo, 16_384) - 1, to_px(w)));
                     }
                     if matches!(attr(&a, "hidden"), Some("1" | "true")) && hi - lo < 16_384 {
                         sh.look.hidden_cols.extend(lo.max(1) - 1..hi.clamp(lo, 16_384));
@@ -922,7 +1003,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         }
         for rel in xlsx_extra::rels_of(&x, part)?.iter().filter(|r| !r.external) {
             if rel.ty.ends_with("/drawing") {
-                sh.look.charts.extend(xlsx_extra::read_charts(&x, &rel.target)?);
+                let (list, other) = xlsx_extra::read_charts(&x, &rel.target)?;
+                pending_charts.extend(list.into_iter().map(|c| (sname.clone(), c)));
+                if other > 0 {
+                    rep.warnings.push(format!("{sname}: {other} chart(s) of a kind that is not supported were not imported"));
+                }
             } else if rel.ty.ends_with("/pivotTable") {
                 match xlsx_extra::read_pivot(&x, &rel.target)? {
                     Some(p) => pending_pivots.push((sname.clone(), p)),
@@ -931,6 +1016,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             }
         }
         let used = sh.used_size().1;
+        if let Some(px) = default_px {
+            (0..used).for_each(|c| sh.column_mut(c).width_px = px);
+        }
         for (lo, hi, px) in widths {
             for c in lo..=hi.min(used.saturating_sub(1)) {
                 sh.column_mut(c).width_px = px;
@@ -971,6 +1059,14 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         set_extra_str(&mut wb.extras, "code_name", &code_name);
     }
     wb.recalc();
+    let known = |s: &str| name_map.get(s).or_else(|| name_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(s)).map(|(_, v)| v)).cloned();
+    for (own, raw) in pending_charts {
+        let (chart, notes) = raw.resolve(&wb, &own, &known);
+        rep.warnings.extend(notes.into_iter().map(|n| format!("{own}: {n}")));
+        if let (Some(ch), Some(sh)) = (chart, wb.sheet_mut(&own)) {
+            sh.look.charts.push(ch);
+        }
+    }
     // Row 1 of a sheet written with named columns holds those names, not data: give them back to
     // the schema and remove the row (formulas, merges, rules and charts move up with it)
     for name in header_sheets {
@@ -1114,25 +1210,35 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     let mut sheet_meta: Vec<(String, bool)> = Vec::new();
     // (sheet, a1, packages, formula) recorded when `ValuesWithHiddenSheet` is active
     let mut hidden_formulas: Vec<(String, String, String, String)> = Vec::new();
+    // cells of encrypted columns that stay out of the file
+    let withheld = |sh: &Sheet, at: CellCoord| {
+        sh.is_encrypted_cell(at)
+            && !(at.row == 0 && header_sheets.contains(&sh.name))
+            && (!opts.include_decrypted
+                || sh.cell(at).is_none_or(|c| c.input == LOCKED_TEXT)
+                || !wb.is_key_unlocked(&sh.column(at.col).map(|c| c.key_id.clone()).unwrap_or_default()))
+    };
     for sh in wb.sheets() {
         let mut cells: BTreeMap<(u64, u32), String> = BTreeMap::new();
         let mut extra_notes: BTreeMap<CellCoord, String> = sh.look.notes.clone();
         let mut skipped_enc = 0u64;
-        let header_row = header_sheets.contains(&sh.name);
         for (at, cell) in sh.cells() {
-            if sh.is_encrypted(at.col)
-                && !(header_row && at.row == 0)
-                && (!opts.include_decrypted
-                    || cell.input == LOCKED_TEXT
-                    || !wb.is_key_unlocked(&sh.column(at.col).map(|c| c.key_id.clone()).unwrap_or_default()))
-            {
+            if withheld(sh, *at) {
                 skipped_enc += 1;
                 continue;
             }
             let is_formula = cell.input.starts_with('=') && cell.input.len() > 1;
-            let pkg_ids =
-                if is_formula && opts.package_formulas != PackageFormulaExport::KeepFormula { wb.packages_for_cell(&sh.name, *at) } else { Vec::new() };
-            let flatten_pkg = !pkg_ids.is_empty();
+            // packages of the functions Excel does not know; `core` = this app's own functions
+            let mut pkg_ids = if is_formula { wb.packages_for_cell(&sh.name, *at) } else { Vec::new() };
+            if let (true, Some(expr)) = (is_formula, cell.formula.as_ref()) {
+                let mut own = false;
+                expr.visit_calls(&mut |n| own |= NOT_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x)) || wb.wasm.udf(n).is_some());
+                if own && pkg_ids.is_empty() {
+                    pkg_ids.push("core".into());
+                }
+            }
+            let flatten_pkg = !pkg_ids.is_empty() && opts.package_formulas != PackageFormulaExport::KeepFormula;
+            rep.foreign_formulas += usize::from(!pkg_ids.is_empty() && !flatten_pkg);
             if flatten_pkg {
                 let pkg_list = pkg_ids.join(", ");
                 match opts.package_formulas {
@@ -1227,18 +1333,26 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 if sh.frozen_rows > 0 { format!(r#" ySplit="{}""#, sh.frozen_rows) } else { String::new() },
             ));
         }
+        // the width of a new column here; Excel's own is narrower
+        x.push_str(r#"<sheetFormatPr defaultColWidth="15" defaultRowHeight="15"/>"#);
         let col_set: std::collections::BTreeSet<u32> =
-            sh.columns.iter().enumerate().filter(|(_, c)| c.width_px != 110).map(|(i, _)| i as u32).chain(look.hidden_cols.iter().copied()).collect();
-        let widths: Vec<String> = col_set
-            .iter()
-            .map(|&i| {
-                let px = sh.column(i).map_or(110, |c| c.width_px);
-                let hidden = if look.hidden_cols.contains(&i) { r#" hidden="1""# } else { "" };
-                format!(r#"<col min="{0}" max="{0}" width="{1:.2}" customWidth="1"{hidden}/>"#, i + 1, (px as f64 - 5.0) / 7.0)
-            })
-            .collect();
-        if !widths.is_empty() {
-            x.push_str(&format!("<cols>{}</cols>", widths.concat()));
+            (0..sh.used_size().1.max(sh.columns.len() as u32)).chain(look.hidden_cols.iter().copied()).filter(|c| *c < 16_384).collect();
+        // (first, last, width, hidden) of columns that look the same
+        let mut runs: Vec<(u32, u32, u32, bool)> = Vec::new();
+        for i in col_set {
+            let (px, hidden) = (sh.column(i).map_or(110, |c| c.width_px), look.hidden_cols.contains(&i));
+            match runs.last_mut() {
+                Some(r) if r.1 + 1 == i && (r.2, r.3) == (px, hidden) => r.1 = i,
+                _ => runs.push((i, i, px, hidden)),
+            }
+        }
+        if !runs.is_empty() {
+            x.push_str("<cols>");
+            for (a, z, px, hidden) in runs {
+                let hidden = if hidden { r#" hidden="1""# } else { "" };
+                x.push_str(&format!(r#"<col min="{}" max="{}" width="{:.2}" customWidth="1"{hidden}/>"#, a + 1, z + 1, (px as f64 - 5.0) / 7.0));
+            }
+            x.push_str("</cols>");
         }
         x.push_str("<sheetData>");
         let row_attrs = |r: u64| -> String {
@@ -1301,20 +1415,27 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 Err(e) => rep.warnings.push(format!("{}: {e}", sh.name)),
             }
         }
-        if !look.charts.is_empty() {
+        let mut drawn: Vec<(&Chart, &Sheet)> = Vec::new();
+        for ch in &look.charts {
+            match if ch.sheet.is_empty() { Some(sh) } else { wb.sheet(&ch.sheet) } {
+                Some(src) => drawn.push((ch, src)),
+                None => rep.warnings.push(format!("{}: a chart over the missing sheet '{}' was not exported", sh.name, ch.sheet)),
+            }
+        }
+        if !drawn.is_empty() {
             drawings += 1;
             x.push_str(r#"<drawing r:id="rIdD1"/>"#);
             rel.push_str(&xlsx_extra::rel("rIdD1", "drawing", &format!("../drawings/drawing{drawings}.xml")));
             let mut drels = String::new();
-            for (k, ch) in look.charts.iter().enumerate() {
+            for (k, (ch, src)) in drawn.iter().enumerate() {
                 charts += 1;
-                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, sh)));
+                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, src, &|at| withheld(src, at))));
                 extra_types.push_str(&format!(
                     r#"<Override PartName="/xl/charts/chart{charts}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#
                 ));
                 drels.push_str(&xlsx_extra::rel(&format!("rId{}", k + 1), "chart", &format!("../charts/chart{charts}.xml")));
             }
-            extra_files.push((format!("xl/drawings/drawing{drawings}.xml"), xlsx_extra::drawing_xml(&look.charts)));
+            extra_files.push((format!("xl/drawings/drawing{drawings}.xml"), xlsx_extra::drawing_xml(&drawn.iter().map(|d| d.0).collect::<Vec<_>>())));
             extra_files.push((format!("xl/drawings/_rels/drawing{drawings}.xml.rels"), xlsx_extra::rels_doc(&drels)));
             extra_types.push_str(&format!(
                 r#"<Override PartName="/xl/drawings/drawing{drawings}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#
@@ -1391,7 +1512,9 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     if !names.is_empty() {
         wbx.push_str(&format!("<definedNames>{}</definedNames>", names.concat()));
     }
-    wbx.push_str(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#);
+    // Excel shows the saved value of a function it does not have until it calculates the cell, so a
+    // file with such functions does not ask for that when it is opened
+    wbx.push_str(if rep.foreign_formulas > 0 { r#"<calcPr calcId="191029"/>"# } else { r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"# });
     if !pivots.caches.is_empty() {
         wbx.push_str(&format!("<pivotCaches>{}</pivotCaches>", pivots.caches));
     }
@@ -1493,6 +1616,15 @@ mod tests {
             "_xlfn.XLOOKUP(A1,B:B,C:C)+SUM(_xlfn.ANCHORARRAY(D1))+_xlfn._xlws.SORT(E1:E9)"
         );
         assert_eq!(formula_to_ooxml("=\"XLOOKUP(\"&Sheet2!A1"), "\"XLOOKUP(\"&Sheet2!A1");
+        assert_eq!(formula_to_ooxml("=AVG(A1:A3)+FORECAST.LINEAR(1,A1:A3,B1:B3)"), "AVERAGE(A1:A3)+_xlfn.FORECAST.LINEAR(1,A1:A3,B1:B3)");
+        for (f, x) in [
+            ("LET(세율,0.1,b,A1*(1-세율),b&\"b\")+b", "_xlfn.LET(_xlpm.세율,0.1,_xlpm.b,A1*(1-_xlpm.세율),_xlpm.b&\"b\")+b"),
+            ("MAP(A1:A3,LAMBDA(v,IF(v>1,v,Sheet2!v1)))", "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.v,IF(_xlpm.v>1,_xlpm.v,Sheet2!v1)))"),
+            ("LET(f,LAMBDA(x,x+1),f(2))", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlpm.f(2))"),
+        ] {
+            assert_eq!(formula_to_ooxml(f), x);
+            assert_eq!(formula_from_ooxml(x), f);
+        }
         assert_eq!(shift_formula("A1*$B$2+B$3+$C4+SUM(A1:A3)+LOG10(A1)+\"A1\"", 2, 1), "B3*$B$2+C$3+$C6+SUM(B3:B5)+LOG10(B3)+\"A1\"");
         assert_eq!(shift_formula("Sheet2!A1+'My Sheet'!B2", 1, 0), "Sheet2!A2+'My Sheet'!B3");
         assert_eq!(shift_formula("A1", -1, 0), "#REF!");
@@ -1728,6 +1860,66 @@ mod tests {
         assert_eq!(back.value_a1("Pivot", "B2").display(), "17");
         assert_eq!(extra_str(&back.extras, "vba_project").as_deref(), Some("d0cf11e0"));
         assert_eq!(extra_str(&back.extras, "code_name").as_deref(), Some("ThisWorkbook"));
+    }
+
+    #[test]
+    fn widths_picked_series_and_foreign_functions_are_exported() {
+        use aegis_core::present::{Area, ChartKind};
+        let at = |s: &str| CellCoord::from_a1(s).unwrap();
+        let mut wb = Workbook::with_registry(aegis_stem_fns::registry_with_stem());
+        for (a, t) in [
+            ("A1", "월"),
+            ("B1", "매출"),
+            ("C1", "원가"),
+            ("D1", "주민번호"),
+            ("A2", "1월"),
+            ("B2", "10"),
+            ("C2", "4"),
+            ("D2", "77"),
+            ("A3", "2월"),
+            ("B3", "20"),
+            ("C3", "9"),
+            ("D3", "88"),
+        ] {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        wb.add_sheet("요약").unwrap();
+        wb.set_a1("요약", "A1", "=SUM(Sheet1!B2:B3)").unwrap();
+        wb.recalc();
+        let sh = wb.sheet_mut("Sheet1").unwrap();
+        sh.column_mut(1).width_px = 200;
+        sh.column_mut(3).encrypted = true;
+        let mut ch = Chart::new(ChartKind::Column, Area::new(at("A1"), at("D3")), at("C1"));
+        ch.sheet = "Sheet1".into();
+        ch.skip = vec![2];
+        wb.sheet_mut("요약").unwrap().look.charts.push(ch.clone());
+        let part = |bytes: &[u8], n: &str| {
+            let parts = crate::zip::unpack(bytes, &Default::default()).unwrap();
+            String::from_utf8(crate::zip::find(&parts, n).unwrap().data.clone()).unwrap()
+        };
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert_eq!(rep.foreign_formulas, 0);
+        assert!(part(&bytes, "xl/workbook.xml").contains("fullCalcOnLoad"));
+        let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains(r#"<sheetFormatPr defaultColWidth="15" defaultRowHeight="15"/><cols><col min="1" max="1" width="15.00" customWidth="1"/><col min="2" max="2" width="27.86""#), "{sheet}");
+        let chart = part(&bytes, "xl/charts/chart1.xml");
+        assert!(chart.contains("<c:v>20</c:v>") && !chart.contains("88") && !chart.contains("$C$"), "{chart}");
+        let (back, _) = import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(back.sheet("Sheet1").unwrap().columns.iter().map(|c| c.width_px).take(3).collect::<Vec<_>>(), [110, 200, 110]);
+        let c = &back.sheet("요약").unwrap().look.charts[0];
+        assert_eq!((c.sheet.as_str(), c.data, &c.skip), ("Sheet1", ch.data, &ch.skip));
+
+        // a function Excel does not have: its value is not thrown away when the file is opened
+        wb.set_a1("요약", "A2", "=CONVERT_UNIT(1,\"km\",\"m\")").unwrap();
+        wb.set_a1("요약", "A3", "=MDETERM({4,7;2,6})").unwrap();
+        wb.recalc();
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert_eq!(rep.foreign_formulas, 2);
+        assert!(!part(&bytes, "xl/workbook.xml").contains("fullCalcOnLoad"));
+        let (bytes, rep) = export(&wb, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithNotes, ..Default::default() }).unwrap();
+        assert_eq!(rep.foreign_formulas, 0);
+        assert!(part(&bytes, "xl/workbook.xml").contains("fullCalcOnLoad"));
+        assert!(!part(&bytes, "xl/worksheets/sheet2.xml").contains("CONVERT_UNIT"));
     }
 
     #[test]

@@ -1763,7 +1763,13 @@ impl App {
                     ID_CHART_LEGEND => c.legend = !c.legend,
                     ID_CHART_GRID => c.grid = !c.grid,
                     ID_CHART_LABELS => c.labels = !c.labels,
-                    _ => c.switch_rc = !c.switch_rc,
+                    _ => {
+                        c.switch_rc = !c.switch_rc;
+                        // these are about the other direction
+                        c.titles = None;
+                        c.skip.clear();
+                        c.colors.clear();
+                    }
                 }),
                 None => Ok(()),
             },
@@ -2673,6 +2679,8 @@ fn run_command(hwnd: HWND, id: usize) {
         ID_SCENARIO_NEW => {
             if let Some(n) = ask(hwnd, "새 시나리오", "이름 (영문, 숫자, _ - / .)", "") {
                 act(|a| {
+                    // a branch keeps ciphertext only: what was typed since the last save too
+                    a.ks.seal(&mut a.view.wb)?;
                     a.view.wb.create_scenario(n.trim(), "")?;
                     a.view.forget_undo();
                     Ok(format!("시나리오 {}을(를) 만들었습니다 (지금 값에서 갈라짐)", n.trim()))
@@ -2682,7 +2690,9 @@ fn run_command(hwnd: HWND, id: usize) {
         ID_SCENARIO_SWITCH => {
             if let Some(n) = pick_scenario(hwnd, false) {
                 act(|a| {
+                    a.ks.seal(&mut a.view.wb)?;
                     a.view.wb.checkout_scenario(&n)?;
+                    a.ks.reveal(&mut a.view.wb)?;
                     a.view.wb.recalc();
                     a.view.forget_undo();
                     Ok(format!("시나리오 {n}(으)로 전환했습니다"))
@@ -2694,9 +2704,14 @@ fn run_command(hwnd: HWND, id: usize) {
             let author = with(|a| a.view.author.clone()).unwrap_or_default();
             let mut choice = None;
             loop {
+                if let Some(Err(e)) = with(|a| a.ks.seal(&mut a.view.wb)) {
+                    sys::error(hwnd, &format!("병합하지 못했습니다: {e}"));
+                    break;
+                }
                 let Some(res) = with(|a| a.view.wb.merge_scenario(&src, &Default::default(), &author, choice)) else { return };
                 if res.ok {
                     act(|a| {
+                        a.ks.reveal(&mut a.view.wb)?;
                         a.view.wb.recalc();
                         a.view.forget_undo();
                         Ok(format!("{src}을(를) 병합했습니다: 자동 {}개, 충돌 해결 {}개", res.auto_merged, res.resolved_conflicts))
@@ -3344,7 +3359,9 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     let e = crate::model::ChartEdit {
         title: ch.title.clone(),
         kind: ch.kind,
-        data: crate::model::parse_area(&ch.data.label(), &a.view.sheet_name())?,
+        sheet: ch.sheet.clone(),
+        data: crate::model::parse_area(&crate::model::area_text(&ch), &a.view.sheet_name(), &a.view.wb)?.1,
+        skip: ch.skip.clone(),
         series_names: crate::model::parse_series_names("수량"),
         width: ch.width,
         height: ch.height,

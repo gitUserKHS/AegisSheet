@@ -18,6 +18,7 @@ use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKi
 use aegis_core::sql::{SqlOptions, SqlResult};
 use aegis_core::structure::Layout;
 use aegis_core::tidy::TidyResult;
+use aegis_core::value::{col_index, col_name};
 use aegis_core::{CellCoord, Decimal128, Sheet, StrongType, Value, Workbook, LOCKED_TEXT};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -206,7 +207,11 @@ pub struct View {
 pub struct ChartEdit {
     pub title: String,
     pub kind: ChartKind,
+    /// sheet the data is on; empty = the chart's own sheet
+    pub sheet: String,
     pub data: Area,
+    /// columns (rows when switched) of the data that are not drawn
+    pub skip: Vec<u64>,
     pub series_names: Vec<String>,
     pub width: u32,
     pub height: u32,
@@ -216,20 +221,54 @@ pub struct ChartEdit {
     pub switch_rc: bool,
 }
 
-/// `A1:C10` (also `$A$1:$C$10`, `Sheet!A1:C10` of the chart's own sheet) as an area.
-pub fn parse_area(text: &str, sheet: &str) -> Result<Area, String> {
-    let t = text.trim().replace('$', "");
-    let addr = match t.rsplit_once('!') {
-        Some((s, a)) if s.trim_matches('\'').eq_ignore_ascii_case(sheet) => a.to_string(),
-        Some((s, _)) => return Err(format!("차트는 자기 시트({sheet})의 데이터만 씁니다: {s}")),
-        None => t.clone(),
+/// `A1:C10` (also `$A$1:$C$10`, `Sheet!A1:C10`) as the sheet it is on (empty = `own`, the chart's
+/// sheet) and an area.
+pub fn parse_area(text: &str, own: &str, wb: &Workbook) -> Result<(String, Area), String> {
+    let t = text.trim();
+    let (sheet, addr) = match t.rsplit_once('!') {
+        Some((s, a)) => {
+            let s = s.trim();
+            let s = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).map_or_else(|| s.to_string(), |s| s.replace("''", "'"));
+            let s = wb.sheet(&s).map(|s| s.name.clone()).ok_or_else(|| format!("'{s}' 시트가 없습니다"))?;
+            (if s.eq_ignore_ascii_case(own) { String::new() } else { s }, a.replace('$', ""))
+        }
+        None => (String::new(), t.replace('$', "")),
     };
     let (a, b) = addr.split_once(':').unwrap_or((&addr, &addr));
     match (CellCoord::from_a1(a.trim()), CellCoord::from_a1(b.trim())) {
-        (Some(a), Some(b)) if Area::new(a, b).cell_count() >= 2 => Ok(Area::new(a, b)),
+        (Some(a), Some(b)) if Area::new(a, b).cell_count() >= 2 => Ok((sheet, Area::new(a, b))),
         (Some(_), Some(_)) => Err("데이터 범위는 두 칸 이상이어야 합니다".into()),
         _ => Err(format!("'{}'은(는) 셀 범위가 아닙니다 (예: A1:C10)", text.trim())),
     }
+}
+
+/// The range of a chart as `parse_area` reads it.
+pub fn area_text(ch: &Chart) -> String {
+    match ch.sheet.as_str() {
+        "" => ch.data.label(),
+        s => format!("'{}'!{}", s.replace('\'', "''"), ch.data.label()),
+    }
+}
+
+/// `C, E` as columns of `data`, or `3, 5` as rows when each series is a row.
+pub fn parse_skip(text: &str, data: Area, by_row: bool) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for w in text.split([',', ' ']).filter(|w| !w.is_empty()) {
+        let line = if by_row { w.parse::<u64>().ok().and_then(|r| r.checked_sub(1)) } else { col_index(&w.to_ascii_uppercase()).map(u64::from) };
+        let (a, z) = if by_row { (data.r0, data.r1) } else { (data.c0 as u64, data.c1 as u64) };
+        match line {
+            Some(l) if (a..=z).contains(&l) => out.push(l),
+            _ if by_row => return Err(format!("그리지 않을 행 '{w}'이(가) 데이터 범위에 없습니다 (행 번호를 쉼표로 구분해 적으세요)")),
+            _ => return Err(format!("그리지 않을 열 '{w}'이(가) 데이터 범위에 없습니다 (열 문자를 쉼표로 구분해 적으세요)")),
+        }
+    }
+    Ok(out)
+}
+
+/// The inverse of `parse_skip`.
+pub fn skip_text(ch: &Chart) -> String {
+    let by_row = ch.by_row();
+    ch.skip.iter().map(|l| if by_row { (l + 1).to_string() } else { col_name(*l as u32) }).collect::<Vec<_>>().join(", ")
 }
 
 /// `480 x 300` (also `480,300` or `480*300`) as a chart size within 120..4000 px.
@@ -455,12 +494,23 @@ impl View {
     /// Changes everything the chart editor shows in one undoable step.
     pub fn edit_chart(&mut self, i: usize, e: ChartEdit) -> Result<(), String> {
         self.update_chart(i, "Edit chart", |c| {
+            let by_row = c.by_row();
+            let pie = |k: ChartKind| matches!(k, ChartKind::Pie | ChartKind::Doughnut);
+            let (moved, was_pie) = ((&c.sheet, c.data) != (&e.sheet, e.data), pie(c.kind));
             c.title = e.title.trim().to_string();
             c.kind = e.kind;
-            c.data = e.data;
+            (c.sheet, c.data) = (e.sheet, e.data);
+            c.skip = e.skip;
             c.series_names = e.series_names;
             (c.width, c.height) = (e.width, e.height);
             (c.legend, c.grid, c.labels, c.switch_rc) = (e.legend, e.grid, e.labels, e.switch_rc);
+            // what an imported chart said about its cells holds for those cells only
+            if moved || c.by_row() != by_row {
+                c.titles = None;
+            }
+            if c.by_row() != by_row || pie(c.kind) != was_pie {
+                c.colors.clear();
+            }
         })
     }
 
@@ -507,12 +557,14 @@ impl View {
 
     /// What a chart of the sheet plots.
     pub fn chart_data(&self, chart: &Chart) -> ChartData {
+        let i = if chart.sheet.is_empty() { Some(self.sheet) } else { self.wb.sheets().iter().position(|s| s.name.eq_ignore_ascii_case(&chart.sheet)) };
+        let Some((i, sh)) = i.and_then(|i| Some((i, self.wb.sheets().get(i)?))) else { return ChartData::default() };
         let named = match self.named.get() {
-            Some((rev, sheet, named)) if (rev, sheet) == (self.rev, self.sheet) => named,
-            _ => self.sheet().names_are_titles(),
+            Some((rev, sheet, named)) if (rev, sheet) == (self.rev, i) => named,
+            _ => sh.names_are_titles(),
         };
-        self.named.set(Some((self.rev, self.sheet, named)));
-        self.sheet().chart_data_with(chart, named)
+        self.named.set(Some((self.rev, i, named)));
+        sh.chart_data_with(chart, named)
     }
 
     /// After an edit: marks the workbook changed, moves the revision on and regroups the outline.
@@ -831,7 +883,9 @@ impl View {
 
     fn locked(&self, at: CellCoord) -> bool {
         let s = self.sheet();
-        s.column(at.col).filter(|c| c.encrypted).is_some_and(|cs| !self.wb.is_key_unlocked(&cs.key_id) && (s.cell(at).is_some() || s.blob(at).is_some()))
+        s.column(at.col)
+            .filter(|c| c.encrypted)
+            .is_some_and(|cs| !self.wb.is_key_unlocked(&cs.key_id) && (s.cell(at).is_some() || s.blob(at).is_some()) && s.is_encrypted_cell(at))
     }
 
     /// What the formula bar and the in-cell editor start with.
@@ -2788,11 +2842,24 @@ mod tests {
 
     #[test]
     fn chart_editor_input() {
-        assert_eq!(parse_area("$A$1:$C$10", "S").unwrap(), Area::new(at("A1"), at("C10")));
-        assert_eq!(parse_area("'S'!B2:A1", "S").unwrap(), Area::new(at("A1"), at("B2")));
-        assert!(parse_area("Other!A1:B2", "S").is_err());
-        assert!(parse_area("A1", "S").is_err());
-        assert!(parse_area("hello", "S").is_err());
+        let mut wb = Workbook::new();
+        for n in ["S", "It's"] {
+            wb.add_sheet(n).unwrap();
+        }
+        let own = |a, b| (String::new(), Area::new(at(a), at(b)));
+        assert_eq!(parse_area("$A$1:$C$10", "S", &wb).unwrap(), own("A1", "C10"));
+        assert_eq!(parse_area("'S'!B2:A1", "S", &wb).unwrap(), own("A1", "B2"));
+        assert_eq!(parse_area("sheet1!A1:$B$2", "S", &wb).unwrap(), ("Sheet1".to_string(), Area::new(at("A1"), at("B2"))));
+        for bad in ["Other!A1:B2", "A1", "hello"] {
+            assert!(parse_area(bad, "S", &wb).is_err());
+        }
+        let mut c = Chart::new(ChartKind::Column, Area::new(at("A1"), at("E9")), at("G1"));
+        c.sheet = "It's".into();
+        assert_eq!(parse_area(&area_text(&c), "S", &wb).unwrap(), (c.sheet.clone(), c.data));
+        c.skip = parse_skip("c, D", c.data, false).unwrap();
+        assert_eq!((c.skip.as_slice(), skip_text(&c).as_str()), ([2, 3].as_slice(), "C, D"));
+        assert!(parse_skip("F", c.data, false).is_err() && parse_skip("10", c.data, true).is_err());
+        assert_eq!(parse_skip("3", c.data, true).unwrap(), [2]);
         assert_eq!(parse_size("640 x 360").unwrap(), (640, 360));
         assert_eq!(parse_size("640,360").unwrap(), (640, 360));
         assert!(parse_size("10 x 10").is_err());
@@ -2804,7 +2871,9 @@ mod tests {
         let e = ChartEdit {
             title: " Totals ".into(),
             kind: ChartKind::Line,
+            sheet: String::new(),
             data: Area::new(at("A1"), at("A2")),
+            skip: Vec::new(),
             series_names: vec!["Amount".into()],
             width: 640,
             height: 360,

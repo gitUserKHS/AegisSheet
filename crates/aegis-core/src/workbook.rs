@@ -9,6 +9,7 @@
 use crate::formula::eval::{Evaluator, Host};
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
+use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::present::{Chart, ChartData, Look};
 use crate::unit::Unit;
@@ -73,6 +74,29 @@ impl ColumnSchema {
             enc_uid: String::new(),
             width_px: 110,
             extra: Vec::new(),
+        }
+    }
+}
+
+/// Field of `ColumnSchema::extra` with the title cell an encrypted column keeps readable. The
+/// ciphertext of that cell is stored too, so versions that do not know the field show `****` there.
+const TITLE_KEY: &str = "enc_title";
+
+impl ColumnSchema {
+    /// The title cell an encrypted column keeps readable: its row and text. Ask
+    /// `Sheet::is_encrypted_cell` whether a cell still is that title.
+    pub fn title_cell(&self) -> Option<(u64, String)> {
+        let j = Json::parse(&self.extra.iter().find(|(k, _)| k == TITLE_KEY)?.1).ok()?;
+        Some((u64::try_from(j.get("row")?.as_i64()?).ok()?, j.str_of("text")?.to_string()))
+    }
+
+    pub fn set_title_cell(&mut self, title: Option<(u64, &str)>) {
+        self.extra.retain(|(k, _)| k != TITLE_KEY);
+        if let Some((row, text)) = title {
+            let mut j = Json::obj();
+            j.set("row", Json::Int(row as i64));
+            j.set("text", Json::str(text));
+            self.extra.push((TITLE_KEY.into(), j.dump()));
         }
     }
 }
@@ -165,7 +189,8 @@ impl Sheet {
         self.chart_data_with(chart, self.names_are_titles())
     }
 
-    /// `chart_data` for callers that know whether `names_are_titles`.
+    /// `chart_data` for callers that know whether `names_are_titles`. For a chart over another sheet
+    /// (`Chart::sheet`), call it on that sheet.
     pub fn chart_data_with(&self, chart: &Chart, names_are_titles: bool) -> ChartData {
         let a = chart.data;
         let name = |c: u32| self.column_title(c);
@@ -198,6 +223,39 @@ impl Sheet {
         self.column(col).is_some_and(|c| c.encrypted)
     }
 
+    /// True when the cell holds a value of an encrypted column: every cell of the column but the
+    /// title kept readable. That is a title only while the cell still says what the title says.
+    pub fn is_encrypted_cell(&self, at: CellCoord) -> bool {
+        self.is_encrypted(at.col) && self.readable_title(at.col).is_none_or(|(row, _)| row != at.row)
+    }
+
+    /// Row and text of the readable title of an encrypted column.
+    pub fn readable_title(&self, col: u32) -> Option<(u64, String)> {
+        let (row, text) = self.column(col).filter(|c| c.encrypted)?.title_cell()?;
+        matches!(self.value(CellCoord::new(row, col)), Value::Text(t) if *t == *text).then_some((row, text))
+    }
+
+    /// The row of the topmost cell of `col` when that cell is clearly the title of the column: its
+    /// row looks like titles, and it has no digits while almost every value under it does (or is not
+    /// text at all). `None` when in doubt, so that a first record is never taken for a title.
+    pub fn sure_title_row(&self, col: u32) -> Option<u64> {
+        if self.names_are_titles() {
+            return None;
+        }
+        let digits = |v: &Value| !matches!(v, Value::Text(t) if !t.chars().any(|c| c.is_ascii_digit() || c == '@'));
+        let mut cells = self.cells.iter().filter(|(at, c)| at.col == col && !c.value.is_empty());
+        let (at, first) = cells.next()?;
+        if digits(&first.value) || !self.looks_like_titles(at.row, 0, self.used_size().1.saturating_sub(1)) {
+            return None;
+        }
+        let (mut n, mut like) = (0u64, 0u64);
+        for (_, c) in cells {
+            n += 1;
+            like += u64::from(digits(&c.value));
+        }
+        (n > 0 && like * 10 >= n * 9).then_some(at.row)
+    }
+
     pub fn blob(&self, at: CellCoord) -> Option<&EncryptedBlob> {
         self.blobs.get(&at)
     }
@@ -218,6 +276,13 @@ impl Sheet {
     /// check types or encryption).
     pub fn put_value(&mut self, at: CellCoord, input: String, value: Value) {
         self.cells.insert(at, Cell { input, value, formula: None, spill: None, cached_preserved: false, missing_functions: Vec::new() });
+    }
+
+    /// Shows a cell of a locked column: `****`, or the text of the column's title.
+    pub fn put_locked(&mut self, at: CellCoord) {
+        let title = self.column(at.col).and_then(ColumnSchema::title_cell).filter(|(row, _)| *row == at.row);
+        let v = Value::text(title.map_or_else(|| LOCKED_TEXT.to_string(), |(_, text)| text));
+        self.put_value(at, crate::value::input_text(&v), v);
     }
 
     /// Stores a formula; text that does not parse is kept as written and shows `#NAME?`.

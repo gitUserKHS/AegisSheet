@@ -40,9 +40,10 @@ FILES (.aegis, .xlsx/.xlsm, .csv, .jsonl/.ndjson, .accdb/.mdb, .sqlite/.db, .txt
                                              engine cannot run is not converted (exit 2)
   aegis import-jsonl <in.jsonl> [--sheet S] [--no-flatten] [--sql \"SELECT ...\"] [--sql-sheet S]
              [--output F]                    stream-import JSONL/NDJSON, optionally bind a SQL view
-  aegis encrypt <file.aegis> --sheet S --col B --key ID [--output F]
+  aegis encrypt <file.aegis> --sheet S --col B --key ID [--header-row N | --no-header] [--output F]
                                              encrypt a column with AES-256-GCM (a new key ID is
-                                             created from the passphrase)
+                                             created from the passphrase); a first cell that is
+                                             clearly the column's title stays readable
   aegis decrypt <file.aegis> --sheet S --col B [--output F]
                                              turn an encrypted column back into plaintext
   aegis pii <file> [--sheet S]               find columns holding personal data or secrets
@@ -208,7 +209,8 @@ impl Opts {
     }
 }
 
-const SWITCHES: &[&str] = &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force"];
+const SWITCHES: &[&str] =
+    &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force", "no-header"];
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new(), params: Vec::new() };
@@ -406,8 +408,27 @@ fn run_inner(o: &Opts) -> Result<String, String> {
                     ks.create_key(key, &pass, keystore::DEFAULT_KDF_ITERATIONS)?;
                 }
                 ks.reveal(&mut wb)?;
-                let n = ks.encrypt_column(&mut wb, sheet, col, key)?;
-                format!("encrypted {n} cell(s) of {sheet}!{} with key '{key}'", aegis_core::value::col_name(col))
+                let title = match (o.get("no-header").is_some(), o.get("header-row")) {
+                    (true, Some(_)) => return Err("use --header-row or --no-header, not both".into()),
+                    (true, None) => keystore::TitleRow::None,
+                    (false, None) => keystore::TitleRow::Auto,
+                    (false, Some(n)) => {
+                        let row =
+                            n.parse::<u64>().ok().filter(|n| (1..=1_048_576).contains(n)).ok_or_else(|| format!("--header-row: '{n}' is not a row number"))?;
+                        keystore::TitleRow::At(row - 1)
+                    }
+                };
+                let done = ks.encrypt_column_titled(&mut wb, sheet, col, key, title)?;
+                let letter = aegis_core::value::col_name(col);
+                let mut msg = format!("encrypted {} cell(s) of {sheet}!{letter} with key '{key}'", done.cells);
+                match &done.title {
+                    Some((row, text)) => msg.push_str(&format!("; the title in {letter}{} ('{text}') stays readable (--no-header encrypts it too)", row + 1)),
+                    None if title == keystore::TitleRow::Auto => {
+                        msg.push_str("; the first cell was encrypted too, because it is not clearly a title (--header-row N keeps one readable)")
+                    }
+                    None => {}
+                }
+                msg
             } else {
                 let key =
                     wb.sheet(sheet).and_then(|s| s.column(col)).filter(|c| c.encrypted).map(|c| c.key_id.clone()).ok_or("that column is not encrypted")?;
@@ -658,6 +679,14 @@ fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<Strin
             let (bytes, rep) = xlsx::export(wb, &opts)?;
             aegis_security::fs::atomic_write(path, &bytes, None)?;
             let mut out = rep.warnings.iter().map(|w| format!("note: {w}\n")).collect::<String>();
+            if rep.foreign_formulas > 0 {
+                let _ = writeln!(
+                    out,
+                    "note: {} formula(s) use functions Excel does not have; Excel shows the saved values, but #NAME? once it recalculates them \
+                     (--package-formulas notes or sheet writes values instead)",
+                    rep.foreign_formulas
+                );
+            }
             let _ = writeln!(out, "wrote {} ({} cells)", path.display(), rep.cells);
             Ok(out)
         }

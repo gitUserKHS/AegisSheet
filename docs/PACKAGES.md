@@ -30,7 +30,8 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 5. **Excel(`.xlsx`/`.xlsm`) 내보내기 옵션**: 패키지 수식이 포함된 문서를 Excel로 저장할 때 다음 세 가지 중 선택할 수 있습니다(CLI: `aegis convert --package-formulas keep|notes|sheet`).
    - `notes`: 계산된 값을 내보내고 수식 원문은 셀 메모에 보존 (권장)
    - `sheet`: 계산된 값을 내보내고 수식 원문은 숨은 시트 `_AegisFormulas`에 보존
-   - `keep`: 수식과 캐시 값을 그대로 유지
+   - `keep`: 수식과 캐시 값을 그대로 유지. 이때 파일을 열자마자 전부 다시 계산하라는 표시(`fullCalcOnLoad`)를 쓰지 않으므로 저장된 값이 보이지만, Excel이 그 셀을 다시 계산하면 `#NAME?`이 됩니다. CLI는 그런 수식이 몇 개인지 알려 줍니다.
+   - `CONVERT_FX`, `CONVERT_UNIT`, `STRIP_UNIT`, `UNIT`과 WASM 사용자 함수처럼 Excel에 없는 코어 함수도 같은 방식으로 다룹니다.
 
 ---
 

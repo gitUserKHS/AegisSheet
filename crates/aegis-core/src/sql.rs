@@ -1042,16 +1042,17 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
 }
 
 /// Names in the first used row of a sheet whose columns still have their default letters, with
-/// the row they are in.
+/// the row they are in. An encrypted column whose title is hidden keeps its letter.
 fn header_row(sh: &Sheet) -> Option<(u64, Vec<String>)> {
     let cols = table_columns(sh);
-    if cols.is_empty() || cols.iter().enumerate().any(|(i, c)| c.encrypted || c.name != col_name(i as u32)) {
+    if cols.iter().all(|c| c.encrypted) || cols.iter().enumerate().any(|(i, c)| !c.encrypted && c.name != col_name(i as u32)) {
         return None;
     }
     let row = sh.cells.keys().map(|a| a.row).min()?;
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
-    for c in 0..cols.len() {
+    for (c, cs) in cols.iter().enumerate() {
         match sh.value(CellCoord::new(row, c as u32)) {
+            _ if sh.is_encrypted_cell(CellCoord::new(row, c as u32)) => names.push(cs.name.clone()),
             Value::Text(t) if !t.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(t.trim())) => names.push(t.trim().to_string()),
             _ => return None,
         }
@@ -1088,6 +1089,7 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, headers
     row_ids.dedup();
     let mut rows = Vec::new();
     let skip = header.map(|(r, _)| r);
+    let titles: Vec<Option<u64>> = (0..cols.len()).map(|c| sh.readable_title(c as u32).map(|(row, _)| row)).collect();
     for r in row_ids.into_iter().take_while(|r| *r < opts.max_scan_rows).filter(|r| Some(*r) != skip) {
         let mut any = false;
         let row: Vec<Value> = cols
@@ -1095,7 +1097,7 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, headers
             .enumerate()
             .map(|(c, cs)| {
                 let at = CellCoord::new(r, c as u32);
-                let v = if cs.encrypted && opts.mask_encrypted {
+                let v = if cs.encrypted && opts.mask_encrypted && titles[c] != Some(r) {
                     if sh.blob(at).is_some() || !sh.value(at).is_empty() {
                         Value::text(REDACTED)
                     } else {

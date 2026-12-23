@@ -7,12 +7,13 @@
 //! - Cells: AES-256-GCM, fresh 12-byte nonce per encryption, AAD `AEGIS-AAD-v2|<enc_uid>|<key id>`
 //!   (legacy files: `<sheet>:<column name>:<row>`, upgraded to v2 when unlocked).
 //!
-//! Locked cells show `****`; their ciphertext is written back unchanged on save.
+//! Locked cells show `****`; their ciphertext is written back unchanged on save. The title of a
+//! column can stay readable (`ColumnSchema::title_cell`).
 
 use crate::sys;
-use aegis_core::value::parse_typed;
-use aegis_core::{CellCoord, EncryptedBlob, Value, Workbook, LOCKED_TEXT};
-use std::collections::BTreeMap;
+use aegis_core::value::{input_text, parse_typed, StrongType};
+use aegis_core::{CellCoord, EncryptedBlob, Value, Workbook};
+use std::collections::{BTreeMap, HashMap};
 
 pub const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
 pub const MIN_KDF_ITERATIONS: u32 = 50_000;
@@ -80,6 +81,34 @@ pub fn cell_aad(enc_uid: &str, key_id: &str, sheet: &str, column: &str, row: u64
     } else {
         format!("AEGIS-AAD-v2|{enc_uid}|{key_id}")
     }
+}
+
+/// What is encrypted for a cell: its text, with the leading `'` that keeps a number or a date
+/// typed as text from coming back as a number (versions since 1.x read it that way).
+pub fn sealed_text(v: &Value, ty: StrongType) -> String {
+    match v {
+        Value::Text(_) if matches!(ty, StrongType::Any | StrongType::String) => input_text(v),
+        v => v.storage_string(),
+    }
+}
+
+/// Which cell of a column stays readable when the column is encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleRow {
+    /// The topmost cell, only when it clearly is a title (`Sheet::sure_title_row`)
+    Auto,
+    None,
+    /// The cell in this row (0-based)
+    At(u64),
+}
+
+/// What `encrypt_column_titled` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encrypted {
+    /// values encrypted (without the title)
+    pub cells: usize,
+    /// row and text of the title that stays readable
+    pub title: Option<(u64, String)>,
 }
 
 #[derive(Default)]
@@ -221,7 +250,7 @@ impl KeyStore {
                     if cell.formula.is_some() || cell.input.starts_with('=') {
                         return Err(format!("{}!{}: formulas cannot be stored in encrypted column '{}'", sheet_name, at.to_a1(), cs.name));
                     }
-                    let plain = cell.value.storage_string();
+                    let plain = sealed_text(&cell.value, cs.ty);
                     let aad = cell_aad(&cs.enc_uid, &cs.key_id, &sheet_name, &cs.name, at.row);
                     let blob = encrypt(key, plain.as_bytes(), aad.as_bytes())?;
                     sheet.set_blob(at, Some(blob));
@@ -241,7 +270,11 @@ impl KeyStore {
             let hidden: Vec<CellCoord> =
                 sheet.blobs().filter(|(at, _)| sheet.column(at.col).is_some_and(|c| c.encrypted && c.key_id == key_id)).map(|(at, _)| *at).collect();
             for at in hidden {
-                sheet.put_value(at, LOCKED_TEXT.to_string(), Value::text(LOCKED_TEXT));
+                // a title that was typed over is a value like the others
+                if sheet.is_encrypted_cell(at) && sheet.column(at.col).and_then(|c| c.title_cell()).is_some_and(|(row, _)| row == at.row) {
+                    sheet.column_mut(at.col).set_title_cell(None);
+                }
+                sheet.put_locked(at);
             }
         }
         wb.set_key_unlocked(key_id, false);
@@ -249,8 +282,14 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Turns a plaintext column into an encrypted one (the key must be unlocked).
+    /// `encrypt_column_titled` with a clear title kept readable; returns the number of values.
     pub fn encrypt_column(&self, wb: &mut Workbook, sheet: &str, col: u32, key_id: &str) -> Result<usize, String> {
+        self.encrypt_column_titled(wb, sheet, col, key_id, TitleRow::Auto).map(|e| e.cells)
+    }
+
+    /// Turns a plaintext column into an encrypted one (the key must be unlocked). Its title can stay
+    /// readable, so that people and queries still find the column.
+    pub fn encrypt_column_titled(&self, wb: &mut Workbook, sheet: &str, col: u32, key_id: &str, title: TitleRow) -> Result<Encrypted, String> {
         self.key(key_id)?;
         let sh = wb.sheet_mut(sheet).ok_or_else(|| format!("no sheet '{sheet}'"))?;
         if sh.is_encrypted(col) {
@@ -259,21 +298,51 @@ impl KeyStore {
         if sh.cells().any(|(at, c)| at.col == col && (c.formula.is_some() || c.input.starts_with('='))) {
             return Err("columns with formulas cannot be encrypted".into());
         }
+        let title = match title {
+            TitleRow::None => None,
+            TitleRow::Auto => sh.sure_title_row(col),
+            TitleRow::At(row) => Some(row),
+        };
+        let title = match title {
+            Some(row) => match sh.value(CellCoord::new(row, col)) {
+                Value::Text(t) if !t.trim().is_empty() => Some((row, t.to_string())),
+                _ => return Err(format!("{} has no title text", CellCoord::new(row, col).to_a1())),
+            },
+            None => None,
+        };
         let uid = new_column_uid()?;
         let name = sh.name.clone();
         let cs = sh.column_mut(col);
+        cs.set_title_cell(title.as_ref().map(|(row, text)| (*row, text.as_str())));
         cs.encrypted = true;
         cs.key_id = key_id.to_string();
         cs.enc_uid = uid;
         let schema = cs.clone();
         wb.set_key_unlocked(key_id, true);
-        let n = self.seal(wb)?;
-        // history and scenario snapshots must not keep the plaintext either
-        wb.history.redact_column(&name, col);
+        self.seal(wb)?;
+        let cells = wb.sheet(&name).map_or(0, |s| s.blobs().filter(|(at, _)| at.col == col).count()) - usize::from(title.is_some());
+        // history and scenario snapshots must not keep the plaintext either; the snapshots are
+        // encrypted first, because `redact_column` clears whatever is still readable
         let key = self.key(key_id)?;
         let aad = cell_aad(&schema.enc_uid, &schema.key_id, &name, &schema.name, 0);
-        wb.history.encrypt_scenario_column(&name, col, &schema, &mut |_, text| encrypt(key, text.as_bytes(), aad.as_bytes()).ok());
-        Ok(n)
+        // a value the branches share keeps one ciphertext, or a merge would see every cell changed
+        let mut known: HashMap<(u64, String), EncryptedBlob> = HashMap::new();
+        if let Some(sh) = wb.sheet(&name) {
+            for (at, cell) in sh.cells().filter(|(at, _)| at.col == col) {
+                if let Some(b) = sh.blob(*at) {
+                    known.insert((at.row, sealed_text(&cell.value, schema.ty)), b.clone());
+                }
+            }
+        }
+        wb.history.encrypt_scenario_column(&name, col, &schema, &mut |row, text| {
+            let slot = (row, text.to_string());
+            if !known.contains_key(&slot) {
+                known.insert(slot.clone(), encrypt(key, text.as_bytes(), aad.as_bytes()).ok()?);
+            }
+            known.get(&slot).cloned()
+        });
+        wb.history.redact_column(&name, col);
+        Ok(Encrypted { cells, title })
     }
 
     /// Turns an encrypted column back into plaintext (the key must be unlocked).
@@ -301,6 +370,7 @@ impl KeyStore {
         cs.encrypted = false;
         cs.key_id.clear();
         cs.enc_uid.clear();
+        cs.set_title_cell(None);
         Ok(())
     }
 }
@@ -308,6 +378,7 @@ impl KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_core::LOCKED_TEXT;
 
     fn hex(s: &str) -> Vec<u8> {
         crate::from_hex(s).unwrap()
@@ -379,5 +450,94 @@ mod tests {
         other.decrypt_column(&mut wb, "Sheet1", 0).unwrap();
         assert!(!wb.sheet("Sheet1").unwrap().is_encrypted(0));
         assert_eq!(wb.sheet("Sheet1").unwrap().blobs().count(), 0);
+    }
+
+    fn payroll() -> Workbook {
+        let mut wb = Workbook::new();
+        let rows = [
+            ["사번", "성명", "주민등록번호", "기본급"],
+            ["EMP-001", "김도현", "900101-1234567", "3200000"],
+            ["EMP-002", "이서연", "920202-2345678", "3100000"],
+            ["EMP-003", "박민재", "'9303031", "2900000"],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate() {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        wb.recalc();
+        wb
+    }
+
+    #[test]
+    fn a_clear_title_stays_readable_and_a_doubtful_one_does_not() {
+        if !sys::available() {
+            return;
+        }
+        let mut ks = KeyStore::new();
+        ks.create_key("hr", "correct horse", MIN_KDF_ITERATIONS).unwrap();
+        let mut wb = payroll();
+        let done = ks.encrypt_column_titled(&mut wb, "Sheet1", 2, "hr", TitleRow::Auto).unwrap();
+        assert_eq!((done.cells, done.title), (3, Some((0, "주민등록번호".to_string()))));
+        // names: nothing tells the title from a first record, unless a person says so
+        assert_eq!(wb.sheet("Sheet1").unwrap().sure_title_row(1), None);
+        assert_eq!(ks.encrypt_column(&mut wb, "Sheet1", 1, "hr").unwrap(), 4);
+        ks.lock(&mut wb, "hr").unwrap();
+        assert_eq!(wb.value_a1("Sheet1", "C1").display(), "주민등록번호");
+        assert_eq!(wb.value_a1("Sheet1", "C2").display(), LOCKED_TEXT);
+        assert_eq!(wb.value_a1("Sheet1", "B1").display(), LOCKED_TEXT);
+        // the title moves with its row
+        wb.insert_rows("Sheet1", 0, 2).unwrap();
+        let sh = wb.sheet("Sheet1").unwrap();
+        assert_eq!(sh.readable_title(2), Some((2, "주민등록번호".into())));
+        assert!(sh.is_encrypted_cell(CellCoord::new(3, 2)) && !sh.is_encrypted_cell(CellCoord::new(2, 2)));
+        wb.delete_rows("Sheet1", 0, 2).unwrap();
+        ks.unlock("hr", "correct horse").unwrap();
+        ks.reveal(&mut wb).unwrap();
+        // text that looks like a number is still text
+        assert_eq!(wb.value_a1("Sheet1", "C4"), Value::text("9303031"));
+        // a value typed or sorted over the title is hidden like the others
+        wb.set_a1("Sheet1", "C1", "880808-1000000").unwrap();
+        assert!(wb.sheet("Sheet1").unwrap().is_encrypted_cell(CellCoord::new(0, 2)));
+        ks.lock(&mut wb, "hr").unwrap();
+        assert_eq!(wb.value_a1("Sheet1", "C1").display(), LOCKED_TEXT);
+
+        let mut wb = payroll();
+        ks.create_key("k2", "correct horse", MIN_KDF_ITERATIONS).unwrap();
+        assert!(ks.encrypt_column_titled(&mut wb, "Sheet1", 1, "k2", TitleRow::At(9)).is_err());
+        assert!(!wb.sheet("Sheet1").unwrap().is_encrypted(1));
+        assert_eq!(ks.encrypt_column_titled(&mut wb, "Sheet1", 1, "k2", TitleRow::At(0)).unwrap().cells, 3);
+        assert_eq!(ks.encrypt_column_titled(&mut wb, "Sheet1", 2, "k2", TitleRow::None).unwrap(), Encrypted { cells: 4, title: None });
+        ks.lock(&mut wb, "k2").unwrap();
+        assert_eq!(wb.value_a1("Sheet1", "B1").display(), "성명");
+        assert_eq!(wb.value_a1("Sheet1", "C1").display(), LOCKED_TEXT);
+    }
+
+    #[test]
+    fn encrypting_keeps_the_values_of_saved_scenarios() {
+        if !sys::available() {
+            return;
+        }
+        let mut ks = KeyStore::new();
+        ks.create_key("hr", "correct horse", MIN_KDF_ITERATIONS).unwrap();
+        let mut wb = payroll();
+        wb.create_scenario("plan", "").unwrap();
+        wb.checkout_scenario("plan").unwrap();
+        wb.set_a1("Sheet1", "C2", "'19990909").unwrap();
+        wb.checkout_scenario("main").unwrap();
+        ks.encrypt_column(&mut wb, "Sheet1", 2, "hr").unwrap();
+        // only the edited cell differs between the branches
+        let changed: Vec<String> = wb.diff_scenarios("main", "plan").entries.iter().map(|e| e.at.to_a1()).collect();
+        assert_eq!(changed, ["C2"]);
+        wb.checkout_scenario("plan").unwrap();
+        assert_eq!(wb.value_a1("Sheet1", "C1").display(), "주민등록번호");
+        assert_eq!(wb.value_a1("Sheet1", "C2").display(), LOCKED_TEXT);
+        assert_eq!(ks.reveal(&mut wb).unwrap(), 4);
+        assert_eq!(wb.value_a1("Sheet1", "C2"), Value::text("19990909"));
+        assert_eq!(wb.value_a1("Sheet1", "C3").display(), "920202-2345678");
+        ks.decrypt_column(&mut wb, "Sheet1", 2).unwrap();
+        wb.checkout_scenario("main").unwrap();
+        assert_eq!(wb.value_a1("Sheet1", "C2").display(), "900101-1234567");
+        assert_eq!(wb.value_a1("Sheet1", "C4"), Value::text("9303031"));
     }
 }

@@ -4,10 +4,8 @@
 //! Excel) converted from the system code page; column types inferred without damaging codes such
 //! as `00123`. Fields that look like formulas (`=cmd|...`, `@x`, `+82-...`) are stored as text and
 //! never evaluated. Export neutralises such fields with a leading `'`.
-//!
-//! Column contracts and the quarantine sheet of the C++ importer are not ported yet.
 
-use aegis_core::value::{parse_typed, StrongType};
+use aegis_core::value::{excess_fraction, parse_typed, StrongType};
 use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook};
 use aegis_security::guard::is_formula_injection;
 use std::collections::BTreeMap;
@@ -21,6 +19,9 @@ pub struct ImportOptions {
     pub infer_types: bool,
     /// zero-based column -> type, checked before the sheet is replaced
     pub column_types: BTreeMap<u32, StrongType>,
+    /// columns of a data contract: a column with the same title takes the type and unit from here
+    /// instead of guessing them, and a field that does not fit stays text for the check to report
+    pub contract: Vec<ColumnSchema>,
 }
 
 impl Default for ImportOptions {
@@ -32,6 +33,7 @@ impl Default for ImportOptions {
             has_header: true,
             infer_types: true,
             column_types: BTreeMap::new(),
+            contract: Vec::new(),
         }
     }
 }
@@ -125,10 +127,6 @@ pub fn parse_prefix(text: &str, opts: &ImportOptions, limit: usize, truncated: b
     Ok(rows)
 }
 
-fn excess_fraction(v: &str) -> bool {
-    v.split_once('.').is_some_and(|(_, f)| f.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().trim_end_matches('0').len() > 9)
-}
-
 /// Typed parse of one field: Any keeps exact decimals and falls back to text.
 fn field_value(raw: &str, ty: StrongType, schema: &ColumnSchema) -> Value {
     if ty == StrongType::Decimal128 && excess_fraction(raw) {
@@ -195,12 +193,17 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
     for c in 0..ncols {
         let mut cs = ColumnSchema::new(c as u32);
         cs.name = header.and_then(|h| h.get(c)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Col{}", c + 1));
+        let agreed = opts.contract.iter().find(|k| k.ty != StrongType::Any && k.name.trim().to_lowercase() == cs.name.trim().to_lowercase());
         cs.ty = match opts.column_types.get(&(c as u32)) {
             Some(t) => {
                 if let Some((i, _)) = data.iter().enumerate().find(|(_, r)| r.get(c).is_some_and(|v| !v.is_empty() && parse_typed(v, *t, None).is_err())) {
                     return Err(format!("record {} column '{}' does not fit {}", i + 1 + header.is_some() as usize, cs.name, t.as_str()));
                 }
                 *t
+            }
+            None if agreed.is_some() => {
+                cs.unit = agreed.and_then(|k| k.unit.clone());
+                agreed.map_or(StrongType::Any, |k| k.ty)
             }
             None if opts.infer_types => infer(data, c),
             None => StrongType::Any,

@@ -76,7 +76,8 @@ fn err(e: rusqlite::Error) -> String {
 pub fn table_layout(sheet: &Sheet, def: Option<&TableDef>) -> EngineTable {
     let (rows, used_cols) = sheet.used_size();
     let cols = used_cols.max(def.map_or(0, |d| d.columns.len() as u32)).min(1000);
-    let header: Vec<Value> = (0..cols).map(|c| if sheet.is_encrypted(c) { Value::Empty } else { sheet.value(CellCoord::new(0, c)) }).collect();
+    let header: Vec<Value> =
+        (0..cols).map(|c| CellCoord::new(0, c)).map(|at| if sheet.is_encrypted_cell(at) { Value::Empty } else { sheet.value(at) }).collect();
     let schema_name = |c: u32| sheet.column(c).map(|s| s.name.clone()).filter(|n| !n.is_empty() && *n != col_name(c));
     let named = (0..cols).any(|c| schema_name(c).is_some());
     let text_header = rows > 0 && header.iter().all(|v| v.is_empty() || matches!(v, Value::Text(_))) && header.iter().any(|v| !v.is_empty());
