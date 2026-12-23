@@ -13,7 +13,7 @@
 use crate::sys;
 use aegis_core::value::{input_text, parse_typed, StrongType};
 use aegis_core::{CellCoord, EncryptedBlob, Value, Workbook};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
 pub const MIN_KDF_ITERATIONS: u32 = 50_000;
@@ -341,7 +341,25 @@ impl KeyStore {
             }
             known.get(&slot).cloned()
         });
-        wb.history.redact_column(&name, col);
+        // an imported chart has copies of the cells that name its series
+        let mut hidden: HashSet<String> = wb.history.redact_column(&name, col).into_iter().map(|t| t.trim().to_string()).collect();
+        hidden.extend(known.keys().map(|(_, text)| text.strip_prefix('\'').unwrap_or(text).trim().to_string()));
+        if let Some(sh) = wb.sheet(&name) {
+            hidden.extend(sh.cells().filter(|(at, _)| at.col == col).map(|(_, cell)| cell.value.display().trim().to_string()));
+        }
+        if let Some((_, text)) = &title {
+            hidden.remove(text.trim());
+        }
+        let sheets: Vec<String> = wb.sheets().iter().map(|s| s.name.clone()).collect();
+        for sheet in sheets {
+            let Some(sh) = wb.sheet_mut(&sheet) else { continue };
+            for ch in &mut sh.look.charts {
+                ch.series_names.iter_mut().filter(|s| hidden.contains(s.trim())).for_each(String::clear);
+                if ch.series_names.iter().all(String::is_empty) {
+                    ch.series_names.clear();
+                }
+            }
+        }
         Ok(Encrypted { cells, title })
     }
 
@@ -511,6 +529,33 @@ mod tests {
         ks.lock(&mut wb, "k2").unwrap();
         assert_eq!(wb.value_a1("Sheet1", "B1").display(), "성명");
         assert_eq!(wb.value_a1("Sheet1", "C1").display(), LOCKED_TEXT);
+    }
+
+    #[test]
+    fn encrypting_clears_the_copies_of_values_in_charts() {
+        use aegis_core::present::{Area, Chart, ChartKind};
+        if !sys::available() {
+            return;
+        }
+        let at = |s: &str| CellCoord::from_a1(s).unwrap();
+        let mut ks = KeyStore::new();
+        ks.create_key("hr", "correct horse", MIN_KDF_ITERATIONS).unwrap();
+        let mut wb = payroll();
+        wb.add_sheet("요약").unwrap();
+        wb.create_scenario("plan", "").unwrap();
+        wb.checkout_scenario("plan").unwrap();
+        wb.set_a1("Sheet1", "B4", "최가은").unwrap();
+        wb.checkout_scenario("main").unwrap();
+        let mut ch = Chart::new(ChartKind::Column, Area::new(at("D2"), at("D4")), at("F1"));
+        ch.sheet = "Sheet1".into();
+        // a value, a name a person typed, the readable title and a value of another scenario
+        ch.series_names = ["김도현", "올해", "성명", "최가은"].map(String::from).to_vec();
+        wb.sheet_mut("요약").unwrap().look.charts.push(ch.clone());
+        ch.series_names = vec!["이서연".into()];
+        wb.sheet_mut("Sheet1").unwrap().look.charts.push(ch);
+        ks.encrypt_column_titled(&mut wb, "Sheet1", 1, "hr", TitleRow::At(0)).unwrap();
+        assert_eq!(wb.sheet("요약").unwrap().look.charts[0].series_names, ["", "올해", "성명", ""]);
+        assert!(wb.sheet("Sheet1").unwrap().look.charts[0].series_names.is_empty());
     }
 
     #[test]

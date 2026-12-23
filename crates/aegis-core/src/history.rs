@@ -668,8 +668,10 @@ impl History {
 
     /// Scrubs plaintext of a column that has just been encrypted from commits, drafts and
     /// scenario snapshots. Old plaintext entries keep no digest at all (a hash of a salary or an
-    /// RRN is easy to brute-force); messages that quoted the plaintext are replaced.
-    pub fn redact_column(&mut self, sheet: &str, col: u32) {
+    /// RRN is easy to brute-force); messages that quoted the plaintext are replaced. Returns the
+    /// old values it removed, for the caller to look for in what is not history.
+    pub fn redact_column(&mut self, sheet: &str, col: u32) -> Vec<String> {
+        let mut removed = Vec::new();
         let scrub = |st: &mut RawCellState, leaked: &mut Vec<String>| {
             if !st.exists {
                 return;
@@ -705,6 +707,7 @@ impl History {
                 }
             }
             c.hash = c.compute_hash();
+            removed.append(&mut leaked);
         }
         for b in self.staging.values_mut() {
             let mut leaked = Vec::new();
@@ -721,6 +724,7 @@ impl History {
                     b.rationale = "[redacted: column encrypted]".into();
                 }
             }
+            removed.append(&mut leaked);
         }
         for sb in self.scenarios.values_mut() {
             for snap in [&mut sb.base, &mut sb.head] {
@@ -740,6 +744,7 @@ impl History {
                 }
             }
         }
+        removed
     }
 
     /// Encrypts the same column in every stored scenario snapshot (called when a live column is
