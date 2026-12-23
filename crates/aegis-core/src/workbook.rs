@@ -9,11 +9,12 @@
 use crate::formula::eval::{Evaluator, Host};
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
+use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::present::{Chart, ChartData, Look};
 use crate::unit::Unit;
 use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Largest spill a formula may produce.
@@ -73,6 +74,29 @@ impl ColumnSchema {
             enc_uid: String::new(),
             width_px: 110,
             extra: Vec::new(),
+        }
+    }
+}
+
+/// Field of `ColumnSchema::extra` with the title cell an encrypted column keeps readable. The
+/// ciphertext of that cell is stored too, so versions that do not know the field show `****` there.
+const TITLE_KEY: &str = "enc_title";
+
+impl ColumnSchema {
+    /// The title cell an encrypted column keeps readable: its row and text. Ask
+    /// `Sheet::is_encrypted_cell` whether a cell still is that title.
+    pub fn title_cell(&self) -> Option<(u64, String)> {
+        let j = Json::parse(&self.extra.iter().find(|(k, _)| k == TITLE_KEY)?.1).ok()?;
+        Some((u64::try_from(j.get("row")?.as_i64()?).ok()?, j.str_of("text")?.to_string()))
+    }
+
+    pub fn set_title_cell(&mut self, title: Option<(u64, &str)>) {
+        self.extra.retain(|(k, _)| k != TITLE_KEY);
+        if let Some((row, text)) = title {
+            let mut j = Json::obj();
+            j.set("row", Json::Int(row as i64));
+            j.set("text", Json::str(text));
+            self.extra.push((TITLE_KEY.into(), j.dump()));
         }
     }
 }
@@ -165,7 +189,8 @@ impl Sheet {
         self.chart_data_with(chart, self.names_are_titles())
     }
 
-    /// `chart_data` for callers that know whether `names_are_titles`.
+    /// `chart_data` for callers that know whether `names_are_titles`. For a chart over another sheet
+    /// (`Chart::sheet`), call it on that sheet.
     pub fn chart_data_with(&self, chart: &Chart, names_are_titles: bool) -> ChartData {
         let a = chart.data;
         let name = |c: u32| self.column_title(c);
@@ -198,6 +223,39 @@ impl Sheet {
         self.column(col).is_some_and(|c| c.encrypted)
     }
 
+    /// True when the cell holds a value of an encrypted column: every cell of the column but the
+    /// title kept readable. That is a title only while the cell still says what the title says.
+    pub fn is_encrypted_cell(&self, at: CellCoord) -> bool {
+        self.is_encrypted(at.col) && self.readable_title(at.col).is_none_or(|(row, _)| row != at.row)
+    }
+
+    /// Row and text of the readable title of an encrypted column.
+    pub fn readable_title(&self, col: u32) -> Option<(u64, String)> {
+        let (row, text) = self.column(col).filter(|c| c.encrypted)?.title_cell()?;
+        matches!(self.value(CellCoord::new(row, col)), Value::Text(t) if *t == *text).then_some((row, text))
+    }
+
+    /// The row of the topmost cell of `col` when that cell is clearly the title of the column: its
+    /// row looks like titles, and it has no digits while almost every value under it does (or is not
+    /// text at all). `None` when in doubt, so that a first record is never taken for a title.
+    pub fn sure_title_row(&self, col: u32) -> Option<u64> {
+        if self.names_are_titles() {
+            return None;
+        }
+        let digits = |v: &Value| !matches!(v, Value::Text(t) if !t.chars().any(|c| c.is_ascii_digit() || c == '@'));
+        let mut cells = self.cells.iter().filter(|(at, c)| at.col == col && !c.value.is_empty());
+        let (at, first) = cells.next()?;
+        if digits(&first.value) || !self.looks_like_titles(at.row, 0, self.used_size().1.saturating_sub(1)) {
+            return None;
+        }
+        let (mut n, mut like) = (0u64, 0u64);
+        for (_, c) in cells {
+            n += 1;
+            like += u64::from(digits(&c.value));
+        }
+        (n > 0 && like * 10 >= n * 9).then_some(at.row)
+    }
+
     pub fn blob(&self, at: CellCoord) -> Option<&EncryptedBlob> {
         self.blobs.get(&at)
     }
@@ -218,6 +276,13 @@ impl Sheet {
     /// check types or encryption).
     pub fn put_value(&mut self, at: CellCoord, input: String, value: Value) {
         self.cells.insert(at, Cell { input, value, formula: None, spill: None, cached_preserved: false, missing_functions: Vec::new() });
+    }
+
+    /// Shows a cell of a locked column: `****`, or the text of the column's title.
+    pub fn put_locked(&mut self, at: CellCoord) {
+        let title = self.column(at.col).and_then(ColumnSchema::title_cell).filter(|(row, _)| *row == at.row);
+        let v = Value::text(title.map_or_else(|| LOCKED_TEXT.to_string(), |(_, text)| text));
+        self.put_value(at, crate::value::input_text(&v), v);
     }
 
     /// Stores a formula; text that does not parse is kept as written and shows `#NAME?`.
@@ -347,6 +412,78 @@ pub(crate) type Area = (usize, u64, u32, u64, u32);
 
 /// Formula node identity in the dependency graph.
 type Node = (usize, CellCoord);
+
+/// An area with more formulas than this is one node of the dependency graph for everyone who reads
+/// it: 10,000 lookups in a table of 10,000 formulas would be 100 million edges otherwise.
+const SHARED_AREA: usize = 16;
+
+/// Where the formulas are and how far their results spill.
+struct FormulaMap {
+    /// per sheet: column -> sorted rows of formula cells
+    by_col: Vec<BTreeMap<u32, Vec<u64>>>,
+    /// per sheet: anchor, rows, columns
+    spills: Vec<Vec<(CellCoord, u64, u32)>>,
+}
+
+impl FormulaMap {
+    fn new(sheets: &[Sheet], nodes: &[Node]) -> FormulaMap {
+        let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); sheets.len()];
+        for &(si, at) in nodes {
+            by_col[si].entry(at.col).or_default().push(at.row);
+        }
+        by_col.iter_mut().flat_map(|m| m.values_mut()).for_each(|rows| rows.sort_unstable());
+        let spills =
+            sheets.iter().map(|s| s.cells.iter().filter_map(|(at, c)| c.spill.as_ref().map(|a| (*at, a.rows as u64, a.cols as u32))).collect()).collect();
+        FormulaMap { by_col, spills }
+    }
+
+    /// The formulas whose results an area shows; one can come twice.
+    fn read_by(&self, (rs, r0, c0, r1, c1): Area, f: &mut dyn FnMut(Node)) {
+        for (col, rows) in self.by_col[rs].range(c0..=c1) {
+            let from = rows.partition_point(|r| *r < r0);
+            rows[from..].iter().take_while(|r| **r <= r1).for_each(|row| f((rs, CellCoord::new(*row, *col))));
+        }
+        for &(a, h, w) in &self.spills[rs] {
+            if a.row <= r1 && a.row + h > r0 && a.col <= c1 && a.col + w > c0 {
+                f((rs, a));
+            }
+        }
+    }
+}
+
+/// The formulas whose results come from encrypted columns, directly or through other formulas
+/// (`Workbook::secret_results`). What leaves the program shows `****` for them, as it does for the
+/// columns themselves: `=A2` would give away what A2 hides.
+#[derive(Clone, Debug, Default)]
+pub struct SecretResults(HashMap<String, HashSet<CellCoord>>);
+
+impl SecretResults {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True when the cell shows such a result, or a part of one that spills over it.
+    pub fn has(&self, sh: &Sheet, at: CellCoord) -> bool {
+        self.0.get(&sh.name).is_some_and(|set| set.contains(&at) || sh.ghosts.get(&at).is_some_and(|anchor| set.contains(anchor)))
+    }
+
+    /// The columns of `sh` that hold such results. Queries and scripts treat them like encrypted
+    /// columns: a sum over `****` would be wrong without a word.
+    pub fn columns(&self, sh: &Sheet) -> BTreeSet<u32> {
+        let width = |at: &CellCoord| sh.cells.get(at).and_then(|c| c.spill.as_ref()).map_or(1, |s| s.cols as u32);
+        self.0.get(&sh.name).into_iter().flatten().flat_map(|at| at.col..at.col + width(at)).collect()
+    }
+
+    /// True when a cell of `sh` from `a` to `b` (its first and last corner) shows such a result.
+    pub fn any_in(&self, sh: &Sheet, a: CellCoord, b: CellCoord) -> bool {
+        self.0.get(&sh.name).is_some_and(|set| {
+            set.iter().any(|at| {
+                let (h, w) = sh.cells.get(at).and_then(|c| c.spill.as_ref()).map_or((1, 1), |s| (s.rows as u64, s.cols as u32));
+                at.row <= b.row && at.row + h > a.row && at.col <= b.col && at.col + w > a.col
+            })
+        })
+    }
+}
 
 impl Workbook {
     pub fn new() -> Workbook {
@@ -732,7 +869,8 @@ impl Workbook {
         self.dynamic_refs.clear();
         let mut layout = self.spill_layout();
         for _ in 0..MAX_PASSES {
-            let mut dynamic_changed = false;
+            // formulas whose computed references are new, with their place in this pass
+            let mut moved: Vec<(usize, Node)> = Vec::new();
             let (order, cyclic) = self.order(&nodes);
             // clear previous results, keeping cached spills for cells awaiting an uninstalled package
             for s in &mut self.sheets {
@@ -750,7 +888,7 @@ impl Workbook {
                     }
                 }
             }
-            for &(si, at) in &order {
+            for (place, &(si, at)) in order.iter().enumerate() {
                 let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.clone()) else { continue };
                 let missing = self.unknown_functions_in(&expr);
                 let preserved = self.sheets[si].cells.get(&at).is_some_and(|c| c.cached_preserved);
@@ -783,7 +921,7 @@ impl Workbook {
                     (v, areas)
                 };
                 if self.dynamic_refs.get(&(si, at)).map_or(&[][..], |d| d) != dynamic {
-                    dynamic_changed = true;
+                    moved.push((place, (si, at)));
                     self.dynamic_refs.insert((si, at), dynamic);
                 }
                 self.eval_us.insert((si, at), started.elapsed().as_secs_f64() * 1e6);
@@ -791,14 +929,34 @@ impl Workbook {
                 self.store(si, at, v);
             }
             let next = self.spill_layout();
-            // a computed reference may have read cells that were not calculated yet
-            if next == layout && !dynamic_changed {
+            if next == layout && !self.read_too_early(&nodes, &order, &moved) {
                 break;
             }
             layout = next;
         }
         self.dirty = false;
         evaluations
+    }
+
+    /// True when a computed reference of `moved` read a formula that was not calculated before it.
+    fn read_too_early(&self, nodes: &[Node], order: &[Node], moved: &[(usize, Node)]) -> bool {
+        if moved.is_empty() {
+            return false;
+        }
+        let map = FormulaMap::new(&self.sheets, nodes);
+        let place: HashMap<Node, usize> = order.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        // the place from which everything in an area is calculated (never, for a circle)
+        let mut ready: HashMap<Area, usize> = HashMap::new();
+        moved.iter().any(|(at, node)| {
+            self.dynamic_refs.get(node).into_iter().flatten().any(|area| {
+                let from = *ready.entry(*area).or_insert_with(|| {
+                    let mut from = 0;
+                    map.read_by(*area, &mut |n| from = from.max(place.get(&n).map_or(usize::MAX, |p| p + 1)));
+                    from
+                });
+                *at < from
+            })
+        })
     }
 
     fn spill_layout(&self) -> Vec<(usize, CellCoord, usize, usize)> {
@@ -871,19 +1029,10 @@ impl Workbook {
     /// Topological order of formula cells, plus the cells that are part of (or wait on) a cycle.
     fn order(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
         let index: HashMap<Node, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-        // per sheet: col -> sorted rows of formula cells
-        let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); self.sheets.len()];
-        for &(si, at) in nodes {
-            by_col[si].entry(at.col).or_default().push(at.row);
-        }
-        for m in &mut by_col {
-            for rows in m.values_mut() {
-                rows.sort_unstable();
-            }
-        }
-        // spill anchors from the previous pass: sheet -> (anchor, rows, cols)
-        let anchors: Vec<Vec<(CellCoord, u64, u32)>> =
-            self.sheets.iter().map(|s| s.cells.iter().filter_map(|(at, c)| c.spill.as_ref().map(|a| (*at, a.rows as u64, a.cols as u32))).collect()).collect();
+        // spills are those of the previous pass
+        let map = FormulaMap::new(&self.sheets, nodes);
+        // areas with a node of their own, after the formulas
+        let mut shared: HashMap<Area, usize> = HashMap::new();
         let mut succ: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         let mut indeg = vec![0usize; nodes.len()];
         for (i, &(si, at)) in nodes.iter().enumerate() {
@@ -893,22 +1042,23 @@ impl Workbook {
             let mut spills: Vec<(usize, CellCoord)> = Vec::new();
             self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
             rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
-            for (rs, r0, c0, r1, c1) in rects {
-                for (col, rows) in by_col[rs].range(c0..=c1) {
-                    let lo = rows.partition_point(|r| *r < r0);
-                    for &row in rows[lo..].iter().take_while(|r| **r <= r1) {
-                        if let Some(&j) = index.get(&(rs, CellCoord::new(row, *col))) {
-                            deps.push(j);
-                        }
-                    }
+            for area in rects {
+                if let Some(&k) = shared.get(&area) {
+                    deps.push(k);
+                    continue;
                 }
-                for &(a, h, w) in &anchors[rs] {
-                    let intersects = a.row <= r1 && a.row + h > r0 && a.col <= c1 && a.col + w > c0;
-                    if intersects {
-                        if let Some(&j) = index.get(&(rs, a)) {
-                            deps.push(j);
-                        }
-                    }
+                let start = deps.len();
+                map.read_by(area, &mut |n| deps.extend(index.get(&n)));
+                if deps.len() - start > SHARED_AREA {
+                    let mut members = deps.split_off(start);
+                    members.sort_unstable();
+                    members.dedup();
+                    let k = succ.len();
+                    succ.push(Vec::new());
+                    indeg.push(members.len());
+                    members.into_iter().for_each(|j| succ[j].push(k));
+                    shared.insert(area, k);
+                    deps.push(k);
                 }
             }
             for (rs, a) in spills {
@@ -923,10 +1073,10 @@ impl Workbook {
                 indeg[i] += 1;
             }
         }
-        let mut queue: VecDeque<usize> = (0..nodes.len()).filter(|&i| indeg[i] == 0).collect();
+        let mut queue: VecDeque<usize> = (0..succ.len()).filter(|&i| indeg[i] == 0).collect();
         let mut order = Vec::with_capacity(nodes.len());
         while let Some(i) = queue.pop_front() {
-            order.push(nodes[i]);
+            order.extend(nodes.get(i));
             for &k in &succ[i] {
                 indeg[k] -= 1;
                 if indeg[k] == 0 {
@@ -951,6 +1101,137 @@ impl Workbook {
             rects.push((rs, a.row, a.col, a.row + h - 1, a.col + w - 1));
         }
         rects
+    }
+
+    /// The formulas that show what encrypted columns hold, whether their keys are unlocked or not.
+    /// Reading only the title of such a column is no secret.
+    pub fn secret_results(&self) -> SecretResults {
+        let encrypted: Vec<Vec<(u32, Option<u64>)>> = self
+            .sheets
+            .iter()
+            .map(|s| {
+                let cols = s.columns.iter().enumerate().filter(|(_, c)| c.encrypted);
+                cols.map(|(i, _)| (i as u32, s.readable_title(i as u32).map(|(row, _)| row))).collect()
+            })
+            .collect();
+        if encrypted.iter().all(Vec::is_empty) {
+            return SecretResults::default();
+        }
+        let nodes: Vec<Node> =
+            self.sheets.iter().enumerate().flat_map(|(si, s)| s.cells.iter().filter(|(_, c)| c.formula.is_some()).map(move |(at, _)| (si, *at))).collect();
+        let (mut order, cyclic) = self.order(&nodes);
+        order.extend(cyclic);
+        let inputs: Vec<(Vec<Area>, Vec<usize>)> = order.iter().map(|&(si, at)| (self.formula_inputs(si, at), self.tables_by_name(si, at))).collect();
+        // per sheet: the cells found (column -> rows) and the areas their results spill over
+        let mut found: Vec<BTreeMap<u32, BTreeSet<u64>>> = vec![BTreeMap::new(); self.sheets.len()];
+        let mut spills: Vec<Vec<(u64, u32, u64, u32)>> = vec![Vec::new(); self.sheets.len()];
+        loop {
+            let mut grew = false;
+            for (&(si, at), (areas, tables)) in order.iter().zip(&inputs) {
+                if found[si].get(&at.col).is_some_and(|rows| rows.contains(&at.row)) {
+                    continue;
+                }
+                let secret = areas.iter().any(|&(rs, r0, c0, r1, c1)| {
+                    encrypted[rs].iter().any(|&(c, title)| (c0..=c1).contains(&c) && !(r0 == r1 && title == Some(r0)))
+                        || found[rs].range(c0..=c1).any(|(_, rows)| rows.range(r0..=r1).next().is_some())
+                        || spills[rs].iter().any(|&(a0, b0, a1, b1)| a0 <= r1 && a1 >= r0 && b0 <= c1 && b1 >= c0)
+                }) || tables.iter().any(|&t| !found[t].is_empty());
+                if secret {
+                    grew = true;
+                    found[si].entry(at.col).or_default().insert(at.row);
+                    if let Some(a) = self.sheets[si].cells.get(&at).and_then(|c| c.spill.as_ref()) {
+                        spills[si].push((at.row, at.col, at.row + a.rows as u64 - 1, at.col + a.cols as u32 - 1));
+                    }
+                }
+            }
+            // the order does not know the tables that are read by name
+            if !grew {
+                break;
+            }
+        }
+        let cells = |cols: BTreeMap<u32, BTreeSet<u64>>| cols.into_iter().flat_map(|(c, rows)| rows.into_iter().map(move |r| CellCoord::new(r, c))).collect();
+        SecretResults(self.sheets.iter().zip(found).filter(|(_, f)| !f.is_empty()).map(|(s, f)| (s.name.clone(), cells(f))).collect())
+    }
+
+    /// Shows `****` for those results until the next recalculation. A `DB.` function can be
+    /// calculated before the table it reads by name, and must not find the old results there.
+    pub fn hide_secret_results(&mut self) {
+        let secret = self.secret_results();
+        for s in &mut self.sheets {
+            for at in secret.0.get(&s.name).into_iter().flatten() {
+                let Some(c) = s.cells.get_mut(at) else { continue };
+                c.value = Value::text(LOCKED_TEXT);
+                c.spill = c.spill.take().map(|a| Arc::new(Array::new(a.rows, a.cols, vec![c.value.clone(); a.rows * a.cols])));
+            }
+        }
+    }
+
+    /// The sheets the `DB.` functions of a formula, and of the names it uses, read by name instead
+    /// of a reference: every sheet when the name is calculated (`DB.SUM(H1, ...)`).
+    ///
+    /// Once calculated, such a function has noted the very columns it read (`dynamic_refs`).
+    fn tables_by_name(&self, si: usize, at: CellCoord) -> Vec<usize> {
+        let Some(c) = self.sheets[si].cells.get(&at).filter(|c| !c.missing_functions.is_empty()) else { return Vec::new() };
+        let Some(expr) = &c.formula else { return Vec::new() };
+        let (mut every, mut named, mut seen) = (false, Vec::new(), Vec::new());
+        self.collect_tables(expr, &mut every, &mut named, &mut seen);
+        if every {
+            (0..self.sheets.len()).collect()
+        } else {
+            named
+        }
+    }
+
+    pub(crate) fn collect_tables(&self, expr: &Expr, every: &mut bool, named: &mut Vec<usize>, seen: &mut Vec<String>) {
+        let mut names = Vec::new();
+        expr.visit(&mut |e| match e {
+            Expr::Name(n) => names.push(n.to_uppercase()),
+            Expr::Call(n, args) => {
+                let n = n.to_uppercase();
+                // the first argument of DB.SQL is the query; its tables are ranges
+                if n.starts_with("DB.") && n != "DB.SQL" {
+                    match args.first() {
+                        Some(Expr::Lit(Value::Text(t))) => named.extend(self.sheet_index(t)),
+                        // the cells are the table
+                        Some(Expr::Ref(r)) if r.end.is_some() || r.whole_col => {}
+                        Some(Expr::Lit(_) | Expr::Array(_)) | None => {}
+                        Some(_) => *every = true,
+                    }
+                }
+                names.push(n);
+            }
+            _ => {}
+        });
+        for n in names {
+            if seen.contains(&n) {
+                continue;
+            }
+            if let Some(e) = self.names.get(&n).and_then(|def| parse_name_formula(&def.formula).ok()) {
+                seen.push(n);
+                self.collect_tables(&e, every, named, seen);
+            }
+        }
+    }
+
+    /// Forgets the saved results of formulas that need a package this machine lacks when they show
+    /// what an encrypted column holds (files of older versions have them in plain text).
+    pub fn drop_saved_secrets(&mut self) {
+        if !self.sheets.iter().any(|s| s.cells.values().any(|c| c.cached_preserved)) {
+            return;
+        }
+        let secret = self.secret_results();
+        let mut dropped = false;
+        for s in &mut self.sheets {
+            let Some(set) = secret.0.get(&s.name) else { continue };
+            for (_, c) in s.cells.iter_mut().filter(|(at, c)| c.cached_preserved && set.contains(at)) {
+                c.cached_preserved = false;
+                c.spill = None;
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.recalc();
+        }
     }
 
     pub(crate) fn collect_refs(

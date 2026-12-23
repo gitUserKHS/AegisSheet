@@ -8,9 +8,9 @@ use crate::xml::{attr, escape, Event, Reader};
 use aegis_core::formula::parser::parse_formula;
 use aegis_core::formula::rewrite::translate;
 use aegis_core::pivot::{PivotOp, PivotTable};
-use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look};
+use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, ScaleEnds, ScalePoint};
 use aegis_core::value::{col_name, format_roundtrip};
-use aegis_core::{CellCoord, Sheet, Value, Workbook};
+use aegis_core::{CellCoord, SecretResults, Sheet, Value, Workbook};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const RELS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -151,12 +151,13 @@ pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
             CondKind::DataBar | CondKind::ColorScale => {
                 let tag = if rule.kind == CondKind::DataBar { "dataBar" } else { "colorScale" };
                 let color = |c: u32| format!(r#"<color rgb="FF{:06X}"/>"#, c & 0xFF_FFFF);
-                x.push_str(&format!(r#"<cfRule type="{tag}" priority="{priority}"><{tag}><cfvo type="min"/>"#));
+                x.push_str(&format!(r#"<cfRule type="{tag}" priority="{priority}"><{tag}>"#));
                 priority += 1;
+                x.push_str(&cfvo_xml(rule.ends.low.unwrap_or(ScalePoint::Min)));
                 if rule.mid_color.is_some() {
-                    x.push_str(r#"<cfvo type="percentile" val="50"/>"#);
+                    x.push_str(&cfvo_xml(rule.ends.mid.unwrap_or(ScalePoint::Percentile(50.0))));
                 }
-                x.push_str(r#"<cfvo type="max"/>"#);
+                x.push_str(&cfvo_xml(rule.ends.high.unwrap_or(ScalePoint::Max)));
                 if rule.kind == CondKind::ColorScale {
                     x.push_str(&color(rule.low_color));
                 }
@@ -172,6 +173,29 @@ pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
     x
 }
 
+fn cfvo_xml(p: ScalePoint) -> String {
+    match p {
+        ScalePoint::Min => r#"<cfvo type="min"/>"#.into(),
+        ScalePoint::Max => r#"<cfvo type="max"/>"#.into(),
+        ScalePoint::Number(v) => format!(r#"<cfvo type="num" val="{v}"/>"#),
+        ScalePoint::Percent(v) => format!(r#"<cfvo type="percent" val="{v}"/>"#),
+        ScalePoint::Percentile(v) => format!(r#"<cfvo type="percentile" val="{v}"/>"#),
+    }
+}
+
+/// The point a `<cfvo>` stands for; None for a formula, which this app cannot follow.
+fn scale_point(ty: &str, val: &str) -> Option<ScalePoint> {
+    let v = || val.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    match ty {
+        "min" | "autoMin" => Some(ScalePoint::Min),
+        "max" | "autoMax" => Some(ScalePoint::Max),
+        "num" | "formula" => v().map(ScalePoint::Number),
+        "percent" => v().map(ScalePoint::Percent),
+        "percentile" => v().map(ScalePoint::Percentile),
+        _ => None,
+    }
+}
+
 /// A `<cfRule>` as read from a worksheet.
 #[derive(Default)]
 pub(crate) struct CfRule {
@@ -181,8 +205,8 @@ pub(crate) struct CfRule {
     dxf: Option<usize>,
     formula: String,
     colors: Vec<u32>,
-    thresholds: Vec<String>,
-    mid: f64,
+    /// `None` = a point this app has no equivalent for
+    points: Vec<Option<ScalePoint>>,
 }
 
 /// Reads a `<cfRule>` whose start tag was just read.
@@ -211,12 +235,7 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
                 }
             }
             Event::Start("cfvo", ca, _) => {
-                c.thresholds.push(attr(&ca, "type").unwrap_or("").to_string());
-                if c.thresholds.len() == 2 {
-                    if let Some(v) = attr(&ca, "val").and_then(|v| v.parse().ok()) {
-                        c.mid = v;
-                    }
-                }
+                c.points.push(scale_point(attr(&ca, "type").unwrap_or(""), attr(&ca, "val").unwrap_or("")));
             }
             Event::End("cfRule") => break,
             _ => {}
@@ -233,14 +252,19 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
     let operand = if f.len() >= 2 && f.starts_with('"') && f.ends_with('"') { f[1..f.len() - 1].replace("\"\"", "\"") } else { f.to_string() };
     let Some(first) = ranges.first() else { return unsupported() };
     let mut kind = CondKind::Highlight;
+    let mut ends = ScaleEnds::default();
     let crit = match c.ty.as_str() {
         "dataBar" | "colorScale" => {
             kind = if c.ty == "dataBar" { CondKind::DataBar } else { CondKind::ColorScale };
-            let three = kind == CondKind::ColorScale && c.colors.len() == 3 && c.mid == 50.0 && c.thresholds == ["min", "percentile", "max"];
-            let two = c.colors.len() == if kind == CondKind::DataBar { 1 } else { 2 } && c.thresholds == ["min", "max"];
-            if !three && !two {
-                return unsupported();
-            }
+            let colors = if kind == CondKind::DataBar { 1 } else { c.points.len() };
+            let usual = |p: ScalePoint, u: ScalePoint| (p != u).then_some(p);
+            ends = match c.points[..] {
+                [Some(lo), Some(hi)] if c.colors.len() == colors => ScaleEnds { low: usual(lo, ScalePoint::Min), mid: None, high: usual(hi, ScalePoint::Max) },
+                [Some(lo), Some(mid), Some(hi)] if kind == CondKind::ColorScale && c.colors.len() == colors => {
+                    ScaleEnds { low: usual(lo, ScalePoint::Min), mid: usual(mid, ScalePoint::Percentile(50.0)), high: usual(hi, ScalePoint::Max) }
+                }
+                _ => return unsupported(),
+            };
             String::new()
         }
         "cellIs" => {
@@ -293,6 +317,7 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
             style: style.clone(),
             low_color: c.colors.first().copied().unwrap_or(0xFFFFFF),
             mid_color: if c.colors.len() == 3 { Some(c.colors[1]) } else { None },
+            ends,
         })
         .collect())
 }
@@ -345,55 +370,107 @@ pub(crate) fn notes_vml(notes: &BTreeMap<CellCoord, String>, n: usize) -> String
 
 // ---- charts ------------------------------------------------------------------------------------
 
-/// The chartSpace part of one chart of `sh`.
-pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet) -> String {
+const LEGEND_PLACES: [&str; 5] = ["b", "t", "l", "r", "tr"];
+
+/// How far apart the series of an imported chart may be.
+const MAX_CHART_LINES: u64 = 20_000;
+
+/// `<c:numCache>`: the numbers a viewer draws before (or without) reading the cells.
+fn num_cache(values: &[Option<f64>], code: &str) -> String {
+    let mut x = format!(r#"<c:numCache><c:formatCode>{}</c:formatCode><c:ptCount val="{}"/>"#, escape(code, false), values.len());
+    for (i, v) in values.iter().enumerate() {
+        if let Some(v) = v.filter(|v| v.is_finite()) {
+            x.push_str(&format!(r#"<c:pt idx="{i}"><c:v>{}</c:v></c:pt>"#, format_roundtrip(v)));
+        }
+    }
+    x.push_str("</c:numCache>");
+    x
+}
+
+fn str_cache<S: AsRef<str>>(values: &[S]) -> String {
+    let mut x = format!(r#"<c:strCache><c:ptCount val="{}"/>"#, values.len());
+    for (i, v) in values.iter().enumerate() {
+        x.push_str(&format!(r#"<c:pt idx="{i}"><c:v>{}</c:v></c:pt>"#, escape(v.as_ref(), false)));
+    }
+    x.push_str("</c:strCache>");
+    x
+}
+
+/// The chartSpace part of a chart over the cells of `sh`. The chart keeps a copy of what it draws;
+/// cells that are not exported (`hidden`) leave nothing in it.
+pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bool) -> String {
     let named = sh.titled_by_names(ch.data.r0, ch.data.c0, ch.data.c1);
     let (header, cat_col) = Look::chart_shape(ch, named, &|at| sh.value(at));
-    let data = sh.chart_data(ch);
+    let fixed = Chart { titles: Some((header, cat_col)), ..ch.clone() };
+    let title = |c: u32| sh.column_title(c);
+    let data = Look::chart_data(&fixed, named.then_some(&title as &dyn Fn(u32) -> String), &|at| if hidden(at) { Value::Empty } else { sh.value(at) });
+    let lines = ch.lines(header, cat_col);
     let sheet = sh.name.as_str();
     let a = ch.data;
     let (r0, c0) = (a.r0, a.c0);
     let first = r0 + header as u64;
     let first_c = c0 + cat_col as u32;
     let (last, last_c) = (a.r1, a.c1);
-    let by_row = ch.switch_rc;
+    let by_row = ch.by_row();
     let pie = matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut);
+    let bars = matches!(ch.kind, ChartKind::Column | ChartKind::Bar | ChartKind::StackedColumn);
+    let lined = ch.kind == ChartKind::Line || ch.kind.is_xy();
     let f = |p: CellCoord, q: CellCoord| escape(&sheet_ref(sheet, p, q), false);
+    let fill = |c: u32| format!(r#"<a:solidFill><a:srgbClr val="{:06X}"/></a:solidFill>"#, c & 0xFF_FFFF);
+    let num_ref = |p: CellCoord, q: CellCoord, v: &[Option<f64>]| {
+        let code = sh.look.style(p).map(|s| s.num_format.as_str()).filter(|c| !c.is_empty()).unwrap_or("General");
+        format!("<c:numRef><c:f>{}</c:f>{}</c:numRef>", f(p, q), num_cache(v, code))
+    };
+    let cats = |p: CellCoord, q: CellCoord| format!("<c:cat><c:strRef><c:f>{}</c:f>{}</c:strRef></c:cat>", f(p, q), str_cache(&data.categories));
     let mut sers = String::new();
-    for (i, (name, _)) in data.series.iter().enumerate() {
+    for (i, ((name, values), &line)) in data.series.iter().zip(&lines).enumerate() {
         let mut ser = format!(r#"<c:ser><c:idx val="{i}"/><c:order val="{i}"/>"#);
         let named_by_cell = if by_row { cat_col } else { header };
         let custom = ch.series_names.get(i).is_some_and(|s| !s.is_empty());
-        let (sr, sc) = (first + i as u64, first_c + i as u32);
+        let (sr, sc) = (line, line as u32);
         if named_by_cell && !custom {
             let at = if by_row { CellCoord::new(sr, c0) } else { CellCoord::new(r0, sc) };
-            ser.push_str(&format!("<c:tx><c:strRef><c:f>{}</c:f></c:strRef></c:tx>", f(at, at)));
+            ser.push_str(&format!("<c:tx><c:strRef><c:f>{}</c:f>{}</c:strRef></c:tx>", f(at, at), str_cache(&[name])));
         } else {
             ser.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", escape(name, false)));
         }
-        if ch.kind == ChartKind::Scatter {
-            ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#);
+        let color = ch.colors.get(i).copied().flatten().filter(|_| !pie);
+        match (color, ch.kind) {
+            (_, ChartKind::Scatter) => ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
+            (Some(c), _) if lined => ser.push_str(&format!(r#"<c:spPr><a:ln w="28575">{}</a:ln></c:spPr>"#, fill(c))),
+            (Some(c), _) => ser.push_str(&format!("<c:spPr>{}</c:spPr>", fill(c))),
+            _ => {}
         }
-        if ch.kind == ChartKind::Line || ch.kind.is_xy() {
-            ser.push_str(r#"<c:marker><c:symbol val="circle"/></c:marker>"#);
+        if bars {
+            // without it some programs leave the bars of negative values white
+            ser.push_str(r#"<c:invertIfNegative val="0"/>"#);
+        }
+        if lined {
+            let paint = color.map_or_else(String::new, |c| format!("<c:spPr>{0}<a:ln>{0}</a:ln></c:spPr>", fill(c)));
+            ser.push_str(&format!(r#"<c:marker><c:symbol val="circle"/>{paint}</c:marker>"#));
+        }
+        if pie {
+            for (k, c) in ch.colors.iter().enumerate().filter_map(|(k, c)| Some((k, (*c)?))) {
+                ser.push_str(&format!(r#"<c:dPt><c:idx val="{k}"/><c:bubble3D val="0"/><c:spPr>{}</c:spPr></c:dPt>"#, fill(c)));
+            }
         }
         if ch.kind.is_xy() {
             if cat_col {
-                ser.push_str(&format!("<c:xVal><c:numRef><c:f>{}</c:f></c:numRef></c:xVal>", f(CellCoord::new(first, c0), CellCoord::new(last, c0))));
+                ser.push_str(&format!("<c:xVal>{}</c:xVal>", num_ref(CellCoord::new(first, c0), CellCoord::new(last, c0), &data.x)));
             }
-            ser.push_str(&format!("<c:yVal><c:numRef><c:f>{}</c:f></c:numRef></c:yVal>", f(CellCoord::new(first, sc), CellCoord::new(last, sc))));
+            ser.push_str(&format!("<c:yVal>{}</c:yVal>", num_ref(CellCoord::new(first, sc), CellCoord::new(last, sc), values)));
         } else if by_row {
             if header {
-                ser.push_str(&format!("<c:cat><c:strRef><c:f>{}</c:f></c:strRef></c:cat>", f(CellCoord::new(r0, first_c), CellCoord::new(r0, last_c))));
+                ser.push_str(&cats(CellCoord::new(r0, first_c), CellCoord::new(r0, last_c)));
             }
-            ser.push_str(&format!("<c:val><c:numRef><c:f>{}</c:f></c:numRef></c:val>", f(CellCoord::new(sr, first_c), CellCoord::new(sr, last_c))));
+            ser.push_str(&format!("<c:val>{}</c:val>", num_ref(CellCoord::new(sr, first_c), CellCoord::new(sr, last_c), values)));
         } else {
             if cat_col {
-                ser.push_str(&format!("<c:cat><c:strRef><c:f>{}</c:f></c:strRef></c:cat>", f(CellCoord::new(first, c0), CellCoord::new(last, c0))));
+                ser.push_str(&cats(CellCoord::new(first, c0), CellCoord::new(last, c0)));
             }
-            ser.push_str(&format!("<c:val><c:numRef><c:f>{}</c:f></c:numRef></c:val>", f(CellCoord::new(first, sc), CellCoord::new(last, sc))));
+            ser.push_str(&format!("<c:val>{}</c:val>", num_ref(CellCoord::new(first, sc), CellCoord::new(last, sc), values)));
         }
-        if ch.kind == ChartKind::Line || ch.kind.is_xy() {
+        if lined {
             ser.push_str(r#"<c:smooth val="0"/>"#);
         }
         ser.push_str("</c:ser>");
@@ -465,14 +542,16 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet) -> String {
     }
     x.push_str(&format!("<c:plotArea><c:layout/>{plot}</c:plotArea>"));
     if ch.legend {
-        x.push_str(&format!(r#"<c:legend><c:legendPos val="{}"/><c:overlay val="0"/></c:legend>"#, if pie { "r" } else { "b" }));
+        let usual = if pie { "r" } else { "b" };
+        let place = LEGEND_PLACES.iter().find(|p| **p == ch.legend_pos).copied().unwrap_or(usual);
+        x.push_str(&format!(r#"<c:legend><c:legendPos val="{place}"/><c:overlay val="0"/></c:legend>"#));
     }
-    x.push_str(r#"<c:plotVisOnly val="1"/></c:chart></c:chartSpace>"#);
+    x.push_str(r#"<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>"#);
     x
 }
 
 /// The drawing part placing a sheet's charts; chart `k` is relationship `rId{k+1}`.
-pub(crate) fn drawing_xml(charts: &[Chart]) -> String {
+pub(crate) fn drawing_xml(charts: &[&Chart]) -> String {
     let mut x = format!(
         r#"{XML_HEAD}<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#
     );
@@ -507,9 +586,10 @@ struct Anchor {
     rid: String,
 }
 
-/// The charts of a drawing part that this app can show.
-pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<Vec<Chart>, String> {
-    let Some(text) = x.text(drawing)? else { return Ok(Vec::new()) };
+/// The charts of a drawing part whose kind this app can show (see `RawChart::resolve`), and how
+/// many it cannot.
+pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<(Vec<RawChart>, usize), String> {
+    let Some(text) = x.text(drawing)? else { return Ok((Vec::new(), 0)) };
     let rels = rels_of(x, drawing)?;
     let mut anchors = Vec::new();
     let mut cur: Option<Anchor> = None;
@@ -553,6 +633,7 @@ pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<Vec<Chart>, String>
         }
     }
     let mut out = Vec::new();
+    let mut other = 0;
     for an in anchors {
         let Some(target) = rels.iter().find(|r| r.id == an.rid && !r.external).map(|r| r.target.clone()) else { continue };
         let Some(cx) = x.text(&target)? else { continue };
@@ -567,25 +648,72 @@ pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<Vec<Chart>, String>
                 }
             }
             out.push(ch);
+        } else {
+            other += 1;
         }
     }
-    Ok(out)
+    Ok((out, other))
 }
 
-fn parse_chart(text: &str) -> Result<Option<Chart>, String> {
+/// One `<c:ser>`: where its name, categories and values are, and its colours.
+#[derive(Default)]
+struct RawSeries {
+    name_at: Option<String>,
+    name: String,
+    cats: Option<String>,
+    vals: Option<String>,
+    fill: Option<u32>,
+    line: Option<u32>,
+    marker: Option<u32>,
+    /// slices with a colour of their own
+    points: Vec<(usize, Option<u32>)>,
+}
+
+/// A chart as it is in the file. `resolve` makes a `Chart` of it once every sheet is read.
+pub(crate) struct RawChart {
+    kind: ChartKind,
+    title: String,
+    pub anchor: CellCoord,
+    pub width: u32,
+    pub height: u32,
+    labels: bool,
+    legend: bool,
+    legend_pos: String,
+    grid: bool,
+    series: Vec<RawSeries>,
+}
+
+/// `'My sheet'!$A$1:$B$2` as the sheet's name and the area.
+fn sheet_area(r: &str) -> Option<(String, Area)> {
+    let (sheet, _) = r.rsplit_once('!')?;
+    let name = sheet.trim_start_matches('(').trim();
+    let name = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).map_or_else(|| name.to_string(), |n| n.replace("''", "'"));
+    Some((name, plain_area(r)?))
+}
+
+fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
     let mut kind: Option<ChartKind> = None;
-    let (mut labels, mut legend, mut grid, mut switch_rc) = (false, false, false, false);
-    let (mut in_series, mut in_tx, mut referenced, mut in_dlbls, mut in_title) = (false, false, false, false, false);
-    let mut axis_depth = 0;
-    let mut title = String::new();
-    let mut series_name = String::new();
-    let mut series_names = Vec::new();
-    let mut ref_kind = "";
-    let mut refs: Vec<(&str, String)> = Vec::new();
+    let mut ch = RawChart {
+        kind: ChartKind::Column,
+        title: String::new(),
+        anchor: CellCoord::new(0, 0),
+        width: 480,
+        height: 300,
+        labels: false,
+        legend: false,
+        legend_pos: String::new(),
+        grid: false,
+        series: Vec::new(),
+    };
+    // the elements the reader is in, outermost first
+    let mut path: Vec<String> = Vec::new();
     let mut r = Reader::new(text);
     while let Some(ev) = r.next() {
         match ev? {
             Event::Start(tag, a, empty) => {
+                let inside = |t: &str| path.iter().any(|p| p == t);
+                let in_axis = ["catAx", "valAx", "dateAx", "serAx"].iter().any(|t| inside(t));
+                let in_title = !inside("ser") && !in_axis && inside("title");
                 if kind.is_none() {
                     kind = match tag {
                         "barChart" | "bar3DChart" => Some(ChartKind::Column),
@@ -598,76 +726,206 @@ fn parse_chart(text: &str) -> Result<Option<Chart>, String> {
                     };
                 }
                 match tag {
-                    "ser" if !empty => {
-                        in_series = true;
-                        referenced = false;
-                        series_name.clear();
-                    }
-                    "tx" if !empty => {
-                        ref_kind = "tx";
-                        in_tx = in_series;
-                    }
-                    "cat" | "val" | "xVal" | "yVal" if !empty => ref_kind = if tag == "cat" || tag == "xVal" { "cat" } else { "val" },
-                    "noFill" if in_series && kind == Some(ChartKind::ScatterLine) => kind = Some(ChartKind::Scatter),
-                    "strRef" if in_tx => referenced = true,
-                    "v" if in_tx && !referenced && !empty => series_name.push_str(&r.text_until_end("v")?),
+                    "ser" if !empty => ch.series.push(RawSeries::default()),
                     "barDir" if attr(&a, "val") == Some("bar") => kind = Some(ChartKind::Bar),
                     "grouping" if matches!(attr(&a, "val"), Some("stacked" | "percentStacked")) && kind == Some(ChartKind::Column) => {
                         kind = Some(ChartKind::StackedColumn)
                     }
-                    "dLbls" if !empty => in_dlbls = true,
-                    "showVal" if in_dlbls && attr(&a, "val") != Some("0") => labels = true,
-                    "legend" => legend = true,
-                    "majorGridlines" => grid = true,
-                    "catAx" | "valAx" | "dateAx" | "serAx" if !empty => axis_depth += 1,
-                    "title" if !empty && axis_depth == 0 => in_title = true,
-                    "t" if in_title && !empty => title.push_str(&r.text_until_end("t")?),
-                    "f" if !empty => {
-                        let f = r.text_until_end("f")?;
-                        if !in_title {
-                            refs.push((ref_kind, f));
-                        }
+                    "showVal" if inside("dLbls") && attr(&a, "val") != Some("0") => ch.labels = true,
+                    "legend" => ch.legend = true,
+                    "legendPos" => ch.legend_pos = attr(&a, "val").filter(|v| LEGEND_PLACES.contains(v)).unwrap_or("").to_string(),
+                    "majorGridlines" => ch.grid = true,
+                    "t" if in_title && !empty => {
+                        ch.title.push_str(&r.text_until_end("t")?);
+                        continue;
+                    }
+                    // a title taken from a cell
+                    "v" if in_title && !empty => {
+                        ch.title.push_str(&r.text_until_end("v")?);
+                        continue;
                     }
                     _ => {}
                 }
-            }
-            Event::End(tag) => match tag {
-                "ser" => {
-                    in_series = false;
-                    series_names.push(std::mem::take(&mut series_name));
+                if let Some(s) = ch.series.last_mut().filter(|_| inside("ser")) {
+                    let note = ["dLbls", "trendline", "errBars"].iter().any(|t| inside(t));
+                    match tag {
+                        "noFill" if inside("ln") && !note && !inside("marker") && !inside("dPt") && kind == Some(ChartKind::ScatterLine) => {
+                            kind = Some(ChartKind::Scatter)
+                        }
+                        "idx" if path.last().is_some_and(|p| p == "dPt") => {
+                            if let Some(i) = attr(&a, "val").and_then(|v| v.parse().ok()).filter(|i| *i < 10_000) {
+                                s.points.push((i, None));
+                            }
+                        }
+                        "srgbClr" if !note => {
+                            let slot = if inside("dPt") {
+                                s.points.last_mut().filter(|_| !inside("ln")).map(|p| &mut p.1)
+                            } else if inside("marker") {
+                                Some(&mut s.marker)
+                            } else if inside("ln") {
+                                Some(&mut s.line)
+                            } else {
+                                Some(&mut s.fill)
+                            };
+                            if let Some(slot) = slot {
+                                *slot = slot.or(attr(&a, "val").and_then(|v| u32::from_str_radix(v, 16).ok()).filter(|c| *c <= 0xFF_FFFF));
+                            }
+                        }
+                        "v" if inside("tx") && !empty => {
+                            s.name.push_str(&r.text_until_end("v")?);
+                            continue;
+                        }
+                        "f" if !note && !empty => {
+                            let slot = if inside("tx") {
+                                Some(&mut s.name_at)
+                            } else if inside("cat") || inside("xVal") {
+                                Some(&mut s.cats)
+                            } else if inside("val") || inside("yVal") {
+                                Some(&mut s.vals)
+                            } else {
+                                None
+                            };
+                            let f = r.text_until_end("f")?;
+                            if let Some(slot) = slot {
+                                *slot = Some(f);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                "tx" => in_tx = false,
-                "dLbls" => in_dlbls = false,
-                "title" => in_title = false,
-                "catAx" | "valAx" | "dateAx" | "serAx" => axis_depth -= 1,
-                _ => {}
-            },
+                if !empty {
+                    path.push(tag.to_string());
+                }
+            }
+            Event::End(tag) => {
+                if let Some(i) = path.iter().rposition(|p| p == tag) {
+                    path.truncate(i);
+                }
+            }
             _ => {}
         }
     }
     let Some(kind) = kind else { return Ok(None) };
-    let mut block: Option<Area> = None;
-    for (k, f) in &refs {
-        let Some(ar) = plain_area(f) else { continue };
-        if *k == "val" && ar.r0 == ar.r1 && ar.c0 < ar.c1 {
-            switch_rc = true; // values along one row: series in rows
-        }
-        block = Some(match block {
-            None => ar,
-            Some(b) => Area::new(CellCoord::new(b.r0.min(ar.r0), b.c0.min(ar.c0)), CellCoord::new(b.r1.max(ar.r1), b.c1.max(ar.c1))),
-        });
-    }
-    let Some(data) = block else { return Ok(None) };
-    let mut ch = Chart::new(kind, data, CellCoord::new(0, 0));
-    ch.title = title.trim().to_string();
-    ch.labels = labels;
-    ch.legend = legend;
-    ch.grid = grid || matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
-    ch.switch_rc = switch_rc;
-    if series_names.iter().any(|s| !s.is_empty()) {
-        ch.series_names = series_names;
-    }
+    ch.kind = kind;
+    ch.title = ch.title.trim().to_string();
+    ch.grid |= matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
     Ok(Some(ch))
+}
+
+impl RawChart {
+    /// The chart on sheet `own`, with what could not be kept. `known` finds a sheet of the file.
+    /// Each series of an Excel chart says for itself where its cells are; here they are the lines
+    /// (columns, or rows) of one block, so the lines between them are left out by name.
+    pub(crate) fn resolve(&self, wb: &Workbook, own: &str, known: &dyn Fn(&str) -> Option<String>) -> (Option<Chart>, Vec<String>) {
+        let label = if self.title.is_empty() { "a chart".to_string() } else { format!("chart '{}'", self.title) };
+        let mut notes = Vec::new();
+        let find = |r: &Option<String>| r.as_deref().and_then(sheet_area).and_then(|(s, a)| Some((known(&s)?, a)));
+        let all: Vec<(&RawSeries, String, Area)> = self.series.iter().filter_map(|s| find(&s.vals).map(|(sheet, a)| (s, sheet, a))).collect();
+        let Some(sheet) = all.first().map(|s| s.1.clone()) else {
+            return (None, vec![format!("{label}: not imported (its data is not a range in this file)")]);
+        };
+        let xy = self.kind.is_xy();
+        let across = |a: &Area| a.r0 == a.r1 && a.c0 < a.c1;
+        let by_row = all.iter().any(|s| across(&s.2));
+        if by_row && xy {
+            return (None, vec![format!("{label}: not imported (a scatter chart of rows)")]);
+        }
+        // (first line, last line, start, end) of an area, whichever way the series run
+        let split = |a: &Area| if by_row { (a.r0, a.r1, a.c0 as u64, a.c1 as u64) } else { (a.c0 as u64, a.c1 as u64, a.r0, a.r1) };
+        let mut list: Vec<(u64, u64, u64, &RawSeries)> = Vec::new();
+        for (s, on, a) in &all {
+            let (line, line1, lo, hi) = split(a);
+            if *on == sheet && line == line1 && !list.iter().any(|x| x.0 == line) {
+                list.push((line, lo, hi, s));
+            }
+        }
+        if list.len() < self.series.len() {
+            notes.push(format!(
+                "{label}: {} of {} series not imported (they are on another sheet or not one row or column)",
+                self.series.len() - list.len(),
+                self.series.len()
+            ));
+        }
+        list.sort_by_key(|s| s.0);
+        // every line between two series is listed as not drawn
+        let (near, before) = (list.first().map_or(0, |s| s.0) + MAX_CHART_LINES, list.len());
+        list.retain(|s| s.0 < near);
+        if list.len() < before {
+            notes.push(format!("{label}: {} series not imported (more than {MAX_CHART_LINES} rows after the first one)", before - list.len()));
+        }
+        let (Some(mut first), Some(last)) = (list.first().map(|s| s.0), list.last().map(|s| s.0)) else { return (None, notes) };
+        let (mut lo, hi) = list.iter().fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.1), hi.max(s.2)));
+        // names in the cells right before the values belong to the block; others are copied
+        let mut named = false;
+        let mut names: Vec<String> = Vec::new();
+        for &(line, _, _, s) in &list {
+            let at = find(&s.name_at);
+            let beside = at.as_ref().is_some_and(|(on, a)| {
+                let (l0, l1, p0, p1) = split(a);
+                *on == sheet && (l0, l1) == (line, line) && p0 == p1 && p0 + 1 == lo
+            });
+            named |= beside;
+            names.push(match at {
+                _ if beside => String::new(),
+                Some((on, a)) => wb.sheet(&on).map_or_else(String::new, |sh| sh.value(a.start()).display()),
+                None => s.name.trim().to_string(),
+            });
+        }
+        let used: HashSet<u64> = list.iter().map(|s| s.0).collect();
+        let mut cats = false;
+        if let Some((on, a)) = list.iter().find_map(|s| find(&s.3.cats)) {
+            // of several levels, the one next to the values
+            let (_, line, start, _) = split(&a);
+            if on == sheet && line < first && first - line < MAX_CHART_LINES && start == lo {
+                (cats, first) = (true, line);
+            } else {
+                notes.push(format!("{label}: its category labels are not in a column or row before the values and were not kept"));
+            }
+        }
+        let skip: Vec<u64> = (first + cats as u64..=last).filter(|l| !used.contains(l)).collect();
+        lo -= named as u64;
+        let (from, to) = if by_row {
+            (CellCoord::new(first, lo as u32), CellCoord::new(last, hi as u32))
+        } else {
+            (CellCoord::new(lo, first as u32), CellCoord::new(hi, last as u32))
+        };
+        let mut ch = Chart::new(self.kind, Area::new(from, to), self.anchor);
+        ch.title = self.title.clone();
+        (ch.width, ch.height) = (self.width, self.height);
+        (ch.labels, ch.legend, ch.grid, ch.switch_rc) = (self.labels, self.legend, self.grid, by_row);
+        let usual = if matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut) { "r" } else { "b" };
+        ch.legend_pos = if self.legend_pos == usual { String::new() } else { self.legend_pos.clone() };
+        ch.skip = skip;
+        if names.iter().any(|s| !s.is_empty()) {
+            ch.series_names = names;
+        }
+        let pie = matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut);
+        let lined = self.kind == ChartKind::Line || xy;
+        let colors: Vec<Option<u32>> = if pie {
+            let points = &list[0].3.points;
+            let mut slices = vec![None; points.iter().map(|p| p.0 + 1).max().unwrap_or(0)];
+            points.iter().for_each(|&(i, c)| slices[i] = c);
+            slices
+        } else {
+            list.iter().map(|(.., s)| if lined { s.line.or(s.marker).or(s.fill) } else { s.fill.or(s.line) }).collect()
+        };
+        if colors.iter().any(Option::is_some) {
+            ch.colors = colors;
+        }
+        // say where the titles are only when the values do not show it
+        let titles = if by_row { (cats, named) } else { (named, cats) };
+        if let Some(sh) = wb.sheet(&sheet) {
+            let by_names = sh.titled_by_names(ch.data.r0, ch.data.c0, ch.data.c1);
+            if Look::chart_shape(&ch, by_names, &|at| sh.value(at)) != titles {
+                ch.titles = Some(titles);
+            }
+        }
+        if !sheet.eq_ignore_ascii_case(own) {
+            ch.sheet = sheet;
+        }
+        (Some(ch), notes)
+    }
 }
 
 // ---- pivot tables ------------------------------------------------------------------------------
@@ -696,10 +954,11 @@ pub(crate) struct PivotParts {
 
 impl PivotParts {
     /// Adds the parts of one pivot table; returns the relationship its output sheet needs.
-    pub(crate) fn add(&mut self, wb: &Workbook, p: &PivotTable) -> Result<String, String> {
+    pub(crate) fn add(&mut self, wb: &Workbook, p: &PivotTable, secret: &SecretResults) -> Result<String, String> {
         let src = wb.sheet(&p.source_sheet).ok_or_else(|| format!("pivot '{}': source sheet '{}' is missing", p.name, p.source_sheet))?;
         let (a, b) = (p.source.start(), p.source.end());
-        if (a.col..=b.col).any(|c| src.is_encrypted(c)) {
+        // the file would hold a copy of every source cell
+        if (a.col..=b.col).any(|c| src.is_encrypted(c)) || secret.any_in(src, a, b) {
             return Err(format!("pivot '{}' reads an encrypted column and was written as values", p.name));
         }
         if p.names_as_titles {
@@ -969,13 +1228,92 @@ mod tests {
             };
             sh.put_value(CellCoord::new(row, col), v.display(), v);
         }
-        let x = chart_xml(&ch, &sh);
+        let mut wb = Workbook::empty();
+        let si = wb.add_sheet("Sales's").unwrap();
+        wb.add_sheet("Board").unwrap();
+        wb.sheets_mut()[si] = sh;
+        let sh = &wb.sheets()[si];
+        let known = |s: &str| wb.sheet(s).map(|s| s.name.clone());
+        let trip = |ch: &Chart, own: &str| {
+            let x = chart_xml(ch, sh, &|_| false);
+            let (back, notes) = parse_chart(&x).unwrap().unwrap().resolve(&wb, own, &known);
+            assert!(notes.is_empty(), "{notes:?}");
+            let mut back = back.unwrap();
+            back.anchor = ch.anchor;
+            (x, back)
+        };
+        let (x, back) = trip(&ch, "Sales's");
         assert!(x.contains("&apos;Sales&apos;&apos;s&apos;!$B$2:$B$4") || x.contains("'Sales''s'!$B$2:$B$4"), "{x}");
-        let back = parse_chart(&x).unwrap().unwrap();
-        assert_eq!(back.kind, ChartKind::StackedColumn);
-        assert_eq!(back.data, ch.data);
-        assert_eq!(back.title, "매출");
-        assert!(!back.switch_rc);
-        assert!(drawing_xml(&[ch]).contains("<xdr:col>4</xdr:col>"));
+        // what a viewer shows without reading the cells
+        assert!(x.contains(r#"<c:ptCount val="3"/><c:pt idx="0"><c:v>11</c:v></c:pt>"#), "{x}");
+        assert!(x.contains("<c:v>2월</c:v>") && x.contains(r#"<c:invertIfNegative val="0"/>"#));
+        assert_eq!(back, ch);
+        assert!(drawing_xml(&[&ch]).contains("<xdr:col>4</xdr:col>"));
+
+        // one of the two series, in its own colour, legend on top, seen from another sheet
+        let picked = Chart { skip: vec![1], colors: vec![Some(0x1F4E79)], legend: true, legend_pos: "t".into(), sheet: "Sales's".into(), ..ch.clone() };
+        let (x, back) = trip(&picked, "Board");
+        assert_eq!((x.matches("<c:ser>").count(), x.contains("$C$2:$C$4"), x.contains("$B$2")), (1, true, false));
+        assert!(x.contains("1F4E79") && x.contains(r#"<c:legendPos val="t"/>"#));
+        assert_eq!(back, picked);
+        // series in rows, slices of a doughnut, lines, points
+        for kind in [ChartKind::Line, ChartKind::Area, ChartKind::Bar] {
+            let rows = Chart { kind, switch_rc: true, skip: vec![2], colors: vec![None, Some(0xC00000)], ..ch.clone() };
+            let (x, back) = trip(&rows, "Sales's");
+            assert!(x.contains("$B$4:$C$4") && !x.contains("$B$3:$C$3"), "{x}");
+            assert_eq!(back, rows);
+        }
+        let ring = Chart {
+            kind: ChartKind::Doughnut,
+            data: Area::new(CellCoord::new(0, 0), CellCoord::new(3, 1)),
+            colors: vec![Some(1), None, Some(0xABCDEF)],
+            ..ch.clone()
+        };
+        let (x, back) = trip(&ring, "Sales's");
+        assert!(x.matches("<c:dPt>").count() == 2 && !x.contains("invertIfNegative"));
+        assert_eq!(back, Chart { grid: back.grid, ..ring });
+        // series far apart: the near one is kept, and the rest does not keep the app busy
+        let far = |row: u64| RawSeries { vals: Some(format!("'Sales''s'!$B${row}:$C${row}")), ..Default::default() };
+        let mut raw = parse_chart(&chart_xml(&ch, sh, &|_| false)).unwrap().unwrap();
+        raw.series = vec![far(1_000_000), far(2), far(19_000)];
+        let (c, notes) = raw.resolve(&wb, "Board", &known);
+        let c = c.unwrap();
+        assert_eq!((c.data.r0, c.data.r1, c.lines(false, false)), (1, 18_999, vec![1, 18_999]));
+        assert!(notes.len() == 1 && notes[0].contains("1 series not imported"), "{notes:?}");
+        // a cell that is not exported leaves nothing in the chart either
+        let x = chart_xml(&ch, sh, &|at| at.col == 2);
+        assert!(x.contains("<c:v>11</c:v>") && !x.contains("<c:v>12</c:v>") && !x.contains("<c:v>B</c:v>"), "{x}");
+    }
+
+    #[test]
+    fn scales_with_their_own_points_read_back() {
+        let area = Area::new(CellCoord::new(0, 0), CellCoord::new(9, 0));
+        let bar = CondRule {
+            kind: CondKind::DataBar,
+            low_color: 0x638EC6,
+            ends: ScaleEnds { low: Some(ScalePoint::Number(0.0)), mid: None, high: Some(ScalePoint::Percentile(90.0)) },
+            ..CondRule::highlight(area, "", CellStyle { fill_color: Some(0x638EC6), ..Default::default() })
+        };
+        let scale = CondRule {
+            kind: CondKind::ColorScale,
+            low_color: 0xF8696B,
+            mid_color: Some(0xFFEB84),
+            ends: ScaleEnds { mid: Some(ScalePoint::Percent(30.0)), ..Default::default() },
+            ..bar.clone()
+        };
+        let mut styles = StyleSheet::new();
+        for rule in [bar, scale] {
+            let x = cond_xml(std::slice::from_ref(&rule), &mut styles);
+            let mut r = Reader::new(&x);
+            let back = loop {
+                if let Event::Start("cfRule", a, empty) = r.next().unwrap().unwrap() {
+                    let c = read_cf_rule(&mut r, &a, empty).unwrap();
+                    break cond_rules_from(&c, &[area], &[]).unwrap();
+                }
+            };
+            assert_eq!(back, vec![rule], "{x}");
+        }
+        assert_eq!(scale_point("autoMin", ""), Some(ScalePoint::Min));
+        assert_eq!(scale_point("formula", "$A$1"), None);
     }
 }

@@ -139,6 +139,65 @@ fn encrypted_columns_never_leak() {
     }
 }
 
+/// The desktop app hands an agent a locked copy, so results of formulas say nothing either.
+#[test]
+fn formula_results_of_encrypted_columns_never_leak() {
+    if !aegis_security::sys::available() {
+        return;
+    }
+    aegis_db::register_default();
+    let mut wb = book();
+    // numbers that no hash, time or count in an answer looks like
+    wb.set_a1("Sheet1", "B2", "7770001").unwrap();
+    wb.set_a1("Sheet1", "B3", "7770002").unwrap();
+    let mut ks = KeyStore::new();
+    ks.create_key("pii", "long passphrase", aegis_security::keystore::MIN_KDF_ITERATIONS).unwrap();
+    ks.encrypt_column(&mut wb, "Sheet1", 1, "pii").unwrap();
+    wb.set_a1("Sheet1", "E2", "=B2").unwrap();
+    // calculated before the table it reads by name
+    wb.set_a1("Sheet1", "E3", "=DB.SUM(\"Table\",\"cost\")").unwrap();
+    wb.add_sheet("Table").unwrap();
+    wb.set_a1("Table", "A1", "cost").unwrap();
+    wb.set_a1("Table", "A2", "=Sheet1!B2").unwrap();
+    wb.recalc();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Sheet1", "E3").display(), "7770001");
+    let mut gk = Gatekeeper::new(ks.locked_copy(&wb).unwrap(), KeyStore::new());
+    let tok = CapabilityToken::default();
+    let mut shown = gk.read_range(&tok, "Sheet1", 0, 0, 5, 5).0.dump();
+    shown += &gk.get_schema(&tok, None).0.dump();
+    shown += &gk.query_sql(&tok, "SELECT * FROM Sheet1").0.dump();
+    for a in ["C2", "D1", "E2"] {
+        shown += &gk.debug_formula(&tok, "Sheet1", CellCoord::from_a1(a).unwrap()).0.dump();
+        shown += &gk.inspect_formula_lineage(&tok, "Sheet1", CellCoord::from_a1(a).unwrap(), 6).0.dump();
+    }
+    shown += &gk.simulate_proposal(&tok, "", &[patch("Sheet1", "F9", "=C2+E2")], "").0.dump();
+    assert!(shown.contains("****") && !shown.contains("777000") && !shown.contains("15540002") && !shown.contains("15540003"), "{shown}");
+}
+
+/// Nor through the name of a table, which the `DB.` functions take instead of a reference.
+#[test]
+fn table_names_stay_inside_the_scope() {
+    aegis_db::register_default();
+    let mut wb = book();
+    wb.set_a1("Secret", "A2", "4242").unwrap();
+    wb.set_a1("Sheet1", "F1", "Sheet1").unwrap();
+    wb.set_a1("Sheet1", "F2", "=DB.SUM(F1,\"42\")").unwrap();
+    wb.define_name("total", "=DB.SUM(\"Secret\",\"42\")").unwrap();
+    wb.recalc();
+    let mut gk = Gatekeeper::new(wb, KeyStore::new());
+    let all = CapabilityToken::default();
+    let (r, bad) = gk.simulate_proposal(&all, "", &[patch("Sheet1", "E1", "=DB.SUM(\"Secret\",\"42\")")], "");
+    assert!(!bad && r.dump().contains("4242"), "{}", r.dump());
+    let tok = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
+    for (cell, f) in [("E1", "=DB.SUM(\"secret\",\"42\")"), ("E1", "=DB.SUM(\"Sec\"&\"ret\",\"42\")"), ("E1", "=total+1"), ("F1", "Secret")] {
+        let (r, _) = gk.simulate_proposal(&tok, "", &[patch("Sheet1", cell, f)], "");
+        assert!(!r.dump().contains("4242"), "{f}: {}", r.dump());
+    }
+    let (r, bad) = gk.simulate_proposal(&tok, "", &[patch("Sheet1", "E1", "=DB.SUM(\"Sheet1\",\"Price\")")], "");
+    assert!(!bad && r.dump().contains("150"), "{}", r.dump());
+}
+
 /// A token limited to one sheet must not read another one through an address made from text.
 #[test]
 fn indirect_stays_inside_the_scope() {

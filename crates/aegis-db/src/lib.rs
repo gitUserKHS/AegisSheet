@@ -12,7 +12,7 @@ pub mod schema;
 pub mod sqlite_file;
 pub mod write;
 
-use aegis_core::formula::eval::{Evaluator, R};
+use aegis_core::formula::eval::{Evaluator, Rect, R};
 use aegis_core::formula::parser::Expr;
 use aegis_core::formula::registry::{register_default_provider, set_message, FunctionInfo, FunctionProvider, FunctionRegistry};
 use aegis_core::value::{Array, CellCoord, ErrorCode, Value};
@@ -70,7 +70,26 @@ impl TableSource {
         }
     }
 
-    fn find_col(&self, ev: &Evaluator, col_name: &str) -> Result<u32, ErrorCode> {
+    /// Tells the recalculation which column is read. The table is given by name, so the text of the
+    /// formula does not show it, and the column may hold formulas that have to be calculated first.
+    fn note_column(&self, ev: &mut Evaluator, col: u32) -> Result<(), ErrorCode> {
+        let TableSource::Sheet(sheet) = self else { return Ok(()) };
+        ev.note_dynamic(&Rect { sheet: sheet.clone(), r0: self.records(ev).start, c0: col, r1: u64::MAX, c1: col })
+    }
+
+    /// The same for titles that formulas give, up to the one that was found. When none was, a
+    /// formula with a `DB.` function is no title: two of them next to each other are no circle.
+    fn note_titles(ev: &mut Evaluator, sheet: &str, found: Option<u32>) -> Result<(), ErrorCode> {
+        for c in 0..=found.unwrap_or(255) {
+            let title = ev.host.formula_text(sheet, CellCoord::new(0, c)).is_some_and(|t| found.is_some() || !t.to_ascii_uppercase().contains("DB."));
+            if title && !ev.host.is_encrypted(sheet, c) {
+                ev.note_dynamic(&Rect { sheet: sheet.to_string(), r0: 0, c0: c, r1: 0, c1: c })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_col(&self, ev: &mut Evaluator, col_name: &str) -> Result<u32, ErrorCode> {
         let target = col_name.trim();
         match self {
             TableSource::Sheet(sheet) => {
@@ -91,12 +110,14 @@ impl TableSource {
                             break;
                         }
                     }
+                    Self::note_titles(ev, sheet, found)?;
                     found
                 };
                 let c = ci.ok_or_else(|| val_err(format!("column '{target}' not found in '{sheet}'")))?;
                 if ev.host.is_encrypted(sheet, c) {
                     return Err(val_err(format!("cannot access encrypted column '{target}' in DB function")));
                 }
+                self.note_column(ev, c)?;
                 Ok(c)
             }
             TableSource::Inline(arr) => {
@@ -113,13 +134,24 @@ impl TableSource {
         }
     }
 
-    fn check_col(&self, ev: &Evaluator, col: u32) -> Result<(), ErrorCode> {
+    fn check_col(&self, ev: &mut Evaluator, col: u32) -> Result<(), ErrorCode> {
         if let TableSource::Sheet(sheet) = self {
             if ev.host.is_encrypted(sheet, col) {
                 return Err(val_err("cannot access encrypted column in DB function"));
             }
         }
-        Ok(())
+        self.note_column(ev, col)
+    }
+
+    /// The named key column, or the first one.
+    fn key_col(&self, ev: &mut Evaluator, name: Option<&Expr>) -> Result<u32, ErrorCode> {
+        match name {
+            Some(e) => {
+                let name = ev.text(e)?;
+                self.find_col(ev, &name)
+            }
+            None => self.check_col(ev, 0).map(|()| 0),
+        }
     }
 
     fn row_count(&self, ev: &Evaluator) -> u64 {
@@ -170,22 +202,13 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "DB.LOOKUP" => (|| {
             let src = TableSource::from_expr(ev, arg(a, 0)?)?;
             let key_val = ev.scalar(arg(a, 1)?);
+            // before anything can fail: what is read must not depend on the values
+            let ret_c = ev.text(arg(a, 2)?).and_then(|n| src.find_col(ev, &n));
+            let pk_c = src.key_col(ev, present(a, 3));
             if let Value::Error(e) = key_val {
                 return Err(e);
             }
-            let ret_col_name = ev.text(arg(a, 2)?)?;
-            let pk_col_name = match present(a, 3) {
-                Some(e) => Some(ev.text(e)?),
-                None => None,
-            };
-            let ret_c = src.find_col(ev, &ret_col_name)?;
-            let pk_c = match pk_col_name {
-                Some(ref n) => src.find_col(ev, n)?,
-                None => {
-                    src.check_col(ev, 0)?;
-                    0
-                }
-            };
+            let (ret_c, pk_c) = (ret_c?, pk_c?);
             let key_str = key_val.display();
             for r in src.records(ev) {
                 let cell = src.cell(ev, r, pk_c);
@@ -258,20 +281,11 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "DB.EXISTS" => (|| {
             let src = TableSource::from_expr(ev, arg(a, 0)?)?;
             let key_val = ev.scalar(arg(a, 1)?);
+            let pk_c = src.key_col(ev, present(a, 2));
             if let Value::Error(e) = key_val {
                 return Err(e);
             }
-            let pk_col_name = match present(a, 2) {
-                Some(e) => Some(ev.text(e)?),
-                None => None,
-            };
-            let pk_c = match pk_col_name {
-                Some(ref n) => src.find_col(ev, n)?,
-                None => {
-                    src.check_col(ev, 0)?;
-                    0
-                }
-            };
+            let pk_c = pk_c?;
             let key_str = key_val.display();
             for r in src.records(ev) {
                 if src.cell(ev, r, pk_c).display().eq_ignore_ascii_case(&key_str) {

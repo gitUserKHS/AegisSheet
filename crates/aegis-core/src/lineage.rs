@@ -443,6 +443,14 @@ impl Workbook {
         for e in names.iter().filter_map(|n| crate::formula::parser::parse_name_formula(&self.names.get(n)?.formula).ok()) {
             e.visit_calls(&mut |c| calls.push(c.to_string()));
         }
+        // `DB.SUM("Orders", ...)` reads a sheet too. It refuses encrypted columns itself, so no column
+        // is listed. A table name that is calculated can be any sheet, like an INDIRECT address.
+        let (mut every, mut tables) = (false, Vec::new());
+        self.collect_tables(&expr, &mut every, &mut tables, &mut Vec::new());
+        reads.extend(tables.into_iter().map(|t| (name(t), u32::MAX, u32::MAX)));
+        if every {
+            calls.push("INDIRECT".into());
+        }
         Some((reads, calls))
     }
 

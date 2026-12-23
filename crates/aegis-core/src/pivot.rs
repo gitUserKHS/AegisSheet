@@ -240,6 +240,12 @@ impl Workbook {
         if (s.c0..=s.c1).any(|c| src.is_encrypted(c)) {
             return Err("Pivot sources must use unencrypted columns".into());
         }
+        // the result, with the title in its caption, is written into ordinary cells
+        let secret = self.secret_results();
+        let shows = |c: u32| secret.any_in(src, CellCoord::new(s.r0, c), CellCoord::new(s.r1, c));
+        if shows(p.group_col) || shows(p.value_col) {
+            return Err("Pivot fields must not hold results of formulas that read encrypted columns".into());
+        }
         if (s.r1 - first + 1) * (s.c1 - s.c0 + 1) as u64 > PIVOT_MAX_CELLS {
             return Err("Pivot cache exceeds 2,000,000 source cells".into());
         }

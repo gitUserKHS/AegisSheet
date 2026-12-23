@@ -364,6 +364,18 @@ fn encrypted_columns_stay_hidden() {
     assert!(out.output.contains("not loaded") && !out.output.contains("111"), "{}", out.output);
     let out = Session::new().run("gen z = id\nsave, replace", Some(&wb), &s, FileAccess::None);
     assert!(out.error.unwrap().contains("encrypted"));
+
+    // nor do they come back through a formula, on this sheet or another one
+    wb.set_a1(&s, "C1", "copied").unwrap();
+    wb.set_a1(&s, "C2", "=B2").unwrap();
+    wb.add_sheet("Copy").unwrap();
+    for (a, t) in [("A1", "k"), ("B1", "v"), ("A2", "5"), ("B2".to_string().as_str(), format!("={s}!B3*1").as_str())] {
+        wb.set_a1("Copy", a, t).unwrap();
+    }
+    wb.recalc();
+    assert_eq!(wb.value_a1("Copy", "B2").display(), "222");
+    let out = Session::new().run("describe\nlist\nuse Copy, clear\nlist", Some(&wb), &s, FileAccess::None);
+    assert!(out.error.is_none() && out.output.contains("B, C not loaded") && !out.output.contains("111") && !out.output.contains("222"), "{}", out.output);
 }
 
 #[test]

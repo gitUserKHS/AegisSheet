@@ -15,9 +15,9 @@ use aegis_core::formula::registry::FunctionRegistry;
 use aegis_core::packages::{extensions_from_json, extensions_to_json, PackageRequirement};
 use aegis_core::value::{input_text, parse_typed, Array};
 use aegis_core::wasm::WasmAbi;
-use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, ErrorCode, StrongType, Value, Workbook, LOCKED_TEXT};
+use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, ErrorCode, StrongType, Value, Workbook};
 use aegis_security::guard::ZipLimits;
-use aegis_security::keystore::{cell_aad, encrypt, KeyMetadata, MAX_KDF_ITERATIONS, MIN_KDF_ITERATIONS};
+use aegis_security::keystore::{cell_aad, encrypt, sealed_text, KeyMetadata, MAX_KDF_ITERATIONS, MIN_KDF_ITERATIONS};
 use aegis_security::{from_hex, to_hex, KeyStore};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -274,7 +274,7 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
             for e in cv.get("encrypted_blobs").and_then(Json::as_arr).unwrap_or(&[]) {
                 let Some(e) = e.as_arr().filter(|e| e.len() >= 4) else { continue };
                 let (Some(at), Some(blob)) = (row_of(e), blob_from(&e[1], &e[2], &e[3])) else { continue };
-                sh.put_value(at, LOCKED_TEXT.to_string(), Value::text(LOCKED_TEXT));
+                sh.put_locked(at);
                 sh.set_blob(at, Some(blob));
                 rep.encrypted_cells += 1;
                 rep.cells += 1;
@@ -327,6 +327,7 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
         }
     }
     wb.recalc();
+    wb.drop_saved_secrets();
     for sh in wb.sheets() {
         for (_, c) in sh.cells() {
             if c.cached_preserved && !c.missing_functions.is_empty() {
@@ -421,6 +422,8 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         .collect();
     root.set("key_metadata", Json::Arr(km));
 
+    // a formula over an encrypted column is saved without its result, which is calculated again
+    let secret = wb.secret_results();
     let mut sheets = Vec::new();
     for sh in wb.sheets() {
         let mut o = Json::obj();
@@ -456,12 +459,15 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                             ));
                         }
                         let aad = cell_aad(&cs.enc_uid, &cs.key_id, &sh.name, &cs.name, at.row);
-                        ks.with_key(&cs.key_id, |k| encrypt(k, cell.value.storage_string().as_bytes(), aad.as_bytes()))??
+                        ks.with_key(&cs.key_id, |k| encrypt(k, sealed_text(&cell.value, cs.ty).as_bytes(), aad.as_bytes()))??
                     }
                 };
                 slot.blobs.push(Json::Arr(vec![row, s(&to_hex(&blob.nonce)), s(&to_hex(&blob.ct)), s(&to_hex(&blob.tag))]));
             } else if cell.input.starts_with('=') && cell.input.len() > 1 {
                 slot.formulas.push(Json::Arr(vec![row.clone(), s(&cell.input)]));
+                if secret.has(sh, *at) {
+                    continue;
+                }
                 if let Some(arr) = &cell.spill {
                     if arr.rows * arr.cols > 1 {
                         let items: Vec<Json> = arr.data.iter().map(|v| encode_cached_cell(v, StrongType::Any, None)).collect();
@@ -507,6 +513,12 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                 c.set("enc_uid", s(&cs.enc_uid));
             }
             c.set("width_px", Json::Int(cs.width_px as i64));
+            // a title that was typed over is a value like the others and no longer readable
+            let readable = sh.readable_title(ci as u32);
+            let mut cs = cs;
+            if cs.title_cell().is_some() && readable.is_none() {
+                cs.set_title_cell(None);
+            }
             for (k, v) in &cs.extra {
                 c.set(k, Json::Raw(v.clone()));
             }
@@ -607,6 +619,7 @@ pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, version: Version) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_core::LOCKED_TEXT;
 
     fn sample() -> Workbook {
         let mut wb = Workbook::new();
@@ -660,6 +673,41 @@ mod tests {
             // saving again gives the same bytes
             assert_eq!(to_bytes(&back, &ks2, ver).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn the_title_of_an_encrypted_column_is_saved_readable() {
+        if !aegis_security::sys::available() {
+            return;
+        }
+        let mut wb = Workbook::new();
+        for (a, t) in
+            [("A1", "이름"), ("B1", "전화"), ("A2", "김"), ("B2", "010-1234-5678"), ("A3", "이"), ("B3", "'01055556666"), ("C1", "나이"), ("C2", "30")]
+        {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        wb.recalc();
+        let mut ks = KeyStore::new();
+        ks.create_key("pii", "passphrase!", MIN_KDF_ITERATIONS).unwrap();
+        ks.encrypt_column(&mut wb, "Sheet1", 1, "pii").unwrap();
+        let bytes = to_bytes(&wb, &ks, Version::V2).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("전화") && !text.contains("010-1234") && !text.contains("5555"), "{text}");
+        let mut locked = KeyStore::new();
+        let (back, _) = load_bytes(&bytes, &mut locked).unwrap();
+        assert_eq!(back.value_a1("Sheet1", "B1").display(), "전화");
+        assert_eq!(back.value_a1("Sheet1", "B2").display(), LOCKED_TEXT);
+        // saved again without the key: the same file
+        assert_eq!(to_bytes(&back, &locked, Version::V2).unwrap(), bytes);
+        let o = aegis_core::sql::SqlOptions::default();
+        let r = aegis_core::sql::execute(&back, "SELECT 이름, 전화 FROM Sheet1", &o).unwrap();
+        assert_eq!(r.rows.len(), 2);
+        // an old file, whose title is hidden, still answers for the other columns
+        wb.sheet_mut("Sheet1").unwrap().column_mut(1).set_title_cell(None);
+        let (old, _) = load_bytes(&to_bytes(&wb, &ks, Version::V3).unwrap(), &mut KeyStore::new()).unwrap();
+        assert_eq!(old.value_a1("Sheet1", "B1").display(), LOCKED_TEXT);
+        let r = aegis_core::sql::execute(&old, "SELECT 이름, B FROM Sheet1", &o).unwrap();
+        assert_eq!((r.rows.len(), r.rows[0][0].display()), (2, "김".to_string()));
     }
 
     #[test]

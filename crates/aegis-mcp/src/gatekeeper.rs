@@ -273,10 +273,11 @@ impl Gatekeeper {
         self.wb.sheet(sheet).is_some_and(|sh| sh.is_encrypted(col))
     }
 
-    /// The value an agent may see: encrypted cells never leave as plaintext or ciphertext.
+    /// The value an agent may see: encrypted cells never leave as plaintext or ciphertext (the
+    /// title of an encrypted column that was kept readable is not one of them).
     fn agent_value(&self, sheet: &str, at: CellCoord) -> String {
         let Some(sh) = self.wb.sheet(sheet) else { return String::new() };
-        if sh.is_encrypted(at.col) {
+        if sh.is_encrypted_cell(at) {
             return if sh.cell(at).is_some() || sh.blob(at).is_some() { REDACTED.into() } else { String::new() };
         }
         sh.value(at).display()

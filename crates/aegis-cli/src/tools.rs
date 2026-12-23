@@ -6,7 +6,7 @@ use aegis_core::contract::{self, ContractReport};
 use aegis_core::json::Json;
 use aegis_core::optimize::{self, OptimizeOptions};
 use aegis_core::sql::{self, SqlOptions};
-use aegis_core::{samples, CellCoord, Decimal128, Workbook};
+use aegis_core::{samples, CellCoord, ColumnSchema, Decimal128, IsoDate, StrongType, Value, Workbook};
 use aegis_io::{csv, jsonl};
 use aegis_security::KeyStore;
 use std::fmt::Write as _;
@@ -26,6 +26,25 @@ fn sql_table(res: &sql::SqlResult, rows: usize) -> String {
     let mut grid = vec![res.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
     grid.extend(res.rows.iter().map(|r| r.iter().map(|v| v.display()).collect()));
     render_grid(&grid, rows, false)
+}
+
+/// JSON has no dates, only text that says one: in the date columns of a contract that text is a date.
+fn read_json_dates(wb: &mut Workbook, sheet: &str, columns: &[ColumnSchema]) {
+    let Some(sh) = wb.sheet_mut(sheet) else { return };
+    for c in 0..sh.columns.len() as u32 {
+        let name = sh.columns[c as usize].name.trim().to_lowercase();
+        if !columns.iter().any(|k| k.ty == StrongType::IsoDate && k.name.trim().to_lowercase() == name) {
+            continue;
+        }
+        let dates: Vec<(CellCoord, IsoDate)> = sh
+            .cells()
+            .filter(|(at, _)| at.col == c)
+            .filter_map(|(at, cell)| if let Value::Text(t) = &cell.value { Some((*at, IsoDate::parse(t.trim())?)) } else { None })
+            .collect();
+        for (at, d) in dates {
+            sh.put_value(at, d.to_string(), Value::Date(d));
+        }
+    }
 }
 
 /// `aegis validate-schema <schema.json> <data> [--sheet S] [--output F] [--report F]`:
@@ -48,16 +67,20 @@ pub fn validate_schema(o: &Opts) -> Result<String, Fail> {
         let sheet = if schema.sheet.is_empty() { stem_of(data, "Data") } else { schema.sheet.clone() };
         let bytes = aegis_security::fs::read_limited(Path::new(data), 1 << 30).map_err(err1)?;
         let mut wb = Workbook::empty();
-        let opts = csv::ImportOptions { has_header: schema.header_rows > 0, ..Default::default() };
+        let opts = csv::ImportOptions { has_header: schema.header_rows > 0, contract: schema.columns.clone(), ..Default::default() };
         csv::import(&mut wb, &sheet, &bytes, &opts).map_err(|e| err1(format!("Import failed: {e}")))?;
         (wb, sheet, 0) // the header row became the column names
     } else {
-        let (wb, _) = load_any(Path::new(data), &mut ks).map_err(|e| err1(format!("Load failed: {e}")))?;
+        let (mut wb, _) = load_any(Path::new(data), &mut ks).map_err(|e| err1(format!("Load failed: {e}")))?;
         let sheet = if schema.sheet.is_empty() {
             wb.sheets().first().map(|s| s.name.clone()).ok_or_else(|| err1("Workbook has no sheets"))?
         } else {
             schema.sheet.clone()
         };
+        let lower = data.to_ascii_lowercase();
+        if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
+            read_json_dates(&mut wb, &sheet, &schema.columns);
+        }
         (wb, sheet, schema.header_rows)
     };
     if wb.sheet(&sheet).is_none() {

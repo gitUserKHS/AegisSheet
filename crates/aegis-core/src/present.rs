@@ -313,11 +313,77 @@ pub struct CondRule {
     pub style: CellStyle,
     pub low_color: u32,
     pub mid_color: Option<u32>,
+    /// where a data bar or colour scale starts, turns and ends
+    pub ends: ScaleEnds,
 }
 
 impl CondRule {
     pub fn highlight(area: Area, criterion: &str, style: CellStyle) -> CondRule {
-        CondRule { area, kind: CondKind::Highlight, criterion: criterion.to_string(), style, low_color: 0xFFFFFF, mid_color: None }
+        CondRule { area, kind: CondKind::Highlight, criterion: criterion.to_string(), style, low_color: 0xFFFFFF, mid_color: None, ends: ScaleEnds::default() }
+    }
+}
+
+/// A point of a data bar or colour scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalePoint {
+    Min,
+    Max,
+    Number(f64),
+    /// percent of the way from the lowest to the highest value
+    Percent(f64),
+    Percentile(f64),
+}
+
+/// The points of a scale; `None` is the usual one (lowest, middle and highest value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaleEnds {
+    pub low: Option<ScalePoint>,
+    pub mid: Option<ScalePoint>,
+    pub high: Option<ScalePoint>,
+}
+
+impl ScalePoint {
+    /// The value at this point of `sorted` (not empty, ascending).
+    fn of(self, sorted: &[f64]) -> f64 {
+        let (lo, hi) = (sorted[0], sorted[sorted.len() - 1]);
+        match self {
+            ScalePoint::Min => lo,
+            ScalePoint::Max => hi,
+            ScalePoint::Number(x) => x,
+            ScalePoint::Percent(p) => lo + (hi - lo) * p / 100.0,
+            ScalePoint::Percentile(p) => {
+                let at = (p / 100.0).clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+                let (i, j) = (at.floor() as usize, at.ceil() as usize);
+                sorted[i] + (sorted[j] - sorted[i]) * (at - at.floor())
+            }
+        }
+    }
+
+    fn to_json(self) -> Json {
+        let (kind, v) = match self {
+            ScalePoint::Min => return Json::str("min"),
+            ScalePoint::Max => return Json::str("max"),
+            ScalePoint::Number(v) => ("num", v),
+            ScalePoint::Percent(v) => ("percent", v),
+            ScalePoint::Percentile(v) => ("percentile", v),
+        };
+        Json::Arr(vec![Json::str(kind), Json::Num(v)])
+    }
+
+    fn from_json(j: &Json) -> Option<ScalePoint> {
+        match j.as_str() {
+            Some("min") => return Some(ScalePoint::Min),
+            Some("max") => return Some(ScalePoint::Max),
+            _ => {}
+        }
+        let a = j.as_arr()?;
+        let v = a.get(1)?.as_f64().filter(|v| v.is_finite())?;
+        match a.first()?.as_str()? {
+            "num" => Some(ScalePoint::Number(v)),
+            "percent" => Some(ScalePoint::Percent(v)),
+            "percentile" => Some(ScalePoint::Percentile(v)),
+            _ => None,
+        }
     }
 }
 
@@ -541,6 +607,16 @@ pub struct Chart {
     /// series in rows instead of columns
     pub switch_rc: bool,
     pub series_names: Vec<String>,
+    /// sheet `data` is on; empty = the chart's own sheet
+    pub sheet: String,
+    /// columns of `data` (rows with `switch_rc`) that are not drawn
+    pub skip: Vec<u64>,
+    /// whether the first row and the first column hold titles; None = told from the values
+    pub titles: Option<(bool, bool)>,
+    /// colour of each series, or of each slice of a pie (None = the usual one)
+    pub colors: Vec<Option<u32>>,
+    /// where Excel puts the legend (`b`, `t`, `l`, `r`, `tr`; empty = the usual place)
+    pub legend_pos: String,
 }
 
 impl Chart {
@@ -557,7 +633,48 @@ impl Chart {
             grid: true,
             switch_rc: false,
             series_names: Vec::new(),
+            sheet: String::new(),
+            skip: Vec::new(),
+            titles: None,
+            colors: Vec::new(),
+            legend_pos: String::new(),
         }
+    }
+
+    /// True when each series is a row.
+    pub fn by_row(&self) -> bool {
+        self.switch_rc && !self.kind.is_xy()
+    }
+
+    /// The columns (rows with `by_row`) that are drawn, one per series, given where titles are.
+    pub fn lines(&self, header: bool, cat_col: bool) -> Vec<u64> {
+        let a = self.data;
+        let (first, last, most) = if self.by_row() { (a.r0 + header as u64, a.r1, 10_000) } else { ((a.c0 + cat_col as u32) as u64, a.c1 as u64, 200) };
+        let skip: BTreeSet<u64> = self.skip.iter().copied().collect();
+        (first..=last).filter(|l| !skip.contains(l)).take(most + 1).collect()
+    }
+
+    /// Follows rows or columns inserted into (`count` > 0) or deleted from the sheet its data is on.
+    /// False when nothing is left to draw.
+    pub fn shift_data(&mut self, axis: Axis, at: u64, count: i64) -> bool {
+        let old = self.data;
+        let Some(new) = old.shifted(axis, at, count) else { return false };
+        self.data = new;
+        let (first, last, end) = if axis == Axis::Rows { (old.r0, old.r1, LAST_ROW) } else { (old.c0 as u64, old.c1 as u64, LAST_COL as u64) };
+        if let Some(t) = self.titles.as_mut() {
+            // the titles themselves are gone
+            if count < 0 && at <= first && first < at + count.unsigned_abs() {
+                *(if axis == Axis::Rows { &mut t.0 } else { &mut t.1 }) = false;
+            }
+        }
+        if !self.skip.is_empty() && (axis == Axis::Rows) == self.by_row() {
+            self.skip = self.skip.iter().filter_map(|&l| shift_line(l, at, count, end)).collect();
+            // a chart of chosen columns does not start to draw a new one
+            if count > 0 && at > first && at <= last {
+                self.skip.extend(at..at + count as u64);
+            }
+        }
+        true
     }
 }
 
@@ -739,8 +856,8 @@ impl Look {
                             return (f64::INFINITY, f64::NEG_INFINITY, 0.0);
                         }
                         s.sort_by(f64::total_cmp);
-                        let m = if s.len() % 2 == 1 { s[s.len() / 2] } else { (s[s.len() / 2 - 1] + s[s.len() / 2]) / 2.0 };
-                        (s[0], s[s.len() - 1], m)
+                        let at = |p: Option<ScalePoint>, usual: ScalePoint| p.unwrap_or(usual).of(&s);
+                        (at(r.ends.low, ScalePoint::Min), at(r.ends.high, ScalePoint::Max), at(r.ends.mid, ScalePoint::Percentile(50.0)))
                     });
                     if hi0 < lo0 {
                         continue;
@@ -795,6 +912,9 @@ impl Look {
     /// `named`: the titles are the names of the columns (`Sheet::titled_by_names`), so it has none.
     pub fn chart_shape(chart: &Chart, named: bool, value: &dyn Fn(CellCoord) -> Value) -> (bool, bool) {
         let a = chart.data;
+        if let Some((header, cat_col)) = chart.titles {
+            return (header && !named && a.r1 > a.r0, cat_col && a.c1 > a.c0);
+        }
         let is_label = |v: &Value| matches!(v, Value::Text(_) | Value::Date(_));
         let header = !named && a.r1 > a.r0 && (a.c0..=a.c1).any(|c| is_label(&value(CellCoord::new(a.r0, c))));
         let body0 = if header { a.r0 + 1 } else { a.r0 };
@@ -815,8 +935,10 @@ impl Look {
         };
         let body0 = if header { a.r0 + 1 } else { a.r0 };
         let v0 = if cat_col { a.c0 + 1 } else { a.c0 };
-        let rows: Vec<u64> = (body0..=a.r1.min(body0 + 10_000)).collect();
-        let cols: Vec<u32> = (v0..=a.c1.min(v0 + 200)).collect();
+        let lines = chart.lines(header, cat_col);
+        let by_row = chart.by_row();
+        let rows: Vec<u64> = if by_row { lines.clone() } else { (body0..=a.r1.min(body0 + 10_000)).collect() };
+        let cols: Vec<u32> = if by_row { (v0..=a.c1.min(v0 + 200)).collect() } else { lines.iter().map(|&c| c as u32).collect() };
         let num = |at: CellCoord| -> Option<f64> {
             let v = value(at);
             v.is_numeric().then(|| v.as_f64()).flatten()
@@ -825,7 +947,7 @@ impl Look {
         if chart.kind.is_xy() {
             d.x = rows.iter().enumerate().map(|(i, &r)| if cat_col { num(CellCoord::new(r, a.c0)) } else { Some((i + 1) as f64) }).collect();
         }
-        if !chart.switch_rc || chart.kind.is_xy() {
+        if !by_row {
             d.categories = rows.iter().map(|&r| if cat_col { value(CellCoord::new(r, a.c0)).display() } else { (r - body0 + 1).to_string() }).collect();
             for (i, &c) in cols.iter().enumerate() {
                 let own = chart.series_names.get(i).cloned().filter(|s| !s.is_empty());
@@ -886,15 +1008,11 @@ impl Look {
             }
             None => false,
         });
-        self.charts.retain_mut(|ch| match ch.data.shifted(axis, at, count) {
-            Some(a) => {
-                ch.data = a;
-                if let Some(p) = sc(ch.anchor) {
-                    ch.anchor = p;
-                }
-                true
+        self.charts.retain_mut(|ch| {
+            if let Some(p) = sc(ch.anchor) {
+                ch.anchor = p;
             }
-            None => false,
+            !ch.sheet.is_empty() || ch.shift_data(axis, at, count)
         });
         if let Some(f) = &mut self.filter {
             let keep = match axis {
@@ -1024,6 +1142,11 @@ impl Look {
                         style: o.get("style").map(CellStyle::from_json).unwrap_or_default(),
                         low_color: o.get("low_color").and_then(Json::as_i64).map_or(0xFFFFFF, |c| (c as u32) & 0xFF_FFFF),
                         mid_color: o.get("mid_color").and_then(Json::as_i64).map(|c| (c as u32) & 0xFF_FFFF),
+                        ends: ScaleEnds {
+                            low: o.get("low_at").and_then(ScalePoint::from_json),
+                            mid: o.get("mid_at").and_then(ScalePoint::from_json),
+                            high: o.get("high_at").and_then(ScalePoint::from_json),
+                        },
                     });
                 }
             }
@@ -1078,6 +1201,13 @@ impl Look {
                     ch.grid = o.get("grid").and_then(Json::as_bool).unwrap_or(true);
                     ch.switch_rc = o.get("switch_rc").and_then(Json::as_bool).unwrap_or(false);
                     ch.series_names = o.get("series_names").and_then(Json::as_arr).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect();
+                    ch.sheet = o.str_of("sheet").unwrap_or_default().to_string();
+                    let list = |k: &str| o.get(k).and_then(Json::as_arr).unwrap_or(&[]).iter();
+                    ch.skip = list("skip").filter_map(Json::as_i64).filter_map(|v| u64::try_from(v).ok()).collect();
+                    let flag = |k: &str| o.get(k).and_then(Json::as_bool);
+                    ch.titles = flag("title_row").zip(flag("title_col"));
+                    ch.colors = list("colors").map(|c| c.as_i64().map(|c| (c as u32) & 0xFF_FFFF)).collect();
+                    ch.legend_pos = o.str_of("legend_pos").unwrap_or_default().to_string();
                     self.charts.push(ch);
                 }
             }
@@ -1134,6 +1264,11 @@ impl Look {
                     o.set("mid_color", Json::Int(m as i64));
                 }
                 o.set("low_color", Json::Int(r.low_color as i64));
+                for (k, p) in [("low_at", r.ends.low), ("mid_at", r.ends.mid), ("high_at", r.ends.high)] {
+                    if let Some(p) = p {
+                        o.set(k, p.to_json());
+                    }
+                }
                 o.set("criterion", Json::str(&r.criterion));
                 o.set("style", r.style.to_json());
                 o
@@ -1216,6 +1351,22 @@ impl Look {
                 }
                 if ch.switch_rc {
                     o.set("switch_rc", Json::Bool(true));
+                }
+                if !ch.sheet.is_empty() {
+                    o.set("sheet", Json::str(&ch.sheet));
+                }
+                if !ch.skip.is_empty() {
+                    o.set("skip", Json::Arr(ch.skip.iter().map(|l| Json::Int(*l as i64)).collect()));
+                }
+                if let Some((row, col)) = ch.titles {
+                    o.set("title_row", Json::Bool(row));
+                    o.set("title_col", Json::Bool(col));
+                }
+                if ch.colors.iter().any(Option::is_some) {
+                    o.set("colors", Json::Arr(ch.colors.iter().map(|c| c.map_or(Json::Null, |c| Json::Int(c as i64))).collect()));
+                }
+                if !ch.legend_pos.is_empty() {
+                    o.set("legend_pos", Json::str(&ch.legend_pos));
                 }
                 o
             })

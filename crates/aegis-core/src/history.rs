@@ -668,8 +668,10 @@ impl History {
 
     /// Scrubs plaintext of a column that has just been encrypted from commits, drafts and
     /// scenario snapshots. Old plaintext entries keep no digest at all (a hash of a salary or an
-    /// RRN is easy to brute-force); messages that quoted the plaintext are replaced.
-    pub fn redact_column(&mut self, sheet: &str, col: u32) {
+    /// RRN is easy to brute-force); messages that quoted the plaintext are replaced. Returns the
+    /// old values it removed, for the caller to look for in what is not history.
+    pub fn redact_column(&mut self, sheet: &str, col: u32) -> Vec<String> {
+        let mut removed = Vec::new();
         let scrub = |st: &mut RawCellState, leaked: &mut Vec<String>| {
             if !st.exists {
                 return;
@@ -705,6 +707,7 @@ impl History {
                 }
             }
             c.hash = c.compute_hash();
+            removed.append(&mut leaked);
         }
         for b in self.staging.values_mut() {
             let mut leaked = Vec::new();
@@ -721,6 +724,7 @@ impl History {
                     b.rationale = "[redacted: column encrypted]".into();
                 }
             }
+            removed.append(&mut leaked);
         }
         for sb in self.scenarios.values_mut() {
             for snap in [&mut sb.base, &mut sb.head] {
@@ -740,6 +744,7 @@ impl History {
                 }
             }
         }
+        removed
     }
 
     /// Encrypts the same column in every stored scenario snapshot (called when a live column is
@@ -755,11 +760,25 @@ impl History {
                     cs.encrypted = true;
                     cs.key_id = schema.key_id.clone();
                     cs.enc_uid = schema.enc_uid.clone();
+                    let title = schema
+                        .title_cell()
+                        .filter(|(row, text)| ss.cells.get(&CellCoord::new(*row, col)).is_some_and(|cd| cd.exists && !cd.is_formula && cd.raw_input == *text));
+                    cs.set_title_cell(title.as_ref().map(|(row, text)| (*row, text.as_str())));
                     ss.cells.retain(|at, cd| {
                         if at.col != col {
                             return true;
                         }
-                        let blob = if cd.exists && !cd.is_formula && !cd.raw_input.is_empty() { encrypt(at.row, &cd.raw_input) } else { None };
+                        let blob = if cd.exists && !cd.is_formula && !cd.raw_input.is_empty() {
+                            // a number or a date that is text says so, as it does in a cell
+                            let quoted = cd.force_text && matches!(cs.ty, StrongType::Any | StrongType::String);
+                            if quoted {
+                                encrypt(at.row, &format!("'{}", cd.raw_input))
+                            } else {
+                                encrypt(at.row, &cd.raw_input)
+                            }
+                        } else {
+                            None
+                        };
                         cd.raw_input.clear();
                         cd.is_formula = false;
                         cd.force_text = false;
@@ -806,11 +825,17 @@ impl History {
                     cs.encrypted = false;
                     cs.key_id.clear();
                     cs.enc_uid.clear();
+                    cs.set_title_cell(None);
+                    let any = matches!(cs.ty, StrongType::Any | StrongType::String);
                     for (at, cd) in ss.cells.iter_mut().filter(|(at, _)| at.col == col) {
                         cd.encrypted = false;
                         cd.blob = None;
                         cd.exists = plain.contains_key(at);
                         cd.raw_input = plain.remove(at).unwrap_or_default();
+                        if let Some(rest) = cd.raw_input.strip_prefix('\'').filter(|_| any).map(str::to_string) {
+                            cd.raw_input = rest;
+                            cd.force_text = true;
+                        }
                     }
                 }
             }
@@ -1461,7 +1486,7 @@ impl Workbook {
                     if cs.encrypted && cd.encrypted {
                         if let Some(b) = &cd.blob {
                             sh.blobs.insert(*at, b.clone());
-                            sh.put_value(*at, LOCKED_TEXT.into(), Value::text(LOCKED_TEXT));
+                            sh.put_locked(*at);
                         }
                     }
                     continue;

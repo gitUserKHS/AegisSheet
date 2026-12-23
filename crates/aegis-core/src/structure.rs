@@ -19,6 +19,14 @@ pub struct Layout {
     names: std::collections::BTreeMap<String, crate::workbook::DefinedName>,
 }
 
+/// A chart from the top of a sheet takes in the row put above it, which holds the titles then.
+fn keep_top_row(ch: &mut crate::present::Chart) {
+    ch.data.r0 = 0;
+    if let Some(t) = ch.titles.as_mut() {
+        t.0 = true;
+    }
+}
+
 impl Workbook {
     pub fn capture_layout(&self) -> Layout {
         Layout { sheets: self.sheets.clone(), names: self.names.clone() }
@@ -122,12 +130,33 @@ impl Workbook {
         sh.look.shift(axis, at, count);
         if on_top {
             // inserting removes no chart, so they are still in the same order
-            for (ch, _) in sh.look.charts.iter_mut().zip(from_top).filter(|x| x.1) {
-                ch.data.r0 = 0;
+            for (ch, _) in sh.look.charts.iter_mut().zip(from_top).filter(|x| x.1 && x.0.sheet.is_empty()) {
+                keep_top_row(ch);
             }
         }
+        // charts on other sheets over the cells that moved
+        for (_, other) in self.sheets.iter_mut().enumerate().filter(|(i, _)| *i != si) {
+            other.look.charts.retain_mut(|ch| {
+                if !ch.sheet.eq_ignore_ascii_case(&target) {
+                    return true;
+                }
+                let top = on_top && ch.data.r0 == 0;
+                let kept = ch.shift_data(axis, at, count);
+                if top {
+                    keep_top_row(ch);
+                }
+                kept
+            });
+        }
+        let sh = &mut self.sheets[si];
         match axis {
             Axis::Rows => {
+                for cs in sh.columns.iter_mut().filter(|c| c.encrypted) {
+                    if let Some((row, text)) = cs.title_cell() {
+                        let row = rewrite::shift_line(row, at, count, last);
+                        cs.set_title_cell(row.map(|r| (r, text.as_str())));
+                    }
+                }
                 if at < sh.frozen_rows {
                     sh.frozen_rows = if count > 0 { sh.frozen_rows + n } else { sh.frozen_rows.saturating_sub(n.min(sh.frozen_rows - at)) };
                 }
@@ -278,6 +307,9 @@ impl Workbook {
         }
         self.sheets[si].name = new.to_string();
         for sh in &mut self.sheets {
+            for ch in sh.look.charts.iter_mut().filter(|c| c.sheet.eq_ignore_ascii_case(&old_exact)) {
+                ch.sheet = new.to_string();
+            }
             let mut list = pivot::pivots(sh);
             if list.iter().any(|p| p.source_sheet.eq_ignore_ascii_case(&old_exact)) {
                 for p in list.iter_mut().filter(|p| p.source_sheet.eq_ignore_ascii_case(&old_exact)) {
@@ -364,6 +396,60 @@ mod tests {
 
     fn at(a: &str) -> CellCoord {
         CellCoord::from_a1(a).unwrap()
+    }
+
+    #[test]
+    fn charts_follow_the_cells_they_draw_on_any_sheet() {
+        use crate::present::{Chart, ChartKind, Look};
+        let mut wb = Workbook::new();
+        for (r, row) in ["월,매출,원가,이익", "1월,10,4,6", "2월,20,9,11"].iter().enumerate() {
+            for (c, t) in row.split(',').enumerate() {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        wb.add_sheet("요약").unwrap();
+        wb.recalc();
+        let mut ch = Chart::new(ChartKind::Column, Area::new(at("A1"), at("D3")), at("F1"));
+        ch.skip = vec![2];
+        ch.titles = Some((true, true));
+        ch.colors = vec![None, Some(0xC00000)];
+        ch.legend_pos = "t".into();
+        wb.sheet_mut("Sheet1").unwrap().look.charts.push(ch.clone());
+        ch.sheet = "Sheet1".into();
+        wb.sheet_mut("요약").unwrap().look.charts.push(ch.clone());
+        // what is drawn stays the same, wherever the chart is
+        let drawn = |wb: &Workbook| -> Vec<Vec<(String, Option<f64>)>> {
+            let on = |sheet: &str| {
+                let ch = &wb.sheet(sheet).unwrap().look.charts[0];
+                let src = if ch.sheet.is_empty() { sheet } else { ch.sheet.as_str() };
+                wb.sheet(src).unwrap().chart_data(ch).series.iter().map(|s| (s.0.clone(), s.1[1])).collect()
+            };
+            let sheet = wb.sheets()[0].name.clone();
+            vec![on(&sheet), on("요약")]
+        };
+        let want = vec![("매출".to_string(), Some(20.0)), ("이익".to_string(), Some(11.0))];
+        assert_eq!(drawn(&wb), [want.clone(), want.clone()]);
+        wb.insert_rows("Sheet1", 0, 2).unwrap();
+        wb.insert_cols("Sheet1", 2, 1).unwrap(); // inside the block: not drawn either
+        wb.rename_sheet("Sheet1", "매출표").unwrap();
+        assert_eq!(drawn(&wb), [want.clone(), want.clone()]);
+        let c = &wb.sheet("요약").unwrap().look.charts[0];
+        assert_eq!((c.sheet.as_str(), c.data, c.anchor), ("매출표", Area::new(at("A3"), at("E5")), at("F1")));
+        wb.delete_cols("매출표", 2, 2).unwrap();
+        assert_eq!(drawn(&wb), [want.clone(), want]);
+        assert!(wb.sheet("요약").unwrap().look.charts[0].skip.is_empty());
+        // rows of another sheet do not move it
+        wb.insert_rows("요약", 0, 1).unwrap();
+        assert_eq!(wb.sheet("요약").unwrap().look.charts[0].data, Area::new(at("A3"), at("C5")));
+        // the titles went with their row
+        wb.delete_rows("매출표", 2, 1).unwrap();
+        assert_eq!(wb.sheet("요약").unwrap().look.charts[0].titles, Some((false, true)));
+        // and all of it is saved
+        let mut look = Look::default();
+        look.charts.push(ch);
+        let mut saved: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+        let back = Look::take_from(&mut saved);
+        assert_eq!(back.charts, look.charts);
     }
 
     #[test]

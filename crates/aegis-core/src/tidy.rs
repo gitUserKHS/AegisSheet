@@ -344,7 +344,7 @@ impl<'a> Report<'a> {
     /// (value, encrypted)
     fn cell(&self, r: u64, c: u32) -> (Value, bool) {
         let at = self.merge_at(CellCoord::new(r, c)).map_or(CellCoord::new(r, c), |m| m.0);
-        if self.sh.is_encrypted(at.col) {
+        if self.sh.is_encrypted_cell(at) {
             return (Value::text("****"), true);
         }
         (self.sh.value(at), false)

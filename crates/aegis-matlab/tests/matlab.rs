@@ -263,6 +263,10 @@ fn sheets_charts_and_session() {
     let r = session.run("M2 = readmatrix(); c = readcell('B2'); disp(c)", Some(&wb), &sheet, FileAccess::None);
     assert_eq!(r.error, None);
     assert!(r.output.contains("encrypted") && r.output.contains("****"), "{}", r.output);
+    wb.set_a1(&sheet, "H1", "=B2").unwrap();
+    wb.recalc();
+    let r = session.run("c = readcell('H1'); disp(c)", Some(&wb), &sheet, FileAccess::None);
+    assert!(r.output.contains("encrypted") && r.output.contains("****"), "{}", r.output);
     let r = session.run(&format!("writematrix(1, '{sheet}!B2')"), Some(&wb), &sheet, FileAccess::None);
     assert!(r.error.is_none());
     assert!(r.changes.apply(&mut wb).unwrap_err().contains("encrypted"));

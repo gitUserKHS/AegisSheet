@@ -650,6 +650,13 @@ pub fn parse_typed(raw: &str, ty: StrongType, col_unit: Option<&Unit>) -> Result
     }
 }
 
+/// True when a number has more digits behind the point than Decimal128 keeps.
+pub fn excess_fraction(num: &str) -> bool {
+    let Some((_, f)) = num.split_once('.') else { return false };
+    let digits = &f[..f.bytes().take_while(u8::is_ascii_digit).count()];
+    digits.trim_end_matches('0').len() > crate::decimal::FRACTION_DIGITS
+}
+
 /// Text that re-creates the value when typed into a cell.
 pub fn input_text(v: &Value) -> String {
     let raw = v.storage_string();

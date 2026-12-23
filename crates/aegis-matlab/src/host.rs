@@ -4,7 +4,7 @@
 use aegis_core::changes::{ChangeSet, FileAccess};
 use aegis_core::present::{Area, Chart, ChartKind};
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
-use aegis_core::workbook::Workbook;
+use aegis_core::workbook::{SecretResults, Workbook};
 use std::collections::BTreeMap;
 
 const MAX_SERIES: usize = 20;
@@ -40,6 +40,8 @@ pub struct Host<'a> {
     pub sheet: String,
     pub files: FileAccess,
     pub changes: ChangeSet,
+    /// results of formulas that read encrypted columns
+    secret: SecretResults,
     figures: Vec<Figure>,
     current: Option<usize>,
     holding: bool,
@@ -56,7 +58,8 @@ pub struct Block {
 
 impl<'a> Host<'a> {
     pub fn new(workbook: Option<&'a Workbook>, sheet: &str, files: FileAccess) -> Host<'a> {
-        Host { workbook, sheet: sheet.to_string(), files, changes: ChangeSet::default(), figures: Vec::new(), current: None, holding: false }
+        let secret = workbook.map(Workbook::secret_results).unwrap_or_default();
+        Host { workbook, sheet: sheet.to_string(), files, changes: ChangeSet::default(), secret, figures: Vec::new(), current: None, holding: false }
     }
 
     // ---- sheet addresses ----------------------------------------------------------------------
@@ -116,7 +119,7 @@ impl<'a> Host<'a> {
         for r in area.r0..=area.r1 {
             for c in area.c0..=area.c1 {
                 let at = CellCoord::new(r, c);
-                if s.is_some_and(|s| s.is_encrypted(c)) {
+                if s.is_some_and(|s| s.is_encrypted(c) || (!pending.contains_key(&at) && self.secret.has(s, at))) {
                     if !hidden.contains(&c) {
                         hidden.push(c);
                     }
@@ -131,7 +134,7 @@ impl<'a> Host<'a> {
         }
         let warning = (!hidden.is_empty()).then(|| {
             let names: Vec<String> = hidden.iter().map(|&c| col_name(c)).collect();
-            format!("column {} of '{sheet}' is encrypted; scripts see '****' instead of its values", names.join(", "))
+            format!("column {} of '{sheet}' is encrypted or shows results of encrypted columns; scripts see '****' instead of its values", names.join(", "))
         });
         Ok(Block { rows, cols, values, warning })
     }

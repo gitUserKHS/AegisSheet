@@ -1763,7 +1763,13 @@ impl App {
                     ID_CHART_LEGEND => c.legend = !c.legend,
                     ID_CHART_GRID => c.grid = !c.grid,
                     ID_CHART_LABELS => c.labels = !c.labels,
-                    _ => c.switch_rc = !c.switch_rc,
+                    _ => {
+                        c.switch_rc = !c.switch_rc;
+                        // these are about the other direction
+                        c.titles = None;
+                        c.skip.clear();
+                        c.colors.clear();
+                    }
                 }),
                 None => Ok(()),
             },
@@ -2037,11 +2043,13 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
     if with(App::commit) != Some(true) {
         return false;
     }
-    let Some((path, sheet, multiple)) = with(|a| (a.view.path.clone(), a.view.sheet_name(), a.view.wb.sheets().len() > 1)) else {
+    let Some((path, sheet, multiple, encrypted)) =
+        with(|a| (a.view.path.clone(), a.view.sheet_name(), a.view.wb.sheets().len() > 1, files::has_encrypted(&a.view.wb)))
+    else {
         return false;
     };
     let path = match path {
-        Some(p) if !ask_path && files::can_save_in_place(&p, multiple) => p,
+        Some(p) if !ask_path && files::can_save_in_place(&p, multiple, encrypted) => p,
         p => {
             let initial = p.as_ref().map(|p| p.with_extension("aegis").to_string_lossy().into_owned());
             match sys::save_dialog(hwnd, initial.as_deref()) {
@@ -2062,6 +2070,19 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
     {
         return false;
     }
+    // nor can a file without the values of the encrypted columns
+    let hides = encrypted && !files::is_native(&path);
+    if hides
+        && sys::message(
+            hwnd,
+            "이 파일에는 암호화한 열의 값과 그 열을 읽는 수식의 결과가 들어가지 않습니다. 값을 보존하려면 .aegis로 저장해야 합니다. 계속할까요?",
+            "암호화한 열 내보내기",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+    {
+        return false;
+    }
+    let partial = partial || hides;
     let pkg_mode = if !with(|a| a.smoke).unwrap_or(true)
         && matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "xlsx" | "xlsm")
     {
@@ -2673,6 +2694,8 @@ fn run_command(hwnd: HWND, id: usize) {
         ID_SCENARIO_NEW => {
             if let Some(n) = ask(hwnd, "새 시나리오", "이름 (영문, 숫자, _ - / .)", "") {
                 act(|a| {
+                    // a branch keeps ciphertext only: what was typed since the last save too
+                    a.ks.seal(&mut a.view.wb)?;
                     a.view.wb.create_scenario(n.trim(), "")?;
                     a.view.forget_undo();
                     Ok(format!("시나리오 {}을(를) 만들었습니다 (지금 값에서 갈라짐)", n.trim()))
@@ -2682,7 +2705,9 @@ fn run_command(hwnd: HWND, id: usize) {
         ID_SCENARIO_SWITCH => {
             if let Some(n) = pick_scenario(hwnd, false) {
                 act(|a| {
+                    a.ks.seal(&mut a.view.wb)?;
                     a.view.wb.checkout_scenario(&n)?;
+                    a.ks.reveal(&mut a.view.wb)?;
                     a.view.wb.recalc();
                     a.view.forget_undo();
                     Ok(format!("시나리오 {n}(으)로 전환했습니다"))
@@ -2694,9 +2719,14 @@ fn run_command(hwnd: HWND, id: usize) {
             let author = with(|a| a.view.author.clone()).unwrap_or_default();
             let mut choice = None;
             loop {
+                if let Some(Err(e)) = with(|a| a.ks.seal(&mut a.view.wb)) {
+                    sys::error(hwnd, &format!("병합하지 못했습니다: {e}"));
+                    break;
+                }
                 let Some(res) = with(|a| a.view.wb.merge_scenario(&src, &Default::default(), &author, choice)) else { return };
                 if res.ok {
                     act(|a| {
+                        a.ks.reveal(&mut a.view.wb)?;
                         a.view.wb.recalc();
                         a.view.forget_undo();
                         Ok(format!("{src}을(를) 병합했습니다: 자동 {}개, 충돌 해결 {}개", res.auto_merged, res.resolved_conflicts))
@@ -3344,7 +3374,9 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
     let e = crate::model::ChartEdit {
         title: ch.title.clone(),
         kind: ch.kind,
-        data: crate::model::parse_area(&ch.data.label(), &a.view.sheet_name())?,
+        sheet: ch.sheet.clone(),
+        data: crate::model::parse_area(&crate::model::area_text(&ch), &a.view.sheet_name(), &a.view.wb)?.1,
+        skip: ch.skip.clone(),
         series_names: crate::model::parse_series_names("수량"),
         width: ch.width,
         height: ch.height,

@@ -628,6 +628,11 @@ impl App {
     }
 }
 
+/// The colour of a series (of a slice of a pie): the chart's own, or the usual one.
+fn series_color(ch: &Chart, i: usize) -> u32 {
+    ch.colors.get(i).copied().flatten().unwrap_or(SERIES_COLORS[i % SERIES_COLORS.len()])
+}
+
 /// Draws a chart into a box.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f32, w: f32, h: f32, selected: bool) {
@@ -655,7 +660,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         let lx = x + w - legend_w;
         for (i, n) in names.iter().enumerate().take(((h - (top - y) - 10.0) / 18.0).max(0.0) as usize) {
             let ly = top + 4.0 + i as f32 * 18.0;
-            g.rounded([lx, ly + 4.0, lx + 10.0, ly + 14.0], 2.5, SERIES_COLORS[i % SERIES_COLORS.len()]);
+            g.rounded([lx, ly + 4.0, lx + 10.0, ly + 14.0], 2.5, series_color(ch, i));
             g.text(n, Font::Ui, lx + 14.0, ly, x + w - 6.0, ly + 18.0, p.text);
         }
     }
@@ -678,7 +683,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         let mut a = 0.0f32;
         for (i, v) in values.iter().enumerate() {
             let sweep = (v / total) as f32 * std::f32::consts::TAU;
-            let fill = SERIES_COLORS[i % SERIES_COLORS.len()];
+            let fill = series_color(ch, i);
             g.slice(cx, cy, r, inner, a, a + sweep, fill);
             if ch.labels && v / total > 0.04 {
                 let mid = a + sweep / 2.0;
@@ -787,7 +792,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         ChartKind::Column | ChartKind::Bar => {
             let bw = gw * 0.7 / s_count as f32;
             for (j, s) in d.series.iter().enumerate() {
-                let color = SERIES_COLORS[j % SERIES_COLORS.len()];
+                let color = series_color(ch, j);
                 for (i, v) in s.1.iter().take(n).enumerate() {
                     let Some(v) = v else { continue };
                     let a = (if horizontal { py0 } else { px0 }) + i as f32 * gw + gw * 0.15 + j as f32 * bw;
@@ -823,7 +828,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
                         (neg - v, neg)
                     };
                     let (b0, b1) = (vpos(from).min(vpos(to)), vpos(from).max(vpos(to)));
-                    let color = SERIES_COLORS[j % SERIES_COLORS.len()];
+                    let color = series_color(ch, j);
                     g.fill(a, b0, a + gw * 0.6, b1, color, 1.0);
                     if ch.labels && b1 - b0 > 17.0 {
                         let text = tick_label(v);
@@ -836,7 +841,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         }
         ChartKind::Line | ChartKind::Area => {
             for (j, s) in d.series.iter().enumerate() {
-                let color = SERIES_COLORS[j % SERIES_COLORS.len()];
+                let color = series_color(ch, j);
                 let pts: Vec<(f32, f32, f64)> =
                     s.1.iter().take(n).enumerate().filter_map(|(i, v)| v.map(|v| (px0 + (i as f32 + 0.5) * gw, vpos(v), v))).collect();
                 if ch.kind == ChartKind::Area && pts.len() >= 2 {
@@ -932,7 +937,7 @@ fn draw_xy(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, area: [f32; 5]) {
     g.line(xpos(0.0f64.clamp(xlo, xhi)), py0, xpos(0.0f64.clamp(xlo, xhi)), py1, p.strong, 1.0);
     let mut labels = Vec::new();
     for (j, s) in d.series.iter().enumerate() {
-        let color = SERIES_COLORS[j % SERIES_COLORS.len()];
+        let color = series_color(ch, j);
         let pts: Vec<(f32, f32, f64)> = d.x.iter().zip(&s.1).take(n).filter_map(|(a, b)| Some((xpos((*a)?), ypos((*b)?), (*b)?))).collect();
         if ch.kind == ChartKind::ScatterLine {
             for w2 in pts.windows(2) {

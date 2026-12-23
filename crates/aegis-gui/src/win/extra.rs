@@ -2,14 +2,16 @@
 //! tables, column settings and data contracts, exchange rates, the optimizer, input macros, PII
 //! scans, key locking, sample workbooks, importing sheets, the live MCP pipe and help lists.
 
+use super::form::{form, Field};
 use super::menus::{cmd, popup_here, Item};
 use super::{act, ask, confirm_discard, report, sys, with, App};
 use crate::files;
 use crate::model::PasteMode;
 use aegis_core::autofill::FillMode;
 use aegis_core::contract::{Contract, ContractReport};
-use aegis_core::{samples, CellCoord, StrongType, Unit, Workbook};
+use aegis_core::{samples, CellCoord, StrongType, Unit, Value, Workbook};
 use aegis_mcp::{transport, CapabilityToken, Gatekeeper, McpServer};
+use aegis_security::keystore::TitleRow;
 use aegis_security::{pii, KeyStore};
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -611,18 +613,48 @@ fn encrypt_column(hwnd: HWND, col: u32) {
         sys::error(hwnd, &format!("{letter} 열은 이미 암호화되어 있습니다."));
         return;
     }
-    let label = format!("{sheet}!{letter} 열을 AES-256-GCM으로 암호화합니다. 키 이름 (여러 열이 한 키를 같이 쓸 수 있습니다)");
-    let Some(key) = ask(hwnd, "열 암호화", &label, first.as_deref().unwrap_or("key1")) else { return };
-    let key = key.trim().to_string();
+    let Some((title, font, scale)) = with(|a| (a.view.sheet().sure_title_row(col), a.font, a.scale())) else { return };
+    let mut fields = vec![
+        Field::Info(format!(
+            "{sheet}!{letter} 열을 AES-256-GCM으로 암호화합니다. 제목 행에 적은 행의 셀은 암호화하지 않아서 열 이름으로 계속 찾을 수 있습니다."
+        )),
+        Field::Text {
+            label: "키 이름 (여러 열이 한 키를 같이 쓸 수 있습니다)".into(), text: first.unwrap_or_else(|| "key1".into()), password: false
+        },
+        Field::Text {
+            label: "제목 행 번호 (비우면 제목까지 암호화)".into(), text: title.map_or_else(String::new, |r| (r + 1).to_string()), password: false
+        },
+    ];
+    let (key, title) = loop {
+        if !form(hwnd, "열 암호화", &mut fields, "암호화", font, scale) {
+            return;
+        }
+        let row = fields[2].text().trim();
+        let title = match row.parse::<u64>() {
+            _ if row.is_empty() => TitleRow::None,
+            Ok(n @ 1..=1_048_576) => TitleRow::At(n - 1),
+            _ => {
+                sys::error(hwnd, "제목 행에는 행 번호를 숫자로 적으세요 (예: 1). 제목이 없으면 비워 두세요.");
+                continue;
+            }
+        };
+        break (fields[1].text().trim().to_string(), title);
+    };
     if key.is_empty() || !open_key(hwnd, &key, true) {
         return;
     }
     act(|a| {
-        let n = a.ks.encrypt_column(&mut a.view.wb, &sheet, col, &key)?;
+        if let TitleRow::At(row) = title {
+            if !matches!(a.view.sheet().value(CellCoord::new(row, col)), Value::Text(t) if !t.trim().is_empty()) {
+                return Err(format!("{letter}{}에 제목 글자가 없습니다. 암호화하지 않았습니다.", row + 1));
+            }
+        }
+        let done = a.ks.encrypt_column_titled(&mut a.view.wb, &sheet, col, &key, title)?;
         a.view.wb.recalc();
         // the undo steps hold the plaintext
         a.view.forget_undo();
-        Ok(format!("{sheet}!{letter} 열의 {n}개 셀을 키 '{key}'로 암호화했습니다 (.aegis로 저장하세요)"))
+        let kept = done.title.map_or_else(String::new, |(_, t)| format!(", 제목 '{t}'은(는) 그대로 보입니다"));
+        Ok(format!("{sheet}!{letter} 열의 {}개 셀을 키 '{key}'로 암호화했습니다{kept} (.aegis로 저장하세요)", done.cells))
     });
 }
 
@@ -674,7 +706,7 @@ fn send(hwnd: isize, msg: u32) -> bool {
 }
 
 fn start_live(hwnd: HWND) -> Result<String, String> {
-    let wb = with(|a| a.view.wb.clone()).ok_or("the window is busy")?;
+    let wb = with(|a| a.ks.locked_copy(&a.view.wb)).ok_or("the window is busy")??;
     let slot: Arc<Mutex<Option<Workbook>>> = Arc::new(Mutex::new(None));
     let mut gk = Gatekeeper::new(wb, KeyStore::new());
     gk.auto_apply = false;
@@ -727,20 +759,20 @@ pub fn stop_live() {
     LIVE.with(|l| l.borrow_mut().take());
 }
 
-/// WM_LIVE_PULL: the window's workbook for the pipe. 1 when handed over.
+/// WM_LIVE_PULL: the window's workbook for the pipe, with every key locked. 1 when handed over.
 pub fn on_pull() -> LRESULT {
     let Some(slot) = LIVE.with(|l| l.borrow().as_ref().map(|l| l.slot.clone())) else { return LRESULT(0) };
     match with(|a| {
         if a.mode != super::Mode::Ready {
             a.commit();
         }
-        a.view.wb.clone()
+        a.ks.locked_copy(&a.view.wb)
     }) {
-        Some(wb) => {
+        Some(Ok(wb)) => {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(wb);
             LRESULT(1)
         }
-        None => LRESULT(0),
+        _ => LRESULT(0),
     }
 }
 
@@ -751,6 +783,10 @@ pub fn on_push() -> LRESULT {
     let taken = with(move |a| {
         let r = a.view.change_layout("AI agent", |w| {
             *w = wb;
+            // it left with its keys locked
+            if a.ks.reveal(w)? > 0 {
+                w.recalc();
+            }
             Ok(())
         });
         a.view.touch();

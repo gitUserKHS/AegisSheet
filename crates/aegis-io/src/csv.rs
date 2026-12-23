@@ -4,11 +4,9 @@
 //! Excel) converted from the system code page; column types inferred without damaging codes such
 //! as `00123`. Fields that look like formulas (`=cmd|...`, `@x`, `+82-...`) are stored as text and
 //! never evaluated. Export neutralises such fields with a leading `'`.
-//!
-//! Column contracts and the quarantine sheet of the C++ importer are not ported yet.
 
-use aegis_core::value::{parse_typed, StrongType};
-use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook};
+use aegis_core::value::{excess_fraction, parse_typed, StrongType};
+use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::is_formula_injection;
 use std::collections::BTreeMap;
 
@@ -21,6 +19,9 @@ pub struct ImportOptions {
     pub infer_types: bool,
     /// zero-based column -> type, checked before the sheet is replaced
     pub column_types: BTreeMap<u32, StrongType>,
+    /// columns of a data contract: a column with the same title takes the type and unit from here
+    /// instead of guessing them, and a field that does not fit stays text for the check to report
+    pub contract: Vec<ColumnSchema>,
 }
 
 impl Default for ImportOptions {
@@ -32,6 +33,7 @@ impl Default for ImportOptions {
             has_header: true,
             infer_types: true,
             column_types: BTreeMap::new(),
+            contract: Vec::new(),
         }
     }
 }
@@ -125,10 +127,6 @@ pub fn parse_prefix(text: &str, opts: &ImportOptions, limit: usize, truncated: b
     Ok(rows)
 }
 
-fn excess_fraction(v: &str) -> bool {
-    v.split_once('.').is_some_and(|(_, f)| f.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().trim_end_matches('0').len() > 9)
-}
-
 /// Typed parse of one field: Any keeps exact decimals and falls back to text.
 fn field_value(raw: &str, ty: StrongType, schema: &ColumnSchema) -> Value {
     if ty == StrongType::Decimal128 && excess_fraction(raw) {
@@ -195,12 +193,17 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
     for c in 0..ncols {
         let mut cs = ColumnSchema::new(c as u32);
         cs.name = header.and_then(|h| h.get(c)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Col{}", c + 1));
+        let agreed = opts.contract.iter().find(|k| k.ty != StrongType::Any && k.name.trim().to_lowercase() == cs.name.trim().to_lowercase());
         cs.ty = match opts.column_types.get(&(c as u32)) {
             Some(t) => {
                 if let Some((i, _)) = data.iter().enumerate().find(|(_, r)| r.get(c).is_some_and(|v| !v.is_empty() && parse_typed(v, *t, None).is_err())) {
                     return Err(format!("record {} column '{}' does not fit {}", i + 1 + header.is_some() as usize, cs.name, t.as_str()));
                 }
                 *t
+            }
+            None if agreed.is_some() => {
+                cs.unit = agreed.and_then(|k| k.unit.clone());
+                agreed.map_or(StrongType::Any, |k| k.ty)
             }
             None if opts.infer_types => infer(data, c),
             None => StrongType::Any,
@@ -242,7 +245,13 @@ pub fn escape_field(s: &str, guard: bool) -> String {
 }
 
 /// CSV of a sheet: a header row of column names, then lossless values (exact doubles, units).
+/// Encrypted columns and the results of formulas that read them are `****`, unlocked or not.
 pub fn export(wb: &Workbook, sheet: &str, header: bool, guard: bool) -> Result<String, String> {
+    export_with(wb, sheet, header, guard, false)
+}
+
+/// `export`, with the values of unlocked encrypted columns in plain text when `include_decrypted`.
+pub fn export_with(wb: &Workbook, sheet: &str, header: bool, guard: bool, include_decrypted: bool) -> Result<String, String> {
     let sh = wb.sheet(sheet).ok_or_else(|| format!("no sheet '{sheet}'"))?;
     let (rows, used_cols) = sh.used_size();
     let cols = used_cols.max(sh.columns.len() as u32);
@@ -253,8 +262,17 @@ pub fn export(wb: &Workbook, sheet: &str, header: bool, guard: bool) -> Result<S
         out.push_str(&names.join(","));
         out.push('\n');
     }
+    let secret = wb.secret_results();
+    let field = |at: CellCoord| {
+        let v = sh.value(at);
+        if !include_decrypted && !v.is_empty() && (sh.is_encrypted_cell(at) || secret.has(sh, at)) {
+            LOCKED_TEXT.to_string()
+        } else {
+            escape_field(&v.storage_string(), guard)
+        }
+    };
     for r in 0..rows {
-        let line: Vec<String> = (0..cols).map(|c| escape_field(&sh.value(CellCoord::new(r, c)).storage_string(), guard)).collect();
+        let line: Vec<String> = (0..cols).map(|c| field(CellCoord::new(r, c))).collect();
         out.push_str(&line.join(","));
         out.push('\n');
     }
