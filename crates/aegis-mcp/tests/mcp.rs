@@ -145,6 +145,7 @@ fn formula_results_of_encrypted_columns_never_leak() {
     if !aegis_security::sys::available() {
         return;
     }
+    aegis_db::register_default();
     let mut wb = book();
     // numbers that no hash, time or count in an answer looks like
     wb.set_a1("Sheet1", "B2", "7770001").unwrap();
@@ -153,7 +154,14 @@ fn formula_results_of_encrypted_columns_never_leak() {
     ks.create_key("pii", "long passphrase", aegis_security::keystore::MIN_KDF_ITERATIONS).unwrap();
     ks.encrypt_column(&mut wb, "Sheet1", 1, "pii").unwrap();
     wb.set_a1("Sheet1", "E2", "=B2").unwrap();
+    // calculated before the table it reads by name
+    wb.set_a1("Sheet1", "E3", "=DB.SUM(\"Table\",\"cost\")").unwrap();
+    wb.add_sheet("Table").unwrap();
+    wb.set_a1("Table", "A1", "cost").unwrap();
+    wb.set_a1("Table", "A2", "=Sheet1!B2").unwrap();
     wb.recalc();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Sheet1", "E3").display(), "7770001");
     let mut gk = Gatekeeper::new(ks.locked_copy(&wb).unwrap(), KeyStore::new());
     let tok = CapabilityToken::default();
     let mut shown = gk.read_range(&tok, "Sheet1", 0, 0, 5, 5).0.dump();

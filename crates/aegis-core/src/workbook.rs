@@ -1102,6 +1102,19 @@ impl Workbook {
         SecretResults(self.sheets.iter().zip(found).filter(|(_, f)| !f.is_empty()).map(|(s, f)| (s.name.clone(), cells(f))).collect())
     }
 
+    /// Shows `****` for those results until the next recalculation. A `DB.` function can be
+    /// calculated before the table it reads by name, and must not find the old results there.
+    pub fn hide_secret_results(&mut self) {
+        let secret = self.secret_results();
+        for s in &mut self.sheets {
+            for at in secret.0.get(&s.name).into_iter().flatten() {
+                let Some(c) = s.cells.get_mut(at) else { continue };
+                c.value = Value::text(LOCKED_TEXT);
+                c.spill = c.spill.take().map(|a| Arc::new(Array::new(a.rows, a.cols, vec![c.value.clone(); a.rows * a.cols])));
+            }
+        }
+    }
+
     /// The sheets the `DB.` functions of a formula, and of the names it uses, read by name instead
     /// of a reference: every sheet when the name is calculated (`DB.SUM(H1, ...)`).
     fn tables_by_name(&self, si: usize, at: CellCoord) -> Vec<usize> {

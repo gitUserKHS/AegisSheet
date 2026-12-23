@@ -92,8 +92,10 @@ pub fn sealed_text(v: &Value, ty: StrongType) -> String {
     }
 }
 
-/// Shows `****` in the cells whose column is encrypted with a key that `of` picks.
+/// Shows `****` in the cells whose column is encrypted with a key that `of` picks, and in the
+/// results of formulas that read encrypted columns until they are calculated again.
 fn hide(wb: &mut Workbook, of: &dyn Fn(&str) -> bool) {
+    wb.hide_secret_results();
     for sheet in wb.sheets_mut() {
         let hidden: Vec<CellCoord> =
             sheet.blobs().filter(|(at, _)| sheet.column(at.col).is_some_and(|c| c.encrypted && of(&c.key_id))).map(|(at, _)| *at).collect();
