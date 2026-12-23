@@ -650,7 +650,8 @@ impl Chart {
     pub fn lines(&self, header: bool, cat_col: bool) -> Vec<u64> {
         let a = self.data;
         let (first, last, most) = if self.by_row() { (a.r0 + header as u64, a.r1, 10_000) } else { ((a.c0 + cat_col as u32) as u64, a.c1 as u64, 200) };
-        (first..=last).filter(|l| !self.skip.contains(l)).take(most + 1).collect()
+        let skip: BTreeSet<u64> = self.skip.iter().copied().collect();
+        (first..=last).filter(|l| !skip.contains(l)).take(most + 1).collect()
     }
 
     /// Follows rows or columns inserted into (`count` > 0) or deleted from the sheet its data is on.

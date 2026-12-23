@@ -372,6 +372,9 @@ pub(crate) fn notes_vml(notes: &BTreeMap<CellCoord, String>, n: usize) -> String
 
 const LEGEND_PLACES: [&str; 5] = ["b", "t", "l", "r", "tr"];
 
+/// How far apart the series of an imported chart may be.
+const MAX_CHART_LINES: u64 = 20_000;
+
 /// `<c:numCache>`: the numbers a viewer draws before (or without) reading the cells.
 fn num_cache(values: &[Option<f64>], code: &str) -> String {
     let mut x = format!(r#"<c:numCache><c:formatCode>{}</c:formatCode><c:ptCount val="{}"/>"#, escape(code, false), values.len());
@@ -845,13 +848,18 @@ impl RawChart {
             ));
         }
         list.sort_by_key(|s| s.0);
+        // every line between two series is listed as not drawn
+        let (near, before) = (list.first().map_or(0, |s| s.0) + MAX_CHART_LINES, list.len());
+        list.retain(|s| s.0 < near);
+        if list.len() < before {
+            notes.push(format!("{label}: {} series not imported (more than {MAX_CHART_LINES} rows after the first one)", before - list.len()));
+        }
         let (Some(mut first), Some(last)) = (list.first().map(|s| s.0), list.last().map(|s| s.0)) else { return (None, notes) };
         let (mut lo, hi) = list.iter().fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.1), hi.max(s.2)));
         // names in the cells right before the values belong to the block; others are copied
         let mut named = false;
         let mut names: Vec<String> = Vec::new();
-        for (line, ..) in list.iter().map(|s| (s.0, ())) {
-            let s = list.iter().find(|x| x.0 == line).map(|x| x.3).unwrap_or(list[0].3);
+        for &(line, _, _, s) in &list {
             let at = find(&s.name_at);
             let beside = at.as_ref().is_some_and(|(on, a)| {
                 let (l0, l1, p0, p1) = split(a);
@@ -864,20 +872,18 @@ impl RawChart {
                 None => s.name.trim().to_string(),
             });
         }
-        let used: Vec<u64> = list.iter().map(|s| s.0).collect();
-        let first_value = first;
+        let used: HashSet<u64> = list.iter().map(|s| s.0).collect();
         let mut cats = false;
         if let Some((on, a)) = list.iter().find_map(|s| find(&s.3.cats)) {
             // of several levels, the one next to the values
             let (_, line, start, _) = split(&a);
-            if on == sheet && line < first && start == lo {
+            if on == sheet && line < first && first - line < MAX_CHART_LINES && start == lo {
                 (cats, first) = (true, line);
             } else {
                 notes.push(format!("{label}: its category labels are not in a column or row before the values and were not kept"));
             }
         }
         let skip: Vec<u64> = (first + cats as u64..=last).filter(|l| !used.contains(l)).collect();
-        debug_assert!(first <= first_value);
         lo -= named as u64;
         let (from, to) = if by_row {
             (CellCoord::new(first, lo as u32), CellCoord::new(last, hi as u32))
@@ -898,7 +904,9 @@ impl RawChart {
         let lined = self.kind == ChartKind::Line || xy;
         let colors: Vec<Option<u32>> = if pie {
             let points = &list[0].3.points;
-            (0..points.iter().map(|p| p.0 + 1).max().unwrap_or(0)).map(|i| points.iter().find(|p| p.0 == i).and_then(|p| p.1)).collect()
+            let mut slices = vec![None; points.iter().map(|p| p.0 + 1).max().unwrap_or(0)];
+            points.iter().for_each(|&(i, c)| slices[i] = c);
+            slices
         } else {
             list.iter().map(|(.., s)| if lined { s.line.or(s.marker).or(s.fill) } else { s.fill.or(s.line) }).collect()
         };
@@ -1263,6 +1271,14 @@ mod tests {
         let (x, back) = trip(&ring, "Sales's");
         assert!(x.matches("<c:dPt>").count() == 2 && !x.contains("invertIfNegative"));
         assert_eq!(back, Chart { grid: back.grid, ..ring });
+        // series far apart: the near one is kept, and the rest does not keep the app busy
+        let far = |row: u64| RawSeries { vals: Some(format!("'Sales''s'!$B${row}:$C${row}")), ..Default::default() };
+        let mut raw = parse_chart(&chart_xml(&ch, sh, &|_| false)).unwrap().unwrap();
+        raw.series = vec![far(1_000_000), far(2), far(19_000)];
+        let (c, notes) = raw.resolve(&wb, "Board", &known);
+        let c = c.unwrap();
+        assert_eq!((c.data.r0, c.data.r1, c.lines(false, false)), (1, 18_999, vec![1, 18_999]));
+        assert!(notes.len() == 1 && notes[0].contains("1 series not imported"), "{notes:?}");
         // a cell that is not exported leaves nothing in the chart either
         let x = chart_xml(&ch, sh, &|at| at.col == 2);
         assert!(x.contains("<c:v>11</c:v>") && !x.contains("<c:v>12</c:v>") && !x.contains("<c:v>B</c:v>"), "{x}");
