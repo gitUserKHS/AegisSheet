@@ -1102,20 +1102,47 @@ impl Workbook {
         SecretResults(self.sheets.iter().zip(found).filter(|(_, f)| !f.is_empty()).map(|(s, f)| (s.name.clone(), cells(f))).collect())
     }
 
-    /// The sheets a `DB.` function of the formula reads, given by name instead of a reference: the
-    /// ones its text names, or every sheet when it names none.
+    /// The sheets the `DB.` functions of a formula, and of the names it uses, read by name instead
+    /// of a reference: every sheet when the name is calculated (`DB.SUM(H1, ...)`).
     fn tables_by_name(&self, si: usize, at: CellCoord) -> Vec<usize> {
         let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.as_ref()) else { return Vec::new() };
-        let (mut reads, mut named) = (false, Vec::new());
+        let (mut every, mut named, mut seen) = (false, Vec::new(), Vec::new());
+        self.collect_tables(expr, &mut every, &mut named, &mut seen);
+        if every {
+            (0..self.sheets.len()).collect()
+        } else {
+            named
+        }
+    }
+
+    fn collect_tables(&self, expr: &Expr, every: &mut bool, named: &mut Vec<usize>, seen: &mut Vec<String>) {
+        let mut names = Vec::new();
         expr.visit(&mut |e| match e {
-            Expr::Call(n, _) => reads |= n.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("DB.")),
-            Expr::Lit(Value::Text(t)) => named.extend(self.sheet_index(t)),
+            Expr::Name(n) => names.push(n.to_uppercase()),
+            Expr::Call(n, args) => {
+                let n = n.to_uppercase();
+                // the first argument of DB.SQL is the query; its tables are ranges
+                if n.starts_with("DB.") && n != "DB.SQL" {
+                    match args.first() {
+                        Some(Expr::Lit(Value::Text(t))) => named.extend(self.sheet_index(t)),
+                        // the cells are the table
+                        Some(Expr::Ref(r)) if r.end.is_some() || r.whole_col => {}
+                        Some(Expr::Lit(_) | Expr::Array(_)) | None => {}
+                        Some(_) => *every = true,
+                    }
+                }
+                names.push(n);
+            }
             _ => {}
         });
-        match (reads, named.is_empty()) {
-            (false, _) => Vec::new(),
-            (true, true) => (0..self.sheets.len()).collect(),
-            (true, false) => named,
+        for n in names {
+            if seen.contains(&n) {
+                continue;
+            }
+            if let Some(e) = self.names.get(&n).and_then(|def| parse_name_formula(&def.formula).ok()) {
+                seen.push(n);
+                self.collect_tables(&e, every, named, seen);
+            }
         }
     }
 

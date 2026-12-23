@@ -146,6 +146,9 @@ fn formula_results_of_encrypted_columns_never_leak() {
         return;
     }
     let mut wb = book();
+    // numbers that no hash, time or count in an answer looks like
+    wb.set_a1("Sheet1", "B2", "7770001").unwrap();
+    wb.set_a1("Sheet1", "B3", "7770002").unwrap();
     let mut ks = KeyStore::new();
     ks.create_key("pii", "long passphrase", aegis_security::keystore::MIN_KDF_ITERATIONS).unwrap();
     ks.encrypt_column(&mut wb, "Sheet1", 1, "pii").unwrap();
@@ -161,7 +164,7 @@ fn formula_results_of_encrypted_columns_never_leak() {
         shown += &gk.inspect_formula_lineage(&tok, "Sheet1", CellCoord::from_a1(a).unwrap(), 6).0.dump();
     }
     shown += &gk.simulate_proposal(&tok, "", &[patch("Sheet1", "F9", "=C2+E2")], "").0.dump();
-    assert!(shown.contains("****") && !shown.contains("100") && !shown.contains("150") && !shown.contains("200"), "{shown}");
+    assert!(shown.contains("****") && !shown.contains("777000") && !shown.contains("15540002") && !shown.contains("15540003"), "{shown}");
 }
 
 /// A token limited to one sheet must not read another one through an address made from text.

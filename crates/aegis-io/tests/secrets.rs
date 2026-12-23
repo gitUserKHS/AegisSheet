@@ -87,13 +87,32 @@ fn formulas_that_read_encrypted_columns_are_found() {
 
     // a table given by name, whichever of the two is calculated first; circles end too
     let mut wb = wb;
-    for (a, t) in [("M1", "=M2+1"), ("M2", "=DB.DSUM(\"mirror\",\"Sheet1\")"), ("M3", "=DB.DSUM(\"x\",\"Other2\")"), ("N1", "=N2+B2"), ("N2", "=N1")] {
+    wb.add_sheet("Other2").unwrap();
+    wb.define_name("total", "=DB.SUM(\"Sheet1\",\"mirror\")").unwrap();
+    let cells = [
+        ("M1", "=M2+1"),
+        ("M2", "=DB.SUM(\"sheet1\",\"mirror\")"),
+        ("M3", "=total*2"),
+        // the name of the table is in a cell
+        ("M4", "=DB.SUM(P1,\"mirror\",\"team\",\"Other2\")"),
+        ("N1", "=DB.SUM(\"Other2\",\"mirror\")"),
+        ("N2", "=DB.SQL(\"SELECT * FROM t\",Other2!A1:B3)"),
+        ("N3", "=DB.COUNT(Other2!A1:B3,\"Sheet1\")"),
+        ("N4", "=N5+P1"),
+        ("N5", "=N4"),
+        ("P1", "Sheet1"),
+    ];
+    for (a, t) in cells {
         wb.set_a1("Other", a, t).unwrap();
     }
-    wb.add_sheet("Other2").unwrap();
     wb.recalc();
     let (secret, sh) = (wb.secret_results(), wb.sheet("Other").unwrap());
-    assert!(secret.has(sh, at("M1")) && secret.has(sh, at("M2")) && !secret.has(sh, at("M3")) && !secret.has(sh, at("N1")));
+    for a in ["M1", "M2", "M3", "M4"] {
+        assert!(secret.has(sh, at(a)), "{a}");
+    }
+    for a in ["N1", "N2", "N3", "N4", "N5"] {
+        assert!(!secret.has(sh, at(a)), "{a}");
+    }
 }
 
 #[test]
