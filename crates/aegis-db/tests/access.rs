@@ -226,11 +226,89 @@ fn encrypted_columns_stay_hidden() {
     assert!(stage_sql_write(&mut wb, "UPDATE Customers SET Name = 'x'", "tester").unwrap_err().contains("encrypted"));
     assert!(stage_sql_write(&mut wb, "UPDATE Customers SET Region = Name", "tester").unwrap_err().contains("encrypted"));
 
+    // functions that read those results by the name of the table; other columns are no secret
+    aegis_db::register_default();
+    wb.sheet_mut("Orders").unwrap().column_mut(25).name = "Copy".into();
+    wb.define_name("who", "=DB.LOOKUP(\"Orders\",A1,\"Copy\",\"OrderID\")").unwrap();
+    wb.add_sheet("Report").unwrap();
+    let first = wb.value_a1("Orders", "A2").display();
+    for (a, t) in [
+        ("A1", first.as_str()),
+        ("A2", "=who&\"!\""),
+        ("A3", "Orders"),
+        ("A4", "=DB.LOOKUP(A3,A1,\"Copy\",\"OrderID\")"),
+        ("A5", "=DB.COUNT(\"Orders\",\"OrderID\")"),
+    ] {
+        wb.set_a1("Report", a, t).unwrap();
+    }
+    wb.recalc();
+    assert_eq!(wb.value_a1("Report", "A2").display(), "한빛상사!");
+    let (secret, sh) = (wb.secret_results(), wb.sheet("Report").unwrap());
+    assert_eq!([1, 3, 4].map(|r| secret.has(sh, CellCoord::new(r, 0))), [true, true, false]);
+
     let path = temp("secret.db");
     let notes = export_sqlite(&wb, &path).unwrap();
     assert!(notes.iter().any(|n| n.contains("****")) && notes.iter().any(|n| n.contains("Orders: 1 formula result")), "{notes:?}");
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes.windows("한빛상사".len()).any(|w| w == "한빛상사".as_bytes()));
+}
+
+/// The functions take the table by name: they must still wait for the formulas in it.
+#[test]
+fn functions_are_calculated_after_their_table() {
+    aegis_db::register_default();
+    let mut wb = Workbook::empty();
+    for s in ["Report", "Orders", "Rates"] {
+        wb.add_sheet(s).unwrap();
+    }
+    let cells = [
+        // titles given by formulas, and a chain over three sheets
+        ("Report", "A1", "=DB.SUM(\"Orders\",\"Amount\")"),
+        ("Report", "B1", "=DB.SUM(\"Orders\",\"Amount\",\"Item\",\"pen\")"),
+        ("Report", "C1", "=DB.COUNT(\"Orders\",\"Amount\",30)"),
+        ("Report", "D1", "=DB.LOOKUP(\"Orders\",\"ink\",\"Amount\")"),
+        ("Report", "E1", "=DB.EXISTS(\"Orders\",50,\"Amount\")"),
+        ("Report", "F1", "=DB.SUM(F2,\"Amount\")"),
+        ("Report", "F2", "=F3"),
+        ("Report", "F3", "Orders"),
+        ("Report", "G1", "=total"),
+        ("Orders", "A1", "Item"),
+        ("Orders", "B1", "Qty"),
+        ("Orders", "C1", "=\"Am\"&\"ount\""),
+        ("Orders", "A2", "pen"),
+        ("Orders", "A3", "ink"),
+        ("Orders", "B2", "3"),
+        ("Orders", "B3", "5"),
+        ("Orders", "C2", "=B2*DB.LOOKUP(\"Rates\",\"x\",\"Rate\",\"Key\")"),
+        ("Orders", "C3", "=B3*DB.LOOKUP(\"Rates\",\"x\",\"Rate\",\"Key\")"),
+        // next to its own table, also with a misspelled name
+        ("Orders", "E1", "=DB.SUM(\"Orders\",\"Amount\")"),
+        ("Orders", "F1", "=DB.SUM(\"Orders\",\"Amont\")"),
+        ("Orders", "G1", "=DB.SUM(\"Orders\",\"Amont\")"),
+        ("Rates", "A1", "Key"),
+        ("Rates", "B1", "Rate"),
+        ("Rates", "A2", "x"),
+        ("Rates", "B2", "=4+6"),
+    ];
+    for (s, a, t) in cells {
+        wb.set_a1(s, a, t).unwrap();
+    }
+    wb.define_name("total", "=DB.SUM(\"Orders\",\"Amount\")*2").unwrap();
+    let shown = |wb: &Workbook| ["A1", "B1", "C1", "D1", "E1", "F1", "G1"].map(|a| wb.value_a1("Report", a).display());
+    wb.recalc();
+    assert_eq!(shown(&wb), ["80", "30", "1", "50", "TRUE", "80", "160"]);
+    assert_eq!(wb.value_a1("Orders", "E1").display(), "80");
+    for a in ["F1", "G1"] {
+        assert_eq!(wb.value_a1("Orders", a).display(), "#VALUE!");
+    }
+    wb.set_a1("Rates", "B2", "=1+1").unwrap();
+    wb.recalc();
+    assert_eq!(shown(&wb), ["16", "6", "0", "10", "FALSE", "16", "32"]);
+
+    // a total inside the column it adds up is a circle, not a number that grows
+    wb.set_a1("Orders", "C4", "=DB.SUM(\"Orders\",\"Amount\")").unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Orders", "C4").display(), "#CYCLE!");
 }
 
 #[test]

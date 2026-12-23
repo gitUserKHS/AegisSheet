@@ -413,6 +413,44 @@ pub(crate) type Area = (usize, u64, u32, u64, u32);
 /// Formula node identity in the dependency graph.
 type Node = (usize, CellCoord);
 
+/// An area with more formulas than this is one node of the dependency graph for everyone who reads
+/// it: 10,000 lookups in a table of 10,000 formulas would be 100 million edges otherwise.
+const SHARED_AREA: usize = 16;
+
+/// Where the formulas are and how far their results spill.
+struct FormulaMap {
+    /// per sheet: column -> sorted rows of formula cells
+    by_col: Vec<BTreeMap<u32, Vec<u64>>>,
+    /// per sheet: anchor, rows, columns
+    spills: Vec<Vec<(CellCoord, u64, u32)>>,
+}
+
+impl FormulaMap {
+    fn new(sheets: &[Sheet], nodes: &[Node]) -> FormulaMap {
+        let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); sheets.len()];
+        for &(si, at) in nodes {
+            by_col[si].entry(at.col).or_default().push(at.row);
+        }
+        by_col.iter_mut().flat_map(|m| m.values_mut()).for_each(|rows| rows.sort_unstable());
+        let spills =
+            sheets.iter().map(|s| s.cells.iter().filter_map(|(at, c)| c.spill.as_ref().map(|a| (*at, a.rows as u64, a.cols as u32))).collect()).collect();
+        FormulaMap { by_col, spills }
+    }
+
+    /// The formulas whose results an area shows; one can come twice.
+    fn read_by(&self, (rs, r0, c0, r1, c1): Area, f: &mut dyn FnMut(Node)) {
+        for (col, rows) in self.by_col[rs].range(c0..=c1) {
+            let from = rows.partition_point(|r| *r < r0);
+            rows[from..].iter().take_while(|r| **r <= r1).for_each(|row| f((rs, CellCoord::new(*row, *col))));
+        }
+        for &(a, h, w) in &self.spills[rs] {
+            if a.row <= r1 && a.row + h > r0 && a.col <= c1 && a.col + w > c0 {
+                f((rs, a));
+            }
+        }
+    }
+}
+
 /// The formulas whose results come from encrypted columns, directly or through other formulas
 /// (`Workbook::secret_results`). What leaves the program shows `****` for them, as it does for the
 /// columns themselves: `=A2` would give away what A2 hides.
@@ -831,7 +869,8 @@ impl Workbook {
         self.dynamic_refs.clear();
         let mut layout = self.spill_layout();
         for _ in 0..MAX_PASSES {
-            let mut dynamic_changed = false;
+            // formulas whose computed references are new, with their place in this pass
+            let mut moved: Vec<(usize, Node)> = Vec::new();
             let (order, cyclic) = self.order(&nodes);
             // clear previous results, keeping cached spills for cells awaiting an uninstalled package
             for s in &mut self.sheets {
@@ -849,7 +888,7 @@ impl Workbook {
                     }
                 }
             }
-            for &(si, at) in &order {
+            for (place, &(si, at)) in order.iter().enumerate() {
                 let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.clone()) else { continue };
                 let missing = self.unknown_functions_in(&expr);
                 let preserved = self.sheets[si].cells.get(&at).is_some_and(|c| c.cached_preserved);
@@ -882,7 +921,7 @@ impl Workbook {
                     (v, areas)
                 };
                 if self.dynamic_refs.get(&(si, at)).map_or(&[][..], |d| d) != dynamic {
-                    dynamic_changed = true;
+                    moved.push((place, (si, at)));
                     self.dynamic_refs.insert((si, at), dynamic);
                 }
                 self.eval_us.insert((si, at), started.elapsed().as_secs_f64() * 1e6);
@@ -890,14 +929,34 @@ impl Workbook {
                 self.store(si, at, v);
             }
             let next = self.spill_layout();
-            // a computed reference may have read cells that were not calculated yet
-            if next == layout && !dynamic_changed {
+            if next == layout && !self.read_too_early(&nodes, &order, &moved) {
                 break;
             }
             layout = next;
         }
         self.dirty = false;
         evaluations
+    }
+
+    /// True when a computed reference of `moved` read a formula that was not calculated before it.
+    fn read_too_early(&self, nodes: &[Node], order: &[Node], moved: &[(usize, Node)]) -> bool {
+        if moved.is_empty() {
+            return false;
+        }
+        let map = FormulaMap::new(&self.sheets, nodes);
+        let place: HashMap<Node, usize> = order.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        // the place from which everything in an area is calculated (never, for a circle)
+        let mut ready: HashMap<Area, usize> = HashMap::new();
+        moved.iter().any(|(at, node)| {
+            self.dynamic_refs.get(node).into_iter().flatten().any(|area| {
+                let from = *ready.entry(*area).or_insert_with(|| {
+                    let mut from = 0;
+                    map.read_by(*area, &mut |n| from = from.max(place.get(&n).map_or(usize::MAX, |p| p + 1)));
+                    from
+                });
+                *at < from
+            })
+        })
     }
 
     fn spill_layout(&self) -> Vec<(usize, CellCoord, usize, usize)> {
@@ -970,19 +1029,10 @@ impl Workbook {
     /// Topological order of formula cells, plus the cells that are part of (or wait on) a cycle.
     fn order(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
         let index: HashMap<Node, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-        // per sheet: col -> sorted rows of formula cells
-        let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); self.sheets.len()];
-        for &(si, at) in nodes {
-            by_col[si].entry(at.col).or_default().push(at.row);
-        }
-        for m in &mut by_col {
-            for rows in m.values_mut() {
-                rows.sort_unstable();
-            }
-        }
-        // spill anchors from the previous pass: sheet -> (anchor, rows, cols)
-        let anchors: Vec<Vec<(CellCoord, u64, u32)>> =
-            self.sheets.iter().map(|s| s.cells.iter().filter_map(|(at, c)| c.spill.as_ref().map(|a| (*at, a.rows as u64, a.cols as u32))).collect()).collect();
+        // spills are those of the previous pass
+        let map = FormulaMap::new(&self.sheets, nodes);
+        // areas with a node of their own, after the formulas
+        let mut shared: HashMap<Area, usize> = HashMap::new();
         let mut succ: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         let mut indeg = vec![0usize; nodes.len()];
         for (i, &(si, at)) in nodes.iter().enumerate() {
@@ -992,22 +1042,23 @@ impl Workbook {
             let mut spills: Vec<(usize, CellCoord)> = Vec::new();
             self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
             rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
-            for (rs, r0, c0, r1, c1) in rects {
-                for (col, rows) in by_col[rs].range(c0..=c1) {
-                    let lo = rows.partition_point(|r| *r < r0);
-                    for &row in rows[lo..].iter().take_while(|r| **r <= r1) {
-                        if let Some(&j) = index.get(&(rs, CellCoord::new(row, *col))) {
-                            deps.push(j);
-                        }
-                    }
+            for area in rects {
+                if let Some(&k) = shared.get(&area) {
+                    deps.push(k);
+                    continue;
                 }
-                for &(a, h, w) in &anchors[rs] {
-                    let intersects = a.row <= r1 && a.row + h > r0 && a.col <= c1 && a.col + w > c0;
-                    if intersects {
-                        if let Some(&j) = index.get(&(rs, a)) {
-                            deps.push(j);
-                        }
-                    }
+                let start = deps.len();
+                map.read_by(area, &mut |n| deps.extend(index.get(&n)));
+                if deps.len() - start > SHARED_AREA {
+                    let mut members = deps.split_off(start);
+                    members.sort_unstable();
+                    members.dedup();
+                    let k = succ.len();
+                    succ.push(Vec::new());
+                    indeg.push(members.len());
+                    members.into_iter().for_each(|j| succ[j].push(k));
+                    shared.insert(area, k);
+                    deps.push(k);
                 }
             }
             for (rs, a) in spills {
@@ -1022,10 +1073,10 @@ impl Workbook {
                 indeg[i] += 1;
             }
         }
-        let mut queue: VecDeque<usize> = (0..nodes.len()).filter(|&i| indeg[i] == 0).collect();
+        let mut queue: VecDeque<usize> = (0..succ.len()).filter(|&i| indeg[i] == 0).collect();
         let mut order = Vec::with_capacity(nodes.len());
         while let Some(i) = queue.pop_front() {
-            order.push(nodes[i]);
+            order.extend(nodes.get(i));
             for &k in &succ[i] {
                 indeg[k] -= 1;
                 if indeg[k] == 0 {
@@ -1117,8 +1168,11 @@ impl Workbook {
 
     /// The sheets the `DB.` functions of a formula, and of the names it uses, read by name instead
     /// of a reference: every sheet when the name is calculated (`DB.SUM(H1, ...)`).
+    ///
+    /// Once calculated, such a function has noted the very columns it read (`dynamic_refs`).
     fn tables_by_name(&self, si: usize, at: CellCoord) -> Vec<usize> {
-        let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.as_ref()) else { return Vec::new() };
+        let Some(c) = self.sheets[si].cells.get(&at).filter(|c| !c.missing_functions.is_empty()) else { return Vec::new() };
+        let Some(expr) = &c.formula else { return Vec::new() };
         let (mut every, mut named, mut seen) = (false, Vec::new(), Vec::new());
         self.collect_tables(expr, &mut every, &mut named, &mut seen);
         if every {
@@ -1128,7 +1182,7 @@ impl Workbook {
         }
     }
 
-    fn collect_tables(&self, expr: &Expr, every: &mut bool, named: &mut Vec<usize>, seen: &mut Vec<String>) {
+    pub(crate) fn collect_tables(&self, expr: &Expr, every: &mut bool, named: &mut Vec<usize>, seen: &mut Vec<String>) {
         let mut names = Vec::new();
         expr.visit(&mut |e| match e {
             Expr::Name(n) => names.push(n.to_uppercase()),

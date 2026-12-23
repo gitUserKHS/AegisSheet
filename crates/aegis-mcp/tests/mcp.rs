@@ -175,6 +175,29 @@ fn formula_results_of_encrypted_columns_never_leak() {
     assert!(shown.contains("****") && !shown.contains("777000") && !shown.contains("15540002") && !shown.contains("15540003"), "{shown}");
 }
 
+/// Nor through the name of a table, which the `DB.` functions take instead of a reference.
+#[test]
+fn table_names_stay_inside_the_scope() {
+    aegis_db::register_default();
+    let mut wb = book();
+    wb.set_a1("Secret", "A2", "4242").unwrap();
+    wb.set_a1("Sheet1", "F1", "Sheet1").unwrap();
+    wb.set_a1("Sheet1", "F2", "=DB.SUM(F1,\"42\")").unwrap();
+    wb.define_name("total", "=DB.SUM(\"Secret\",\"42\")").unwrap();
+    wb.recalc();
+    let mut gk = Gatekeeper::new(wb, KeyStore::new());
+    let all = CapabilityToken::default();
+    let (r, bad) = gk.simulate_proposal(&all, "", &[patch("Sheet1", "E1", "=DB.SUM(\"Secret\",\"42\")")], "");
+    assert!(!bad && r.dump().contains("4242"), "{}", r.dump());
+    let tok = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
+    for (cell, f) in [("E1", "=DB.SUM(\"secret\",\"42\")"), ("E1", "=DB.SUM(\"Sec\"&\"ret\",\"42\")"), ("E1", "=total+1"), ("F1", "Secret")] {
+        let (r, _) = gk.simulate_proposal(&tok, "", &[patch("Sheet1", cell, f)], "");
+        assert!(!r.dump().contains("4242"), "{f}: {}", r.dump());
+    }
+    let (r, bad) = gk.simulate_proposal(&tok, "", &[patch("Sheet1", "E1", "=DB.SUM(\"Sheet1\",\"Price\")")], "");
+    assert!(!bad && r.dump().contains("150"), "{}", r.dump());
+}
+
 /// A token limited to one sheet must not read another one through an address made from text.
 #[test]
 fn indirect_stays_inside_the_scope() {
