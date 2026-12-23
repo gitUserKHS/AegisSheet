@@ -6,7 +6,7 @@
 //! never evaluated. Export neutralises such fields with a leading `'`.
 
 use aegis_core::value::{excess_fraction, parse_typed, StrongType};
-use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook};
+use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::is_formula_injection;
 use std::collections::BTreeMap;
 
@@ -245,7 +245,13 @@ pub fn escape_field(s: &str, guard: bool) -> String {
 }
 
 /// CSV of a sheet: a header row of column names, then lossless values (exact doubles, units).
+/// Encrypted columns and the results of formulas that read them are `****`, unlocked or not.
 pub fn export(wb: &Workbook, sheet: &str, header: bool, guard: bool) -> Result<String, String> {
+    export_with(wb, sheet, header, guard, false)
+}
+
+/// `export`, with the values of unlocked encrypted columns in plain text when `include_decrypted`.
+pub fn export_with(wb: &Workbook, sheet: &str, header: bool, guard: bool, include_decrypted: bool) -> Result<String, String> {
     let sh = wb.sheet(sheet).ok_or_else(|| format!("no sheet '{sheet}'"))?;
     let (rows, used_cols) = sh.used_size();
     let cols = used_cols.max(sh.columns.len() as u32);
@@ -256,8 +262,17 @@ pub fn export(wb: &Workbook, sheet: &str, header: bool, guard: bool) -> Result<S
         out.push_str(&names.join(","));
         out.push('\n');
     }
+    let secret = wb.secret_results();
+    let field = |at: CellCoord| {
+        let v = sh.value(at);
+        if !include_decrypted && !v.is_empty() && (sh.is_encrypted_cell(at) || secret.has(sh, at)) {
+            LOCKED_TEXT.to_string()
+        } else {
+            escape_field(&v.storage_string(), guard)
+        }
+    };
     for r in 0..rows {
-        let line: Vec<String> = (0..cols).map(|c| escape_field(&sh.value(CellCoord::new(r, c)).storage_string(), guard)).collect();
+        let line: Vec<String> = (0..cols).map(|c| field(CellCoord::new(r, c))).collect();
         out.push_str(&line.join(","));
         out.push('\n');
     }

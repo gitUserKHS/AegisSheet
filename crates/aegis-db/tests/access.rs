@@ -212,6 +212,13 @@ fn keys_cascade_forms_and_reports() {
 fn encrypted_columns_stay_hidden() {
     let mut wb = book();
     wb.sheet_mut("Customers").unwrap().columns[1].encrypted = true;
+    wb.set_a1("Orders", "Z2", "=Customers!B2").unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Orders", "Z2").display(), "한빛상사");
+    let rows = query(&wb, "SELECT * FROM Orders");
+    assert!(rows.iter().any(|r| r.iter().any(|v| v == "****")) && !rows.iter().flatten().any(|v| v.contains("상사")), "{rows:?}");
+    assert!(run_query(&wb, "SELECT OrderID FROM Orders WHERE Z LIKE '한*'", &[]).unwrap_err().contains("encrypted"));
+    assert!(stage_sql_write(&mut wb, "UPDATE Orders SET CustomerID = Z", "tester").unwrap_err().contains("encrypted"));
     let rows = query(&wb, "SELECT * FROM Customers");
     assert!(rows.iter().all(|r| !r.iter().any(|v| v.contains("상사") || v.contains("물산"))), "{rows:?}");
     assert!(run_query(&wb, "SELECT CustomerID FROM Customers WHERE Name = '한빛상사'", &[]).unwrap_err().contains("encrypted"));
@@ -221,7 +228,7 @@ fn encrypted_columns_stay_hidden() {
 
     let path = temp("secret.db");
     let notes = export_sqlite(&wb, &path).unwrap();
-    assert!(notes.iter().any(|n| n.contains("****")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("****")) && notes.iter().any(|n| n.contains("Orders: 1 formula result")), "{notes:?}");
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes.windows("한빛상사".len()).any(|w| w == "한빛상사".as_bytes()));
 }

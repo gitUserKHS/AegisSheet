@@ -25,7 +25,7 @@ use aegis_core::json::Json;
 use aegis_core::pivot;
 use aegis_core::present::{link_allowed, AutoFilter, CellStyle, Chart};
 use aegis_core::value::{col_name, format_roundtrip, input_text};
-use aegis_core::{CellCoord, Decimal128, ErrorCode, IsoDate, Sheet, Unit, Value, Workbook, LOCKED_TEXT};
+use aegis_core::{Array, CellCoord, Decimal128, ErrorCode, IsoDate, SecretResults, Sheet, Unit, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::{validate_xml, ZipLimits};
 use std::collections::{BTreeMap, HashMap};
 
@@ -1218,8 +1218,11 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 || sh.cell(at).is_none_or(|c| c.input == LOCKED_TEXT)
                 || !wb.is_key_unlocked(&sh.column(at.col).map(|c| c.key_id.clone()).unwrap_or_default()))
     };
+    // formulas over those columns: Excel gets the formula, but not the result
+    let secret = if opts.include_decrypted { SecretResults::default() } else { wb.secret_results() };
     for sh in wb.sheets() {
         let mut cells: BTreeMap<(u64, u32), String> = BTreeMap::new();
+        let mut masked = 0u64;
         let mut extra_notes: BTreeMap<CellCoord, String> = sh.look.notes.clone();
         let mut skipped_enc = 0u64;
         for (at, cell) in sh.cells() {
@@ -1258,7 +1261,13 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                     PackageFormulaExport::KeepFormula => {}
                 }
             }
-            let xml = match (&cell.spill, is_formula && !flatten_pkg) {
+            let (mut value, mut spill) = (cell.value.clone(), cell.spill.clone());
+            if secret.has(sh, *at) {
+                masked += 1;
+                value = Value::text(LOCKED_TEXT);
+                spill = spill.map(|a| std::sync::Arc::new(Array::new(a.rows, a.cols, vec![value.clone(); a.rows * a.cols])));
+            }
+            let xml = match (&spill, is_formula && !flatten_pkg) {
                 (Some(arr), true) => {
                     let end = CellCoord::new(at.row + arr.rows as u64 - 1, at.col + arr.cols as u32 - 1);
                     for r in 0..arr.rows {
@@ -1290,8 +1299,8 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                     }
                     cell_xml(*at, arr.at(0, 0), None, sh.look.style(*at), &mut styles, &mut sst)
                 }
-                (None, true) => cell_xml(*at, &cell.value, Some((&cell.input, None)), sh.look.style(*at), &mut styles, &mut sst),
-                (None, false) => cell_xml(*at, &cell.value, None, sh.look.style(*at), &mut styles, &mut sst),
+                (None, true) => cell_xml(*at, &value, Some((&cell.input, None)), sh.look.style(*at), &mut styles, &mut sst),
+                (None, false) => cell_xml(*at, &value, None, sh.look.style(*at), &mut styles, &mut sst),
             };
             if !xml.is_empty() {
                 cells.insert((at.row, at.col), xml);
@@ -1312,6 +1321,9 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         }
         if skipped_enc > 0 {
             rep.warnings.push(format!("{}: {skipped_enc} encrypted cell(s) not exported", sh.name));
+        }
+        if masked > 0 {
+            rep.warnings.push(format!("{}: the result of {masked} formula(s) that read encrypted columns was written as {LOCKED_TEXT}", sh.name));
         }
         let look = &sh.look;
         let mut x = String::from(
@@ -1410,7 +1422,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             x.push_str("</hyperlinks>");
         }
         for p in pivot::pivots(sh) {
-            match pivots.add(wb, &p) {
+            match pivots.add(wb, &p, &secret) {
                 Ok(r) => rel.push_str(&r),
                 Err(e) => rep.warnings.push(format!("{}: {e}", sh.name)),
             }
@@ -1429,7 +1441,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             let mut drels = String::new();
             for (k, (ch, src)) in drawn.iter().enumerate() {
                 charts += 1;
-                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, src, &|at| withheld(src, at))));
+                extra_files.push((format!("xl/charts/chart{charts}.xml"), xlsx_extra::chart_xml(ch, src, &|at| withheld(src, at) || secret.has(src, at))));
                 extra_types.push_str(&format!(
                     r#"<Override PartName="/xl/charts/chart{charts}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#
                 ));

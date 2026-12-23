@@ -176,8 +176,9 @@ impl Planner<'_> {
 fn refuse_encrypted(wb: &Workbook, sql: &str) -> Result<(), String> {
     let names = compat::mentioned_names(sql)?;
     let mentioned = |n: &str| names.iter().any(|x| x.eq_ignore_ascii_case(n));
+    let secret = wb.secret_results();
     for sheet in wb.sheets().iter().filter(|s| mentioned(&s.name)) {
-        let layout = engine::table_layout(sheet, None);
+        let layout = engine::table_layout(sheet, None, &secret);
         for column in layout.columns.iter().filter(|c| c.encrypted) {
             let schema_name = sheet.column(column.col).map(|c| c.name.clone()).unwrap_or_default();
             if mentioned(&column.name) || mentioned(&schema_name) {
@@ -205,10 +206,11 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
     refuse_encrypted(wb, &sql)?;
 
     let mut db = engine::load_for(wb, &schema, &sql, true)?;
+    let secret = wb.secret_results();
     for def in &schema.tables {
         if let Some(s) = wb.sheet(&def.sheet) {
             if !db.tables.iter().any(|t| t.name == s.name) {
-                db.load_sheet(s, Some(def), true)?;
+                db.load_sheet(s, Some(def), &secret, true)?;
             }
         }
     }

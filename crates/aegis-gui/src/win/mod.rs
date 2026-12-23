@@ -2043,11 +2043,13 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
     if with(App::commit) != Some(true) {
         return false;
     }
-    let Some((path, sheet, multiple)) = with(|a| (a.view.path.clone(), a.view.sheet_name(), a.view.wb.sheets().len() > 1)) else {
+    let Some((path, sheet, multiple, encrypted)) =
+        with(|a| (a.view.path.clone(), a.view.sheet_name(), a.view.wb.sheets().len() > 1, files::has_encrypted(&a.view.wb)))
+    else {
         return false;
     };
     let path = match path {
-        Some(p) if !ask_path && files::can_save_in_place(&p, multiple) => p,
+        Some(p) if !ask_path && files::can_save_in_place(&p, multiple, encrypted) => p,
         p => {
             let initial = p.as_ref().map(|p| p.with_extension("aegis").to_string_lossy().into_owned());
             match sys::save_dialog(hwnd, initial.as_deref()) {
@@ -2068,6 +2070,19 @@ fn save(hwnd: HWND, ask_path: bool) -> bool {
     {
         return false;
     }
+    // nor can a file without the values of the encrypted columns
+    let hides = encrypted && !files::is_native(&path);
+    if hides
+        && sys::message(
+            hwnd,
+            "이 파일에는 암호화한 열의 값과 그 열을 읽는 수식의 결과가 들어가지 않습니다. 값을 보존하려면 .aegis로 저장해야 합니다. 계속할까요?",
+            "암호화한 열 내보내기",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+    {
+        return false;
+    }
+    let partial = partial || hides;
     let pkg_mode = if !with(|a| a.smoke).unwrap_or(true)
         && matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "xlsx" | "xlsm")
     {

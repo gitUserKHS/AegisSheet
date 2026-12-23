@@ -21,7 +21,7 @@
 use crate::date::IsoDate;
 use crate::history::AuditMeta;
 use crate::value::{col_name, CellCoord, StrongType, Value};
-use crate::workbook::{ColumnSchema, Sheet, Workbook};
+use crate::workbook::{ColumnSchema, SecretResults, Sheet, Workbook};
 use crate::{Decimal128, Unit};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1043,7 +1043,7 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
 
 /// Names in the first used row of a sheet whose columns still have their default letters, with
 /// the row they are in. An encrypted column whose title is hidden keeps its letter.
-fn header_row(sh: &Sheet) -> Option<(u64, Vec<String>)> {
+fn header_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>)> {
     let cols = table_columns(sh);
     if cols.iter().all(|c| c.encrypted) || cols.iter().enumerate().any(|(i, c)| !c.encrypted && c.name != col_name(i as u32)) {
         return None;
@@ -1052,7 +1052,7 @@ fn header_row(sh: &Sheet) -> Option<(u64, Vec<String>)> {
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
     for (c, cs) in cols.iter().enumerate() {
         match sh.value(CellCoord::new(row, c as u32)) {
-            _ if sh.is_encrypted_cell(CellCoord::new(row, c as u32)) => names.push(cs.name.clone()),
+            _ if sh.is_encrypted_cell(CellCoord::new(row, c as u32)) || secret.has(sh, CellCoord::new(row, c as u32)) => names.push(cs.name.clone()),
             Value::Text(t) if !t.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(t.trim())) => names.push(t.trim().to_string()),
             _ => return None,
         }
@@ -1065,23 +1065,25 @@ struct Table {
     rows: Vec<Vec<Value>>,
 }
 
-fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, headers: bool, scanned: &mut u64) -> Result<Table, String> {
+fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, secret: &SecretResults, headers: bool, scanned: &mut u64) -> Result<Table, String> {
     if !sheet_allowed(name, opts) {
         return Err(format!("Access denied to sheet: {name}"));
     }
     let sh = wb.sheet(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
     let mut cols = table_columns(sh);
-    let header = if headers { header_row(sh) } else { None };
+    let header = if headers { header_row(sh, secret) } else { None };
+    let results = secret.columns(sh);
     if let Some((_, names)) = &header {
         cols.iter_mut().zip(names).for_each(|(c, n)| c.name = n.clone());
     }
     let alias = if alias.is_empty() { sh.name.clone() } else { alias.to_string() };
     let schema = cols
         .iter()
-        .map(|c| Field {
+        .enumerate()
+        .map(|(i, c)| Field {
             alias: alias.clone(),
             sheet: sh.name.clone(),
-            meta: SqlColumn { name: c.name.clone(), ty: c.ty, unit: c.unit.clone(), encrypted: c.encrypted },
+            meta: SqlColumn { name: c.name.clone(), ty: c.ty, unit: c.unit.clone(), encrypted: c.encrypted || results.contains(&(i as u32)) },
         })
         .collect();
     let mut row_ids: Vec<u64> = sh.cells.keys().map(|a| a.row).chain(sh.ghosts.keys().map(|a| a.row)).chain(sh.blobs.keys().map(|a| a.row)).collect();
@@ -1097,7 +1099,7 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, headers
             .enumerate()
             .map(|(c, cs)| {
                 let at = CellCoord::new(r, c as u32);
-                let v = if cs.encrypted && opts.mask_encrypted && titles[c] != Some(r) {
+                let v = if (cs.encrypted && opts.mask_encrypted && titles[c] != Some(r)) || secret.has(sh, at) {
                     if sh.blob(at).is_some() || !sh.value(at).is_empty() {
                         Value::text(REDACTED)
                     } else {
@@ -1189,14 +1191,15 @@ fn cond_columns<'c>(c: &'c mut Cond, out: &mut Vec<&'c mut ColRef>) {
 
 /// Runs a query.
 pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult, String> {
-    match run(wb, sql, opts, false) {
+    let secret = if opts.mask_encrypted { wb.secret_results() } else { SecretResults::default() };
+    match run(wb, sql, opts, &secret, false) {
         // the names may be those of a header row typed above the data
-        Err(e) if e.starts_with("Unknown SQL column reference") => run(wb, sql, opts, true).map_err(|_| e),
+        Err(e) if e.starts_with("Unknown SQL column reference") => run(wb, sql, opts, &secret, true).map_err(|_| e),
         r => r,
     }
 }
 
-fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, headers: bool) -> Result<SqlResult, String> {
+fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, headers: bool) -> Result<SqlResult, String> {
     let t0 = Instant::now();
     let mut q = Parser { toks: tokenize(sql)?, pos: 0, nesting: 0, terms: 0, allow_agg: false, hidden: Vec::new() }.parse()?;
     let mut res = SqlResult::default();
@@ -1205,9 +1208,9 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, headers: bool) -> Result<Sql
         return Err("SELECT * cannot be combined with aggregates/GROUP BY".into());
     }
 
-    let mut table = load_table(wb, &q.from, &q.from_alias, opts, headers, &mut res.rows_scanned)?;
+    let mut table = load_table(wb, &q.from, &q.from_alias, opts, secret, headers, &mut res.rows_scanned)?;
     for j in &q.joins {
-        let rhs = load_table(wb, &j.sheet, &j.alias, opts, headers, &mut res.rows_scanned)?;
+        let rhs = load_table(wb, &j.sheet, &j.alias, opts, secret, headers, &mut res.rows_scanned)?;
         let (lk, rk) = match resolve(&table.schema, &j.lkey) {
             Ok(l) => (l, resolve(&rhs.schema, &j.rkey)?),
             Err(_) => (resolve(&table.schema, &j.rkey)?, resolve(&rhs.schema, &j.lkey)?),
@@ -1625,6 +1628,16 @@ mod tests {
         let r = execute(&wb, "SELECT Price FROM Sheet1", &masked).unwrap();
         assert_eq!(r.rows[0][0].display(), REDACTED);
         assert_eq!(r.rows[3][0], Value::Empty);
+
+        // a formula over the column says as much as the column
+        wb.set_a1("Sheet1", "F1", "=D1").unwrap();
+        wb.recalc();
+        let shown = wb.value_a1("Sheet1", "F1").display();
+        assert_eq!(execute(&wb, "SELECT F FROM Sheet1", &o).unwrap().rows[0][0].display(), shown);
+        assert_eq!(execute(&wb, "SELECT F FROM Sheet1", &masked).unwrap().rows[0][0].display(), REDACTED);
+        for q in ["SELECT SUM(F) FROM Sheet1", "SELECT Region FROM Sheet1 WHERE F > 1"] {
+            assert!(execute(&wb, q, &masked).unwrap_err().contains("encrypted"), "{q}");
+        }
     }
 
     #[test]

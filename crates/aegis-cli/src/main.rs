@@ -692,9 +692,12 @@ fn save_any(wb: &Workbook, ks: &KeyStore, path: &Path, o: &Opts) -> Result<Strin
         }
         "csv" => {
             let sheet = o.get("sheet").map(str::to_string).or_else(|| wb.sheets().first().map(|s| s.name.clone())).ok_or("the workbook has no sheets")?;
-            let text = csv::export(wb, &sheet, true, true)?;
+            let decrypted = o.get("include-decrypted").is_some();
+            let text = csv::export_with(wb, &sheet, true, true, decrypted)?;
             aegis_security::fs::atomic_write(path, text.as_bytes(), None)?;
-            Ok(format!("wrote {} (sheet {sheet})\n", path.display()))
+            let hides = !decrypted && wb.sheet(&sheet).is_some_and(|s| s.columns.iter().any(|c| c.encrypted) || !wb.secret_results().columns(s).is_empty());
+            let note = if hides { "note: encrypted columns and the results of formulas that read them were written as ****\n" } else { "" };
+            Ok(format!("{note}wrote {} (sheet {sheet})\n", path.display()))
         }
         e => Err(format!("cannot write '.{e}' files (use .aegis, .xlsx, .xlsm or .csv)")),
     }

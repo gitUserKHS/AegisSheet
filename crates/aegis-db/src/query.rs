@@ -39,9 +39,10 @@ pub fn referenced_sheets(wb: &Workbook, sql_or_name: &str) -> Result<Vec<String>
 fn refuse_encrypted_predicates(wb: &Workbook, sql: &str) -> Result<(), String> {
     let tokens = compat::tokenize(sql)?;
     let mut secret = Vec::new();
+    let results = wb.secret_results();
     for sheet in wb.sheets() {
         if tokens.iter().filter_map(compat::Token::name).any(|n| n.eq_ignore_ascii_case(&sheet.name)) {
-            for c in engine::table_layout(sheet, None).columns.iter().filter(|c| c.encrypted) {
+            for c in engine::table_layout(sheet, None, &results).columns.iter().filter(|c| c.encrypted) {
                 secret.push(c.name.clone());
                 secret.extend(sheet.column(c.col).map(|s| s.name.clone()));
             }

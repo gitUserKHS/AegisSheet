@@ -9,7 +9,7 @@ use crate::schema::{DbSchema, TableDef};
 use aegis_core::formula::numfmt::format_pattern;
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
 use aegis_core::workbook::{Sheet, Workbook};
-use aegis_core::{Decimal128, StrongType};
+use aegis_core::{Decimal128, SecretResults, StrongType};
 use rusqlite::functions::{Aggregate, Context, FunctionFlags, WindowAggregate};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
@@ -72,12 +72,16 @@ fn err(e: rusqlite::Error) -> String {
     }
 }
 
-/// How a sheet's columns are named and where its records begin.
-pub fn table_layout(sheet: &Sheet, def: Option<&TableDef>) -> EngineTable {
+/// How a sheet's columns are named and where its records begin. Columns with results of formulas
+/// that read encrypted columns (`secret`) count as encrypted.
+pub fn table_layout(sheet: &Sheet, def: Option<&TableDef>, secret: &SecretResults) -> EngineTable {
     let (rows, used_cols) = sheet.used_size();
     let cols = used_cols.max(def.map_or(0, |d| d.columns.len() as u32)).min(1000);
-    let header: Vec<Value> =
-        (0..cols).map(|c| CellCoord::new(0, c)).map(|at| if sheet.is_encrypted_cell(at) { Value::Empty } else { sheet.value(at) }).collect();
+    let header: Vec<Value> = (0..cols)
+        .map(|c| CellCoord::new(0, c))
+        .map(|at| if sheet.is_encrypted_cell(at) || secret.has(sheet, at) { Value::Empty } else { sheet.value(at) })
+        .collect();
+    let results = secret.columns(sheet);
     let schema_name = |c: u32| sheet.column(c).map(|s| s.name.clone()).filter(|n| !n.is_empty() && *n != col_name(c));
     let named = (0..cols).any(|c| schema_name(c).is_some());
     let text_header = rows > 0 && header.iter().all(|v| v.is_empty() || matches!(v, Value::Text(_))) && header.iter().any(|v| !v.is_empty());
@@ -102,7 +106,7 @@ pub fn table_layout(sheet: &Sheet, def: Option<&TableDef>) -> EngineTable {
             }
             let declared = def.and_then(|d| d.columns.iter().find(|x| x.name.eq_ignore_ascii_case(&name))).map(|x| x.ty);
             let ty = declared.unwrap_or_else(|| sheet.column(c).map_or(StrongType::Any, |s| s.ty));
-            EngineColumn { name, col: c, ty, encrypted: sheet.is_encrypted(c) }
+            EngineColumn { name, col: c, ty, encrypted: sheet.is_encrypted(c) || results.contains(&c) }
         })
         .collect::<Vec<_>>();
     let has_encrypted = columns.iter().any(|c| c.encrypted);
@@ -558,8 +562,8 @@ impl Engine {
     }
 
     /// Loads one sheet. Encrypted cells are `****` for queries and absent for writes.
-    pub fn load_sheet(&mut self, sheet: &Sheet, def: Option<&TableDef>, for_write: bool) -> Result<(), String> {
-        let mut layout = table_layout(sheet, def);
+    pub fn load_sheet(&mut self, sheet: &Sheet, def: Option<&TableDef>, secret: &SecretResults, for_write: bool) -> Result<(), String> {
+        let mut layout = table_layout(sheet, def, secret);
         if for_write {
             // only the declared columns of a DB table can be written
             layout.columns.retain(|c| !c.encrypted && def.is_none_or(|d| d.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name))));
@@ -769,13 +773,14 @@ pub fn load_for(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool) ->
     let mut pending = compat::mentioned_names(sql)?;
     let mut seen = HashSet::new();
     let mut views = Vec::new();
+    let secret = wb.secret_results();
     while let Some(name) = pending.pop() {
         if !seen.insert(name.to_lowercase()) {
             continue;
         }
         if let Some(sheet) = wb.sheets().iter().find(|s| s.name.eq_ignore_ascii_case(&name)) {
             if !engine.tables.iter().any(|t| t.name == sheet.name) {
-                engine.load_sheet(sheet, schema.table(&sheet.name), for_write)?;
+                engine.load_sheet(sheet, schema.table(&sheet.name), &secret, for_write)?;
             }
         } else if let Some(query) = schema.query(&name) {
             pending.extend(compat::mentioned_names(&query.sql)?);

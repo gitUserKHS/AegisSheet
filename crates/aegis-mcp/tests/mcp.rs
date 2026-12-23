@@ -139,6 +139,31 @@ fn encrypted_columns_never_leak() {
     }
 }
 
+/// The desktop app hands an agent a locked copy, so results of formulas say nothing either.
+#[test]
+fn formula_results_of_encrypted_columns_never_leak() {
+    if !aegis_security::sys::available() {
+        return;
+    }
+    let mut wb = book();
+    let mut ks = KeyStore::new();
+    ks.create_key("pii", "long passphrase", aegis_security::keystore::MIN_KDF_ITERATIONS).unwrap();
+    ks.encrypt_column(&mut wb, "Sheet1", 1, "pii").unwrap();
+    wb.set_a1("Sheet1", "E2", "=B2").unwrap();
+    wb.recalc();
+    let mut gk = Gatekeeper::new(ks.locked_copy(&wb).unwrap(), KeyStore::new());
+    let tok = CapabilityToken::default();
+    let mut shown = gk.read_range(&tok, "Sheet1", 0, 0, 5, 5).0.dump();
+    shown += &gk.get_schema(&tok, None).0.dump();
+    shown += &gk.query_sql(&tok, "SELECT * FROM Sheet1").0.dump();
+    for a in ["C2", "D1", "E2"] {
+        shown += &gk.debug_formula(&tok, "Sheet1", CellCoord::from_a1(a).unwrap()).0.dump();
+        shown += &gk.inspect_formula_lineage(&tok, "Sheet1", CellCoord::from_a1(a).unwrap(), 6).0.dump();
+    }
+    shown += &gk.simulate_proposal(&tok, "", &[patch("Sheet1", "F9", "=C2+E2")], "").0.dump();
+    assert!(shown.contains("****") && !shown.contains("100") && !shown.contains("150") && !shown.contains("200"), "{shown}");
+}
+
 /// A token limited to one sheet must not read another one through an address made from text.
 #[test]
 fn indirect_stays_inside_the_scope() {

@@ -162,8 +162,14 @@ pub fn is_native(path: &Path) -> bool {
 
 /// Imported JSON lines have no writer. A multi-sheet book must not
 /// overwrite its original CSV with whichever sheet happens to be active.
-pub fn can_save_in_place(path: &Path, multiple: bool) -> bool {
-    matches!(ext(path).as_str(), "aegis" | "xlsx" | "xlsm") || (is_csv(path) && !multiple)
+///
+/// `encrypted`: a file that cannot hold encrypted columns would lose their values.
+pub fn can_save_in_place(path: &Path, multiple: bool, encrypted: bool) -> bool {
+    is_native(path) || (!encrypted && (matches!(ext(path).as_str(), "xlsx" | "xlsm") || (is_csv(path) && !multiple)))
+}
+
+pub fn has_encrypted(wb: &Workbook) -> bool {
+    wb.sheets().iter().any(|s| s.columns.iter().any(|c| c.encrypted))
 }
 
 /// Saves by extension; `sheet` is the sheet a CSV gets. Returns a short note.
@@ -202,11 +208,14 @@ mod tests {
 
     #[test]
     fn save_target_preserves_other_sheets() {
-        assert!(can_save_in_place(Path::new("one.CSV"), false));
-        assert!(!can_save_in_place(Path::new("two.csv"), true));
-        assert!(!can_save_in_place(Path::new("data.jsonl"), false));
-        assert!(can_save_in_place(Path::new("two.aegis"), true));
-        assert!(can_save_in_place(Path::new("two.xlsx"), true));
+        assert!(can_save_in_place(Path::new("one.CSV"), false, false));
+        assert!(!can_save_in_place(Path::new("two.csv"), true, false));
+        assert!(!can_save_in_place(Path::new("data.jsonl"), false, false));
+        assert!(can_save_in_place(Path::new("two.aegis"), true, false));
+        assert!(can_save_in_place(Path::new("two.xlsx"), true, false));
+        // the values of an encrypted column are kept by .aegis only
+        assert!(can_save_in_place(Path::new("two.aegis"), true, true));
+        assert!(!can_save_in_place(Path::new("two.xlsx"), true, true) && !can_save_in_place(Path::new("one.csv"), false, true));
     }
 
     #[test]

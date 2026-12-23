@@ -6,7 +6,7 @@ use crate::run::{groups, key_of, varlist, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, pad_left, pad_right};
 use aegis_core::value::{CellCoord, Value};
-use aegis_core::workbook::Sheet;
+use aegis_core::workbook::{SecretResults, Sheet};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The sheet area the data was read from.
@@ -34,7 +34,9 @@ fn parse_range(text: &str) -> Option<(u64, u32, u64, u32)> {
     Some((a.row.min(b.row), a.col.min(b.col), a.row.max(b.row), a.col.max(b.col)))
 }
 
-fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec<String>), String> {
+/// The data, where it came from and the columns left out: the encrypted ones, and those with
+/// results of formulas that read encrypted columns (`secret`).
+fn read_area(sheet: &Sheet, range: Option<&str>, secret: &SecretResults) -> Result<(Dataset, Source, Vec<String>), String> {
     let (top, left, rows, cols) = match range {
         Some(text) => {
             let (r0, c0, r1, c1) = parse_range(text).ok_or_else(|| format!("invalid cell range {text}"))?;
@@ -53,7 +55,8 @@ fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec
     if rows.saturating_mul(u64::from(cols)) > 5_000_000 || rows > MAX_OBS as u64 + 1 {
         return Err("the sheet is too large to load".into());
     }
-    let skip: Vec<bool> = (0..cols).map(|c| sheet.is_encrypted(left + c)).collect();
+    let results = secret.columns(sheet);
+    let skip: Vec<bool> = (0..cols).map(|c| sheet.is_encrypted(left + c) || results.contains(&(left + c))).collect();
     let mut values = Vec::with_capacity(((rows + 1) * u64::from(cols)) as usize);
     if let Some(names) = &names {
         values.extend(names.iter().map(|n| Value::text(n.clone())));
@@ -78,7 +81,7 @@ fn read_area(sheet: &Sheet, range: Option<&str>) -> Result<(Dataset, Source, Vec
 pub fn load_sheet(ctx: &mut Ctx, name: &str, range: Option<&str>) -> Result<(), String> {
     let wb = ctx.wb.ok_or("no workbook is open")?;
     let sheet = wb.sheet(name).ok_or_else(|| format!("no sheet '{name}'"))?;
-    let (data, source, hidden) = read_area(sheet, range)?;
+    let (data, source, hidden) = read_area(sheet, range, &wb.secret_results())?;
     if !hidden.is_empty() {
         ctx.print(&format!("(encrypted column(s) {} not loaded)", hidden.join(", ")));
     }
@@ -107,8 +110,8 @@ fn read_source(ctx: &mut Ctx, name: &str) -> Result<(Dataset, Option<Source>), S
         Some((s, r)) => (s.trim_matches('\''), Some(r)),
         None => (name.as_str(), None),
     };
-    if let Some(s) = ctx.wb.and_then(|w| w.sheet(sheet)) {
-        let (data, source, hidden) = read_area(s, range)?;
+    if let Some((w, s)) = ctx.wb.and_then(|w| Some((w, w.sheet(sheet)?))) {
+        let (data, source, hidden) = read_area(s, range, &w.secret_results())?;
         if !hidden.is_empty() {
             ctx.print(&format!("(encrypted column(s) {} not loaded)", hidden.join(", ")));
         }
@@ -232,7 +235,7 @@ pub fn import(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
                 Some(name) => book.sheet(&script::unquote(name)).ok_or_else(|| format!("{file} has no sheet {name}"))?,
                 None => book.sheets().first().ok_or("the workbook has no sheets")?,
             };
-            read_area(sheet, None)?.0
+            read_area(sheet, None, &book.secret_results())?.0
         }
         other => return Err(format!("import {other} is not supported (use delimited or excel)")),
     };
@@ -311,7 +314,7 @@ fn same(old: &Value, new: &Value) -> bool {
 fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     let source = ctx.s.source.clone().ok_or("the data did not come from a sheet: give a name, e.g. save results.dta")?;
     if source.encrypted {
-        return Err("the source sheet has encrypted columns, so rows cannot be written back; use: save NewSheetName".into());
+        return Err("the source sheet has encrypted columns or results of them, so rows cannot be written back; use: save NewSheetName".into());
     }
     let wb = ctx.wb.ok_or("no workbook is open")?;
     let sheet = wb.sheet(&source.sheet).ok_or_else(|| format!("sheet {} no longer exists", source.sheet))?;

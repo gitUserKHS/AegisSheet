@@ -92,6 +92,21 @@ pub fn sealed_text(v: &Value, ty: StrongType) -> String {
     }
 }
 
+/// Shows `****` in the cells whose column is encrypted with a key that `of` picks.
+fn hide(wb: &mut Workbook, of: &dyn Fn(&str) -> bool) {
+    for sheet in wb.sheets_mut() {
+        let hidden: Vec<CellCoord> =
+            sheet.blobs().filter(|(at, _)| sheet.column(at.col).is_some_and(|c| c.encrypted && of(&c.key_id))).map(|(at, _)| *at).collect();
+        for at in hidden {
+            // a title that was typed over is a value like the others
+            if sheet.is_encrypted_cell(at) && sheet.column(at.col).and_then(|c| c.title_cell()).is_some_and(|(row, _)| row == at.row) {
+                sheet.column_mut(at.col).set_title_cell(None);
+            }
+            sheet.put_locked(at);
+        }
+    }
+}
+
 /// Which cell of a column stays readable when the column is encrypted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleRow {
@@ -266,20 +281,26 @@ impl KeyStore {
         if self.is_unlocked(key_id) {
             self.seal(wb)?;
         }
-        for sheet in wb.sheets_mut() {
-            let hidden: Vec<CellCoord> =
-                sheet.blobs().filter(|(at, _)| sheet.column(at.col).is_some_and(|c| c.encrypted && c.key_id == key_id)).map(|(at, _)| *at).collect();
-            for at in hidden {
-                // a title that was typed over is a value like the others
-                if sheet.is_encrypted_cell(at) && sheet.column(at.col).and_then(|c| c.title_cell()).is_some_and(|(row, _)| row == at.row) {
-                    sheet.column_mut(at.col).set_title_cell(None);
-                }
-                sheet.put_locked(at);
-            }
-        }
+        hide(wb, &|id| id == key_id);
         wb.set_key_unlocked(key_id, false);
         self.keys.remove(key_id);
         Ok(())
+    }
+
+    /// The workbook as someone without the passphrase sees it, results of formulas included: what
+    /// an AI agent gets. `reveal` turns it back.
+    pub fn locked_copy(&self, wb: &Workbook) -> Result<Workbook, String> {
+        let mut copy = wb.clone();
+        if self.keys.is_empty() {
+            return Ok(copy);
+        }
+        self.seal(&mut copy)?;
+        hide(&mut copy, &|_| true);
+        for key_id in self.keys.keys() {
+            copy.set_key_unlocked(key_id, false);
+        }
+        copy.recalc();
+        Ok(copy)
     }
 
     /// `encrypt_column_titled` with a clear title kept readable; returns the number of values.

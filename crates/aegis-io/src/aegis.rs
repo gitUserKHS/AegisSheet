@@ -327,6 +327,7 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
         }
     }
     wb.recalc();
+    wb.drop_saved_secrets();
     for sh in wb.sheets() {
         for (_, c) in sh.cells() {
             if c.cached_preserved && !c.missing_functions.is_empty() {
@@ -421,6 +422,8 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         .collect();
     root.set("key_metadata", Json::Arr(km));
 
+    // a formula over an encrypted column is saved without its result, which is calculated again
+    let secret = wb.secret_results();
     let mut sheets = Vec::new();
     for sh in wb.sheets() {
         let mut o = Json::obj();
@@ -462,6 +465,9 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                 slot.blobs.push(Json::Arr(vec![row, s(&to_hex(&blob.nonce)), s(&to_hex(&blob.ct)), s(&to_hex(&blob.tag))]));
             } else if cell.input.starts_with('=') && cell.input.len() > 1 {
                 slot.formulas.push(Json::Arr(vec![row.clone(), s(&cell.input)]));
+                if secret.has(sh, *at) {
+                    continue;
+                }
                 if let Some(arr) = &cell.spill {
                     if arr.rows * arr.cols > 1 {
                         let items: Vec<Json> = arr.data.iter().map(|v| encode_cached_cell(v, StrongType::Any, None)).collect();

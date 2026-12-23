@@ -10,7 +10,7 @@ use aegis_core::formula::rewrite::translate;
 use aegis_core::pivot::{PivotOp, PivotTable};
 use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, ScaleEnds, ScalePoint};
 use aegis_core::value::{col_name, format_roundtrip};
-use aegis_core::{CellCoord, Sheet, Value, Workbook};
+use aegis_core::{CellCoord, SecretResults, Sheet, Value, Workbook};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const RELS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -954,10 +954,11 @@ pub(crate) struct PivotParts {
 
 impl PivotParts {
     /// Adds the parts of one pivot table; returns the relationship its output sheet needs.
-    pub(crate) fn add(&mut self, wb: &Workbook, p: &PivotTable) -> Result<String, String> {
+    pub(crate) fn add(&mut self, wb: &Workbook, p: &PivotTable, secret: &SecretResults) -> Result<String, String> {
         let src = wb.sheet(&p.source_sheet).ok_or_else(|| format!("pivot '{}': source sheet '{}' is missing", p.name, p.source_sheet))?;
         let (a, b) = (p.source.start(), p.source.end());
-        if (a.col..=b.col).any(|c| src.is_encrypted(c)) {
+        // the file would hold a copy of every source cell
+        if (a.col..=b.col).any(|c| src.is_encrypted(c)) || secret.any_in(src, a, b) {
             return Err(format!("pivot '{}' reads an encrypted column and was written as values", p.name));
         }
         if p.names_as_titles {

@@ -5,7 +5,7 @@ use crate::import::{assemble, column, text_input, Imported, Link, Source};
 use crate::schema::{check_integrity, load_schema, FkAction, SavedQuery, TableDef};
 use aegis_core::changes::MAX_CHANGE_CELLS;
 use aegis_core::value::{format_roundtrip, parse_typed, CellCoord, Value};
-use aegis_core::{StrongType, Workbook};
+use aegis_core::{SecretResults, StrongType, Workbook};
 use rusqlite::limits::Limit;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OpenFlags};
@@ -219,9 +219,11 @@ fn write_database(wb: &Workbook, path: &Path) -> Result<Vec<String>, String> {
     let broken: HashSet<String> = check_integrity(wb, None).violations.into_iter().map(|v| v.table.to_lowercase()).collect();
     let tx = c.transaction().map_err(fail)?;
     let mut written = Vec::new();
+    let secret = wb.secret_results();
     for (name, def) in export_tables(wb) {
         let Some(sheet) = wb.sheet(&name) else { continue };
-        let layout = engine::table_layout(sheet, def.as_ref());
+        // single results are hidden below, so that the rest of their column is kept
+        let layout = engine::table_layout(sheet, def.as_ref(), &SecretResults::default());
         if layout.columns.is_empty() {
             continue;
         }
@@ -269,14 +271,24 @@ fn write_database(wb: &Workbook, path: &Path) -> Result<Vec<String>, String> {
         }
         tx.execute_batch(&format!("CREATE TABLE {} ({})", quote(&name), parts.join(", "))).map_err(fail)?;
         let marks = vec!["?"; layout.columns.len()].join(", ");
+        let mut masked = 0u64;
         let mut insert = tx.prepare(&format!("INSERT INTO {} VALUES ({marks})", quote(&name))).map_err(fail)?;
         for r in layout.first_row..sheet.used_size().0 {
-            let values: Vec<Value> = layout.columns.iter().map(|col| sheet.value(CellCoord::new(r, col.col))).collect();
+            let mut values: Vec<Value> = layout.columns.iter().map(|col| sheet.value(CellCoord::new(r, col.col))).collect();
             if values.iter().all(Value::is_empty) {
                 continue;
             }
+            for (v, col) in values.iter_mut().zip(&layout.columns).filter(|(v, _)| !v.is_empty()) {
+                if secret.has(sheet, CellCoord::new(r, col.col)) {
+                    *v = Value::text("****");
+                    masked += 1;
+                }
+            }
             let bound = values.iter().zip(&layout.columns).map(|(v, col)| if col.encrypted && !v.is_empty() { Sql::Text("****".into()) } else { sql_value(v) });
             insert.execute(rusqlite::params_from_iter(bound)).map_err(|e| format!("{name} row {}: {e}", r + 1))?;
+        }
+        if masked > 0 {
+            notes.push(format!("{name}: {masked} formula result(s) that come from encrypted columns were written as ****"));
         }
         written.push(name);
     }

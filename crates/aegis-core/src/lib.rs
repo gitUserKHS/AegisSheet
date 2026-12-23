@@ -40,4 +40,4 @@ pub use date::IsoDate;
 pub use decimal::Decimal128;
 pub use unit::Unit;
 pub use value::{Array, CellCoord, ErrorCode, StrongType, Value};
-pub use workbook::{ColumnSchema, DefinedName, EncryptedBlob, Sheet, Workbook, LOCKED_TEXT};
+pub use workbook::{ColumnSchema, DefinedName, EncryptedBlob, SecretResults, Sheet, Workbook, LOCKED_TEXT};

@@ -706,7 +706,7 @@ fn send(hwnd: isize, msg: u32) -> bool {
 }
 
 fn start_live(hwnd: HWND) -> Result<String, String> {
-    let wb = with(|a| a.view.wb.clone()).ok_or("the window is busy")?;
+    let wb = with(|a| a.ks.locked_copy(&a.view.wb)).ok_or("the window is busy")??;
     let slot: Arc<Mutex<Option<Workbook>>> = Arc::new(Mutex::new(None));
     let mut gk = Gatekeeper::new(wb, KeyStore::new());
     gk.auto_apply = false;
@@ -759,20 +759,20 @@ pub fn stop_live() {
     LIVE.with(|l| l.borrow_mut().take());
 }
 
-/// WM_LIVE_PULL: the window's workbook for the pipe. 1 when handed over.
+/// WM_LIVE_PULL: the window's workbook for the pipe, with every key locked. 1 when handed over.
 pub fn on_pull() -> LRESULT {
     let Some(slot) = LIVE.with(|l| l.borrow().as_ref().map(|l| l.slot.clone())) else { return LRESULT(0) };
     match with(|a| {
         if a.mode != super::Mode::Ready {
             a.commit();
         }
-        a.view.wb.clone()
+        a.ks.locked_copy(&a.view.wb)
     }) {
-        Some(wb) => {
+        Some(Ok(wb)) => {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(wb);
             LRESULT(1)
         }
-        None => LRESULT(0),
+        _ => LRESULT(0),
     }
 }
 
@@ -783,6 +783,10 @@ pub fn on_push() -> LRESULT {
     let taken = with(move |a| {
         let r = a.view.change_layout("AI agent", |w| {
             *w = wb;
+            // it left with its keys locked
+            if a.ks.reveal(w)? > 0 {
+                w.recalc();
+            }
             Ok(())
         });
         a.view.touch();
