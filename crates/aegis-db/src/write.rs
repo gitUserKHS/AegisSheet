@@ -43,6 +43,15 @@ fn write_text(v: &Sql, ty: StrongType) -> Result<String, String> {
     })
 }
 
+/// What a write stores in a column. Yes/No fields of Access are never empty: Null is stored as No.
+fn field_text(table: &TableDef, column: &engine::EngineColumn, v: &Sql) -> Result<String, String> {
+    let yes_no = || table.columns.iter().any(|c| c.ty == StrongType::Bool && c.name.eq_ignore_ascii_case(&column.name));
+    if *v == Sql::Null && yes_no() {
+        return Ok("FALSE".into());
+    }
+    write_text(v, column.ty)
+}
+
 struct Planner<'a> {
     wb: &'a Workbook,
     schema: &'a DbSchema,
@@ -236,7 +245,7 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
             Some(new) if new != old => {
                 for ((column, was), now) in layout.columns.iter().zip(old).zip(new) {
                     if was != now {
-                        plan.put(&table.sheet, CellCoord::new(row, column.col), &write_text(now, column.ty)?)?;
+                        plan.put(&table.sheet, CellCoord::new(row, column.col), &field_text(table, column, now)?)?;
                     }
                 }
                 updated.push(row);
@@ -277,8 +286,9 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
                 _ => None,
             };
             let v = given.as_ref().unwrap_or(v);
-            if *v != Sql::Null {
-                plan.put(&table.sheet, CellCoord::new(next, column.col), &write_text(v, column.ty)?)?;
+            let text = field_text(table, column, v)?;
+            if !text.is_empty() {
+                plan.put(&table.sheet, CellCoord::new(next, column.col), &text)?;
             }
         }
         next += 1;

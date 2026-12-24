@@ -18,6 +18,7 @@
 //! Zero-trust: ZIP bomb / zip-slip pre-check, bounded DEFLATE, DOCTYPE/ENTITY rejection.
 
 use crate::xlsx_extra::{self, PivotParts, SCHEMA_HEADER};
+use crate::xlsx_fx;
 use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
 use crate::zip::{self, Entry};
@@ -809,6 +810,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut pending_pivots: Vec<(String, xlsx_extra::RawPivot)> = Vec::new();
     // tables of the file (name, sheet, cells): pivot tables may read them by name
     let mut tables: Vec<(String, String, aegis_core::present::Area)> = Vec::new();
+    let mut converted: Vec<xlsx_fx::Saved> = Vec::new();
     let mut pending_charts: Vec<(String, xlsx_extra::RawChart)> = Vec::new();
     for (k, (name, part)) in sheets.iter().enumerate() {
         let Some(text) = x.text(part)? else {
@@ -1058,6 +1060,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     match (formula.filter(|_| opts.keep_formulas), value) {
                         (Some(f), cached) => {
                             let text = format!("={}", formula_from_ooxml(f.trim()));
+                            if let Some(result) = cached.as_ref().and_then(Value::as_f64).filter(|_| text.to_ascii_uppercase().contains("CONVERT_FX")) {
+                                converted.push(xlsx_fx::Saved { sheet: sname.clone(), at, result });
+                            }
                             if !sh.put_formula_cached(at, &text, cached.unwrap_or(Value::Empty)) {
                                 rep.formulas_as_values += 1;
                                 if rep.formulas_as_values <= 20 {
@@ -1176,7 +1181,24 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         wb.extras.retain(|(k, _)| k != WORKBOOK_LOCK);
         wb.extras.push((WORKBOOK_LOCK.into(), o.dump()));
     }
+    let mut own_parts: Vec<&String> = x.parts.keys().filter(|k| k.starts_with("customxml/item") && !k.contains("props")).collect();
+    own_parts.sort();
+    for part in own_parts {
+        if let Some(rates) = x.text(part).ok().flatten().and_then(|t| xlsx_fx::from_xml(&t)) {
+            wb.fx = rates;
+            break;
+        }
+    }
     wb.recalc();
+    if wb.fx.is_empty() && !converted.is_empty() {
+        let (found, lost) = xlsx_fx::recover(&mut wb, &converted);
+        if found > 0 {
+            rep.warnings.push(format!("the file has no exchange rates: {found} were worked out from the saved results of CONVERT_FX"));
+        }
+        if lost > 0 {
+            rep.warnings.push(format!("the file has no exchange rates: {lost} cell(s) with CONVERT_FX need them (Data > Exchange rates)"));
+        }
+    }
     let known = |s: &str| name_map.get(s).or_else(|| name_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(s)).map(|(_, v)| v)).cloned();
     for (own, raw) in pending_charts {
         let (chart, notes) = raw.resolve(&wb, &own, &known);
@@ -1751,6 +1773,10 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     if vba.is_some() {
         wb_rels.push_str(r#"<Relationship Id="vbaProject" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>"#);
     }
+    let rates_xml = (!wb.fx.is_empty()).then(|| xlsx_fx::to_xml(&wb.fx));
+    if rates_xml.is_some() {
+        wb_rels.push_str(xlsx_fx::RELATIONSHIP);
+    }
     wb_rels.push_str("</Relationships>");
 
     let mut sst_xml = format!(
@@ -1812,6 +1838,9 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     }
     if let Some(v) = &vba {
         entries.push(("xl/vbaProject.bin", v));
+    }
+    if let Some(rates) = &rates_xml {
+        entries.push((xlsx_fx::PART, rates.as_bytes()));
     }
     Ok((zip::pack(&entries, &[])?, rep))
 }

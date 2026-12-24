@@ -12,7 +12,7 @@ use crate::run::{key_of, numlist, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, fixed, num, pad_left, pad_right, render};
 use aegis_core::value::Value;
-use aegis_econ::engine::arima_ml;
+use aegis_econ::engine::{arima_ml, diff};
 use aegis_stem::linalg::Matrix;
 use aegis_stem::special;
 use std::collections::{HashMap, HashSet};
@@ -193,6 +193,139 @@ impl Estimate {
 
 // ---- panel declarations -------------------------------------------------------------------------
 
+/// The number of periods in `delta(2)`, `delta((7*24))` or `delta(3 months)`.
+fn delta_option(ctx: &mut Ctx, c: &Command, time: Option<&str>) -> Result<i64, String> {
+    let Some(text) = c.option("delta", 5).map(str::trim) else { return Ok(1) };
+    let (kind, own) = period_of(ctx, time.ok_or("delta() needs a time variable")?)?;
+    let split = text.rfind([' ', ')']).map_or(text.find(|ch: char| ch.is_alphabetic()).unwrap_or(text.len()), |i| i + 1);
+    let (number, unit) = if text[split..].trim().chars().all(char::is_alphabetic) { text.split_at(split) } else { (text, "") };
+    let unit = unit.trim().to_lowercase();
+    let size = match (unit.as_str(), kind) {
+        ("", _) => 1.0,
+        (u, 'c') => match u {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1e3,
+            "m" | "min" | "mins" | "minute" | "minutes" => 6e4,
+            "h" | "hour" | "hours" => 3.6e6,
+            "day" | "days" => crate::dates::DAY_MS,
+            "week" | "weeks" => 7.0 * crate::dates::DAY_MS,
+            _ => return Err(format!("unknown unit in delta(): {u}")),
+        },
+        (u, _) if u.trim_end_matches('s') == own => 1.0,
+        (u, _) => return Err(format!("delta() is counted in {own}s here, not in {u}")),
+    };
+    let (ex, slots) = ctx.compile(number.trim())?;
+    let mut rng = ctx.s.rng.clone();
+    let value = crate::expr::Env::new(&ctx.s.data, None, &mut rng, slots).eval(&ex)?.num()? * size;
+    if !(1.0..=1e15).contains(&value) || value.fract() != 0.0 {
+        return Err("delta() must be a positive whole number of periods".into());
+    }
+    Ok(value as i64)
+}
+
+/// The letter of the time format of a variable (`m` for `%tm`) and what one step of it is called.
+fn period_of(ctx: &Ctx, time: &str) -> Result<(char, &'static str), String> {
+    let v = &ctx.s.data.vars[ctx.s.data.index_of(time)?];
+    let format = v.format.trim_start_matches(['%', '-']);
+    let kind = if format.starts_with('d') { 'd' } else { format.strip_prefix('t').and_then(|f| f.chars().next()).unwrap_or(' ') };
+    Ok(match kind {
+        'd' => ('d', "day"),
+        'w' => ('w', "week"),
+        'm' => ('m', "month"),
+        'q' => ('q', "quarter"),
+        'h' => ('h', "half-year"),
+        'y' => ('y', "year"),
+        'c' | 'C' => ('c', "millisecond"),
+        _ => (' ', "unit"),
+    })
+}
+
+/// The lines `tsset` and `xtset` say about the time variable.
+fn time_lines(ctx: &Ctx, time: &str) -> Result<String, String> {
+    let index = ctx.time_index()?.ok_or("time variable not set")?;
+    let Some((lo, hi)) = index.span() else { return Ok(format!("Time variable: {time}")) };
+    let format = &ctx.s.data.vars[ctx.s.data.index_of(time)?].format;
+    let shown = |t: i64| crate::dates::text(t as f64, format).unwrap_or_else(|| t.to_string());
+    let gaps = match index.gaps(0..ctx.s.data.n) {
+        0 => "",
+        1 => ", but with a gap",
+        _ => ", but with gaps",
+    };
+    let (n, unit) = (ctx.s.delta, period_of(ctx, time)?.1);
+    Ok(format!("Time variable: {time}, {} to {}{gaps}\n        Delta: {n} {unit}{}", shown(lo), shown(hi), if n == 1 { "" } else { "s" }))
+}
+
+/// Observations put in their places in time.
+pub(crate) struct Series {
+    /// one value for each period; NaN where nothing was observed
+    pub y: Vec<f64>,
+    /// the observation of each period
+    pub rows: Vec<Option<usize>>,
+    /// stretches of missing periods between the first and the last value
+    pub gaps: usize,
+}
+
+/// The values of an expression over the time variable, or in the order of the data without `tsset`.
+pub(crate) fn series_in_time(ctx: &mut Ctx, c: &Command, expression: &str, command: &str) -> Result<Series, String> {
+    const LONGEST: i64 = 200_000;
+    let mut rows = ctx.selection(c)?;
+    let mut places: Vec<usize> = (0..rows.len()).collect();
+    if let Some(time) = ctx.s.time.clone() {
+        let t = ctx.s.data.vars[ctx.s.data.index_of(&time)?].data.clone();
+        let Column::Num(t) = t else { return Err("the time variable must be numeric".into()) };
+        rows.retain(|&i| !t[i].is_nan());
+        rows.sort_by(|&a, &b| t[a].total_cmp(&t[b]));
+        if let Some(panel) = &ctx.s.panel {
+            let panel = ctx.s.data.index_of(panel)?;
+            if rows.iter().any(|&i| ctx.s.data.vars[panel].data.compare(rows[0], i).is_ne()) {
+                return Err(format!("{command} works on one time series: restrict with if to one panel"));
+            }
+        }
+        // also checks that times are whole numbers and none comes twice
+        ctx.time_index()?;
+        let first = rows.first().map_or(0.0, |&i| t[i]);
+        let period = |i: usize| ((t[i] - first) / ctx.s.delta as f64) as i64;
+        if rows.last().is_some_and(|&i| period(i) >= LONGEST) {
+            return Err(format!("the observations are too far apart in {time}: say how many periods lie between them, e.g. tsset {time}, delta(#)"));
+        }
+        places = rows.iter().map(|&i| period(i) as usize).collect();
+    }
+    let values = evaluate_rows(ctx, expression, &rows)?;
+    let mut out = Series { y: vec![f64::NAN; places.last().map_or(0, |p| p + 1)], rows: Vec::new(), gaps: 0 };
+    out.rows = vec![None; out.y.len()];
+    for ((&row, &place), v) in rows.iter().zip(&places).zip(values) {
+        out.y[place] = v.num()?;
+        out.rows[place] = Some(row);
+    }
+    let first = out.y.iter().position(|v| !v.is_nan()).unwrap_or(out.y.len());
+    out.y.drain(..first);
+    out.rows.drain(..first);
+    while out.y.last().is_some_and(|v| v.is_nan()) {
+        out.y.pop();
+        out.rows.pop();
+    }
+    out.gaps = out.y.windows(2).filter(|w| w[0].is_nan() && !w[1].is_nan()).count();
+    if out.gaps > 0 && !out.y.windows(2).any(|w| !w[0].is_nan() && !w[1].is_nan()) {
+        return Err(no_neighbours(ctx)?);
+    }
+    Ok(out)
+}
+
+fn no_neighbours(ctx: &Ctx) -> Result<String, String> {
+    let Some(time) = ctx.s.time.clone() else { return Err("no two observations in a row have a value".into()) };
+    let mut text = format!("no two observations are {} {} apart in {time}, so there are no lags to use", ctx.s.delta, period_of(ctx, &time)?.1);
+    if period_of(ctx, &time)?.0 == 'd' {
+        text.push_str(&format!("; for monthly data: generate m = mofd({time}), format m %tm, tsset m"));
+    }
+    Ok(text)
+}
+
+/// Says that periods are missing: lags are counted in time, not from one observation to the next.
+pub(crate) fn note_gaps(ctx: &mut Ctx, gaps: usize) {
+    if gaps > 0 {
+        ctx.print(&format!("(note: the series has {gaps} gap{}; lags are counted in time across missing periods)", if gaps == 1 { "" } else { "s" }));
+    }
+}
+
 pub fn xtset(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("delta", 5)])?;
     let words: Vec<&str> = c.body.split_whitespace().collect();
@@ -206,25 +339,33 @@ pub fn xtset(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         Some(t) => Some(ctx.s.data.vars[ctx.s.data.index_of(t)?].name.clone()),
         None => None,
     };
-    ctx.s.panel = Some(panel.clone());
-    ctx.s.time = time.clone();
-    ctx.time_index()?;
-    ctx.print(&format!("Panel variable: {panel}{}", time.map_or(String::new(), |t| format!("\nTime variable: {t}"))));
+    let delta = delta_option(ctx, c, time.as_deref())?;
+    declare(ctx, Some(panel.clone()), time.clone(), delta)?;
+    let lines = time.map_or(Ok(String::new()), |t| time_lines(ctx, &t).map(|l| format!("\n{l}")))?;
+    ctx.print(&format!("Panel variable: {panel}{lines}"));
     Ok(())
+}
+
+/// Keeps the earlier declaration when the new one does not fit the data.
+fn declare(ctx: &mut Ctx, panel: Option<String>, time: Option<String>, delta: i64) -> Result<(), String> {
+    let new = (panel, time, delta);
+    let old = (std::mem::replace(&mut ctx.s.panel, new.0), std::mem::replace(&mut ctx.s.time, new.1), std::mem::replace(&mut ctx.s.delta, new.2));
+    ctx.time_index().map(|_| ()).inspect_err(|_| (ctx.s.panel, ctx.s.time, ctx.s.delta) = old)
 }
 
 pub fn tsset(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("delta", 5), ("daily", 5), ("monthly", 1), ("yearly", 1), ("quarterly", 1)])?;
     let words: Vec<&str> = c.body.split_whitespace().collect();
     if words.len() == 2 {
-        return xtset(ctx, &Command { options: Vec::new(), ..c.clone() });
+        let options = c.options.iter().filter(|o| o.0.starts_with("delta")).cloned().collect();
+        return xtset(ctx, &Command { options, ..c.clone() });
     }
     let name = words.first().ok_or("tsset timevar")?;
     let time = ctx.s.data.vars[ctx.s.data.index_of(name)?].name.clone();
-    ctx.s.panel = None;
-    ctx.s.time = Some(time.clone());
-    ctx.time_index()?;
-    ctx.print(&format!("Time variable: {time}"));
+    let delta = delta_option(ctx, c, Some(&time))?;
+    declare(ctx, None, Some(time.clone()), delta)?;
+    let lines = time_lines(ctx, &time)?;
+    ctx.print(&lines);
     Ok(())
 }
 
@@ -1819,28 +1960,13 @@ pub fn arima(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     if p > 20 || q > 20 || d > 3 {
         return Err("the model order is too large".into());
     }
-    let mut rows = ctx.selection(c)?;
-    if let Some(time) = &ctx.s.time {
-        let t = ctx.s.data.index_of(time)?;
-        rows.sort_by(|&a, &b| ctx.s.data.vars[t].data.compare(a, b));
-        if let Some(panel) = &ctx.s.panel {
-            let panel = ctx.s.data.index_of(panel)?;
-            if rows.iter().any(|&i| ctx.s.data.vars[panel].data.compare(rows[0], i).is_ne()) {
-                return Err("arima works on one time series: restrict with if to one panel".into());
-            }
-        }
-    }
-    let mut y = Vec::new();
-    let mut used = Vec::new();
-    for (&row, v) in rows.iter().zip(evaluate_rows(ctx, &depvar, &rows)?) {
-        let v = v.num()?;
-        if !v.is_nan() {
-            y.push(v);
-            used.push(row);
-        }
-    }
+    let series = series_in_time(ctx, c, &depvar, "arima")?;
     let constant = !c.has("noconstant", 4);
-    let fit = arima_ml(&y, p, d, q, constant)?;
+    let fit = arima_ml(&series.y, p, d, q, constant)?;
+    // the periods whose difference is known
+    let known = diff(&series.y, d, 1)?;
+    let used: Vec<usize> = known.iter().enumerate().filter(|(_, v)| !v.is_nan()).filter_map(|(i, _)| series.rows[i + d]).collect();
+    note_gaps(ctx, series.gaps);
     let named = |name: String| Term { name, factors: vec![Factor::Outside] };
     let mut terms = Vec::new();
     if constant {

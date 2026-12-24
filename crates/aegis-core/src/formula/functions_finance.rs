@@ -51,7 +51,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
 
 fn day(v: &[Value], i: usize) -> Result<IsoDate, ErrorCode> {
     match v.get(i).ok_or(ErrorCode::Value)? {
-        Value::Text(t) => IsoDate::parse_loose(t).ok_or(ErrorCode::Value),
+        Value::Text(t) => super::functions::read_date(t).ok_or(ErrorCode::Value),
         x => to_date(x),
     }
     .map(|d| d.date_only())

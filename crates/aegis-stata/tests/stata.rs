@@ -643,3 +643,53 @@ fn esttab_takes_the_models_of_eststo() {
     assert_eq!(models("quietly reg y x\nestimates store a\neststo: quietly reg x y\nesttab _all"), 2);
     assert_eq!(models("quietly reg y x\nestimates store a\neststo: quietly reg x y\neststo clear\nesttab a"), 1);
 }
+
+/// Month 5 is missing. The likelihoods were worked out from the covariance matrix of the observed
+/// months, the tests from the regressions whose lags exist (scipy, numpy).
+#[test]
+fn missing_periods_are_not_closed_up() {
+    let monthly =
+        ["1,86.823", "2,94.063", "3,120.971", "4,108.729", "6,88.166", "7,138.827", "8,105.548", "9,116.695", "10,140.755", "11,100.125", "12,132.818"];
+    let (wb, s) = book(&[&["t,y"], &monthly[..]].concat());
+    let near = |code: &str, names: &[&str], want: &[f64]| {
+        for (a, b) in values(&wb, &s, code, names).iter().zip(want) {
+            assert!((a - b).abs() < 2e-5 * b.abs().max(1.0), "{code}: {a} != {b}");
+        }
+    };
+    let arima = |order: &str, want: &[f64]| near(&format!("tsset t\narima y, {order}"), &["e(N)", "e(ll)", "_b[_cons]", "e(sigma)"], want);
+    arima("ar(1)", &[11.0, -47.103089, 113.23392, 17.2672]);
+    arima("ma(1)", &[11.0, -47.311669, 113.02382, 17.71859]);
+    arima("ar(1/2)", &[11.0, -47.070385, 113.02720, 17.22947]);
+    arima("arima(1,0,1)", &[11.0, -47.091073, 113.17217, 17.25578]);
+    arima("arima(1,1,0)", &[9.0, -40.264296, 4.97932, 19.71094]);
+    near("tsset t\narima y, ar(1)\ncount if e(sample)", &["_b[ar.L1]", "r(N)"], &[-0.39569, 11.0]);
+    near("tsset t\narima y, arima(1,1,0)\ncount if e(sample)", &["r(N)"], &[9.0]);
+    near("tsset t\ndfuller y", &["r(Zt)", "r(N)"], &[-4.332912, 9.0]);
+    near("tsset t\ndfuller y, trend", &["r(Zt)", "r(N)"], &[-5.612452, 9.0]);
+    let out = run(&wb, &s, "tsset t\narima y, ar(1)\nnewey y t, lag(1)\ndfuller y");
+    assert!(out.contains("t, 1 to 12, but with a gap") && out.contains("Delta: 1 unit"), "{out}");
+    assert_eq!(out.matches("the series has 1 gap;").count(), 3, "{out}");
+
+    // an empty month is the same as a month that is not there, in any order of the rows
+    let mut rows = vec!["t,y", "5,"];
+    rows.extend(monthly.iter().rev());
+    let (wb2, s2) = book(&rows);
+    let one = values(&wb2, &s2, "tsset t\narima y, ar(1)", &["e(ll)", "e(N)"]);
+    assert!((one[0] + 47.103089).abs() < 1e-5 && one[1] == 11.0, "{one:?}");
+}
+
+#[test]
+fn delta_says_how_far_apart_observations_are() {
+    let (wb, s) = book(&["t,q,y", "10,40,3", "12,41,5", "14,42,4", "16,43,8", "18,44,6", "20,45,9", "22,46,7", "24,47,12", "26,48,8", "28,49,11"]);
+    let plain = values(&wb, &s, "gen n = _n\ntsset n\narima y, ar(1)", &["e(ll)", "_b[ar.L1]"]);
+    for by in ["2", "(1+1)", "2 units"] {
+        let two = values(&wb, &s, &format!("tsset t, delta({by})\narima y, ar(1)\ncount if L.y < ."), &["e(ll)", "_b[ar.L1]", "r(N)"]);
+        assert!((two[0] - plain[0]).abs() < 1e-9 && (two[1] - plain[1]).abs() < 1e-9 && two[2] == 9.0, "{by}: {two:?} {plain:?}");
+    }
+    let out = run(&wb, &s, "format q %tq\ntsset q, delta(1 quarter)");
+    assert!(out.contains("q, 1970q1 to 1972q2") && out.contains("Delta: 1 quarter"), "{out}");
+    let error = |code: &str| Session::new().run(code, Some(&wb), &s, FileAccess::None).error.expect(code).to_string();
+    assert!(error("tsset t\narima y, ar(1)").contains("no two observations"));
+    assert!(error("tsset t, delta(3)").contains("delta()"));
+    assert!(error("tsset q, delta(0)").contains("delta()") && error("format q %tq\ntsset q, delta(3 months)").contains("quarters"));
+}

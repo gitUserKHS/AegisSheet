@@ -6,6 +6,7 @@
 
 use crate::compat::{self, Translated};
 use crate::schema::{DbSchema, TableDef};
+use crate::secret::Secrets;
 use aegis_core::formula::numfmt::format_pattern;
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
 use aegis_core::workbook::{Sheet, Workbook};
@@ -543,6 +544,8 @@ pub struct Engine {
     pub tables: Vec<EngineTable>,
     /// lower-case names of the columns that hold dates
     dates: HashSet<String>,
+    /// what `DSum` and the like may not calculate with
+    secrets: Secrets,
     cells: u64,
 }
 
@@ -560,7 +563,7 @@ impl Engine {
             conn.set_limit(limit, value).map_err(err)?;
         }
         register_functions(&conn).map_err(err)?;
-        Ok(Engine { conn, tables: Vec::new(), dates: HashSet::new(), cells: 0 })
+        Ok(Engine { conn, tables: Vec::new(), dates: HashSet::new(), secrets: Secrets::default(), cells: 0 })
     }
 
     fn charge(&mut self, rows: u64, cols: usize) -> Result<(), String> {
@@ -725,16 +728,11 @@ impl Engine {
         let name = texts[1].trim();
         let name = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name).replace('`', "``");
         let condition = texts.get(2).map(|c| c.trim()).filter(|c| !c.is_empty());
-        if let Some(c) = condition {
-            for used in compat::tokenize(c)?.iter().filter_map(compat::Token::name) {
-                if self.tables.iter().any(|t| t.columns.iter().any(|x| x.encrypted && x.name.eq_ignore_ascii_case(&used))) {
-                    return Err(format!("Security policy forbids predicates on encrypted column: {used}"));
-                }
-            }
-        }
         let what = if aggregate.is_empty() { format!("TOP 1 {}", texts[0]) } else { format!("{aggregate}({})", texts[0]) };
         let filter = condition.map_or_else(String::new, |c| format!(" WHERE {c}"));
-        let found = self.query(&self.translate(&format!("SELECT {what} FROM `{name}`{filter}"))?, &[])?;
+        let sql = format!("SELECT {what} FROM `{name}`{filter}");
+        self.secrets.check(&sql)?;
+        let found = self.query(&self.translate(&sql)?, &[])?;
         Ok(found.rows.first().and_then(|r| r.first()).map_or(Sql::Null, |v| query_input(v, "")))
     }
 
@@ -863,7 +861,9 @@ fn load_nested(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, dep
         if depth == 3 {
             return Err("DLookup and the other D functions are nested too deeply".into());
         }
-        engine.attach_domains(load_nested(wb, schema, sql, for_write, depth + 1)?)?;
+        let mut source = load_nested(wb, schema, sql, for_write, depth + 1)?;
+        source.secrets = Secrets::collect(wb, schema, sql)?.0;
+        engine.attach_domains(source)?;
     }
     // inner queries first
     for query in views.iter().rev() {

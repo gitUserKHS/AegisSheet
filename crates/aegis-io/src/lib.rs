@@ -11,6 +11,7 @@ pub use aegis_core::json;
 pub mod jsonl;
 pub mod xlsx;
 mod xlsx_extra;
+mod xlsx_fx;
 mod xlsx_style;
 pub mod xml;
 pub mod zip;

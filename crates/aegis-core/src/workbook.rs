@@ -357,10 +357,51 @@ impl Sheet {
         Value::Empty
     }
 
-    /// True when a row has only text and the row below it does not.
+    /// True when a row has only text and the row below it does not, or when it names years over
+    /// amounts (`구분 | 2024 | 2025`).
     pub fn looks_like_titles(&self, row: u64, c0: u32, c1: u32) -> bool {
         let text = |r: u64, c: u32| matches!(self.value(CellCoord::new(r, c)), Value::Text(_) | Value::Empty);
-        (c0..=c1).all(|c| text(row, c)) && (c0..=c1).any(|c| !text(row + 1, c))
+        if (c0..=c1).all(|c| text(row, c)) {
+            return (c0..=c1).any(|c| !text(row + 1, c));
+        }
+        self.has_year_titles(row, c0, c1)
+    }
+
+    /// The year a title cell names as a number.
+    pub(crate) fn year_title(&self, at: CellCoord) -> Option<i64> {
+        match self.value(at) {
+            v @ (Value::Int(_, None) | Value::Decimal(_, None) | Value::Double(_, None)) => {
+                v.as_f64().filter(|y| y.fract() == 0.0 && (1900.0..=2100.0).contains(y)).map(|y| y as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Text beside years that count up or down one by one (or any years in bold over plain cells),
+    /// over columns that hold something other than years.
+    fn has_year_titles(&self, row: u64, c0: u32, c1: u32) -> bool {
+        const LOOK_AT: u64 = 50;
+        let mut years: Vec<(u32, i64)> = Vec::new();
+        let mut texts = 0;
+        for c in c0..=c1 {
+            let at = CellCoord::new(row, c);
+            match (self.year_title(at), self.value(at)) {
+                (Some(y), _) if !years.iter().any(|(_, k)| *k == y) => years.push((c, y)),
+                (None, Value::Text(_)) => texts += 1,
+                (None, Value::Empty) => texts += usize::from(c == c0),
+                _ => return false,
+            }
+        }
+        let step = |d: i64| years.len() > 1 && years.windows(2).all(|w| w[1].1 - w[0].1 == d);
+        let bold = |r: u64, c: u32| self.look.styles.get(CellCoord::new(r, c)).is_some_and(|s| s.bold);
+        let stands_out = || years.iter().all(|&(c, _)| bold(row, c) && !bold(row + 1, c));
+        if years.is_empty() || texts == 0 || !(step(1) || step(-1) || stands_out()) {
+            return false;
+        }
+        years.iter().all(|&(c, _)| {
+            let mut below = (row + 1..=row + LOOK_AT).map(|r| CellCoord::new(r, c)).filter(|at| !self.value(*at).is_empty()).peekable();
+            below.peek().is_none() || below.any(|at| self.year_title(at).is_none())
+        }) && years.iter().any(|&(c, _)| (row + 1..=row + LOOK_AT).any(|r| !self.value(CellCoord::new(r, c)).is_empty()))
     }
 
     /// (rows, cols) of the used area including spills.

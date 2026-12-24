@@ -8,7 +8,6 @@ use super::math as special;
 use super::numfmt;
 use super::parser::{parse_formula, Expr};
 use super::rewrite;
-use crate::date::IsoDate;
 use crate::present::{CellStyle, HAlign};
 use crate::value::{col_name, parse_input, CellCoord, ErrorCode, Value};
 
@@ -440,7 +439,7 @@ fn scalar(name: &str, v: &[Value]) -> R {
         }
         "DATESTRING" => {
             let d = match &v[0] {
-                Value::Text(t) => Value::Date(IsoDate::parse_loose(t).ok_or(ErrorCode::Value)?),
+                Value::Text(t) => Value::Date(super::functions::read_date(t).ok_or(ErrorCode::Value)?),
                 x => {
                     to_number(x)?;
                     x.clone()

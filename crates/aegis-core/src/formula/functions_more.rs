@@ -1215,7 +1215,7 @@ fn iso_week(d: IsoDate) -> i64 {
 
 fn dates(name: &str, v: &[Value]) -> R {
     let d = |i: usize| match &v[i] {
-        Value::Text(t) => IsoDate::parse_loose(t).ok_or(ErrorCode::Value),
+        Value::Text(t) => super::functions::read_date(t).ok_or(ErrorCode::Value),
         x => to_date(x),
     };
     match name {

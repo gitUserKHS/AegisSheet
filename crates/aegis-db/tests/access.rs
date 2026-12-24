@@ -684,3 +684,91 @@ fn auto_numbers_go_on_from_the_largest() {
     let given = aegis_db::plan_write(&wb, "INSERT INTO people (id, pay) VALUES (20, 1), (NULL, 2)", &[]).unwrap();
     assert_eq!(given.overlay[&("people".to_string(), CellCoord::from_a1("A7").unwrap())].raw_input, "21");
 }
+
+/// As the Access engine stores them: left out, given as Null, and set to Null.
+#[test]
+fn yes_no_fields_are_never_empty() {
+    let mut wb = people();
+    approve(&mut wb, "INSERT INTO people (dept, pay) VALUES ('N', 1)");
+    approve(&mut wb, "INSERT INTO people (dept, 재직) VALUES ('N', NULL), ('N', TRUE)");
+    approve(&mut wb, "INSERT INTO people (dept, pay) SELECT 'N', pay FROM people WHERE id=1");
+    approve(&mut wb, "UPDATE people SET 재직=NULL WHERE id=2");
+    assert_eq!(
+        query(&wb, "SELECT id, 재직 FROM people WHERE id=2 OR dept='N' ORDER BY id"),
+        [["2", "FALSE"], ["8", "FALSE"], ["9", "FALSE"], ["10", "TRUE"], ["11", "FALSE"]]
+    );
+    assert_eq!(query(&wb, "SELECT COUNT(*) FROM people WHERE NOT 재직"), [["5"]]);
+    assert_eq!(query(&wb, "SELECT 재직, COUNT(*) FROM people GROUP BY 재직"), [["TRUE", "3"], ["FALSE", "5"]]);
+    // a default of the table still counts, and an empty number stays empty
+    let mut schema = load_schema(&wb);
+    schema.tables[0].columns[2].default_value = "TRUE".into();
+    aegis_db::save_schema(&mut wb, &schema);
+    approve(&mut wb, "INSERT INTO people (dept) VALUES ('M')");
+    assert_eq!(query(&wb, "SELECT 재직, pay FROM people WHERE dept='M'"), [["TRUE", ""]]);
+}
+
+#[test]
+fn nothing_is_calculated_from_encrypted_columns() {
+    let mut wb = people();
+    let mut schema = load_schema(&wb);
+    for (name, sql) in [
+        ("Plain", "SELECT id, dept, pay AS amount FROM people"),
+        ("Chain", "SELECT id, amount AS money FROM Plain"),
+        ("Total", "SELECT dept, SUM(pay) AS total FROM people GROUP BY dept"),
+    ] {
+        schema.queries.push(aegis_db::SavedQuery { name: name.into(), sql: sql.into(), description: String::new() });
+    }
+    aegis_db::save_schema(&mut wb, &schema);
+    wb.add_sheet("bonus").unwrap();
+    for (a, t) in [("A1", "id"), ("B1", "pay"), ("A2", "1"), ("B2", "5"), ("A3", "2"), ("B3", "6")] {
+        wb.set_a1("bonus", a, t).unwrap();
+    }
+    wb.recalc();
+    assert_eq!(query(&wb, "SELECT SUM(money) FROM Chain"), [["650"]]);
+    wb.sheet_mut("people").unwrap().column_mut(3).encrypted = true;
+    for sql in [
+        "SELECT SUM(pay) FROM people",
+        "SELECT dept, Avg(p.pay) FROM people AS p GROUP BY dept",
+        "SELECT MAX(pay) FROM people",
+        "SELECT pay*1 FROM people",
+        "SELECT 1+[pay] AS x FROM people",
+        "SELECT IIf(id>1, pay, 0) FROM people",
+        "SELECT pay & '' FROM people",
+        "SELECT COUNT(DISTINCT pay) FROM people",
+        "SELECT * FROM (SELECT SUM(pay) AS s FROM people)",
+        "SELECT (SELECT SUM(pay) FROM people) FROM bonus",
+        "SELECT id FROM people WHERE id IN (SELECT id FROM bonus) AND pay > 1",
+        "SELECT p.id FROM people p INNER JOIN bonus b ON p.pay = b.pay",
+        "SELECT id, pay AS money FROM people ORDER BY money",
+        "SELECT SUM(amount) FROM Plain",
+        "SELECT SUM(money) FROM Chain",
+        "SELECT * FROM Total",
+        "Total",
+        "TRANSFORM SUM(pay) SELECT dept FROM people GROUP BY dept PIVOT id",
+        r#"SELECT DSum("pay*1","people")"#,
+        r#"SELECT DAvg("amount","Plain")"#,
+        r#"SELECT DLookup("id","people","pay=100")"#,
+        "SELECT id FROM people UNION SELECT SUM(pay) FROM people",
+    ] {
+        let e = run_query(&wb, sql, &[]).map(|r| grid(&r)).unwrap_err();
+        assert!(e.contains("encrypted column"), "{sql}: {e}");
+    }
+    // showing the mask and counting are fine, and so is a column of another table with the same name
+    for (sql, first) in [
+        ("SELECT pay FROM people", vec!["****"]),
+        ("SELECT TOP 1 pay, id FROM people ORDER BY id", vec!["****", "1"]),
+        ("SELECT DISTINCT dept, pay AS p FROM people ORDER BY dept", vec!["D1", "****"]),
+        ("SELECT COUNT(pay), COUNT(*) FROM people", vec!["4", "4"]),
+        ("SELECT * FROM Chain ORDER BY id", vec!["1", "****"]),
+        ("SELECT SUM(b.pay) FROM people AS p INNER JOIN bonus AS b ON p.id = b.id", vec!["11"]),
+        ("SELECT SUM(pay) FROM bonus", vec!["11"]),
+        (r#"SELECT DCount("pay","people"), DLookup("pay","people","id=1"), DSum("pay","bonus")"#, vec!["4", "****", "11"]),
+        (r#"SELECT "pay" & id FROM people WHERE id=1"#, vec!["pay1"]),
+    ] {
+        assert_eq!(query(&wb, sql)[0], first, "{sql}");
+    }
+    // a table that is called like its secret column
+    wb.rename_sheet("people", "pay").unwrap();
+    assert_eq!(query(&wb, "SELECT pay.id, pay.pay FROM pay WHERE pay.id = 1"), [["1", "****"]]);
+    assert!(run_query(&wb, "SELECT pay.id FROM pay ORDER BY pay.pay", &[]).is_err());
+}

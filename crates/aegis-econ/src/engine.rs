@@ -678,27 +678,28 @@ fn adf_approx_p(stat: f64, trend: TrendSpec, t: f64) -> f64 {
     0.5
 }
 
+/// NaN stands for a period without an observation: regressions that would need it are left out.
 fn adf_fit(y: &[f64], lags: usize, trend: TrendSpec) -> Result<(f64, f64, usize), String> {
     let n = y.len();
-    if n <= lags + 5 {
+    if y.iter().filter(|v| !v.is_nan()).count() <= lags + 5 {
         return Err("series too short for ADF test with requested lag order".into());
     }
     let dy: Vec<f64> = (1..n).map(|i| y[i] - y[i - 1]).collect();
     // Observation indices t = lags+1 .. n-1 => dy index = t-1 = lags .. n-2
-    let start = lags;
-    let m = dy.len() - start;
+    let used: Vec<usize> = (lags..dy.len()).filter(|&idx| !y[idx].is_nan() && (0..=lags).all(|l| !dy[idx - l].is_nan())).collect();
+    let m = used.len();
     let mut y_reg = Vec::with_capacity(m);
     let mut cols: Vec<Vec<f64>> = Vec::new();
     // Column 0 is ALWAYS y_{t-1} (gamma coefficient)
     let mut y_lag1 = Vec::with_capacity(m);
-    for idx in start..dy.len() {
+    for &idx in &used {
         y_reg.push(dy[idx]);
         y_lag1.push(y[idx]); // dy[idx] = y[idx+1] - y[idx], so level lag is y[idx]
     }
     cols.push(y_lag1);
     for l in 1..=lags {
         let mut c = Vec::with_capacity(m);
-        for idx in start..dy.len() {
+        for &idx in &used {
             c.push(dy[idx - l]);
         }
         cols.push(c);
@@ -707,7 +708,7 @@ fn adf_fit(y: &[f64], lags: usize, trend: TrendSpec) -> Result<(f64, f64, usize)
         cols.push(vec![1.0; m]);
     }
     if trend == TrendSpec::ConstantTrend {
-        cols.push((1..=m).map(|i| i as f64).collect());
+        cols.push(used.iter().map(|&idx| (idx - lags + 1) as f64).collect());
     }
     let k = cols.len();
     if m <= k + 1 {
@@ -731,9 +732,10 @@ fn adf_fit(y: &[f64], lags: usize, trend: TrendSpec) -> Result<(f64, f64, usize)
     Ok((tau, aic, m))
 }
 
-/// Augmented Dickey–Fuller unit-root test (`lags = None` selects optimal lag via AIC).
+/// Augmented Dickey–Fuller unit-root test (`lags = None` selects optimal lag via AIC). NaN marks a
+/// period without an observation.
 pub fn adf_test(y: &[f64], lags: Option<usize>, trend: TrendSpec) -> Result<AdfResult, String> {
-    let n = y.len();
+    let n = y.iter().filter(|v| !v.is_nan()).count();
     if n < 8 {
         return Err("ADF test requires at least 8 observations".into());
     }
@@ -1175,7 +1177,8 @@ fn roots_outside(c: &[f64]) -> bool {
 }
 
 /// One-step prediction errors of an ARMA process and their variances in units of sigma^2, from the
-/// Kalman filter started at the stationary distribution.
+/// Kalman filter started at the stationary distribution. A NaN is a period without an observation: the
+/// state moves on by one step and there is no error for it.
 fn arma_innovations(z: &[f64], ar: &[f64], ma: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
     let negative: Vec<f64> = ma.iter().map(|m| -m).collect();
     if !roots_outside(ar) || !roots_outside(&negative) {
@@ -1221,19 +1224,31 @@ fn arma_innovations(z: &[f64], ar: &[f64], ma: &[f64]) -> Option<(Vec<f64>, Vec<
     if p.iter().any(|x| !x.is_finite()) || power.iter().any(|x| x.abs() > 1e-6) {
         return None;
     }
+    let stationary = p.clone();
+    // nothing is known any more after a long stretch without observations
+    let mut forgotten = false;
     let mut a = vec![0.0; r];
     let mut gain = vec![0.0; r];
     let (mut errors, mut variances) = (Vec::with_capacity(z.len()), Vec::with_capacity(z.len()));
     let mut steady = 0;
     for &x in z {
+        let missing = x.is_nan();
+        if missing && forgotten {
+            continue;
+        }
         let f = p[0];
-        let v = x - a[0];
-        errors.push(v);
-        variances.push(f);
+        let v = if missing { 0.0 } else { x - a[0] };
+        if !missing {
+            errors.push(v);
+            variances.push(f);
+        }
         let next = |m: &[f64], i: usize, step: usize, at: usize| phi(i) * m[at] + if i + 1 < r { m[(i + 1) * step + at] } else { 0.0 };
+        if missing {
+            steady = 0;
+        }
         if steady < 3 {
             for i in 0..r {
-                gain[i] = (phi(i) * p[0] + if i + 1 < r { p[(i + 1) * r] } else { 0.0 }) / f;
+                gain[i] = if missing { 0.0 } else { (phi(i) * p[0] + if i + 1 < r { p[(i + 1) * r] } else { 0.0 }) / f };
             }
             // T P T' + R R' - K K' F
             let tp: Vec<f64> = (0..r * r).map(|ij| next(&p, ij / r, r, ij % r)).collect();
@@ -1243,31 +1258,34 @@ fn arma_innovations(z: &[f64], ar: &[f64], ma: &[f64]) -> Option<(Vec<f64>, Vec<
                     p[i * r + j] = tpt + load(i) * load(j) - gain[i] * gain[j] * f;
                 }
             }
-            steady = if (p[0] - f).abs() < 1e-14 && (f - 1.0).abs() < 1e-12 { steady + 1 } else { 0 };
+            steady = if !missing && (p[0] - f).abs() < 1e-14 && (f - 1.0).abs() < 1e-12 { steady + 1 } else { 0 };
         }
         let first = a[0];
         for i in 0..r {
             a[i] = phi(i) * first + if i + 1 < r { a[i + 1] } else { 0.0 } + gain[i] * v;
         }
+        forgotten = missing && a.iter().all(|x| x.abs() < 1e-17) && p.iter().zip(&stationary).all(|(x, y)| (x - y).abs() < 1e-16 * (1.0 + y.abs()));
     }
     (variances.iter().all(|f| *f > 0.0) && errors.iter().all(|v| v.is_finite())).then_some((errors, variances))
 }
 
 /// Fits ARIMA(p, d, q) by exact (unconditional) maximum likelihood, the default of Stata's `arima`.
+/// NaN marks a period without an observation.
 pub fn arima_ml(y: &[f64], p: usize, d: usize, q: usize, include_mean: bool) -> Result<ArimaMl, String> {
     if p > 6 || d > 2 || q > 6 {
         return Err("ARIMA orders must satisfy p <= 6, d <= 2, q <= 6".into());
     }
     let w = diff(y, d, 1)?;
-    let n = w.len();
+    let observed: Vec<f64> = w.iter().copied().filter(|v| !v.is_nan()).collect();
+    let n = observed.len();
     let m = usize::from(include_mean);
     let k = m + p + q;
     if n <= k + 1 {
         return Err(format!("series too short for ARIMA({p},{d},{q}): need more observations"));
     }
-    let mean = w.iter().sum::<f64>() / n as f64;
+    let mean = observed.iter().sum::<f64>() / n as f64;
     let center = if include_mean { mean } else { 0.0 };
-    let scale = (w.iter().map(|x| (x - center) * (x - center)).sum::<f64>() / n as f64).sqrt();
+    let scale = (observed.iter().map(|x| (x - center) * (x - center)).sum::<f64>() / n as f64).sqrt();
     if !(scale.is_finite() && scale > 1e-12 * mean.abs()) || scale == 0.0 {
         return Err("the series does not vary".into());
     }
@@ -1301,7 +1319,7 @@ pub fn arima_ml(y: &[f64], p: usize, d: usize, q: usize, include_mean: bool) -> 
     };
     // from the conditional estimates (drawn in until stationary) and from white noise
     let mut starts = vec![vec![0.0; k]];
-    if let Ok(css) = arima_fit(y, p, d, q, 0, include_mean) {
+    if let Ok(css) = arima_fit(&observed, p, 0, q, 0, include_mean) {
         let mut x: Vec<f64> = css.mean_coef.iter().map(|c| (c - center) / scale).chain(css.ar).chain(css.ma).collect();
         while !objective(&x).is_finite() && x[m..].iter().any(|v| v.abs() > 1e-3) {
             x[m..].iter_mut().for_each(|v| *v *= 0.9);

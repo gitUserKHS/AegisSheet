@@ -900,7 +900,7 @@ pub fn to_date(v: &Value) -> Result<IsoDate, ErrorCode> {
     match v {
         Value::Date(d) => Ok(*d),
         Value::Error(e) => Err(*e),
-        Value::Text(s) => IsoDate::parse_loose(s).ok_or(ErrorCode::Value),
+        Value::Text(s) => functions::read_date(s).ok_or(ErrorCode::Value),
         v => {
             let n = to_number(v)?;
             IsoDate::from_excel_serial(n).ok_or(ErrorCode::Num)

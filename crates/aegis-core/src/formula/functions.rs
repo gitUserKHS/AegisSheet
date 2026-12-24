@@ -1061,7 +1061,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 p if p.is_numeric() => Ok(text_number(&v[0].text_value()).unwrap_or(p)),
                 Value::Text(s) => match text_number(&s) {
                     Some(n) => Ok(n),
-                    None => IsoDate::parse_loose(&s)
+                    None => IsoDate::parse_typed(&s)
                         .map(|d| d.to_excel_serial())
                         .or_else(|| parse_time(&s).map(|t| t as f64 / 86_400.0))
                         .map(Value::num)
@@ -1131,7 +1131,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             ev.lift(a, &move |v| {
                 let secs = match &v[0] {
                     Value::Date(d) => d.secs.max(0) as i64,
-                    Value::Text(s) => parse_time(s).or_else(|| IsoDate::parse_loose(s).map(|d| d.secs.max(0) as i64)).ok_or(ErrorCode::Value)?,
+                    Value::Text(s) => parse_time(s).or_else(|| read_date(s).map(|d| d.secs.max(0) as i64)).ok_or(ErrorCode::Value)?,
                     other => {
                         let t = to_number(other)?;
                         if t < 0.0 {
@@ -1156,10 +1156,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }),
         "TIMEVALUE" => ev.lift(a, &|v| {
             let s = text1(&v[0])?;
-            let secs = parse_time(&s).or_else(|| IsoDate::parse(&s).map(|d| d.secs.max(0) as i64)).ok_or(ErrorCode::Value)?;
+            let secs =
+                parse_time(&s).or_else(|| IsoDate::parse(&s).or_else(|| IsoDate::parse_typed(&s)).map(|d| d.secs.max(0) as i64)).ok_or(ErrorCode::Value)?;
             num(secs as f64 / 86_400.0)
         }),
-        "DATEVALUE" => ev.lift(a, &|v| IsoDate::parse_loose(&text1(&v[0])?).map(|d| Value::Date(d.date_only())).ok_or(ErrorCode::Value)),
+        "DATEVALUE" => ev.lift(a, &|v| read_date(&text1(&v[0])?).map(|d| Value::Date(d.date_only())).ok_or(ErrorCode::Value)),
         "WEEKDAY" => ev.lift(a, &|v| {
             let d = to_date(&v[0])?;
             let t = v.get(1).map_or(Ok(1.0), to_number)? as i64;
@@ -1350,6 +1351,7 @@ fn choose_many(ev: &mut Evaluator, ks: &Array, options: &[Expr]) -> R {
 
 /// Number written the way people type it: `1,234.5`, `₩1,000`, `(500)`, `12%`, `1.5e3`.
 pub(super) fn text_number(s: &str) -> Option<Value> {
+    let s = crate::date::half_width(s);
     let mut t = s.trim();
     let mut neg = false;
     if let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
@@ -1365,6 +1367,14 @@ pub(super) fn text_number(s: &str) -> Option<Value> {
         if let Some(x) = t.strip_prefix(sign) {
             neg ^= sign == '-';
             t = x.trim_start();
+        }
+    }
+    // "1 1/2" is one and a half
+    if let Some((whole, part)) = t.split_once(' ') {
+        let n = |x: &str| x.trim().parse::<u32>().ok().filter(|_| x.trim().bytes().all(|b| b.is_ascii_digit())).map(f64::from);
+        if let Some((above, below)) = part.split_once('/') {
+            let v = n(whole)? + n(above)? / n(below).filter(|d| *d > 0.0)?;
+            return Some(Value::num(if neg { -v } else { v } / 100f64.powi(percent)));
         }
     }
     let t = t.strip_prefix(['$', '₩', '￦', '€', '£', '¥']).unwrap_or(t).trim();
@@ -1509,7 +1519,7 @@ fn unary_num(v: &Value, f: fn(f64) -> f64, keep_unit: bool) -> R {
     }
 }
 
-pub(super) fn round_fn(v: &Value, digits: i32, mode: &str) -> R {
+pub(crate) fn round_fn(v: &Value, digits: i32, mode: &str) -> R {
     if let Value::Error(e) = v {
         return Err(*e);
     }
@@ -2699,6 +2709,7 @@ fn textjoin(ev: &mut Evaluator, a: &[Expr]) -> R {
 
 /// A date, or a time of day as its share of a day, written as text.
 pub(super) fn text_date(s: &str) -> Option<Value> {
+    let s = crate::date::half_width(s);
     let clock = || {
         let up = s.trim().to_ascii_uppercase();
         let (t, half) = match (up.strip_suffix("AM"), up.strip_suffix("PM")) {
@@ -2716,10 +2727,16 @@ pub(super) fn text_date(s: &str) -> Option<Value> {
         };
         parse_time(&format!("0:{rest}")).map(|t| Value::num((h * 3600 + t) as f64 / 86_400.0))
     };
-    IsoDate::parse_loose(s).map(Value::Date).or_else(clock)
+    IsoDate::parse_typed(&s).map(Value::Date).or_else(clock)
+}
+
+/// The date a function is asked to read: also `2026.1.31`, which calculations refuse as Excel does.
+pub(super) fn read_date(s: &str) -> Option<IsoDate> {
+    IsoDate::parse_loose(s).or_else(|| IsoDate::parse_typed(s))
 }
 
 fn parse_time(s: &str) -> Option<i64> {
+    let s = crate::date::half_width(s);
     let parts: Vec<&str> = s.trim().split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return None;

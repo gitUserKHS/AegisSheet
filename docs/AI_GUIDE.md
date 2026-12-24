@@ -49,7 +49,7 @@ convergence...), `#REF!`, `#NAME?` (unknown function or name), `#DIV/0!`, `#N/A`
 | `try_formula` | evaluate any formula in an empty scratch workbook | no |
 | `get_schema` | sheets, columns, types, units, statistics, formula graph summary | no |
 | `read_range` | cell values and formulas of a block | no |
-| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only); columns by title or letter, arithmetic such as `SUM(qty*price)` | no |
+| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only); columns by title or letter (a year title is `[2024]`), arithmetic such as `SUM(qty*price)`, `ROUND`/`ABS`/`COALESCE` also around aggregates | no |
 | `get_scientific_briefing` | profile one sheet: missing %, distributions, outliers, correlations | no |
 | `inspect_dag` / `inspect_formula_lineage` | what a cell depends on and what depends on it; slow cells | no |
 | `debug_formula` | step-by-step evaluation of one formula cell | no |

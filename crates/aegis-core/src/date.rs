@@ -102,6 +102,20 @@ pub fn local_now() -> IsoDate {
     IsoDate::from_days_secs(secs.div_euclid(86_400), secs.rem_euclid(86_400))
 }
 
+/// Full-width characters as the ordinary ones, the way Excel reads them: `１２：３０` is `12:30`.
+pub fn half_width(s: &str) -> std::borrow::Cow<'_, str> {
+    let wide = |c: char| matches!(c, '\u{ff01}'..='\u{ff5e}' | '\u{3000}');
+    if !s.contains(wide) {
+        return s.into();
+    }
+    let narrow = |c: char| match c {
+        '\u{3000}' => ' ',
+        c if wide(c) => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        c => c,
+    };
+    s.chars().map(narrow).collect::<String>().into()
+}
+
 impl IsoDate {
     pub fn ymd(year: i32, month: u8, day: u8) -> IsoDate {
         IsoDate { year, month, day, secs: -1 }
@@ -211,6 +225,53 @@ impl IsoDate {
             out.secs = (h * 3600 + m * 60 + s) as i32;
         }
         Some(out)
+    }
+
+    /// A date in text the way a calculation in (Korean) Excel reads it: `2026-1-31`, `26-1-31`, `1/2`
+    /// (2 January of this year), `2026/1` (the first of the month), with an optional time. Unlike
+    /// `parse_loose` it does not take `2026.1.31`.
+    pub fn parse_typed(text: &str) -> Option<IsoDate> {
+        let half = half_width(text);
+        let t = half.trim();
+        if let Some(d) = IsoDate::parse(t).or_else(|| IsoDate::parse_loose(t)).filter(|_| !t.contains('.')) {
+            return (d.year >= 1900).then_some(d);
+        }
+        // the clock starts after the last space before the first colon
+        let (day, clock) = match t.find(':') {
+            Some(colon) => t[..colon].rfind(' ').map(|space| (&t[..space], Some(&t[space + 1..])))?,
+            None => (t, None),
+        };
+        let sep = day.chars().find(|c| matches!(c, '/' | '-'))?;
+        let mut parts = Vec::new();
+        for p in day.split(sep).map(str::trim) {
+            if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts.push((p.parse::<i32>().ok()?, p.len()));
+        }
+        let year = |(y, digits): (i32, usize)| match (digits, y) {
+            (1 | 2, 0..=29) => Some(2000 + y),
+            (1 | 2, _) => Some(1900 + y),
+            (4, 1900..) => Some(y),
+            _ => None,
+        };
+        let valid = |y: i32, m: i32, d: i32| {
+            ((1..=12).contains(&m) && d >= 1 && d <= i32::from(days_in_month(i64::from(y), m as u8))).then(|| IsoDate::ymd(y, m as u8, d as u8))
+        };
+        let mut date = match parts[..] {
+            [y, m, d] if m.1 < 3 && d.1 < 3 => valid(year(y)?, m.0, d.0),
+            [y, m] if y.1 == 4 && m.1 < 3 => valid(year(y)?, m.0, 1),
+            // month and day; day and month where only that is possible
+            [a, b] if a.1 < 3 && b.1 < 3 => {
+                let this = local_now().year;
+                valid(this, a.0, b.0).or_else(|| (a.0 > 12).then(|| valid(this, b.0, a.0)).flatten())
+            }
+            _ => None,
+        }?;
+        if let Some(clock) = clock {
+            date.secs = IsoDate::parse_loose(&format!("2000-1-1 {clock}"))?.secs;
+        }
+        Some(date)
     }
 
     /// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
@@ -337,5 +398,61 @@ mod tests {
         let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as f64 / 86_400.0;
         assert!((local_now().to_days_fraction() - utc).abs() < 0.6);
         assert_eq!(IsoDate::ymd(2026, 12, 9).iso_weekday(), 3);
+    }
+
+    /// What Excel 2016 (Korean) makes of the same texts in a calculation.
+    #[test]
+    fn typed_dates_as_in_excel() {
+        let this = local_now().year;
+        let ymd = |t: &str| IsoDate::parse_typed(t).map(|d| (d.year, d.month, d.day));
+        for (t, want) in [
+            ("26-1-31", (2026, 1, 31)),
+            ("26/1/31", (2026, 1, 31)),
+            ("2026-1-31", (2026, 1, 31)),
+            ("2026년 1월 31일", (2026, 1, 31)),
+            ("1/2/26", (2001, 2, 26)),
+            ("99-1-1", (1999, 1, 1)),
+            ("30-1-1", (1930, 1, 1)),
+            ("29-1-1", (2029, 1, 1)),
+            ("0-1-1", (2000, 1, 1)),
+            ("2026/1", (2026, 1, 1)),
+            ("1/2", (this, 1, 2)),
+            ("1 / 2", (this, 1, 2)),
+            ("13/1", (this, 1, 13)),
+            ("31-12", (this, 12, 31)),
+            ("２０２６－１－３１", (2026, 1, 31)),
+            ("１/２", (this, 1, 2)),
+        ] {
+            assert_eq!(ymd(t), Some(want), "{t}");
+        }
+        assert_eq!(IsoDate::parse_typed("26-1-31 10:30").unwrap().secs, 10 * 3600 + 30 * 60);
+        for t in [
+            "26.1.31",
+            "2026.1.31",
+            "1/32",
+            "1/31/2026",
+            "31/1/2026",
+            "2/30",
+            "1/2026",
+            "126-1-1",
+            "-1/2",
+            "1//2",
+            "2026-1-31.",
+            "1899-12-31",
+            "10000-1-1",
+            "1.2",
+            "010-1234-5678",
+            "1101-01",
+            "9:30",
+            "",
+            "-",
+            "2026-13-1",
+            "1/2 25:00",
+            "5",
+            "1-2-3-4",
+        ] {
+            assert_eq!(ymd(t), None, "{t}");
+        }
+        assert_eq!(half_width("（１，２３４．５％）　가"), "(1,234.5%) 가");
     }
 }

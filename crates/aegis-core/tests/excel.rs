@@ -2,7 +2,7 @@
 
 use aegis_core::formula::functions::NAMES;
 use aegis_core::formula::signatures::SIGNATURES;
-use aegis_core::value::CellCoord;
+use aegis_core::value::{CellCoord, Value};
 use aegis_core::workbook::Workbook;
 
 /// The displayed values of a sheet: `,` between columns, `;` between rows.
@@ -219,4 +219,47 @@ fn names_of_several_areas() {
     // a list needs references, and parentheses in a cell
     assert!(wb.set_a1(&s, "G1", "=SUM((1,2))").is_err());
     assert!(wb.set_a1(&s, "G1", "=A1,C1").is_err());
+}
+
+/// Excel 2016 (Korean) gives these for the same text in a cell.
+#[test]
+fn numbers_and_dates_in_text() {
+    let mut wb = Workbook::new();
+    let name = wb.sheets()[0].name.clone();
+    let mut calc = |formula: &str, text: &str| {
+        wb.set_a1(&name, "A1", &format!("'{text}")).unwrap();
+        wb.set_a1(&name, "B1", formula).unwrap();
+        wb.recalc();
+        wb.value_a1(&name, "B1")
+    };
+    for (text, want) in [
+        ("５", 5.0),
+        ("１，２３４", 1234.0),
+        ("－５", -5.0),
+        ("５％", 0.05),
+        ("（５）", -5.0),
+        ("1 1/2", 1.5),
+        ("26-1-31", 46053.0),
+        ("2026/1", 46023.0),
+        ("26-1-31 10:30", 46053.4375),
+        ("１２：３０", 12.5 / 24.0),
+    ] {
+        for formula in ["=VALUE(A1)", "=A1*1"] {
+            let got = calc(formula, text);
+            assert!(got.as_f64().is_some_and(|v| (v - want).abs() < 1e-9), "{formula} {text}: {got:?}");
+        }
+    }
+    let year = calc("=YEAR(TODAY())", "").as_f64().unwrap();
+    for (text, day) in [("1/2", 2.0), ("13/1", 13.0)] {
+        assert_eq!(calc("=A1-DATE(YEAR(TODAY()),1,0)", text).as_f64(), Some(day), "{text} {year}");
+    }
+    for text in ["2026.1.31", "1/32", "2/30", "1/2026", "010-1234-5678", "1 1/0", "a 1/2"] {
+        assert_eq!(calc("=A1*1", text).display(), "#VALUE!", "{text}");
+    }
+    assert_eq!(calc("=YEAR(A1)", "2026.1.31").as_f64(), Some(2026.0), "a function that asks for a date reads it");
+    assert_eq!(calc("=TIMEVALUE(A1)", "26-1-31 12:00").as_f64(), Some(0.5));
+    // typed into a cell they stay text, never 13 or 2026
+    for text in ["13/1", "2026/1", "5/ 1"] {
+        assert_eq!(aegis_core::value::parse_input(text), Value::text(text));
+    }
 }

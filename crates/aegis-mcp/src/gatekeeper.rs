@@ -1212,6 +1212,7 @@ impl Gatekeeper {
         out.set("totals_match_exact", Json::Bool(res.totals_match_exact));
         out.set("mismatched_columns", Json::Arr(res.mismatched_columns.iter().map(|c| int(*c)).collect()));
         out.set("left_out_columns", Json::Arr(res.left_out_columns.iter().map(|c| s(c)).collect()));
+        out.set("derived_columns", Json::Arr(res.derived_columns.iter().map(|c| s(c)).collect()));
         out.set("recipe_json", s(&res.recipe.to_json()));
         self.log(
             tok,
