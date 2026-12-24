@@ -8,6 +8,8 @@ pub enum Tok {
     /// imaginary literal such as `2i`
     Imag(f64),
     Str(String),
+    /// text in double quotes
+    DStr(String),
     Ident(String),
     Keyword(&'static str),
     Op(&'static str),
@@ -45,6 +47,7 @@ fn ends_expression(t: &Tok) -> bool {
         Tok::Num(_)
             | Tok::Imag(_)
             | Tok::Str(_)
+            | Tok::DStr(_)
             | Tok::Ident(_)
             | Tok::RParen
             | Tok::RBracket
@@ -204,7 +207,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                 text.push(peek(i));
                 i += 1;
             }
-            tok = Tok::Str(text);
+            tok = if c == '"' { Tok::DStr(text) } else { Tok::Str(text) };
         } else if c == '\'' {
             i += 1;
             tok = Tok::Op("'");

@@ -4,10 +4,10 @@ use super::{arg, data, matrix, one, reals, text_arg, Handled, Outputs};
 use crate::format;
 use crate::host::{Block, Series};
 use crate::interp::Interp;
-use crate::matfile;
 use crate::value::{CellArray, Class, MValue, Matrix, StructValue};
-use aegis_core::present::ChartKind;
-use aegis_core::value::{parse_input, Value};
+use crate::{matfile, time};
+use aegis_core::present::{ChartKind, Mark};
+use aegis_core::value::{parse_field, Value};
 use aegis_io::csv;
 
 const MAX_FILE: u64 = 64 << 20;
@@ -69,7 +69,7 @@ fn read_table(it: &mut Interp, args: &[MValue]) -> Result<Block, String> {
         let mut values = Vec::with_capacity(rows * cols);
         for record in records {
             for c in 0..cols {
-                values.push(record.get(c).map_or(Value::Empty, |f| parse_input(f)));
+                values.push(record.get(c).map_or(Value::Empty, |f| parse_field(f)));
             }
         }
         return Ok(Block { rows, cols, values, warning: None });
@@ -106,7 +106,8 @@ fn numeric_bounds(b: &Block) -> (usize, usize, usize, usize) {
 fn to_number(v: &Value) -> f64 {
     match v {
         Value::Text(_) | Value::Empty | Value::Error(_) => f64::NAN,
-        Value::Date(d) => d.to_days() as f64,
+        // as in formulas: the day number Excel shows, datetime(x, 'ConvertFrom', 'excel') reads it
+        Value::Date(d) => d.to_excel_serial(),
         other => other.as_f64().unwrap_or(f64::NAN),
     }
 }
@@ -191,11 +192,12 @@ fn read_columns(b: &Block) -> MValue {
         };
         s.set(&name, column);
     }
-    MValue::Struct(Box::new(s))
+    crate::tables::value(s)
 }
 
 fn value_of(v: &MValue) -> Result<Value, String> {
     match v {
+        MValue::Str(s) if s.data.len() == 1 => Ok(Value::text(s.data[0].clone())),
         MValue::Num(m) if m.class == Class::Char => Ok(Value::text(m.text())),
         MValue::Num(m) if m.is_empty() => Ok(Value::Empty),
         MValue::Num(m) if m.is_scalar() => Ok(number_value(m, 0)),
@@ -205,6 +207,9 @@ fn value_of(v: &MValue) -> Result<Value, String> {
 }
 
 fn number_value(m: &Matrix, i: usize) -> Value {
+    if time::is_time(m.class) {
+        return time::to_cell(m.class, m.re[i]);
+    }
     if m.class == Class::Logical {
         return Value::Bool(m.re[i] != 0.0);
     }
@@ -216,13 +221,14 @@ fn number_value(m: &Matrix, i: usize) -> Value {
 }
 
 /// The rows a matrix, cell array or column struct occupies on a sheet.
-fn table_of(v: &MValue) -> Result<Vec<Vec<Value>>, String> {
+pub fn table_of(v: &MValue) -> Result<Vec<Vec<Value>>, String> {
     match v {
         MValue::Num(m) if m.class == Class::Char => {
             Ok((0..m.rows).map(|r| vec![Value::text((0..m.cols).map(|c| crate::value::char_of(m.at(r, c))).collect::<String>())]).collect())
         }
         MValue::Num(m) => Ok((0..m.rows).map(|r| (0..m.cols).map(|c| number_value(m, c * m.rows + r)).collect()).collect()),
         MValue::Cell(a) => (0..a.rows).map(|r| (0..a.cols).map(|c| value_of(&a.data[c * a.rows + r])).collect()).collect(),
+        MValue::Str(s) => Ok((0..s.rows).map(|r| (0..s.cols).map(|c| Value::text(s.data[c * s.rows + r].clone())).collect()).collect()),
         MValue::Struct(s) => {
             // columns side by side under their field names
             let mut columns = Vec::new();
@@ -239,6 +245,7 @@ fn table_of(v: &MValue) -> Result<Vec<Vec<Value>>, String> {
                         cells.push(match value {
                             MValue::Num(m) => number_value(m, c * rows + r),
                             MValue::Cell(a) => value_of(&a.data[c * rows + r])?,
+                            MValue::Str(s) => Value::text(s.data[c * rows + r].clone()),
                             other => value_of(other)?,
                         });
                     }
@@ -252,6 +259,15 @@ fn table_of(v: &MValue) -> Result<Vec<Vec<Value>>, String> {
             }
             Ok(out)
         }
+        MValue::Structs(a) => {
+            // one row for each struct
+            let mut out = vec![a.keys.iter().map(|k| Value::text(k.clone())).collect::<Vec<_>>()];
+            for row in &a.data {
+                out.push(row.iter().map(|x| value_of(x).or_else(|_| Ok::<_, String>(Value::text(format::brief(x, false))))).collect::<Result<_, _>>()?);
+            }
+            Ok(out)
+        }
+        MValue::Nd(_) => Err(format!("a {} array cannot be written to a sheet; write one page at a time, as in A(:,:,1)", v.size_text())),
         other => Err(format!("a {} cannot be written to a sheet", other.class_name())),
     }
 }
@@ -320,7 +336,7 @@ fn save(it: &mut Interp, args: &[MValue]) -> Outputs {
     let wanted: Vec<String> = args[1..].iter().map(MValue::to_text).collect::<Result<_, _>>()?;
     let wanted: Vec<String> = wanted.into_iter().filter(|w| !w.starts_with('-')).collect();
     let variables: Vec<(String, MValue)> = if wanted.is_empty() {
-        it.variables().into_iter().filter(|v| !v.0.ends_with("__") && !matches!(v.1, MValue::Func(_))).collect()
+        it.variables().into_iter().filter(|v| !v.0.ends_with("__") && !matches!(v.1, MValue::Func(_) | MValue::Map(_))).collect()
     } else {
         wanted
             .iter()
@@ -342,6 +358,11 @@ fn pair(x: Option<&Matrix>, y: &Matrix) -> Result<Vec<Series>, String> {
     if count > 20 {
         return Err("a plot may have at most 20 series".into());
     }
+    let column = |c: usize| y.re[c * points..(c + 1) * points].to_vec();
+    if let Some(x) = x.filter(|x| count > 1 && (x.rows, x.cols) == (y.rows, y.cols)) {
+        // a column of x for each column of y
+        return Ok((0..count).map(|c| Series::new(x.re[c * points..(c + 1) * points].to_vec(), column(c))).collect());
+    }
     let xs: Vec<f64> = match x {
         Some(x) => {
             if x.len() != points {
@@ -351,57 +372,107 @@ fn pair(x: Option<&Matrix>, y: &Matrix) -> Result<Vec<Series>, String> {
         }
         None => (1..=points).map(|i| i as f64).collect(),
     };
-    Ok((0..count).map(|c| Series { x: xs.clone(), y: y.re[c * points..(c + 1) * points].to_vec(), name: String::new() }).collect())
+    Ok((0..count).map(|c| Series::new(xs.clone(), column(c))).collect())
+}
+
+/// How `'r--o'` draws a line, and its colour.
+fn line_spec(s: &str) -> (Mark, Option<u32>) {
+    let line = s.contains(['-', ':']);
+    let marker = s.contains(['o', '+', '*', 'x', 's', 'd', '^', 'v', '<', '>', 'p', 'h', '|', '_']) || s.replace("-.", "").contains('.');
+    let mark = match (line, marker) {
+        (false, true) => Mark::Points,
+        (true, true) => Mark::Both,
+        _ => Mark::Line,
+    };
+    (mark, s.chars().find_map(color_of))
+}
+
+fn color_of(c: char) -> Option<u32> {
+    Some(match c {
+        'r' => 0xFF0000,
+        'g' => 0x00A000,
+        'b' => 0x0000FF,
+        'c' => 0x00B7C3,
+        'm' => 0xC000C0,
+        'y' => 0xE0B000,
+        'k' => 0x202020,
+        'w' => 0xFFFFFF,
+        _ => return None,
+    })
 }
 
 fn is_line_spec(s: &str) -> bool {
     !s.is_empty() && s.len() <= 4 && s.chars().all(|c| "-:.o+*xsd^v<>ph|_rgbcmykw".contains(c))
 }
 
-fn plot(it: &mut Interp, args: &[MValue], scatter: bool) -> Outputs {
-    let mut series = Vec::new();
-    let mut markers_only = scatter;
-    let mut names = Vec::new();
+fn plot(it: &mut Interp, args: &[MValue], name: &str) -> Outputs {
+    let scatter = matches!(name, "scatter" | "stem");
+    let usual = if scatter { Mark::Points } else { Mark::Line };
+    let mut series: Vec<Series> = Vec::new();
+    // the lines a specification behind them applies to
+    let mut last = 0;
     let mut i = 0;
     while i < args.len() {
-        if args[i].is_char() {
+        if args[i].is_text() {
             let s = args[i].to_text()?;
             if is_line_spec(&s) {
-                if !s.contains('-') && !s.contains(':') && s.chars().any(|c| "o+*xsd^v<>ph.".contains(c)) {
-                    markers_only = true;
+                let (mark, color) = line_spec(&s);
+                for line in &mut series[last..] {
+                    line.mark = if scatter { usual } else { mark };
+                    line.color = color;
                 }
                 i += 1;
                 continue;
             }
-            // 'Name', value options
-            if s.eq_ignore_ascii_case("DisplayName") && i + 1 < args.len() {
-                names.push(args[i + 1].to_text()?);
+            // 'Name', value options, for all lines
+            let value = args.get(i + 1).filter(|v| v.is_text()).map(MValue::to_text).transpose()?.unwrap_or_default();
+            match s.to_ascii_lowercase().as_str() {
+                "displayname" => series.iter_mut().for_each(|l| l.name = value.clone()),
+                "marker" if value != "none" => series.iter_mut().filter(|l| l.mark == Mark::Line).for_each(|l| l.mark = Mark::Both),
+                "linestyle" if value == "none" => series.iter_mut().for_each(|l| l.mark = Mark::Points),
+                "color" => {
+                    let color = match args.get(i + 1) {
+                        Some(MValue::Num(m)) if m.len() == 3 && value.is_empty() => {
+                            let part = |k: usize| (m.re[k].clamp(0.0, 1.0) * 255.0).round() as u32;
+                            Some(part(0) << 16 | part(1) << 8 | part(2))
+                        }
+                        _ => color_of(if value == "black" { 'k' } else { value.chars().next().unwrap_or(' ') }),
+                    };
+                    series.iter_mut().for_each(|l| l.color = color);
+                }
+                _ => {}
             }
             i += 2;
             continue;
         }
+        last = series.len();
         let first = matrix(args, i)?;
-        let next_is_data = args.get(i + 1).is_some_and(|a| !a.is_char());
+        let next_is_data = args.get(i + 1).is_some_and(|a| !a.is_text());
         if scatter {
             // scatter(x, y, size, color): only x and y are used
             series.extend(pair(Some(first), matrix(args, i + 1)?)?);
-            break;
-        }
-        if next_is_data {
+            i = args.iter().position(MValue::is_text).unwrap_or(args.len());
+        } else if next_is_data {
             series.extend(pair(Some(first), matrix(args, i + 1)?)?);
             i += 2;
         } else {
             series.extend(pair(None, first)?);
             i += 1;
         }
+        series[last..].iter_mut().for_each(|l| l.mark = usual);
     }
     if series.is_empty() {
         return Err("plot needs data".into());
     }
-    for (s, n) in series.iter_mut().zip(names) {
-        s.name = n;
+    if name == "stairs" {
+        // every value holds until the next x
+        for l in &mut series {
+            let n = l.x.len();
+            l.x = (0..(2 * n).saturating_sub(1)).map(|k| l.x[k.div_ceil(2)]).collect();
+            l.y = (0..(2 * n).saturating_sub(1)).map(|k| l.y[k / 2]).collect();
+        }
     }
-    it.host.plot(if markers_only { ChartKind::Scatter } else { ChartKind::ScatterLine }, series, Vec::new())?;
+    it.host.plot(ChartKind::ScatterLine, series, Vec::new())?;
     Ok(Vec::new())
 }
 
@@ -451,7 +522,7 @@ fn histogram(it: &mut Interp, args: &[MValue], nargout: usize, name: &str) -> Ou
         return Ok(out);
     }
     let categories = centers.iter().map(|&c| format::fmt_g(c, 4)).collect();
-    it.host.plot(ChartKind::Column, vec![Series { x: centers, y: counts, name: "count".into() }], categories)?;
+    it.host.plot(ChartKind::Column, vec![Series { name: "count".into(), ..Series::new(centers, counts) }], categories)?;
     Ok(Vec::new())
 }
 
@@ -495,12 +566,10 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 Ok(Vec::new())
             }
         }
-        "plot" => plot(it, args, false),
-        "scatter" => plot(it, args, true),
+        "plot" | "scatter" | "stairs" | "stem" => plot(it, args, name),
         "bar" => bar(it, args, ChartKind::Column),
         "barh" => bar(it, args, ChartKind::Bar),
         "area" => bar(it, args, ChartKind::Area),
-        "stairs" | "stem" => plot(it, args, name == "stem"),
         "histogram" | "hist" => histogram(it, args, nargout, name),
         "pie" => pie(it, args),
         "title" => text_arg(args, 0).map(|t| {

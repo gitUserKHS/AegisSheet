@@ -1,7 +1,10 @@
 //! Values of the matrix language: numeric / logical / char matrices (column-major, optionally
-//! complex), cell arrays, scalar structs and function handles.
+//! complex), cell arrays, structs and arrays of them, tables, maps, function handles, and arrays with
+//! more than two dimensions.
 
 use crate::ast::Expr;
+use crate::map::MapHandle;
+use crate::strings::StrArray;
 use num_complex::Complex64;
 use std::rc::Rc;
 
@@ -13,6 +16,12 @@ pub enum Class {
     Double,
     Logical,
     Char,
+    /// serial day numbers, see `time`
+    Datetime,
+    /// days
+    Duration,
+    /// whole calendar months
+    Months,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +196,8 @@ impl CellArray {
 #[derive(Clone, Debug, Default)]
 pub struct StructValue {
     pub fields: Vec<(String, MValue)>,
+    /// a table: every field is a column, and all of them have the same number of rows
+    pub table: bool,
 }
 
 impl StructValue {
@@ -200,6 +211,92 @@ impl StructValue {
             None => self.fields.push((name.to_string(), v)),
         }
     }
+
+    pub fn names(&self) -> Vec<String> {
+        self.fields.iter().map(|f| f.0.clone()).collect()
+    }
+
+    /// The rows of a table; one line of text is one row.
+    pub fn height(&self) -> usize {
+        self.fields.first().map_or(0, |f| if f.1.is_char() { 1 } else { f.1.dims().0 })
+    }
+}
+
+/// Structs side by side, all with the same fields. A single one is a `Struct`.
+#[derive(Clone, Debug, Default)]
+pub struct StructArray {
+    pub rows: usize,
+    pub cols: usize,
+    pub keys: Vec<String>,
+    /// column-major; the values of each struct in the order of `keys`
+    pub data: Vec<Vec<MValue>>,
+}
+
+impl StructArray {
+    /// Structs of any number, and `[]` as none of them.
+    pub fn of(v: &MValue) -> Option<StructArray> {
+        match v {
+            MValue::Structs(a) => Some((**a).clone()),
+            MValue::Struct(s) if !s.table => Some(StructArray::single((**s).clone())),
+            MValue::Num(m) if m.is_empty() => Some(StructArray { rows: m.rows, cols: m.cols, ..StructArray::default() }),
+            _ => None,
+        }
+    }
+
+    pub fn single(s: StructValue) -> StructArray {
+        let (keys, row): (Vec<String>, Vec<MValue>) = s.fields.into_iter().unzip();
+        StructArray { rows: 1, cols: 1, keys, data: vec![row] }
+    }
+
+    pub fn into_value(mut self) -> MValue {
+        if self.rows == 1 && self.cols == 1 {
+            let row = self.data.pop().unwrap_or_default();
+            return MValue::Struct(Box::new(StructValue { fields: self.keys.into_iter().zip(row).collect(), table: false }));
+        }
+        MValue::Structs(Box::new(self))
+    }
+
+    pub fn element(&self, i: usize) -> StructValue {
+        StructValue { fields: self.keys.iter().cloned().zip(self.data[i].iter().cloned()).collect(), table: false }
+    }
+
+    pub fn column(&self, name: &str) -> Option<Vec<MValue>> {
+        let k = self.keys.iter().position(|n| n == name)?;
+        Some(self.data.iter().map(|row| row[k].clone()).collect())
+    }
+
+    /// Adds the fields that are not there yet, empty in every struct.
+    pub fn widen<'n>(&mut self, names: impl IntoIterator<Item = &'n String>) {
+        for n in names {
+            if !self.keys.contains(n) {
+                self.keys.push(n.clone());
+                self.data.iter_mut().for_each(|row| row.push(MValue::empty()));
+            }
+        }
+    }
+
+    /// The same structs with their fields in the order of `keys`.
+    pub fn aligned(mut self, keys: &[String]) -> Result<StructArray, String> {
+        if self.keys == keys {
+            return Ok(self);
+        }
+        let from: Option<Vec<usize>> = keys.iter().map(|k| self.keys.iter().position(|n| n == k)).collect();
+        let from = from.filter(|f| f.len() == self.keys.len()).ok_or_else(|| {
+            let list = |k: &[String]| k.join(", ");
+            format!("the structs have different fields ({} and {})", list(keys), list(&self.keys))
+        })?;
+        self.data = self.data.into_iter().map(|row| from.iter().map(|&k| row[k].clone()).collect()).collect();
+        self.keys = keys.to_vec();
+        Ok(self)
+    }
+}
+
+/// An array with more than two dimensions. The last one is never 1.
+#[derive(Clone, Debug)]
+pub struct NdArray {
+    pub dims: Vec<usize>,
+    /// the elements in the same order, with everything after the first dimension side by side
+    pub flat: MValue,
 }
 
 #[derive(Debug)]
@@ -228,9 +325,16 @@ impl Func {
 #[derive(Clone, Debug)]
 pub enum MValue {
     Num(Matrix),
+    /// text in double quotes: an array of whole texts
+    Str(StrArray),
     Cell(CellArray),
     Struct(Box<StructValue>),
+    Structs(Box<StructArray>),
     Func(Func),
+    /// `containers.Map`: every copy is the same map
+    Map(MapHandle),
+    /// more than two dimensions
+    Nd(Box<NdArray>),
 }
 
 impl Default for MValue {
@@ -268,9 +372,16 @@ impl MValue {
                 Class::Double => "double",
                 Class::Logical => "logical",
                 Class::Char => "char",
+                Class::Datetime => "datetime",
+                Class::Duration => "duration",
+                Class::Months => "calendarDuration",
             },
+            MValue::Str(_) => "string",
             MValue::Cell(_) => "cell",
-            MValue::Struct(_) => "struct",
+            MValue::Struct(s) if s.table => "table",
+            MValue::Struct(_) | MValue::Structs(_) => "struct",
+            MValue::Map(_) => "containers.Map",
+            MValue::Nd(a) => a.flat.class_name(),
             MValue::Func(_) => "function_handle",
         }
     }
@@ -278,9 +389,30 @@ impl MValue {
     pub fn dims(&self) -> (usize, usize) {
         match self {
             MValue::Num(m) => (m.rows, m.cols),
+            MValue::Str(s) => (s.rows, s.cols),
             MValue::Cell(c) => (c.rows, c.cols),
+            MValue::Struct(s) if s.table => (s.height(), s.fields.len()),
             MValue::Struct(_) | MValue::Func(_) => (1, 1),
+            MValue::Structs(a) => (a.rows, a.cols),
+            MValue::Map(m) => (m.borrow().items.len(), 1),
+            MValue::Nd(a) => a.flat.dims(),
         }
+    }
+
+    /// The whole size: two numbers, or more for an array with more dimensions.
+    pub fn size(&self) -> Vec<usize> {
+        match self {
+            MValue::Nd(a) => a.dims.clone(),
+            other => {
+                let (r, c) = other.dims();
+                vec![r, c]
+            }
+        }
+    }
+
+    /// `2x3` or `2x3x4`
+    pub fn size_text(&self) -> String {
+        self.size().iter().map(usize::to_string).collect::<Vec<_>>().join("x")
     }
 
     pub fn numel(&self) -> usize {
@@ -295,14 +427,14 @@ impl MValue {
     pub fn num(&self) -> Result<&Matrix, String> {
         match self {
             MValue::Num(m) => Ok(m),
-            other => Err(format!("expected a numeric array, got a {}", other.class_name())),
+            other => Err(not_numeric(other)),
         }
     }
 
     pub fn into_num(self) -> Result<Matrix, String> {
         match self {
             MValue::Num(m) => Ok(m),
-            other => Err(format!("expected a numeric array, got a {}", other.class_name())),
+            other => Err(not_numeric(&other)),
         }
     }
 
@@ -326,6 +458,7 @@ impl MValue {
     pub fn to_text(&self) -> Result<String, String> {
         match self {
             MValue::Num(m) if m.class == Class::Char || m.is_empty() => Ok(m.text()),
+            MValue::Str(s) if s.data.len() == 1 => Ok(s.data[0].clone()),
             MValue::Cell(c) if c.data.len() == 1 => c.data[0].to_text(),
             other => Err(format!("expected text, got a {}", other.class_name())),
         }
@@ -333,5 +466,20 @@ impl MValue {
 
     pub fn is_char(&self) -> bool {
         matches!(self, MValue::Num(m) if m.class == Class::Char)
+    }
+
+    /// One text, in single or in double quotes.
+    pub fn is_text(&self) -> bool {
+        self.is_char() || matches!(self, MValue::Str(s) if s.data.len() == 1)
+    }
+}
+
+fn not_numeric(v: &MValue) -> String {
+    match v {
+        MValue::Nd(a) if matches!(a.flat, MValue::Num(_)) => {
+            format!("this works on two dimensions, not on a {} array; take one page such as A(:,:,1)", v.size_text())
+        }
+        MValue::Structs(_) => format!("expected a numeric array, got a {} struct array", v.size_text()),
+        other => format!("expected a numeric array, got a {}", other.class_name()),
     }
 }

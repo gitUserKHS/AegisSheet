@@ -5,6 +5,8 @@ pub enum Expr {
     Num(f64),
     Imag(f64),
     Str(String),
+    /// text in double quotes: a string, not an array of characters
+    DStr(String),
     Ident(String),
     /// a lone `:` inside an index
     Colon,
@@ -50,6 +52,8 @@ pub enum Stmt {
     },
     Assign {
         targets: Vec<Target>,
+        /// `[a, b] = ...`: one target may stand for several (`[s.x] = deal(0)`)
+        bracket: bool,
         value: Expr,
         show: bool,
         line: u32,

@@ -1,11 +1,20 @@
 //! Operators: element-wise arithmetic with implicit expansion, matrix algebra.
 
 use crate::value::{check_size, MValue, Matrix};
+use crate::{nd, strings, time};
 use aegis_stem::linalg;
 use num_complex::Complex64;
 
 /// Element-wise combination of two arrays whose dimensions are equal or 1.
-pub fn broadcast<F>(a: &Matrix, b: &Matrix, mut f: F) -> Result<(usize, usize), String>
+pub fn broadcast<F>(a: &Matrix, b: &Matrix, f: F) -> Result<(usize, usize), String>
+where
+    F: FnMut(usize, usize),
+{
+    broadcast_dims((a.rows, a.cols), (b.rows, b.cols), f)
+}
+
+/// The same for the sizes alone; `f` gets the positions of each pair of elements.
+pub fn broadcast_dims<F>(a: (usize, usize), b: (usize, usize), mut f: F) -> Result<(usize, usize), String>
 where
     F: FnMut(usize, usize),
 {
@@ -15,16 +24,16 @@ where
         } else if x == 1 {
             Ok(y)
         } else {
-            Err(format!("array sizes do not match ({}x{} and {}x{})", a.rows, a.cols, b.rows, b.cols))
+            Err(format!("array sizes do not match ({}x{} and {}x{})", a.0, a.1, b.0, b.1))
         }
     };
-    let rows = dim(a.rows, b.rows)?;
-    let cols = dim(a.cols, b.cols)?;
+    let rows = dim(a.0, b.0)?;
+    let cols = dim(a.1, b.1)?;
     check_size(rows, cols)?;
     for c in 0..cols {
         for r in 0..rows {
-            let ia = if a.cols == 1 { 0 } else { c } * a.rows + if a.rows == 1 { 0 } else { r };
-            let ib = if b.cols == 1 { 0 } else { c } * b.rows + if b.rows == 1 { 0 } else { r };
+            let ia = if a.1 == 1 { 0 } else { c } * a.0 + if a.0 == 1 { 0 } else { r };
+            let ib = if b.1 == 1 { 0 } else { c } * b.0 + if b.0 == 1 { 0 } else { r };
             f(ia, ib);
         }
     }
@@ -274,6 +283,17 @@ pub fn matrix_power(a: &Matrix, p: &Matrix) -> Result<Matrix, String> {
 }
 
 pub fn binary(op: &str, a: &MValue, b: &MValue) -> Result<MValue, String> {
+    if matches!(a, MValue::Nd(_)) || matches!(b, MValue::Nd(_)) {
+        return nd::binary(op, a, b);
+    }
+    let strings = matches!(a, MValue::Str(_)) || matches!(b, MValue::Str(_));
+    // "until " + d joins texts; any other operator reads text beside a date as a date
+    if (time::has_time(a) || time::has_time(b)) && !(strings && op == "+") {
+        return time::binary(op, a, b);
+    }
+    if strings {
+        return strings::binary(op, a, b);
+    }
     let (x, y) = match (a, b) {
         (MValue::Num(x), MValue::Num(y)) => (x, y),
         _ => return Err(format!("operator '{op}' is not defined between {} and {}", a.class_name(), b.class_name())),

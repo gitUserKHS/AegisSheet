@@ -455,3 +455,76 @@ fn distribution_functions() {
     "#);
     err("tcdf(1)");
 }
+
+#[test]
+fn string_arrays() {
+    ok(r#"
+        assert("a" + "b" == "ab" && string(12) + "원" == "12원")
+        z = ["a" "b"; "c" "dd"];
+        assert(isequal(size(z), [2 2]) && z(2,2) == "dd" && isstring(z))
+        z(3,1) = "new"; assert(isequal(size(z), [3 2]))
+        assert(isequal("x" + (1:3), ["x1" "x2" "x3"]))
+        assert(isequal("a" == ["a" "b"], [true false]))
+        assert(isequal(split("a,b,c", ","), ["a"; "b"; "c"]) && strjoin(["a" "b"], "-") == "a-b")
+        assert(isequal(sort(["b" "a" "c"], 'descend'), ["c" "b" "a"]))
+        [u, i, j] = unique(["b" "a" "b"]); assert(isequal(u, ["a" "b"]) && isequal(j(:)', [2 1 2]))
+        assert(length("hello") == 1 && strlength("hello") == 5 && numel('hello') == 5)
+        assert(double("3.5") == 3.5 && isnan(str2double("x")))
+        assert(strcmp(sprintf("%s-%d", "ab", 3), 'ab-3') && upper("abc") == "ABC")
+        assert(regexp("INV-2026-001", "\d+", "match") == ["2026" "001"])
+        assert(replace("a-b", "-", "+") == "a+b" && extractBefore("abc-def", "-") == "abc" && extractAfter("abc-def", "-") == "def")
+        k = 0; switch "b", case {"a","b"}, k = 1; end, assert(k == 1)
+        assert(ischar(char("abc")) && ~ischar("a") && isequal("a", 'a'))
+    "#);
+}
+
+#[test]
+fn dates_and_durations() {
+    ok(r#"
+        d = datetime(2026,12,24);
+        assert(d.Year == 2026 && month(d) == 12 && weekday(d) == 5)
+        assert(strcmp(char(d + calmonths(2)), '2027-02-24'))
+        assert(datetime(2026,1,31) + calmonths(1) == datetime(2026,2,28))
+        assert(hours(datetime(2026,12,24,9,30,0) - d) == 9.5)
+        assert(days(datetime('2026-03-05') - datetime('2026-02-28')) == 5)
+        r = datetime(2026,1,1):calmonths(1):datetime(2026,4,1);
+        assert(numel(r) == 4 && isequal(month(r), 1:4) && all(diff(r) > days(27)))
+        assert(datetime('31/12/2026', 'InputFormat', 'dd/MM/yyyy') == datetime(2026,12,31))
+        assert(datenum(2026,12,31) == 740347 && strcmp(datestr(740347, 'yyyy-mm-dd'), '2026-12-31'))
+        assert(dateshift(d, 'end', 'month') == datetime(2026,12,31))
+        assert(string(d, 'yyyy-MM') == "2026-12" && minutes(90) + hours(1) == minutes(150))
+        assert(isequal(hours(0.1) + hours(0.2), hours(0.3)) && hours(minutes(20) * 3) == 1)
+        t = datetime(2026,12,24,9,0,0):minutes(10):datetime(2026,12,24,10,0,0);
+        assert(numel(t) == 7 && t(4) == datetime(2026,12,24,9,30,0) && isequal(minutes(diff(t)), 10*ones(1,6)))
+        assert(datetime('2026-12-24 09:30:00') == datetime(2026,12,24) + hours(9.5))
+        assert(seconds(milliseconds(0.25)) == 0.00025)
+        assert(datetime(46380, 'ConvertFrom', 'excel') == datetime(2026,12,24) && isnat(NaT))
+    "#);
+}
+
+/// Reference values from numpy and scipy.
+#[test]
+fn regression_and_programming() {
+    ok(r#"
+        near = @(a, b) all(abs(a(:) - b(:)) <= 1e-7 * max(1, abs(b(:))));
+        X = [1 1;1 2;1 3;1 4;1 5]; y = [1;2;4;5;7.5];
+        [b, bint, r, rint, stats] = regress(y, X);
+        assert(near(b, [-0.9; 1.6]) && near(stats(1), 1 - sum(r.^2)/sum((y-mean(y)).^2)) && all(bint(:,1) < b & b < bint(:,2)))
+        m = fitlm([1;2;3;4],[2;4;5;8]);
+        assert(near(m.Coefficients.Estimate, [0; 1.9]) && m.Rsquared.Ordinary > 0.9)
+        [x, f, e] = linprog([-1;-1],[1 2;3 1],[4;6],[],[],[0;0],[]);
+        assert(near(x, [1.6; 1.2]) && near(f, -2.8) && e == 1)
+        [x, f] = quadprog([2 0;0 2],[-2;-5],[1 2],[3]);
+        assert(near(x, [0.4; 1.3]))
+        x = quadprog([2 0;0 2],[-2;-5],[1 2;-1 2;-1 -2;1 0;0 1],[6;2;2;4;3],[1 1],[3],[0;0]);
+        assert(near(x, [4/3; 5/3]))
+        assert(near(irr([-100 60 60]), 0.130662386) && near(pvvar([-100 60 60], 0.1), 60/1.1 + 60/1.21 - 100))
+        T = table([1;2;1],{'a';'b';'c'},[3;4;5],'VariableNames',{'g','n','v'});
+        G = groupsummary(T, 'g', 'sum');
+        assert(height(T) == 3 && isequal(G.sum_v, [8; 4]) && strcmp(T.n{2}, 'b'))
+        assert(isequal(accumarray([1;2;1],[10;20;30],[],@max), [30;20]))
+        [Q, R] = qr([1 2;3 4;5 6], 0);
+        assert(norm(Q*R - [1 2;3 4;5 6]) < 1e-12 && isequal(size(Q), [3 2]))
+        assert(isequal(fillmissing([1 NaN 3],'linear'), [1 2 3]))
+    "#);
+}

@@ -2,7 +2,9 @@
 
 use super::{arg, matrix, one, reals, scalar, text_arg, Handled, Outputs};
 use crate::interp::{join, Interp};
-use crate::value::{check_size, CellArray, Func, MValue, Matrix, StructValue};
+use crate::nd;
+use crate::strings::StrArray;
+use crate::value::{check_size, CellArray, Func, MValue, Matrix, StructArray, StructValue};
 use aegis_stem::{calculus, ode, optimize};
 
 fn is_function(v: &MValue) -> bool {
@@ -12,7 +14,7 @@ fn is_function(v: &MValue) -> bool {
 /// `cellfun` / `arrayfun`
 fn map(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Outputs {
     let mut f = arg(args, 0)?.clone();
-    if f.is_char() {
+    if f.is_text() {
         f = MValue::Func(Func::Named(f.to_text()?));
     }
     let mut data_end = args.len();
@@ -20,7 +22,7 @@ fn map(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Outputs 
     let mut error_handler = None;
     let mut i = 1;
     while i < args.len() {
-        if args[i].is_char() && i + 1 < args.len() {
+        if args[i].is_text() && i + 1 < args.len() {
             let key = args[i].to_text()?.to_ascii_lowercase();
             if key == "uniformoutput" || key == "errorhandler" {
                 data_end = data_end.min(i);
@@ -89,6 +91,23 @@ fn map(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Outputs 
             out.push(MValue::Cell(CellArray { rows, cols, data: values }));
             continue;
         }
+        // one text or one date each gives an array of them
+        if n > 0 && values.iter().all(|v| matches!(v, MValue::Str(s) if s.data.len() == 1)) {
+            let data = values.iter().map(MValue::to_text).collect::<Result<_, _>>()?;
+            out.push(MValue::Str(StrArray { rows, cols, data }));
+            continue;
+        }
+        // one struct each gives a struct array
+        if n > 0 && values.iter().all(|v| matches!(v, MValue::Struct(s) if !s.table)) {
+            let mut list = StructArray::of(&crate::interp::join(values, false)?).unwrap_or_default();
+            (list.rows, list.cols) = (rows, cols);
+            out.push(list.into_value());
+            continue;
+        }
+        let first_class = values.first().and_then(|v| v.num().ok()).map(|m| m.class).filter(|c| crate::time::is_time(*c));
+        if values.iter().any(crate::time::has_time) && !values.iter().all(|v| matches!(v, MValue::Num(m) if Some(m.class) == first_class)) {
+            return Err(format!("{name}: the function returned dates and other values; add 'UniformOutput', false"));
+        }
         let mut re = Vec::with_capacity(n);
         let mut im = Vec::with_capacity(n);
         let mut logical = n > 0;
@@ -105,6 +124,9 @@ fn map(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Outputs 
         let mut m = Matrix::new(rows, cols, re);
         if complex {
             m.im = Some(im);
+        }
+        if let Some(class) = first_class {
+            m.class = class;
         }
         out.push(MValue::Num(if logical { m.into_logical() } else { m }));
     }
@@ -314,23 +336,72 @@ fn structure(args: &[MValue]) -> Outputs {
     if !args.len().is_multiple_of(2) {
         return Err("struct needs name/value pairs".into());
     }
-    let mut s = StructValue::default();
+    // a cell array gives one struct for each of its elements, and {{1, 2}} a field with a cell array
+    let mut size: Option<(usize, usize)> = None;
+    for pair in args.chunks(2) {
+        if let MValue::Cell(c) = &pair[1] {
+            if c.data.len() != 1 && size.replace((c.rows, c.cols)).is_some_and(|s| s != (c.rows, c.cols)) {
+                return Err("struct: the cell arrays differ in size".into());
+            }
+        }
+    }
+    let (rows, cols) = size.unwrap_or((1, 1));
+    let mut out = StructArray { rows, cols, keys: Vec::new(), data: vec![Vec::new(); check_size(rows, cols)?] };
     for pair in args.chunks(2) {
         let name = pair[0].to_text()?;
-        let value = match &pair[1] {
-            // a one-element cell stands for its content
-            MValue::Cell(c) if c.data.len() == 1 => c.data[0].clone(),
-            MValue::Cell(c) if !c.data.is_empty() => return Err("struct arrays are not supported".into()),
-            other => other.clone(),
-        };
-        s.set(&name, value);
+        if out.keys.contains(&name) {
+            return Err(format!("struct: the field '{name}' is given twice"));
+        }
+        out.keys.push(name);
+        for (i, row) in out.data.iter_mut().enumerate() {
+            row.push(match &pair[1] {
+                MValue::Cell(c) => c.data[if c.data.len() == 1 { 0 } else { i }].clone(),
+                other => other.clone(),
+            });
+        }
     }
-    one(MValue::Struct(Box::new(s)))
+    one(out.into_value())
+}
+
+fn the_structs(args: &[MValue]) -> Result<StructArray, String> {
+    let v = arg(args, 0)?;
+    match nd::flat(v) {
+        MValue::Struct(s) => Ok(StructArray::single(StructValue { table: false, ..(**s).clone() })),
+        MValue::Structs(a) => Ok((**a).clone()),
+        other => Err(format!("expected a struct, got a {}", other.class_name())),
+    }
+}
+
+/// `cell2struct(c, names, dim)`: the dimension of `c` that runs over the names
+fn cell_to_struct(args: &[MValue]) -> Outputs {
+    let c = the_cell(args, 0)?;
+    let names = crate::tables::names_of(arg(args, 1)?)?;
+    let n = names.len();
+    let down = match args.get(2) {
+        Some(d) => match d.to_count()? {
+            1 => true,
+            2 => false,
+            _ => return Err("cell2struct: the dimension is 1 or 2".into()),
+        },
+        // one list of values makes one struct either way
+        None => c.rows == n || c.rows != 1,
+    };
+    let (along, count) = if down { (c.rows, c.cols) } else { (c.cols, c.rows) };
+    if along != n {
+        return Err(format!("cell2struct: {n} names for {along} values"));
+    }
+    let at = |k: usize, i: usize| if down { i * c.rows + k } else { k * c.rows + i };
+    let data = (0..count).map(|i| (0..n).map(|k| c.data[at(k, i)].clone()).collect()).collect();
+    if (1..n).any(|k| names[..k].contains(&names[k])) {
+        return Err("cell2struct: a name is given twice".into());
+    }
+    one(StructArray { rows: count, cols: 1, keys: names, data }.into_value())
 }
 
 fn the_struct(args: &[MValue]) -> Result<&StructValue, String> {
     match arg(args, 0)? {
         MValue::Struct(s) => Ok(s),
+        MValue::Structs(a) => Err(format!("expected one struct, got {} of them", a.data.len())),
         other => Err(format!("expected a struct, got a {}", other.class_name())),
     }
 }
@@ -351,14 +422,21 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             let n = check_size(r, c)?;
             one(MValue::Cell(CellArray { rows: r, cols: c, data: vec![MValue::empty(); n] }))
         })(),
+        // struct([]) has neither elements nor fields
+        "struct" if args.len() == 1 => match &args[0] {
+            MValue::Struct(_) | MValue::Structs(_) => one(args[0].clone()),
+            MValue::Num(m) if m.is_empty() => one(StructArray::default().into_value()),
+            _ => Err("struct needs name/value pairs".into()),
+        },
         "struct" => structure(args),
-        "fieldnames" => the_struct(args).and_then(|s| {
-            let data: Vec<MValue> = s.fields.iter().map(|f| MValue::string(&f.0)).collect();
+        "fieldnames" => the_structs(args).and_then(|a| {
+            let data: Vec<MValue> = a.keys.iter().map(|k| MValue::string(k)).collect();
             let n = data.len();
             one(MValue::Cell(CellArray { rows: n, cols: usize::from(n > 0), data }))
         }),
         "isfield" => (|| {
-            let has = |n: &MValue| matches!(args.first(), Some(MValue::Struct(s)) if n.to_text().is_ok_and(|n| s.get(&n).is_some()));
+            let names = the_structs(args).map(|a| a.keys).unwrap_or_default();
+            let has = |n: &MValue| n.to_text().is_ok_and(|n| names.contains(&n));
             match arg(args, 1)? {
                 MValue::Cell(c) => one(Matrix::new(c.rows, c.cols, c.data.iter().map(|n| f64::from(u8::from(has(n)))).collect()).into_logical()),
                 other => one(Matrix::boolean(has(other))),
@@ -370,37 +448,51 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         }),
         "setfield" => the_struct(args).and_then(|s| {
             let mut s = s.clone();
-            s.set(&text_arg(args, 1)?, arg(args, 2)?.clone());
-            one(MValue::Struct(Box::new(s)))
-        }),
-        "rmfield" => the_struct(args).and_then(|s| {
-            let mut s = s.clone();
-            let n = text_arg(args, 1)?;
-            if s.get(&n).is_none() {
-                return Err(format!("there is no field '{n}'"));
-            }
-            s.fields.retain(|f| f.0 != n);
-            one(MValue::Struct(Box::new(s)))
-        }),
-        "struct2cell" => the_struct(args).and_then(|s| {
-            let data: Vec<MValue> = s.fields.iter().map(|f| f.1.clone()).collect();
-            let n = data.len();
-            one(MValue::Cell(CellArray { rows: n, cols: usize::from(n > 0), data }))
-        }),
-        "cell2struct" => (|| {
-            let c = the_cell(args, 0)?;
-            let names = the_cell(args, 1)?;
-            if c.data.len() != names.data.len() {
-                return Err("cell2struct: one name per value is needed".into());
-            }
-            let mut s = StructValue::default();
-            for (n, v) in names.data.iter().zip(&c.data) {
-                s.set(&n.to_text()?, v.clone());
+            let (n, v) = (text_arg(args, 1)?, arg(args, 2)?.clone());
+            if s.table {
+                crate::tables::set_column(&mut s, &n, v)?;
+            } else {
+                s.set(&n, v);
             }
             one(MValue::Struct(Box::new(s)))
-        })(),
+        }),
+        "rmfield" | "orderfields" => the_structs(args).and_then(|mut a| {
+            if name == "rmfield" {
+                for n in crate::tables::names_of(arg(args, 1)?)? {
+                    let k = a.keys.iter().position(|x| *x == n).ok_or_else(|| format!("there is no field '{n}'"))?;
+                    a.keys.remove(k);
+                    a.data.iter_mut().for_each(|row| {
+                        row.remove(k);
+                    });
+                }
+            } else {
+                let mut keys = a.keys.clone();
+                match args.get(1) {
+                    Some(MValue::Struct(s)) => keys = s.names(),
+                    Some(v) => keys = crate::tables::names_of(v)?,
+                    None => keys.sort_by_key(|k| k.to_lowercase()),
+                }
+                a = a.aligned(&keys)?;
+            }
+            nd::shaped(a.into_value(), args[0].size()).map(|v| vec![v])
+        }),
+        "struct2cell" => the_structs(args).and_then(|a| {
+            // the fields go down, the structs along the other dimensions
+            let size: Vec<usize> = std::iter::once(a.keys.len()).chain(if a.data.len() == 1 { vec![1] } else { args[0].size() }).collect();
+            let data: Vec<MValue> = a.data.into_iter().flatten().collect();
+            nd::shaped(MValue::Cell(CellArray { rows: 1, cols: data.len(), data }), size).map(|v| vec![v])
+        }),
+        "cell2struct" => cell_to_struct(args),
         "num2cell" => arg(args, 0).and_then(|v| {
             let (rows, cols) = v.dims();
+            if let MValue::Structs(a) = v {
+                let data = (0..a.data.len()).map(|i| MValue::Struct(Box::new(a.element(i)))).collect();
+                return one(MValue::Cell(CellArray { rows, cols, data }));
+            }
+            if let MValue::Str(s) = v {
+                let data = s.data.iter().map(|t| MValue::Str(StrArray::scalar(t.clone()))).collect();
+                return one(MValue::Cell(CellArray { rows, cols, data }));
+            }
             let m = v.num()?;
             let data = (0..m.len()).map(|i| MValue::Num(Matrix { class: m.class, ..Matrix::from_complex(1, 1, vec![m.z(i)]) })).collect();
             one(MValue::Cell(CellArray { rows, cols, data }))
@@ -409,8 +501,8 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             let mut rows = Vec::with_capacity(c.rows);
             for r in 0..c.rows {
                 let row: Vec<MValue> = (0..c.cols).map(|col| c.data[col * c.rows + r].clone()).collect();
-                if row.iter().any(|v| !matches!(v, MValue::Num(_))) {
-                    return Err("cell2mat needs numeric or text contents".into());
+                if row.iter().any(|v| !matches!(v, MValue::Num(_) | MValue::Str(_) | MValue::Struct(_) | MValue::Structs(_))) {
+                    return Err("cell2mat needs numbers, texts or structs in the cells".into());
                 }
                 rows.push(join(row, false)?);
             }

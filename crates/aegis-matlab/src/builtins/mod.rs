@@ -1,6 +1,7 @@
 //! Built-in functions. Each submodule answers for its own names and returns `None` for others.
 
-mod data;
+pub(crate) mod data;
+mod extra;
 mod func;
 mod io;
 mod linalg;
@@ -8,20 +9,49 @@ mod math;
 mod text;
 
 use crate::interp::Interp;
-use crate::ops;
-use crate::value::{check_size, CellArray, Class, MValue, Matrix};
+use crate::value::{check_size, Class, MValue, Matrix};
+use crate::{map, nd, ops, strings, tables, time};
+
+pub use io::table_of as table_rows;
 
 pub type Outputs = Result<Vec<MValue>, String>;
 pub type Handled = Option<Outputs>;
 
+/// Calls a built-in function. String arrays and dates are looked after here, so that the functions
+/// below only see them where they know what to do with them.
 pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
-    core(it, name, args, nargout)
+    if let Some(done) = map::call(name, args).or_else(|| nd::call(it, name, args, nargout)).or_else(|| tables::call(it, name, args)) {
+        return Some(done);
+    }
+    let dates = args.iter().find(|a| time::has_time(a));
+    if let Some(d) = dates.filter(|_| !time::accepts(name)) {
+        let instead = if d.class_name() == "datetime" { "datenum(d) gives its day number" } else { "days(d) gives a number" };
+        return Some(Err(format!("'{name}' is not available for a {}; {instead}", d.class_name())));
+    }
+    let is_string = |v: &MValue| matches!(v, MValue::Str(_));
+    let out = if args.iter().any(is_string) && !strings::takes_strings(name) {
+        let plain: Vec<MValue> =
+            args.iter().enumerate().map(|(i, v)| if strings::wants_list(name, i) { strings::to_list(v) } else { strings::to_plain(v) }).collect();
+        dispatch(it, name, &plain, nargout)
+    } else {
+        dispatch(it, name, args, nargout)
+    }?;
+    Some(out.and_then(|values| {
+        let values = if dates.is_some() { time::restore(name, args, values)? } else { values };
+        Ok(if strings::keeps_class(name, args) { values.into_iter().map(strings::to_string_class).collect() } else { values })
+    }))
+}
+
+fn dispatch(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
+    core(it, name, args)
         .or_else(|| math::call(it, name, args, nargout))
         .or_else(|| data::call(it, name, args, nargout))
         .or_else(|| linalg::call(it, name, args, nargout))
         .or_else(|| text::call(it, name, args, nargout))
         .or_else(|| func::call(it, name, args, nargout))
         .or_else(|| io::call(it, name, args, nargout))
+        .or_else(|| time::call(it.clock, name, args, nargout))
+        .or_else(|| extra::call(it, name, args, nargout))
 }
 
 // ---- helpers shared by the submodules ------------------------------------------------------------
@@ -62,28 +92,9 @@ pub fn like(m: &Matrix, re: Vec<f64>) -> Matrix {
 
 /// `zeros(n)`, `zeros(r, c)`, `zeros([r c])`
 fn size_args(args: &[MValue]) -> Result<(usize, usize), String> {
-    let numeric: Vec<&MValue> = args.iter().filter(|a| !a.is_char()).collect();
-    match numeric.len() {
-        0 => Ok((1, 1)),
-        1 => {
-            let m = numeric[0].num()?;
-            if m.is_scalar() {
-                let n = numeric[0].to_count()?;
-                Ok((n, n))
-            } else if m.len() == 2 {
-                Ok((m.re[0].max(0.0) as usize, m.re[1].max(0.0) as usize))
-            } else {
-                Err("arrays have at most two dimensions".into())
-            }
-        }
-        _ => {
-            for extra in &numeric[2..] {
-                if extra.to_count()? != 1 {
-                    return Err("arrays have at most two dimensions".into());
-                }
-            }
-            Ok((numeric[0].to_count()?, numeric[1].to_count()?))
-        }
+    match nd::sizes(args)?[..] {
+        [r, c] => Ok((r, c)),
+        _ => Err("this function makes arrays with two dimensions".into()),
     }
 }
 
@@ -99,7 +110,7 @@ fn generate(args: &[MValue], mut f: impl FnMut(usize, usize) -> f64) -> Outputs 
     one(Matrix::new(r, c, out))
 }
 
-fn core(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
+fn core(it: &mut Interp, name: &str, args: &[MValue]) -> Handled {
     use std::f64::consts;
     let constant = |v: f64| if args.is_empty() { one(Matrix::scalar(v)) } else { generate(args, |_, _| v) };
     Some(match name {
@@ -183,47 +194,6 @@ fn core(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled
             check_size(1, n)?;
             one(Matrix::new(1, n, (0..n).map(|k| a + step * k as f64).collect()))
         })(),
-        "repmat" => (|| {
-            let v = arg(args, 0)?;
-            let (m, n) = size_args(&args[1..])?;
-            let (r, c) = v.dims();
-            check_size(r.saturating_mul(m), c.saturating_mul(n))?;
-            if m == 0 || n == 0 || v.is_empty() {
-                return one(Matrix::new(r * m, 0, Vec::new()));
-            }
-            let row = crate::interp::join(vec![v.clone(); n], false)?;
-            one(crate::interp::join(vec![row; m], true)?)
-        })(),
-        "reshape" => (|| {
-            let v = arg(args, 0)?;
-            let total = v.numel();
-            let dims: Vec<Option<usize>> = if args.len() == 2 {
-                reals(args, 1)?.iter().map(|d| Some(d.max(0.0) as usize)).collect()
-            } else {
-                args[1..].iter().map(|a| if a.is_empty() { Ok(None) } else { a.to_count().map(Some) }).collect::<Result<_, _>>()?
-            };
-            if dims.len() < 2 || dims[2..].iter().any(|d| *d != Some(1)) {
-                return Err("arrays have at most two dimensions".into());
-            }
-            let (r, c) = match (dims[0], dims[1]) {
-                (Some(r), Some(c)) => (r, c),
-                (Some(r), None) if r > 0 => (r, total / r),
-                (None, Some(c)) if c > 0 => (total / c, c),
-                _ => return Err("reshape needs at least one size".into()),
-            };
-            if r.checked_mul(c) != Some(total) {
-                return Err(format!("cannot reshape {total} elements into {r}x{c}"));
-            }
-            match v.clone() {
-                MValue::Num(mut m) => {
-                    m.rows = r;
-                    m.cols = c;
-                    one(m)
-                }
-                MValue::Cell(a) => one(MValue::Cell(CellArray { rows: r, cols: c, data: a.data })),
-                other => one(other),
-            }
-        })(),
         "meshgrid" | "ndgrid" => (|| {
             let x = reals(args, 0)?;
             let y = if args.len() > 1 { reals(args, 1)? } else { x.clone() };
@@ -246,30 +216,7 @@ fn core(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled
         })(),
 
         // ---- sizes and types ----
-        "size" => (|| {
-            let (r, c) = arg(args, 0)?.dims();
-            if args.len() > 1 {
-                let d = arg(args, 1)?.to_count()?;
-                return one(Matrix::scalar(match d {
-                    1 => r,
-                    2 => c,
-                    _ => 1,
-                } as f64));
-            }
-            if nargout >= 2 {
-                let mut out = vec![MValue::scalar(r as f64), MValue::scalar(c as f64)];
-                out.resize(nargout, MValue::scalar(1.0));
-                Ok(out)
-            } else {
-                one(Matrix::row(vec![r as f64, c as f64]))
-            }
-        })(),
         "numel" => arg(args, 0).and_then(|v| one(Matrix::scalar(v.numel() as f64))),
-        "length" => arg(args, 0).and_then(|v| {
-            let (r, c) = v.dims();
-            one(Matrix::scalar(if r == 0 || c == 0 { 0 } else { r.max(c) } as f64))
-        }),
-        "ndims" => one(Matrix::scalar(2.0)),
         "rows" => arg(args, 0).and_then(|v| one(Matrix::scalar(v.dims().0 as f64))),
         "columns" => arg(args, 0).and_then(|v| one(Matrix::scalar(v.dims().1 as f64))),
         "isempty" => arg(args, 0).map(|v| vec![MValue::boolean(v.is_empty())]),
@@ -289,15 +236,17 @@ fn core(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled
             one(Matrix::boolean(want == class || (want == "numeric" && class == "double") || (want == "float" && class == "double")))
         })(),
         "isnumeric" | "isfloat" => arg(args, 0).map(|v| vec![MValue::boolean(v.class_name() == "double")]),
+        "isstring" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Str(_)))]),
         "ischar" => arg(args, 0).map(|v| vec![MValue::boolean(v.is_char())]),
         "islogical" | "isbool" => arg(args, 0).map(|v| vec![MValue::boolean(v.class_name() == "logical")]),
         "iscell" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Cell(_)))]),
-        "isstruct" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Struct(_)))]),
+        "isstruct" => arg(args, 0).map(|v| vec![MValue::boolean(v.class_name() == "struct")]),
         "isreal" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Num(m) if !m.is_complex()))]),
         "is_function_handle" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Func(_)))]),
         "iscellstr" => arg(args, 0).map(|v| vec![MValue::boolean(matches!(v, MValue::Cell(c) if c.data.iter().all(MValue::is_char)))]),
         "double" => arg(args, 0).and_then(|v| match v {
             MValue::Num(m) => one(Matrix { class: Class::Double, ..m.clone() }),
+            MValue::Str(s) => one(strings::to_numbers(s, text::parse_number)),
             other => Err(format!("cannot convert a {} to double", other.class_name())),
         }),
         "single" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" => matrix(args, 0).and_then(|m| {

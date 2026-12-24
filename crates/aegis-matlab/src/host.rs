@@ -2,7 +2,7 @@
 //! allowed) and figures, which become sheet charts when the script ends.
 
 use aegis_core::changes::{ChangeSet, FileAccess};
-use aegis_core::present::{Area, Chart, ChartKind};
+use aegis_core::present::{Area, Chart, ChartKind, Mark};
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
 use aegis_core::workbook::{SecretResults, Workbook};
 use std::collections::BTreeMap;
@@ -15,6 +15,14 @@ pub struct Series {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     pub name: String,
+    pub mark: Mark,
+    pub color: Option<u32>,
+}
+
+impl Series {
+    pub fn new(x: Vec<f64>, y: Vec<f64>) -> Series {
+        Series { x, y, name: String::new(), mark: Mark::Usual, color: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -146,7 +154,7 @@ impl<'a> Host<'a> {
             Some(a) => parse_area(a, (1, 1))?.start(),
             None => CellCoord::new(0, 0),
         };
-        let wb = self.workbook.ok_or("writing to sheets is not available inside a formula")?;
+        let wb = self.workbook.ok_or("there is no workbook to write to (a formula cannot write to sheets; on the command line add --book FILE)")?;
         if !self.changes.has_sheet(wb, &sheet) {
             self.changes.new_sheets.push(sheet.clone());
         }
@@ -246,12 +254,25 @@ impl<'a> Host<'a> {
             chart.width = 640;
             chart.height = 380;
             chart.legend = fig.series.len() > 1 || fig.kind == ChartKind::Pie;
+            if fig.kind != ChartKind::Pie {
+                chart.x_title = fig.xlabel.clone();
+                chart.y_title = fig.ylabel.clone();
+                if fig.series.iter().any(|s| s.color.is_some()) {
+                    chart.colors = fig.series.iter().map(|s| s.color).collect();
+                }
+            }
+            if fig.kind.is_xy() {
+                let points = fig.series.iter().all(|s| s.mark == Mark::Points);
+                chart.kind = if points { ChartKind::Scatter } else { ChartKind::ScatterLine };
+                chart.marks = if points { Vec::new() } else { fig.series.iter().map(|s| s.mark).collect() };
+            }
             self.changes.charts.push((sheet, chart));
         }
     }
 }
 
-/// Header row, then the x values (or categories) and one column per series.
+/// Header row, then the x values (or categories) and one column per series. Series with x values of
+/// their own follow each other, so that every line stays in one piece and in the order it was given.
 fn figure_table(fig: &Figure) -> Vec<Vec<Value>> {
     let xy = fig.kind.is_xy();
     let mut header = vec![Value::text(if fig.xlabel.is_empty() { "x" } else { fig.xlabel.as_str() })];
@@ -267,29 +288,28 @@ fn figure_table(fig: &Figure) -> Vec<Vec<Value>> {
         header.push(if matches!(parse_input(&name), Value::Text(_)) { Value::text(name) } else { Value::text(format!("series {name}")) });
     }
     let mut out = vec![header];
-    let shared = fig.series.windows(2).all(|w| w[0].x == w[1].x);
-    let keys: Vec<f64> = if shared {
-        fig.series[0].x.clone()
-    } else {
-        let mut all: Vec<f64> = fig.series.iter().flat_map(|s| s.x.iter().copied()).filter(|v| v.is_finite()).collect();
-        all.sort_by(f64::total_cmp);
-        all.dedup();
-        all
-    };
-    let lookups: Vec<BTreeMap<u64, f64>> =
-        if shared { Vec::new() } else { fig.series.iter().map(|s| s.x.iter().zip(&s.y).map(|(x, y)| ((x + 0.0).to_bits(), *y)).collect()).collect() };
     let cell = |v: f64| if v.is_finite() { Value::num(v) } else { Value::Empty };
-    for (i, key) in keys.iter().enumerate() {
-        let first = match fig.categories.get(i) {
-            Some(c) if !xy => Value::text(c.clone()),
-            _ => cell(*key),
-        };
-        let mut row = vec![first];
-        for (k, s) in fig.series.iter().enumerate() {
-            let y = if shared { s.y.get(i).copied() } else { lookups[k].get(&(key + 0.0).to_bits()).copied() };
-            row.push(y.map_or(Value::Empty, cell));
+    // the series of an XY chart that share their x values share the rows; a category has one row
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    for (k, s) in fig.series.iter().enumerate() {
+        match blocks.iter_mut().find(|b| !xy || fig.series[b[0]].x == s.x) {
+            Some(b) => b.push(k),
+            None => blocks.push(vec![k]),
         }
-        out.push(row);
+    }
+    for members in blocks {
+        let longest = members.iter().map(|&k| &fig.series[k].x).max_by_key(|x| x.len()).map_or(&[][..], Vec::as_slice);
+        for (i, x) in longest.iter().enumerate() {
+            let mut row = vec![Value::Empty; fig.series.len() + 1];
+            row[0] = match fig.categories.get(i) {
+                Some(c) if !xy => Value::text(c.clone()),
+                _ => cell(*x),
+            };
+            for &k in &members {
+                row[k + 1] = fig.series[k].y.get(i).map_or(Value::Empty, |y| cell(*y));
+            }
+            out.push(row);
+        }
     }
     out
 }

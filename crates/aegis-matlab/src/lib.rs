@@ -1,6 +1,7 @@
 //! MATLAB-compatible package (`package = "matlab"`): an interpreter for the matrix language with
 //! linear algebra, statistics, polynomials, interpolation, ODE and optimisation, FFT, text,
-//! `.mat` files, and plots that become sheet charts. It is an independent implementation of the
+//! tables, struct arrays, maps, arrays of any number of dimensions (`nd.rs`), `.mat` files, and
+//! plots that become sheet charts. It is an independent implementation of the
 //! common core of the language; toolboxes, classdef, Simulink and MEX are not supported.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::manual_range_contains, clippy::float_cmp)]
@@ -12,9 +13,14 @@ mod host;
 mod index;
 mod interp;
 mod lexer;
+mod map;
 mod matfile;
+mod nd;
 mod ops;
 mod parser;
+mod strings;
+mod tables;
+mod time;
 mod value;
 
 use aegis_core::changes::{FileAccess, ScriptOutcome};
@@ -135,6 +141,9 @@ fn cell_result(m: &Matrix, i: usize) -> Value {
     if m.class == Class::Logical {
         return Value::Bool(m.re[i] != 0.0);
     }
+    if time::is_time(m.class) {
+        return time::to_cell(m.class, m.re[i]);
+    }
     match &m.im {
         Some(im) if im[i] != 0.0 => Value::text(format::complex_str(m.re[i], im[i], &|x| format::fmt_g(x, 15))),
         _ if m.re[i].is_nan() => Value::err(ErrorCode::Num),
@@ -158,6 +167,12 @@ fn to_sheet(v: &MValue) -> Result<Value, String> {
             shape(m.rows, m.cols)?;
             Ok(Value::array(Array::from_rows((0..m.rows).map(|r| (0..m.cols).map(|c| cell_result(m, c * m.rows + r)).collect()).collect())))
         }
+        MValue::Str(s) if s.data.is_empty() => Ok(Value::text("")),
+        MValue::Str(s) if s.data.len() == 1 => Ok(Value::text(s.data[0].clone())),
+        MValue::Str(s) => {
+            shape(s.rows, s.cols)?;
+            Ok(Value::array(Array::from_rows((0..s.rows).map(|r| (0..s.cols).map(|c| Value::text(s.data[c * s.rows + r].clone())).collect()).collect())))
+        }
         MValue::Cell(c) if c.data.is_empty() => Ok(Value::text("")),
         MValue::Cell(c) => {
             shape(c.rows, c.cols)?;
@@ -175,6 +190,22 @@ fn to_sheet(v: &MValue) -> Result<Value, String> {
             }
             Ok(Value::array(Array::from_rows(rows)))
         }
+        MValue::Struct(_) if v.class_name() == "table" => Ok(Value::array(Array::from_rows(sheet_rows(v)?))),
+        MValue::Structs(a) if a.data.is_empty() => Ok(Value::text("")),
+        MValue::Structs(_) => Ok(Value::array(Array::from_rows(sheet_rows(v)?))),
+        MValue::Map(m) if m.borrow().items.is_empty() => Ok(Value::text("")),
+        MValue::Map(m) => {
+            let m = m.borrow();
+            shape(m.items.len(), 2)?;
+            let one = |x: &MValue| match x {
+                MValue::Num(n) if n.len() > 1 && n.class != Class::Char => Ok(Value::text(format::brief(x, false))),
+                MValue::Num(_) | MValue::Str(_) => to_sheet(x),
+                other => Ok(Value::text(format::brief(other, false))),
+            };
+            let rows = m.items.iter().map(|(k, x)| Ok(vec![one(&k.value())?, one(x)?])).collect::<Result<_, String>>()?;
+            Ok(Value::array(Array::from_rows(rows)))
+        }
+        MValue::Nd(_) => Err(format!("a {} array has too many dimensions for a sheet; give one page, as in A(:,:,1)", v.size_text())),
         MValue::Struct(s) => {
             let rows = s.fields.iter().map(|f| vec![Value::text(f.0.clone()), Value::text(format::brief(&f.1, false))]).collect();
             Ok(Value::array(Array::from_rows(rows)))
@@ -183,12 +214,26 @@ fn to_sheet(v: &MValue) -> Result<Value, String> {
     }
 }
 
+/// A table or a struct array with its titles, for a sheet.
+fn sheet_rows(v: &MValue) -> Result<Vec<Vec<Value>>, String> {
+    let rows = builtins::table_rows(v)?;
+    let cols = rows.first().map_or(0, Vec::len);
+    if cols == 0 {
+        return Ok(vec![vec![Value::text("")]]);
+    }
+    if rows.len() * cols > 500_000 || cols > 1024 {
+        return Err(format!("the result is too large for a sheet ({}x{cols})", rows.len()));
+    }
+    Ok(rows)
+}
+
 /// `MATLAB.EVAL`: evaluates code with the arguments bound to `x1`, `x2`, ... (also `x`, `y`, `z`
 /// for the first three) and returns the last value. A function handle is called with them.
 pub fn eval_formula(code: &str, args: &[Array]) -> Result<Value, String> {
     let program = parser::parse(code)?;
     let mut it = Interp::new(Host::new(None, "", FileAccess::None));
     it.limits = Limits { max_steps: 2_000_000, time: Duration::from_secs(5) };
+    it.clock = false;
     let values: Vec<MValue> = args.iter().map(from_sheet).collect();
     for (i, v) in values.iter().enumerate() {
         it.set_var(&format!("x{}", i + 1), v.clone());
