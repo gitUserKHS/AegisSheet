@@ -892,7 +892,7 @@ impl Gatekeeper {
         if self.auto_apply && !tok.require_staging {
             let res = self.wb.approve_branch(&name, &tok.actor(), true);
             if let Err(e) = &res {
-                let _ = self.wb.history.reject_branch(&name, e);
+                let _ = self.wb.history.reject_branch(&name, "system", e);
             }
             let (ok, details) = match &res {
                 Ok(_) => (true, "Applied under user-selected automatic mode".to_string()),
@@ -952,7 +952,7 @@ impl Gatekeeper {
     }
 
     pub fn reject_partial(&mut self, reviewer: &str, branch: &str, keys: &[CellKey], reason: &str) -> Result<usize, String> {
-        let r = self.wb.history.reject_partial(branch, keys, reason);
+        let r = self.wb.history.reject_partial(branch, keys, &format!("human:{reviewer}"), reason);
         let details = match &r {
             Ok(_) => format!("Rejected {} cell(s): {reason}", keys.len()),
             Err(e) => e.clone(),
@@ -962,7 +962,7 @@ impl Gatekeeper {
     }
 
     pub fn reject_branch(&mut self, reviewer: &str, branch: &str, reason: &str) -> Result<(), String> {
-        let r = self.wb.history.reject_branch(branch, reason);
+        let r = self.wb.history.reject_branch(branch, &format!("human:{reviewer}"), reason);
         let details = match &r {
             Ok(_) => format!("Rejected staging branch: {reason}"),
             Err(e) => e.clone(),
@@ -1211,6 +1211,7 @@ impl Gatekeeper {
         }
         out.set("totals_match_exact", Json::Bool(res.totals_match_exact));
         out.set("mismatched_columns", Json::Arr(res.mismatched_columns.iter().map(|c| int(*c)).collect()));
+        out.set("left_out_columns", Json::Arr(res.left_out_columns.iter().map(|c| s(c)).collect()));
         out.set("recipe_json", s(&res.recipe.to_json()));
         self.log(
             tok,

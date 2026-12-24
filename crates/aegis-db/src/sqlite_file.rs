@@ -1,5 +1,6 @@
 //! SQLite database files: import (read only) and export.
 
+use crate::compat;
 use crate::engine::{self, sql_value};
 use crate::import::{assemble, column, text_input, Imported, Link, Source};
 use crate::schema::{check_integrity, load_schema, FkAction, SavedQuery, TableDef};
@@ -74,7 +75,7 @@ pub fn import_sqlite(wb: &Workbook, path: &Path) -> Result<Imported, String> {
             // the view becomes a saved query: the text after AS
             let upper = sql.to_ascii_uppercase();
             if let Some(at) = upper.find(" AS ").or_else(|| upper.find("\nAS ")) {
-                out.queries.push(SavedQuery { name: name.clone(), sql: sql[at + 4..].trim().to_string(), description: "SQLite view".into() });
+                out.queries.push(SavedQuery { name: name.clone(), sql: compat::from_sqlite(sql[at + 4..].trim()), description: "SQLite view".into() });
             }
             continue;
         }
@@ -111,6 +112,12 @@ pub fn import_sqlite(wb: &Workbook, path: &Path) -> Result<Imported, String> {
         let mut keyed: Vec<(i64, String)> = info.iter().filter(|i| i.4 > 0).map(|i| (i.4, i.0.clone())).collect();
         keyed.sort();
         let primary_key: Vec<String> = keyed.into_iter().map(|k| k.1).collect();
+        // SQLite numbers the records of an INTEGER PRIMARY KEY itself
+        if let [key] = primary_key.as_slice() {
+            for (col, i) in columns.iter_mut().zip(&info) {
+                col.auto_number = col.name == *key && i.1.eq_ignore_ascii_case("integer");
+            }
+        }
         // unique single-column indexes
         let uniques: Vec<String> = {
             let mut s = c.prepare(&format!("PRAGMA index_list({})", quote(name))).map_err(fail)?;
@@ -284,7 +291,12 @@ fn write_database(wb: &Workbook, path: &Path) -> Result<Vec<String>, String> {
                     masked += 1;
                 }
             }
-            let bound = values.iter().zip(&layout.columns).map(|(v, col)| if col.encrypted && !v.is_empty() { Sql::Text("****".into()) } else { sql_value(v) });
+            let bound = values.iter().zip(&layout.columns).map(|(v, col)| match v {
+                v if col.encrypted && !v.is_empty() => Sql::Text("****".into()),
+                // other programs that read SQLite files expect 1 for true
+                Value::Bool(b) => Sql::Integer(i64::from(*b)),
+                v => sql_value(v),
+            });
             insert.execute(rusqlite::params_from_iter(bound)).map_err(|e| format!("{name} row {}: {e}", r + 1))?;
         }
         if masked > 0 {
@@ -296,7 +308,7 @@ fn write_database(wb: &Workbook, path: &Path) -> Result<Vec<String>, String> {
         return Err("there is no table to export".into());
     }
     for query in &schema.queries {
-        let view = crate::compat::translate(&query.sql)
+        let view = compat::translate_for_sqlite(&query.sql)
             .and_then(|t| tx.execute_batch(&format!("CREATE VIEW {} AS {}", quote(&query.name), t.sql.trim().trim_end_matches(';'))).map_err(fail));
         // views that use this program's own functions would not open elsewhere
         let usable = view.is_ok() && tx.prepare(&format!("SELECT * FROM {}", quote(&query.name))).is_ok();

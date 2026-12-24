@@ -49,12 +49,31 @@ pub fn coerce_numeric_text(v: &Value) -> Value {
     v.clone()
 }
 
+/// An operand of `+ - * /`, unary minus and `%`: numbers in text, and like in Excel also dates and
+/// times ("2026-01-31" is that date, "17:30" its share of a day).
+fn operand(v: &Value) -> Value {
+    let n = coerce_numeric_text(v);
+    match &n {
+        Value::Text(s) if s.contains(|c: char| c.is_ascii_digit()) => super::functions::text_date(s).unwrap_or(n),
+        _ => n,
+    }
+}
+
+/// The same with a date as its serial number.
+fn factor(v: &Value) -> Value {
+    match operand(v) {
+        Value::Date(d) if d.has_time() => Value::num(d.to_excel_serial()),
+        Value::Date(d) => Value::int(d.to_excel_serial() as i64),
+        n => no_percent(n),
+    }
+}
+
 fn plain_number(v: &Value) -> bool {
     v.is_numeric() && v.unit().is_none_or(|u| u.is_dimensionless())
 }
 
 pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
-    let (a, b) = (coerce_numeric_text(a), coerce_numeric_text(b));
+    let (a, b) = (operand(a), operand(b));
     if let Value::Error(e) = a {
         return Value::Error(e);
     }
@@ -83,10 +102,11 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
         if sub && !matches!(a, Value::Date(_)) {
             return Value::err(ErrorCode::Type);
         }
-        if !nv.is_empty() && !plain_number(nv) {
+        let truth = matches!(nv, Value::Bool(_));
+        if !nv.is_empty() && !truth && !plain_number(nv) {
             return Value::err(ErrorCode::Type);
         }
-        let days = nv.as_f64().unwrap_or(0.0);
+        let days = if truth { f64::from(u8::from(*nv == Value::Bool(true))) } else { nv.as_f64().unwrap_or(0.0) };
         if !days.is_finite() || days.abs() > 4.0e6 {
             return Value::err(ErrorCode::Num);
         }
@@ -102,6 +122,8 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
         }
         return Value::Date(out);
     }
+    // a percentage is a plain number: it stays one only among percentages
+    let (a, b) = if a.is_empty() || b.is_empty() || (a.is_percent() && b.is_percent()) { (a, b) } else { (no_percent(a), no_percent(b)) };
     let to_num = |v: Value, other_unit: UnitRef| -> Value {
         match v {
             Value::Empty => Value::Int(0, other_unit),
@@ -135,10 +157,10 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
                 }
             }
             let r = if sub { da.checked_sub(&db) } else { da.checked_add(&db) };
-            return match r {
-                Some(r) => Value::Decimal(r, out_unit),
-                None => Value::err(ErrorCode::Num),
-            };
+            // beyond what Decimal128 holds: double precision, like Excel
+            if let Some(r) = r {
+                return Value::Decimal(r, out_unit);
+            }
         }
     }
     if let (Value::Int(x, _), Value::Int(y, _)) = (&lhs, &rhs) {
@@ -162,8 +184,16 @@ fn finite(v: f64, u: UnitRef) -> Value {
     }
 }
 
+fn no_percent(v: Value) -> Value {
+    if v.is_percent() {
+        v.with_unit(None)
+    } else {
+        v
+    }
+}
+
 pub fn mul_div(a: &Value, b: &Value, div: bool) -> Value {
-    let (a, b) = (coerce_numeric_text(a), coerce_numeric_text(b));
+    let (a, b) = (factor(a), factor(b));
     if let Value::Error(e) = a {
         return Value::Error(e);
     }
@@ -215,9 +245,6 @@ pub fn mul_div(a: &Value, b: &Value, div: bool) -> Value {
                 }
                 return Value::Decimal(r, unit);
             }
-            if !div {
-                return Value::err(ErrorCode::Num);
-            }
         }
     }
     if !div && !has_factor {
@@ -232,7 +259,7 @@ pub fn mul_div(a: &Value, b: &Value, div: bool) -> Value {
 }
 
 pub fn pow(a: &Value, b: &Value) -> Value {
-    let (a, b) = (coerce_numeric_text(a), coerce_numeric_text(b));
+    let (a, b) = (factor(a), factor(b));
     if let Value::Error(e) = a {
         return Value::Error(e);
     }
@@ -242,6 +269,7 @@ pub fn pow(a: &Value, b: &Value) -> Value {
     let num = |v: &Value| match v {
         Value::Empty => Some(0.0),
         Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Date(d) => Some(d.to_excel_serial()),
         v => v.as_f64(),
     };
     let (Some(x), Some(y)) = (num(&a), num(&b)) else { return Value::err(ErrorCode::Value) };
@@ -291,7 +319,7 @@ pub fn pow(a: &Value, b: &Value) -> Value {
 }
 
 pub fn neg(a: &Value) -> Value {
-    match coerce_numeric_text(a) {
+    match if matches!(a, Value::Text(_) | Value::Date(_)) { factor(a) } else { a.clone() } {
         Value::Error(e) => Value::Error(e),
         Value::Decimal(d, u) => Value::Decimal(d.neg(), u),
         Value::Int(v, u) => match v.checked_neg() {
@@ -306,7 +334,7 @@ pub fn neg(a: &Value) -> Value {
 }
 
 pub fn percent(a: &Value) -> Value {
-    match coerce_numeric_text(a) {
+    match factor(a) {
         Value::Error(e) => Value::Error(e),
         v @ (Value::Int(..) | Value::Decimal(..)) => {
             let d = v.as_decimal().and_then(|d| d.checked_div(&Decimal128::from_i64(100)));

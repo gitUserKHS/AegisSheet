@@ -974,12 +974,15 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
                     poly.push((pts[pts.len() - 1].0, zero));
                     g.polygon(&poly, color, 0.45);
                 }
-                for w2 in pts.windows(2) {
+                let (dots, line) = ch.drawn(j);
+                for w2 in pts.windows(2).filter(|_| line) {
                     g.line(w2[0].0, w2[0].1, w2[1].0, w2[1].1, color, 2.0);
                 }
                 if ch.kind == ChartKind::Line && pts.len() <= 200 {
                     for pt in &pts {
-                        g.circle(pt.0, pt.1, 3.0, color);
+                        if dots {
+                            g.circle(pt.0, pt.1, 3.0, color);
+                        }
                         if ch.labels {
                             labels.push(*pt);
                         }

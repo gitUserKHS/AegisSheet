@@ -90,7 +90,7 @@ fn pending_drafts(wb: &Workbook) -> Vec<String> {
     wb.history.staging_branches(true).iter().map(|b| format!("    {} [{}] {} cell(s) - {}\n", b.name, b.author, b.overlay.len(), b.description)).collect()
 }
 
-/// `aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reason T]]`
+/// `aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reviewer N] [--reason T]]`
 pub fn draft(o: &Opts) -> Result<String, Fail> {
     let path = arg(o, 1, "a .aegis file")?;
     let sub = o.positional.get(2).map_or("list".to_string(), |s| s.to_ascii_lowercase());
@@ -112,6 +112,8 @@ pub fn draft(o: &Opts) -> Result<String, Fail> {
     if (b.merged || b.rejected) && sub != "show" {
         return Err(format!("'{name}' was {state} before").into());
     }
+    let who = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let reviewer = o.get("reviewer").map(str::to_string).or_else(|| who("USERNAME")).or_else(|| who("USER")).unwrap_or_else(|| "cli".into());
     match sub.as_str() {
         "show" => {
             let mut out = format!("{name} [{}] {}\n", b.author, b.description);
@@ -149,8 +151,6 @@ pub fn draft(o: &Opts) -> Result<String, Fail> {
         }
         "approve" => {
             let broken = aegis_db::check_integrity(&wb, None).violations.len();
-            let who = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-            let reviewer = o.get("reviewer").map(str::to_string).or_else(|| who("USERNAME")).or_else(|| who("USER")).unwrap_or_else(|| "cli".into());
             let commit = wb.approve_branch(&name, &reviewer, false).map_err(|e| format!("Approve failed: {e}"))?;
             wb.recalc();
             let after = aegis_db::check_integrity(&wb, None).violations;
@@ -162,7 +162,7 @@ pub fn draft(o: &Opts) -> Result<String, Fail> {
             Ok(out)
         }
         _ => {
-            wb.history.reject_branch(&name, o.get("reason").unwrap_or("rejected on the command line"))?;
+            wb.history.reject_branch(&name, &reviewer, o.get("reason").unwrap_or("rejected on the command line"))?;
             let saved = save_back(&wb, &ks, path, version, o)?;
             Ok(format!("rejected '{name}'; saved {saved}\n"))
         }
@@ -286,7 +286,7 @@ pub fn pivot(o: &Opts) -> Result<String, Fail> {
             crate::save_any(&wb, &ks, Path::new(f), o)?;
             Ok(format!("wrote {f} with the pivot table on '{to}'\n"))
         }
-        None => Ok(render_grid(&wb.grid(&to), o.rows, true)),
+        None => Ok(format!("{}(shown only, nothing was saved; --output F writes a workbook with the pivot table)\n", render_grid(&wb.grid(&to), o.rows, true))),
     }
 }
 
@@ -327,6 +327,7 @@ pub fn tidy(o: &Opts) -> Result<String, Fail> {
         res.tidy_grand_total,
         match res.raw_subtotal_grand_total {
             Some(t) if res.totals_match_exact => format!(" = report total {t} (exact)"),
+            _ if !res.left_out_columns.is_empty() => format!(" (WITHOUT these columns: {})", res.left_out_columns.join(", ")),
             Some(t) => format!(" != report total {t} (columns {:?} differ)", res.mismatched_columns),
             None => String::new(),
         }

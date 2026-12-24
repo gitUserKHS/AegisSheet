@@ -48,6 +48,8 @@ pub struct DbColumnDef {
     pub not_null: bool,
     pub unique: bool,
     pub default_value: String,
+    /// an AutoNumber: new records without a value get the next number
+    pub auto_number: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,13 +103,17 @@ impl DbSchema {
                     .columns
                     .iter()
                     .map(|c| {
-                        Json::Obj(vec![
+                        let mut fields = vec![
                             ("name".into(), s(&c.name)),
                             ("type".into(), s(c.ty.as_str())),
                             ("not_null".into(), Json::Bool(c.not_null)),
                             ("unique".into(), Json::Bool(c.unique)),
                             ("default".into(), s(&c.default_value)),
-                        ])
+                        ];
+                        if c.auto_number {
+                            fields.push(("auto_number".into(), Json::Bool(true)));
+                        }
+                        Json::Obj(fields)
                     })
                     .collect();
                 let fks: Vec<Json> = t
@@ -155,7 +161,8 @@ impl DbSchema {
                     let not_null = c.get("not_null").and_then(Json::as_bool).unwrap_or(false);
                     let unique = c.get("unique").and_then(Json::as_bool).unwrap_or(false);
                     let default_value = c.str_of("default").unwrap_or("").to_string();
-                    Some(DbColumnDef { name, ty, not_null, unique, default_value })
+                    let auto_number = c.get("auto_number").and_then(Json::as_bool).unwrap_or(false);
+                    Some(DbColumnDef { name, ty, not_null, unique, default_value, auto_number })
                 })
                 .collect();
             let primary_key: Vec<String> =
@@ -532,7 +539,9 @@ pub fn record_input_form(wb: &Workbook, table_sheet: &str) -> Result<FormSpec, S
 
     for col in &table.columns {
         let is_pk = table.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&col.name));
-        let req_mark = if is_pk {
+        let req_mark = if col.auto_number {
+            " [자동 번호: 비워 두면 매김]"
+        } else if is_pk {
             " [PK]"
         } else if col.not_null {
             " *"
@@ -578,8 +587,9 @@ pub fn record_input_form(wb: &Workbook, table_sheet: &str) -> Result<FormSpec, S
     Ok(FormSpec { title: format!("DB 레코드 입력 — {}", table.sheet), ok_label: "초안으로 추가".into(), fields })
 }
 
+/// In Access SQL double quotes hold text.
 fn quote_name(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    format!("`{}`", name.replace('`', "``"))
 }
 
 /// The SQL literals of a submitted form, in the order of the table's columns.
@@ -730,9 +740,18 @@ pub fn db_template() -> Workbook {
         TableDef {
             sheet: "Customers".into(),
             columns: vec![
-                DbColumnDef { name: "CustomerID".into(), ty: StrongType::Int64, not_null: true, unique: true, default_value: String::new() },
-                DbColumnDef { name: "Name".into(), ty: StrongType::String, not_null: true, unique: false, default_value: String::new() },
-                DbColumnDef { name: "Region".into(), ty: StrongType::String, not_null: true, unique: false, default_value: "서울".into() },
+                DbColumnDef {
+                    name: "CustomerID".into(),
+                    ty: StrongType::Int64,
+                    not_null: true,
+                    unique: true,
+                    default_value: String::new(),
+                    auto_number: false,
+                },
+                DbColumnDef { name: "Name".into(), ty: StrongType::String, not_null: true, unique: false, default_value: String::new(), auto_number: false },
+                DbColumnDef {
+                    name: "Region".into(), ty: StrongType::String, not_null: true, unique: false, default_value: "서울".into(), auto_number: false
+                },
             ],
             primary_key: vec!["CustomerID".into()],
             foreign_keys: Vec::new(),
@@ -743,9 +762,16 @@ pub fn db_template() -> Workbook {
         TableDef {
             sheet: "Orders".into(),
             columns: vec![
-                DbColumnDef { name: "OrderID".into(), ty: StrongType::Int64, not_null: true, unique: true, default_value: String::new() },
-                DbColumnDef { name: "CustomerID".into(), ty: StrongType::Int64, not_null: true, unique: false, default_value: String::new() },
-                DbColumnDef { name: "Amount".into(), ty: StrongType::Decimal128, not_null: true, unique: false, default_value: "0".into() },
+                DbColumnDef { name: "OrderID".into(), ty: StrongType::Int64, not_null: true, unique: true, default_value: String::new(), auto_number: false },
+                DbColumnDef {
+                    name: "CustomerID".into(),
+                    ty: StrongType::Int64,
+                    not_null: true,
+                    unique: false,
+                    default_value: String::new(),
+                    auto_number: false,
+                },
+                DbColumnDef { name: "Amount".into(), ty: StrongType::Decimal128, not_null: true, unique: false, default_value: "0".into(), auto_number: false },
             ],
             primary_key: vec!["OrderID".into()],
             foreign_keys: vec![ForeignKey {

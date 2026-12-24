@@ -26,7 +26,7 @@ use aegis_core::json::Json;
 use aegis_core::page::{Page, SheetState, HEADER_TEXTS};
 use aegis_core::pivot;
 use aegis_core::present::{link_allowed, AutoFilter, CellStyle, Chart};
-use aegis_core::value::{col_name, format_roundtrip, input_text};
+use aegis_core::value::{col_name, format_roundtrip, input_text, percent_value};
 use aegis_core::{Array, CellCoord, Decimal128, ErrorCode, IsoDate, SecretResults, Sheet, Unit, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::{validate_xml, ZipLimits};
 use std::collections::{BTreeMap, HashMap};
@@ -565,6 +565,10 @@ fn unit_from_format(code: &str) -> Option<Unit> {
     if !(before.eq_ignore_ascii_case("General") || before.chars().all(|c| "0#,.".contains(c))) {
         return None;
     }
+    // versions to 2.4 wrote 5% as the number 5 in this format; other programs mean a plain 5
+    if inner == "%" && code != "General\" %\"" {
+        return None;
+    }
     Unit::parse(inner).filter(|u| !u.is_empty())
 }
 
@@ -1017,6 +1021,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                         "d" => v_text.and_then(|v| IsoDate::parse(v.trim()).map(Value::Date)),
                         _ => v_text.as_deref().and_then(number_value).map(|v| match &style {
                             NumStyle::Date => v.as_f64().and_then(|s| IsoDate::from_excel_serial(if date1904 { s + 1462.0 } else { s })).map_or(v, Value::Date),
+                            NumStyle::Unit(u) if u.is_percent() => percent_value(&v.storage_string()).unwrap_or(v),
                             NumStyle::Unit(u) => v.with_unit(Some(std::sync::Arc::new(u.clone()))),
                             NumStyle::Plain => v,
                         }),
@@ -1238,6 +1243,11 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, l
     let style = |styles: &mut StyleSheet, v: &Value| -> String {
         let value_fmt = match v {
             Value::Date(d) => Some(if d.has_time() { "yyyy-mm-dd hh:mm:ss".to_string() } else { "yyyy-mm-dd".to_string() }),
+            v if v.is_percent() => {
+                let shown = v.display();
+                let places = shown.trim_end_matches('%').split_once('.').map_or(0, |(_, f)| f.len().min(10));
+                Some(if places == 0 { "0%".to_string() } else { format!("0.{}%", "0".repeat(places)) })
+            }
             _ => v.unit().map(|u| u.to_string()).filter(|u| !u.is_empty()).map(|u| format!("General\"{}\"", format!(" {u}").replace('"', ""))),
         };
         match styles.xf(look, value_fmt.as_deref()) {

@@ -588,7 +588,14 @@ fn db_define_table(hwnd: HWND) {
         .iter()
         .map(|h| {
             let is_pk = pk.iter().any(|p| p.eq_ignore_ascii_case(h));
-            DbColumnDef { name: h.clone(), ty: StrongType::Any, not_null: is_pk, unique: is_pk && pk.len() == 1, default_value: String::new() }
+            DbColumnDef {
+                name: h.clone(),
+                ty: StrongType::Any,
+                not_null: is_pk,
+                unique: is_pk && pk.len() == 1,
+                default_value: String::new(),
+                auto_number: false,
+            }
         })
         .collect();
     let def = TableDef { sheet: sheet.clone(), columns, primary_key: pk, foreign_keys: fks };

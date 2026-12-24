@@ -1,6 +1,7 @@
 //! A small SQL dialect over sheets (ported from the C++ engine, same results and messages):
 //!
 //! `SELECT [DISTINCT] cols | * | SUM/AVG/MIN/MAX/COUNT([DISTINCT] col) | COUNT(*) [AS alias]
+//!  (a `col` may be a calculation: `qty * unit_price`, `SUM(sales) / COUNT(*)`)
 //!  FROM Sheet [alias] [[INNER|LEFT [OUTER]] JOIN Sheet [alias] ON a.x = b.y]...
 //!  [WHERE cond] [GROUP BY cols] [HAVING cond] [ORDER BY col | aggregate | position [ASC|DESC], ...]
 //!  [LIMIT n] [OFFSET n]`
@@ -11,14 +12,15 @@
 //! `NOT` and parentheses. A date column is compared with text such as `'2026-03-15'` as a date.
 //!
 //! Names may use any letters (`매출`); names with spaces or keywords are written `"Unit Price"`,
-//! `[Unit Price]` or `` `Unit Price` ``. When a sheet still has the default column names (A, B,
-//! ...) and the query uses other names, the first row is read as the header.
+//! `[Unit Price]` or `` `Unit Price` ``.
 //!
-//! A sheet is a table whose column names are the column schema names; every row with a value is
-//! a record. Sums of integers and decimals are exact (Decimal128). Encrypted columns: values can
+//! A sheet is a table whose column names are the column schema names, or the titles in its first
+//! row (`title_row`); every other row with a value is a record. A query that names columns by their
+//! letters (A, B, ...) sees a title row above them as a record too. Sums of integers and decimals are exact (Decimal128). Encrypted columns: values can
 //! be masked, and predicates, joins, grouping, sorting and aggregates on them are refused.
 
 use crate::date::IsoDate;
+use crate::formula::ops;
 use crate::history::AuditMeta;
 use crate::value::{col_name, CellCoord, StrongType, Value};
 use crate::workbook::{ColumnSchema, SecretResults, Sheet, Workbook};
@@ -84,6 +86,9 @@ enum Tk {
     Gt,
     Ge,
     Semi,
+    Plus,
+    Minus,
+    Slash,
 }
 
 #[derive(Clone, Debug)]
@@ -107,11 +112,17 @@ fn word_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+/// The tokens and where each one stands in the text.
+fn tokenize(src: &str) -> Result<(Vec<Tok>, Vec<(usize, usize)>), String> {
     let b = src.as_bytes();
     let mut out = Vec::new();
+    let (mut spans, mut start) = (Vec::new(), 0);
     let mut i = 0;
     while i < b.len() {
+        if out.len() > spans.len() {
+            spans.push((start, i));
+        }
+        start = i;
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
@@ -148,7 +159,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i += end + 2;
             continue;
         }
-        if c.is_ascii_digit() || (c == b'-' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        if c.is_ascii_digit() {
             let start = i;
             i += 1;
             let mut dot = false;
@@ -157,7 +168,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             // a name that starts with digits: `2026매출`
-            if !dot && c != b'-' && i < b.len() && word_byte(b[i]) {
+            if !dot && i < b.len() && word_byte(b[i]) {
                 while i < b.len() && word_byte(b[i]) {
                     i += 1;
                 }
@@ -195,6 +206,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             (b'(', _) => (Tk::LParen, 1),
             (b')', _) => (Tk::RParen, 1),
             (b';', _) => (Tk::Semi, 1),
+            (b'+', _) => (Tk::Plus, 1),
+            (b'-', _) => (Tk::Minus, 1),
+            (b'/', _) => (Tk::Slash, 1),
             _ => {
                 let ch = src[i..].chars().next().unwrap_or('?');
                 return Err(format!("Unexpected SQL token: {ch}"));
@@ -203,8 +217,12 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         out.push(tok(kind, &src[i..i + len]));
         i += len;
     }
+    if out.len() > spans.len() {
+        spans.push((start, i));
+    }
     out.push(tok(Tk::End, ""));
-    Ok(out)
+    spans.push((i, i));
+    Ok((out, spans))
 }
 
 // ---- syntax tree ------------------------------------------------------------------------------
@@ -223,6 +241,88 @@ impl ColRef {
             format!("{}.{}", self.table, self.col)
         }
     }
+}
+
+/// A calculation over columns.
+#[derive(Clone, Debug)]
+enum Scalar {
+    Lit(Value),
+    /// the column and, once the tables are known, its place in a row
+    Col(ColRef, usize),
+    Neg(Box<Scalar>),
+    Bin(Tk, Box<Scalar>, Box<Scalar>),
+}
+
+impl Scalar {
+    fn columns<'c>(&'c mut self, out: &mut Vec<(&'c mut ColRef, &'c mut usize)>) {
+        match self {
+            Scalar::Lit(_) => {}
+            Scalar::Col(c, i) => out.push((c, i)),
+            Scalar::Neg(a) => a.columns(out),
+            Scalar::Bin(_, a, b) => {
+                a.columns(out);
+                b.columns(out);
+            }
+        }
+    }
+
+    fn bin(op: Tk, a: Scalar, b: Scalar) -> Scalar {
+        let constant = matches!((&a, &b), (Scalar::Lit(_), Scalar::Lit(_)));
+        let s = Scalar::Bin(op, Box::new(a), Box::new(b));
+        if constant {
+            Scalar::Lit(s.value(&[]))
+        } else {
+            s
+        }
+    }
+
+    /// A blank operand and a division by zero give a blank (NULL), as in other databases.
+    fn value(&self, row: &[Value]) -> Value {
+        match self {
+            Scalar::Lit(v) => v.clone(),
+            Scalar::Col(_, i) => row[*i].clone(),
+            Scalar::Neg(a) => match a.value(row) {
+                Value::Empty => Value::Empty,
+                v => ops::neg(&v),
+            },
+            Scalar::Bin(op, a, b) => {
+                let (a, b) = (a.value(row), b.value(row));
+                if a.is_empty() || b.is_empty() || (*op == Tk::Slash && b.as_f64() == Some(0.0)) {
+                    return Value::Empty;
+                }
+                match op {
+                    Tk::Plus | Tk::Minus => ops::add_sub(&a, &b, *op == Tk::Minus),
+                    _ => ops::mul_div(&a, &b, *op == Tk::Slash),
+                }
+            }
+        }
+    }
+}
+
+/// Type and unit of a calculated column.
+fn calculated_meta(name: String, values: &[Value]) -> SqlColumn {
+    let mut known = values.iter().filter(|v| !v.is_empty() && !v.is_error());
+    let mut m = SqlColumn { name, ..Default::default() };
+    let Some(first) = known.next() else { return m };
+    let kind = |v: &Value| match v {
+        Value::Int(..) => StrongType::Int64,
+        Value::Decimal(..) => StrongType::Decimal128,
+        Value::Double(..) => StrongType::Double,
+        _ => StrongType::Any,
+    };
+    (m.ty, m.unit) = (kind(first), first.unit().cloned());
+    for v in known {
+        m.ty = match (m.ty, kind(v)) {
+            (a, b) if a == b => a,
+            (StrongType::Any, _) | (_, StrongType::Any) => StrongType::Any,
+            (StrongType::Double, _) | (_, StrongType::Double) => StrongType::Double,
+            _ => StrongType::Decimal128,
+        };
+        if m.unit.as_ref() != v.unit() {
+            m.unit = None;
+        }
+    }
+    m
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,8 +377,12 @@ enum Cond {
 struct Query {
     distinct: bool,
     items: Vec<SelectItem>,
-    /// aggregates used only by HAVING and ORDER BY, named by `hidden_name`
+    /// aggregates used only by HAVING, ORDER BY and calculations, named by `hidden_name`
     hidden: Vec<SelectItem>,
+    /// calculations over the rows (`CALC` and a number are their column names)
+    calcs: Vec<(String, Scalar)>,
+    /// calculations over aggregates (`POST` and a number)
+    posts: Vec<(String, Scalar)>,
     from: String,
     from_alias: String,
     joins: Vec<Join>,
@@ -293,14 +397,24 @@ struct Query {
 const MAX_NESTING: usize = 64;
 const MAX_TERMS: usize = 1000;
 
-struct Parser {
+/// First character of the internal names of calculated columns.
+const CALC: char = '\u{2}';
+const POST: char = '\u{3}';
+
+struct Parser<'s> {
+    src: &'s str,
     toks: Vec<Tok>,
+    spans: Vec<(usize, usize)>,
     pos: usize,
     nesting: usize,
     terms: usize,
-    /// aggregates may stand where a column does (HAVING, ORDER BY)
+    /// aggregates may stand where a column does (SELECT, HAVING, ORDER BY)
     allow_agg: bool,
+    /// HAVING and ORDER BY of a grouped query calculate over the groups
+    grouped: bool,
     hidden: Vec<SelectItem>,
+    calcs: Vec<(String, Scalar)>,
+    posts: Vec<(String, Scalar)>,
 }
 
 /// Internal column name of the n-th hidden aggregate.
@@ -314,7 +428,7 @@ fn is_clause_kw(up: &str) -> bool {
 
 type PResult<T> = Result<T, String>;
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self, off: usize) -> &Tok {
         self.toks.get(self.pos + off).unwrap_or_else(|| self.toks.last().expect("End token"))
     }
@@ -361,11 +475,11 @@ impl Parser {
         } else {
             item.distinct = !matches!(self.peek(1).kind, Tk::RParen | Tk::Dot) && self.kw("DISTINCT");
             let agg = std::mem::replace(&mut self.allow_agg, false);
-            item.col = self.col_ref()?;
+            item.col = self.column()?;
             self.allow_agg = agg;
         }
         if self.kind() != Tk::RParen {
-            return Err("Expected ')' after aggregate argument".into());
+            return Err(format!("Expected ')' after the argument of {f}, got '{}'", self.peek(0).text));
         }
         self.advance();
         item.agg = f;
@@ -399,6 +513,115 @@ impl Parser {
         Ok(ColRef { table: first, col: rest })
     }
 
+    /// The text of the tokens from `from` to here.
+    fn text_since(&self, from: usize) -> String {
+        self.src[self.spans[from].0..self.spans[self.pos.max(from + 1) - 1].1].to_string()
+    }
+
+    /// A column, or a calculation, which becomes a column of its own.
+    fn column(&mut self) -> PResult<ColRef> {
+        let from = self.pos;
+        let s = self.sum()?;
+        Ok(self.named(s, from))
+    }
+
+    fn named(&mut self, mut s: Scalar, from: usize) -> ColRef {
+        if let Scalar::Col(c, _) = s {
+            return c;
+        }
+        let text = self.text_since(from);
+        let mut cols = Vec::new();
+        s.columns(&mut cols);
+        let aggregates = cols.iter().any(|(c, _)| c.col.starts_with('\u{1}'));
+        // the same calculation in SELECT, GROUP BY and ORDER BY is one column
+        let same = |t: &str| t.split_whitespace().collect::<String>().eq_ignore_ascii_case(&text.split_whitespace().collect::<String>());
+        let known = if aggregates { None } else { self.calcs.iter().position(|(t, _)| same(t)) };
+        let (mark, n) = match known {
+            Some(n) => (CALC, n),
+            None => {
+                let (list, mark) = if aggregates || self.grouped { (&mut self.posts, POST) } else { (&mut self.calcs, CALC) };
+                list.push((text, s));
+                (mark, list.len() - 1)
+            }
+        };
+        ColRef { table: String::new(), col: format!("{mark}{n}") }
+    }
+
+    fn sum(&mut self) -> PResult<Scalar> {
+        let mut a = self.product()?;
+        while matches!(self.kind(), Tk::Plus | Tk::Minus) {
+            self.term()?;
+            let op = self.advance().kind;
+            a = Scalar::bin(op, a, self.product()?);
+        }
+        Ok(a)
+    }
+
+    fn product(&mut self) -> PResult<Scalar> {
+        let mut a = self.factor()?;
+        while matches!(self.kind(), Tk::Star | Tk::Slash) {
+            self.term()?;
+            let op = self.advance().kind;
+            a = Scalar::bin(op, a, self.factor()?);
+        }
+        Ok(a)
+    }
+
+    fn factor(&mut self) -> PResult<Scalar> {
+        match self.kind() {
+            Tk::Minus | Tk::Plus => {
+                let minus = self.advance().kind == Tk::Minus;
+                self.nest()?;
+                let v = self.factor()?;
+                self.nesting -= 1;
+                Ok(match v {
+                    v if !minus => v,
+                    Scalar::Lit(v) if v.is_numeric() => Scalar::Lit(ops::neg(&v)),
+                    v => Scalar::Neg(Box::new(v)),
+                })
+            }
+            Tk::LParen => {
+                self.advance();
+                self.nest()?;
+                let v = self.sum()?;
+                self.nesting -= 1;
+                if self.kind() != Tk::RParen {
+                    return Err(format!("Expected ')', got '{}'", self.peek(0).text));
+                }
+                self.advance();
+                Ok(v)
+            }
+            Tk::Num => {
+                let n = self.advance().text;
+                let v = n.parse::<i64>().ok().map(Value::int).or_else(|| crate::formula::parser::number_literal(&n));
+                v.map(Scalar::Lit).ok_or_else(|| format!("Invalid number in SQL: {n}"))
+            }
+            Tk::Str => Ok(Scalar::Lit(Value::text(self.advance().text))),
+            _ => Ok(Scalar::Col(self.col_ref()?, 0)),
+        }
+    }
+
+    /// True when the parenthesis here belongs to a calculation: `(a + b) * 2 > 3`, not `(a > 3 OR b < 2)`.
+    fn paren_is_calculation(&self) -> bool {
+        let mut depth = 0;
+        for (i, t) in self.toks.iter().enumerate().skip(self.pos) {
+            depth += match t.kind {
+                Tk::LParen => 1,
+                Tk::RParen => -1,
+                _ => 0,
+            };
+            if depth == 0 {
+                let next = self.toks.get(i + 1);
+                return next.is_some_and(|n| match n.kind {
+                    Tk::Plus | Tk::Minus | Tk::Star | Tk::Slash | Tk::Eq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge => true,
+                    Tk::Ident => matches!(n.upper.as_str(), "IS" | "NOT" | "LIKE" | "IN" | "BETWEEN"),
+                    _ => false,
+                });
+            }
+        }
+        false
+    }
+
     fn count(&mut self, clause: &str) -> PResult<u64> {
         if self.kind() != Tk::Num {
             return Err(format!("Expected integer after {clause}"));
@@ -423,18 +646,25 @@ impl Parser {
         let mut q = Query { distinct: !matches!(self.peek(1).kind, Tk::Comma | Tk::Dot) && self.kw("DISTINCT"), ..Default::default() };
         loop {
             let mut item = SelectItem::default();
+            let from = self.pos;
             if self.kind() == Tk::Star {
                 self.advance();
                 item.star = true;
-            } else if self.kind() == Tk::Ident && self.peek(1).kind == Tk::LParen {
-                item = self.aggregate()?;
             } else {
-                item.col = self.col_ref()?;
+                self.allow_agg = true;
+                item.col = self.column()?;
+                self.allow_agg = false;
+                if item.col.col.starts_with('\u{1}') {
+                    item = self.hidden.pop().expect("the aggregate just read");
+                }
             }
+            let text = self.text_since(from);
             if self.kw("AS") {
                 item.alias = self.ident_after("Expected alias after AS")?;
             } else if !item.star && self.kind() == Tk::Ident && !is_clause_kw(&self.peek(0).upper) {
                 item.alias = self.advance().text;
+            } else if item.col.col.starts_with([CALC, POST]) {
+                item.alias = text;
             }
             q.items.push(item);
             if self.kind() == Tk::Comma {
@@ -444,7 +674,10 @@ impl Parser {
             break;
         }
         if !self.kw("FROM") {
-            return Err("Expected FROM clause".into());
+            return Err(match self.kind() {
+                Tk::End => "Expected FROM clause".into(),
+                _ => format!("Expected FROM clause, got '{}'", self.peek(0).text),
+            });
         }
         q.from = self.ident_after("Expected sheet name after FROM")?;
         q.from_alias = self.optional_alias("")?;
@@ -480,7 +713,7 @@ impl Parser {
                 return Err("Expected BY after GROUP".into());
             }
             loop {
-                q.group_by.push(self.col_ref()?);
+                q.group_by.push(self.column()?);
                 if self.kind() != Tk::Comma {
                     break;
                 }
@@ -488,6 +721,7 @@ impl Parser {
             }
         }
         self.allow_agg = true;
+        self.grouped = !q.group_by.is_empty() || !self.hidden.is_empty() || q.items.iter().any(|i| !i.agg.is_empty()) || self.peek(0).upper == "HAVING";
         if self.kw("HAVING") {
             q.having = Some(self.or()?);
         }
@@ -496,7 +730,7 @@ impl Parser {
                 return Err("Expected BY after ORDER".into());
             }
             loop {
-                let c = if self.kind() == Tk::Num {
+                let c = if self.kind() == Tk::Num && !matches!(self.peek(1).kind, Tk::Plus | Tk::Minus | Tk::Star | Tk::Slash) {
                     // position in the SELECT list
                     let n = self.count("ORDER BY")?;
                     let item = n.checked_sub(1).and_then(|k| q.items.get(k as usize)).filter(|it| !it.star);
@@ -508,7 +742,7 @@ impl Parser {
                         ColRef { table: String::new(), col: hidden_name(self.hidden.len() - 1) }
                     }
                 } else {
-                    self.col_ref()?
+                    self.column()?
                 };
                 let desc = if self.kw("DESC") {
                     true
@@ -535,7 +769,7 @@ impl Parser {
         if self.kind() != Tk::End {
             return Err(format!("Unexpected SQL token: '{}'", self.peek(0).text));
         }
-        q.hidden = self.hidden;
+        (q.hidden, q.calcs, q.posts) = (self.hidden, self.calcs, self.posts);
         Ok(q)
     }
 
@@ -584,7 +818,7 @@ impl Parser {
     }
 
     fn predicate(&mut self) -> PResult<Cond> {
-        if self.kind() == Tk::LParen {
+        if self.kind() == Tk::LParen && !self.paren_is_calculation() {
             self.advance();
             self.nest()?;
             let e = self.or()?;
@@ -627,7 +861,7 @@ impl Parser {
             try_num = true;
             c
         } else {
-            self.col_ref()?
+            self.column()?
         };
         if self.kw("IS") {
             let not = self.kw("NOT");
@@ -691,20 +925,14 @@ impl Parser {
     /// A literal or a column on the right side of a comparison.
     fn operand(&mut self) -> PResult<Rhs> {
         Ok(match self.kind() {
-            Tk::Str => Rhs::Lit(Value::text(self.advance().text)),
-            Tk::Num => {
-                let n = self.advance().text;
-                if let (false, Ok(v)) = (n.contains('.'), n.parse::<i64>()) {
-                    Rhs::Lit(Value::int(v))
-                } else {
-                    match n.parse::<f64>() {
-                        Ok(v) if v.is_finite() => Rhs::Lit(Value::num(v)),
-                        _ => return Err(format!("Invalid number in WHERE clause: {n}")),
-                    }
+            Tk::Ident if matches!(self.peek(0).upper.as_str(), "TRUE" | "FALSE") => Rhs::Lit(Value::Bool(self.advance().upper == "TRUE")),
+            Tk::Ident | Tk::Str | Tk::Num | Tk::Minus | Tk::Plus | Tk::LParen => {
+                let from = self.pos;
+                match self.sum()? {
+                    Scalar::Lit(v) => Rhs::Lit(v),
+                    s => Rhs::Col(self.named(s, from)),
                 }
             }
-            Tk::Ident if matches!(self.peek(0).upper.as_str(), "TRUE" | "FALSE") => Rhs::Lit(Value::Bool(self.advance().upper == "TRUE")),
-            Tk::Ident => Rhs::Col(self.col_ref()?),
             _ => return Err("Expected literal or column in WHERE comparison".into()),
         })
     }
@@ -1041,23 +1269,36 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
     (0..n).map(|c| sh.column(c).cloned().unwrap_or_else(|| ColumnSchema::new(c))).collect()
 }
 
-/// Names in the first used row of a sheet whose columns still have their default letters, with
-/// the row they are in. An encrypted column whose title is hidden keeps its letter.
-fn header_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>)> {
+/// The row that holds the titles of a sheet's table and the names of its columns, or `None` when the
+/// first row is a record (the titles of a CSV file are the names of the columns already). A column
+/// without a readable title of its own keeps its name.
+pub fn title_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>)> {
     let cols = table_columns(sh);
-    if cols.iter().all(|c| c.encrypted) || cols.iter().enumerate().any(|(i, c)| !c.encrypted && c.name != col_name(i as u32)) {
+    let named = cols.iter().enumerate().any(|(i, c)| !c.encrypted && c.name != col_name(i as u32));
+    if cols.iter().all(|c| c.encrypted) || (named && sh.names_are_titles()) {
         return None;
     }
     let row = sh.cells.keys().map(|a| a.row).min()?;
+    if named && row != 0 {
+        return None;
+    }
+    let sure = named || sh.looks_like_titles(row, 0, (cols.len() as u32).saturating_sub(1));
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
+    let mut any = false;
     for (c, cs) in cols.iter().enumerate() {
-        match sh.value(CellCoord::new(row, c as u32)) {
-            _ if sh.is_encrypted_cell(CellCoord::new(row, c as u32)) || secret.has(sh, CellCoord::new(row, c as u32)) => names.push(cs.name.clone()),
-            Value::Text(t) if !t.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(t.trim())) => names.push(t.trim().to_string()),
+        let at = CellCoord::new(row, c as u32);
+        let own = named && sh.has_title(c as u32);
+        match sh.value(at) {
+            _ if sh.is_encrypted_cell(at) || secret.has(sh, at) => names.push(cs.name.clone()),
+            Value::Text(t) if !t.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(t.trim())) => {
+                names.push(if own { cs.name.clone() } else { t.trim().to_string() });
+                any = true;
+            }
+            Value::Text(_) | Value::Empty if sure => names.push(cs.name.clone()),
             _ => return None,
         }
     }
-    Some((row, names))
+    any.then_some((row, names))
 }
 
 struct Table {
@@ -1071,7 +1312,8 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, secret:
     }
     let sh = wb.sheet(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
     let mut cols = table_columns(sh);
-    let header = if headers { header_row(sh, secret) } else { None };
+    // names that a first row repeats (a table read from a database) are titles whatever is asked
+    let header = title_row(sh, secret).filter(|(_, names)| headers || cols.iter().zip(names).all(|(c, n)| c.name == *n));
     let results = secret.columns(sh);
     if let Some((_, names)) = &header {
         cols.iter_mut().zip(names).for_each(|(c, n)| c.name = n.clone());
@@ -1192,16 +1434,37 @@ fn cond_columns<'c>(c: &'c mut Cond, out: &mut Vec<&'c mut ColRef>) {
 /// Runs a query.
 pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult, String> {
     let secret = if opts.mask_encrypted { wb.secret_results() } else { SecretResults::default() };
-    match run(wb, sql, opts, &secret, false) {
-        // the names may be those of a header row typed above the data
-        Err(e) if e.starts_with("Unknown SQL column reference") => run(wb, sql, opts, &secret, true).map_err(|_| e),
+    match run(wb, sql, opts, &secret, true) {
+        // the query may name the columns by their letters, over a title row
+        Err(e) if e.starts_with("Unknown SQL column reference") => run(wb, sql, opts, &secret, false).map_err(|_| e),
         r => r,
     }
 }
 
 fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, headers: bool) -> Result<SqlResult, String> {
+    let (toks, spans) = tokenize(sql)?;
+    let parser = Parser {
+        src: sql,
+        toks,
+        spans,
+        pos: 0,
+        nesting: 0,
+        terms: 0,
+        allow_agg: false,
+        grouped: false,
+        hidden: Vec::new(),
+        calcs: Vec::new(),
+        posts: Vec::new(),
+    };
+    let q = parser.parse()?;
+    let texts: Vec<(char, usize, String)> =
+        [(CALC, &q.calcs), (POST, &q.posts)].iter().flat_map(|(m, l)| l.iter().enumerate().map(|(n, (t, _))| (*m, n, t.clone()))).collect();
+    // messages name a calculation by its text
+    run_query(wb, q, opts, secret, headers).map_err(|e| texts.iter().rev().fold(e, |e, (m, n, t)| e.replace(&format!("{m}{n}"), t)))
+}
+
+fn run_query(wb: &Workbook, mut q: Query, opts: &SqlOptions, secret: &SecretResults, headers: bool) -> Result<SqlResult, String> {
     let t0 = Instant::now();
-    let mut q = Parser { toks: tokenize(sql)?, pos: 0, nesting: 0, terms: 0, allow_agg: false, hidden: Vec::new() }.parse()?;
     let mut res = SqlResult::default();
     let has_agg = !q.group_by.is_empty() || q.having.is_some() || q.items.iter().chain(&q.hidden).any(|i| !i.agg.is_empty());
     if has_agg && q.items.iter().any(|i| i.star) {
@@ -1246,6 +1509,24 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
         table.rows = joined;
     }
 
+    for (n, (_, s)) in q.calcs.iter_mut().enumerate() {
+        let mut cols = Vec::new();
+        s.columns(&mut cols);
+        let mut encrypted = false;
+        for (c, at) in cols {
+            *at = resolve(&table.schema, c)?;
+            let m = &table.schema[*at].meta;
+            if m.encrypted && (opts.mask_encrypted || opts.forbid_encrypted_predicates) {
+                return Err(format!("Security policy forbids calculations on encrypted column: {}", m.name));
+            }
+            encrypted |= m.encrypted;
+        }
+        let values: Vec<Value> = table.rows.iter().map(|r| s.value(r)).collect();
+        let meta = SqlColumn { encrypted, ..calculated_meta(format!("{CALC}{n}"), &values) };
+        table.schema.push(Field { alias: String::new(), sheet: String::new(), meta });
+        table.rows.iter_mut().zip(values).for_each(|(r, v)| r.push(v));
+    }
+
     let ctx = Ctx { schema: &table.schema, opts };
     if let Some(cond) = &q.filter {
         let mut kept = Vec::with_capacity(table.rows.len());
@@ -1260,7 +1541,14 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
     if has_agg {
         let mut gb = Vec::new();
         for g in &q.group_by {
-            let i = resolve(&table.schema, g)?;
+            let i = match resolve(&table.schema, g) {
+                Ok(i) => i,
+                // the alias of a selected column or calculation
+                Err(e) => match q.items.iter().find(|it| it.agg.is_empty() && !it.star && g.table.is_empty() && it.alias.eq_ignore_ascii_case(&g.col)) {
+                    Some(it) => resolve(&table.schema, &it.col)?,
+                    None => return Err(e),
+                },
+            };
             if opts.forbid_encrypted_predicates && table.schema[i].meta.encrypted {
                 return Err("Security policy forbids GROUP BY on encrypted column".into());
             }
@@ -1272,12 +1560,19 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
         for (n, it) in std::mem::take(&mut q.hidden).into_iter().enumerate() {
             q.items.push(SelectItem { alias: hidden_name(n), ..it });
         }
+        for n in 0..q.posts.len() {
+            let col = format!("{POST}{n}");
+            q.items.push(SelectItem { alias: col.clone(), col: ColRef { table: String::new(), col }, ..Default::default() });
+        }
         let mut refs: Vec<&mut ColRef> = q.order_by.iter_mut().map(|(c, _)| c).collect();
+        let mut in_posts = Vec::new();
+        q.posts.iter_mut().for_each(|(_, s)| s.columns(&mut in_posts));
+        refs.extend(in_posts.into_iter().map(|(c, _)| c));
         if let Some(h) = &mut q.having {
             cond_columns(h, &mut refs);
         }
         for c in refs {
-            if c.col.starts_with('\u{1}') {
+            if c.col.starts_with(['\u{1}', POST]) {
                 continue;
             }
             if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(&c.col) || n.eq_ignore_ascii_case(&c.full_name())) {
@@ -1290,7 +1585,7 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
         }
         let mut idx = Vec::new();
         for it in &q.items {
-            if it.count_star {
+            if it.count_star || it.col.col.starts_with(POST) {
                 idx.push(None);
                 continue;
             }
@@ -1326,7 +1621,9 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
                 .zip(&idx)
                 .map(|(it, i)| {
                     if it.agg.is_empty() {
-                        return ids.first().map_or(Value::Empty, |&r| table.rows[r][i.expect("plain column")].clone());
+                        // calculations over aggregates follow
+                        let (Some(&r), Some(i)) = (ids.first(), *i) else { return Value::Empty };
+                        return table.rows[r][i].clone();
                     }
                     if it.count_star {
                         return Value::int(ids.len() as i64);
@@ -1358,6 +1655,25 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
                 .collect();
             res.rows.push(out);
         }
+        for (n, (_, s)) in q.posts.iter_mut().enumerate() {
+            let mut cols = Vec::new();
+            s.columns(&mut cols);
+            for (c, at) in cols {
+                let found = res.columns.iter().position(|m| m.name.eq_ignore_ascii_case(&c.col));
+                *at = found.ok_or_else(|| format!("{} must be in GROUP BY or inside an aggregate", c.full_name()))?;
+                if res.columns[*at].encrypted && (opts.mask_encrypted || opts.forbid_encrypted_predicates) {
+                    return Err(format!("Security policy forbids calculations on encrypted column: {}", c.full_name()));
+                }
+            }
+            let values: Vec<Value> = res.rows.iter().map(|r| s.value(r)).collect();
+            let meta = calculated_meta(String::new(), &values);
+            let name = format!("{POST}{n}");
+            for i in (0..q.items.len()).filter(|&i| q.items[i].col.col == name) {
+                let keep = std::mem::take(&mut res.columns[i].name);
+                res.columns[i] = SqlColumn { name: keep, ..meta.clone() };
+                res.rows.iter_mut().zip(&values).for_each(|(r, v)| r[i] = v.clone());
+            }
+        }
         if let Some(h) = &q.having {
             let schema: Vec<Field> = res.columns.iter().map(|m| Field { alias: String::new(), sheet: String::new(), meta: m.clone() }).collect();
             let having = Ctx { schema: &schema, opts };
@@ -1387,7 +1703,7 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
         let mut items = Vec::new();
         for it in &q.items {
             if it.star {
-                items.extend(table.schema.iter().map(|f| SelectItem {
+                items.extend(table.schema.iter().filter(|f| !f.meta.name.starts_with(CALC)).map(|f| SelectItem {
                     col: ColRef { table: f.alias.clone(), col: f.meta.name.clone() },
                     alias: f.meta.name.clone(),
                     ..Default::default()
@@ -1450,7 +1766,9 @@ impl Workbook {
         sh.cells.clear();
         sh.ghosts.clear();
         sh.blobs.clear();
-        sh.extras.retain(|(k, _)| !matches!(k.as_str(), "merges" | "filter" | "sql_binding"));
+        sh.extras.retain(|(k, _)| k != "sql_binding");
+        sh.look.merges.clear();
+        sh.look.filter = None;
         sh.columns = res
             .columns
             .iter()
@@ -1609,6 +1927,64 @@ mod tests {
         assert_eq!(q("SELECT 지역 FROM 매출 WHERE 지역 NOT 3"), "Expected LIKE, IN or BETWEEN after NOT");
         // letters still work and then the header is a row like any other
         assert_eq!(q("SELECT A FROM 매출 LIMIT 1"), "지역");
+        // titles are no record, whether the query names a column or not
+        assert_eq!(q("SELECT COUNT(*) FROM 매출"), "4");
+        assert_eq!(q("SELECT * FROM 매출 LIMIT 1"), "서울,10,3,2026-01-05");
+    }
+
+    #[test]
+    fn titles_repeated_by_the_first_row_are_no_record() {
+        // what reading an Access table gives: named columns and the names in row 1
+        let mut wb = Workbook::new();
+        for (r, row) in [["cust_id", "dept", "amount"], ["C1", "영업", "10"], ["C2", "관리", "5"]].iter().enumerate() {
+            for (c, t) in row.iter().enumerate() {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+                wb.sheet_mut("Sheet1").unwrap().column_mut(c as u32).name = ["cust_id", "dept", "amount"][c].into();
+            }
+        }
+        wb.recalc();
+        let q = |s: &str| cells(&execute(&wb, s, &SqlOptions::default()).unwrap());
+        assert_eq!(q("SELECT COUNT(*), MAX(cust_id) FROM Sheet1"), [["2", "C2"]]);
+        assert_eq!(q("SELECT dept, COUNT(*) FROM Sheet1 GROUP BY dept"), [["영업", "1"], ["관리", "1"]]);
+        assert_eq!(q("SELECT * FROM Sheet1"), [["C1", "영업", "10"], ["C2", "관리", "5"]]);
+    }
+
+    #[test]
+    fn calculations_over_columns_and_aggregates() {
+        let wb = wb();
+        let o = SqlOptions::default();
+        let run = |s: &str| execute(&wb, s, &o);
+        let q = |s: &str| run(s).map(|r| cells(&r).iter().map(|r| r.join(",")).collect::<Vec<_>>().join(";")).unwrap_or_else(|e| e);
+        assert_eq!(q("SELECT Region, Qty*Price AS total FROM Sheet1 WHERE Qty > 0 ORDER BY total DESC"), "West,11.25;East,4.5;East,3.3");
+        assert_eq!(run("SELECT Qty * Price, -Qty FROM Sheet1 LIMIT 1").unwrap().columns[0].name, "Qty * Price");
+        assert_eq!(q("SELECT SUM(Qty*Price) FROM Sheet1 WHERE Qty > 0"), "19.05");
+        assert_eq!(q("SELECT Region, SUM(Qty)/COUNT(*) FROM Sheet1 WHERE Qty > 0 GROUP BY Region ORDER BY SUM(Qty)/COUNT(*) DESC"), "West,5;East,2.5");
+        assert_eq!(q("SELECT Region FROM Sheet1 WHERE Qty > 0 GROUP BY Region HAVING SUM(Qty) - 1 > 4 - 1 + 0.5"), "East;West");
+        assert_eq!(q("SELECT Region, SUM(Qty) AS n FROM Sheet1 WHERE Qty > 0 GROUP BY Region HAVING n*2 > 9 ORDER BY 0-n, Region DESC"), "West,5;East,5");
+        assert_eq!(q("SELECT Qty-1, (Qty+1)*2 FROM Sheet1 WHERE (Qty+1)*2 >= 8 AND (Region = 'East' OR Region = 'West')"), "2,8;4,12");
+        assert_eq!(q("SELECT Qty/0 FROM Sheet1 LIMIT 1"), "", "a division by zero is NULL");
+        assert_eq!(q("SELECT Qty*2 AS d, COUNT(*) FROM Sheet1 WHERE Qty > 0 GROUP BY d ORDER BY Qty*2"), "4,1;6,1;10,1");
+        assert_eq!(q("SELECT Qty FROM Sheet1 WHERE Qty BETWEEN -3 AND 2+1 OR Qty IN (-5, 5)"), "3;5;2");
+        assert_eq!(q("SELECT Region, SUM(Qty)*Price FROM Sheet1 GROUP BY Region"), "Price must be in GROUP BY or inside an aggregate");
+        assert_eq!(q("SELECT Qty*Nope FROM Sheet1"), "Unknown SQL column reference: Nope");
+        assert_eq!(q("SELECT Qty ? 2 FROM Sheet1"), "Unexpected SQL token: ?");
+        assert_eq!(q("SELECT Region Name Qty FROM Sheet1"), "Expected FROM clause, got 'Qty'");
+        let deep = format!("SELECT {}Qty{} FROM Sheet1", "(".repeat(70), ")".repeat(70));
+        assert!(q(&deep).contains("nesting"));
+
+        let mut wb = wb;
+        wb.sheet_mut("Sheet1").unwrap().column_mut(3).encrypted = true;
+        for s in [
+            "SELECT Price*1 FROM Sheet1",
+            "SELECT SUM(Price+0) FROM Sheet1",
+            "SELECT Qty FROM Sheet1 ORDER BY 0-Price",
+            "SELECT Qty FROM Sheet1 WHERE -Price < 0",
+        ] {
+            for mask in [false, true] {
+                let e = execute(&wb, s, &SqlOptions { mask_encrypted: mask, ..Default::default() }).unwrap_err();
+                assert!(e.contains("encrypted column"), "{s}: {e}");
+            }
+        }
     }
 
     #[test]

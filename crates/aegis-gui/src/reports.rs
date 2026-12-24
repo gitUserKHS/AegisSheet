@@ -225,7 +225,7 @@ mod tests {
     fn reports_read_the_workbook() {
         let wb = wb();
         let b = brief(&wb, "Data").unwrap();
-        assert!(b.starts_with("Data: 6 rows x 2 columns") && b.contains("4 values"), "{b}");
+        assert!(b.starts_with("Data: 5 rows x 2 columns") && b.contains("Region (Any): 3 values"), "{b}");
         let x = xray(&wb, "Data", CellCoord::new(5, 1)).unwrap();
         assert!(x.contains("Data!B6 = 22") && x.contains("Precedents"), "{x}");
         assert!(names(&wb).contains("rate = 0.05    -> 0.05"));

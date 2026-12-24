@@ -64,11 +64,15 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 
 - **파일 가져오기·내보내기**: Access(`.accdb`/`.mdb`, 암호 파일 포함)와 SQLite 파일의 표·열 형식·기본 키·관계·저장 쿼리를 가져옵니다. SQLite 파일로 내보낼 수 있습니다. 원본 데이터베이스 파일은 바꾸지 않습니다. `.accdb` 쓰기는 지원하지 않습니다(`.xlsx`로 저장하면 Access에서 가져올 수 있습니다).
 - **스키마 & 무결성**: 열 형식·`NOT NULL`·`UNIQUE`·복합 `PRIMARY KEY`·복합 `FOREIGN KEY`(`ON DELETE`/`ON UPDATE` 제한·연쇄·NULL)를 검사합니다(`Workbook.extensions["db"]`). Access 파일의 **필수** 속성은 `NOT NULL`로, 단순한 기본값은 열 기본값으로 가져오고, 옮기지 못한 기본값이나 규칙은 가져올 때 알려 줍니다.
+- **자동 번호**: Access의 자동 번호 열과 SQLite의 `INTEGER PRIMARY KEY` 열은 비워 두면 그 열의 가장 큰 수 다음 번호를 매깁니다. 승인을 기다리는 초안의 번호도 셉니다.
 - **조회 쿼리**: 조인·하위 쿼리·그룹·창 함수를 포함한 `SELECT`, 저장 쿼리, `:이름` 또는 `PARAMETERS` 매개 변수 쿼리, `TRANSFORM … PIVOT` 크로스탭. `SUM`/`AVG`는 10진수로 정확히 더합니다.
 - SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
 - **Access SQL 호환**: Access가 저장 쿼리에 쓰는 `[SELECT …]. AS x` 하위 쿼리, `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
   - 연산자: `/`는 항상 소수로 나눕니다(`7/2` = 3.5). 몫은 `\`, 나머지는 `Mod`, 거듭제곱은 `^`입니다.
   - `TOP n`과 `TOP n PERCENT`(행 수는 올림)가 됩니다. `WHERE n IN (SELECT TOP 50 PERCENT n FROM 표 AS b WHERE b.그룹=a.그룹 ORDER BY n)`처럼 그룹마다 고를 수도 있습니다. Access와 달리 마지막 순위가 같은 행을 더 붙이지는 않습니다.
+  - **큰따옴표는 글자입니다**: `IIf([재직],"재직","퇴사")`의 `"재직"`은 같은 이름의 열이 있어도 글자입니다. 열 이름은 `[대괄호]`나 `` ` ``로 묶습니다.
+  - **예는 −1, 아니요는 0입니다**: 조건을 값으로 쓰면(`SUM(급여>5000)`, `재직+1`) Access와 같은 부호가 나옵니다. 조건은 `재직=True`나 `재직=-1`로 적고, 예/아니요 열을 그대로 조회하면 `TRUE`/`FALSE`로 보입니다.
+  - `DLookup` `DCount` `DSum` `DAvg` `DMin` `DMax` `DStDev` 등 도메인 함수, `> ALL (…)`·`= ANY (…)`·`SOME`, `Partition`, 시각 상수 `#13:45:10#`이 됩니다.
   - 날짜: `[끝] - [시작]`은 날짜 수, `날짜 + 30`은 30일 뒤입니다. `DateDiff` `DateAdd` `DatePart` `DateSerial` `Weekday` `WeekdayName` `MonthName` `Hour` `Minute` `Second` `CDate` `IsDate`를 씁니다.
   - 글자·값: `InStr` `InStrRev` `StrReverse` `StrConv` `StrComp` `String` `Chr` `Asc` `Fix` `Sgn` `Log`(자연로그) `Exp` `CBool` `CCur` `Choose` `Switch` `IIf`. `Format`은 셀 서식과 같은 형식과 `Percent`, `Short Date` 같은 이름을 받습니다.
   - `LIKE`의 `#`(숫자 한 자)와 `[a-c]`, `[!a]`도 됩니다. `Round`는 Excel처럼 0.5를 올립니다(Access는 짝수 쪽으로 맞춥니다).
@@ -111,9 +115,9 @@ aegis db check shop.aegis
 |---|---|
 | 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `isid` `levelsof` `misstable summarize` `contract` `cumul` `winsor2` `tempvar` `set obs/seed` `input … end` `xtile` |
 | 기술통계·검정 | `summarize` `centile` `tabulate`(`chi2` `exact`) `table` `tabstat` `xtsum` `correlate` `pwcorr` `ttest`(`unpaired` `unequal`) `sdtest` `prtest` `oneway` `ranksum` `kwallis` `signrank` `sktest` `swilk` `ci` `dfuller` `return list` |
-| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `nbreg` `glm`(분포·연결 함수) `tobit` `qreg` `rreg` `areg` `xtset`+`xtreg fe/re` `mixed`(임의 절편·기울기) `sureg` `prais` `tsset` `newey` `arima` `pca` `stepwise` |
+| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `nbreg` `glm`(분포·연결 함수) `tobit` `qreg` `rreg` `areg` `xtset`+`xtreg fe/re` `mixed`(임의 절편·기울기) `sureg` `prais` `tsset` `newey` `arima`(전체 최대우도, `vce(opg)`·`vce(oim)`) `pca` `stepwise` |
 | 반복 추정 | `bootstrap` `jackknife` `permute` `simulate` `statsby` 접두 명령, `bsqreg` |
-| 추정 후 | `predict`(`xb` `residuals` `rstandard` `rstudent` `leverage` `cooksd` `dfits` 등) `test` `lincom` `margins`(그룹 평균 예측, `dydx()`) `hausman` `estat vif/hettest/ic/ovtest/classification` `lroc` `roctab` `estimates store/table` `eststo` `esttab`(화면 표) `outreg2`(시트로 저장) |
+| 추정 후 | `predict`(`xb` `residuals` `rstandard` `rstudent` `leverage` `cooksd` `dfits` 등) `test` `lincom` `margins`(그룹 평균 예측, `dydx()`) `hausman` `estat vif/hettest/ic/ovtest/classification` `lroc` `roctab` `estimates store/table` `eststo` `esttab`(화면 표. 이름을 적지 않으면 `eststo`로 저장한 모형, 없으면 마지막 모형) `outreg2`(시트로 저장) |
 | 행렬 | `matrix A = (1,2\3,4)`, `'` `*` `#` `inv()` `det()` `trace()` `diag()` `cholesky()` 등, `matrix list/rownames/colnames`, `matrix accum`, `symeigen` `svd`, `e(b)` `e(V)` `r(table)`, `mkmat` `svmat` |
 | 프로그램 | `program define … end`(`rclass` `eclass`), `args` `syntax` `marksample` `tokenize` `gettoken` `confirm` `return`/`ereturn`, `postfile`/`post`, `while` `continue` `exit` |
 | 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]`, 날짜 상수 `td(01jan2024)` `tm(2024m3)` `tq(2024q1)`, 날짜 함수 `date` `mdy` `mofd` `qofd` `dofm` `ym` `clock` 등과 `%td` `%tm` `%tq` `%tdCCYY-NN-DD` 서식 |

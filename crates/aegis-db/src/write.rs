@@ -244,13 +244,39 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
             Some(_) => {}
         }
     }
-    // new records go under everything already on the sheet
-    let mut next = sheet.used_size().0.max(layout.first_row);
+    // cells that drafts waiting for approval would fill in this table
+    let waiting = || {
+        let drafts = wb.history.staging_branches(true).into_iter();
+        drafts
+            .flat_map(|b| b.overlay.iter())
+            .filter(|((name, _), state)| state.exists && name.eq_ignore_ascii_case(&table.sheet))
+            .map(|((_, at), state)| (*at, state))
+    };
+    // the next number of each AutoNumber column
+    let mut numbers: Vec<Option<i64>> = (0..layout.columns.len())
+        .map(|i| {
+            let auto = table.columns.iter().any(|c| c.auto_number && c.name.eq_ignore_ascii_case(&layout.columns[i].name));
+            let used = before.values().chain(after.values()).filter_map(|r| engine::number_of(&r[i])).fold(0.0, f64::max);
+            let used = waiting().filter(|(at, _)| at.col == layout.columns[i].col).filter_map(|(_, s)| s.value.as_f64()).fold(used, f64::max);
+            (auto && used < 9e15).then_some(used as i64 + 1)
+        })
+        .collect();
+    // new records go under everything already on the sheet, and under those of other drafts, which
+    // would otherwise replace each other
+    let mut next = waiting().map(|(at, _)| at.row + 1).fold(sheet.used_size().0.max(layout.first_row), u64::max);
     for (id, values) in &after {
         if before.contains_key(id) {
             continue;
         }
-        for (column, v) in layout.columns.iter().zip(values) {
+        for ((column, v), number) in layout.columns.iter().zip(values).zip(&mut numbers) {
+            let given = match number {
+                Some(n) if *v == Sql::Null => {
+                    *n += 1;
+                    Some(Sql::Integer(*n - 1))
+                }
+                _ => None,
+            };
+            let v = given.as_ref().unwrap_or(v);
             if *v != Sql::Null {
                 plan.put(&table.sheet, CellCoord::new(next, column.col), &write_text(v, column.ty)?)?;
             }

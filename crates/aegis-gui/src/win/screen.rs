@@ -226,7 +226,8 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
                     Ok(format!("{name}을(를) 승인했습니다 (커밋 {c})"))
                 }),
                 _ => act(|a| {
-                    a.view.wb.history.reject_branch(&name, "데스크톱 앱에서 거절")?;
+                    let reviewer = a.view.author.clone();
+                    a.view.wb.history.reject_branch(&name, &reviewer, "데스크톱 앱에서 거절")?;
                     a.view.touch();
                     Ok(format!("{name}을(를) 거절했습니다"))
                 }),

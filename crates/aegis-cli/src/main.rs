@@ -63,7 +63,7 @@ DATA QUALITY AND PERFORMANCE:
 VERSIONS AND ANALYSIS:
   aegis branch <file.aegis> [list | create <name> [desc] | checkout <name> | delete <name>]
                                              scenario branches stored inside the workbook
-  aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reason T]]
+  aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reviewer N] [--reason T]]
                                              changes waiting for approval (db write, AI agents)
   aegis diff <left.aegis> <right.aegis>      cell-by-cell diff (values, formulas, styles)
   aegis merge <base.aegis> <ours.aegis> <theirs.aegis> [--output F] [--strategy ours|theirs]

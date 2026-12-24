@@ -94,7 +94,11 @@ fn run_crosstab(db: &Engine, c: &compat::Crosstab, parameters: &[(String, Value)
         parameters,
     )?;
     let key_of = |row: &[Value]| row.iter().map(|v| v.storage_string().to_lowercase()).collect::<Vec<_>>();
-    let heading_of = |v: &Value| if v.is_empty() { "<>".to_string() } else { v.display() };
+    let heading_of = |v: &Value| match v {
+        Value::Bool(b) => if *b { "-1" } else { "0" }.to_string(),
+        v if v.is_empty() => "<>".to_string(),
+        v => v.display(),
+    };
     let mut headings = c.headings.clone();
     if headings.is_empty() {
         let mut seen: Vec<Value> = Vec::new();
@@ -204,12 +208,19 @@ pub fn result_sheet(name: &str, result: &QueryResult) -> ChangeSet {
 
 /// Runs a query over tables given as ranges, named `t1`, `t2`, ... (and `t` for the first).
 pub fn query_ranges(sql: &str, tables: &[Vec<Vec<Value>>]) -> Result<QueryResult, String> {
-    let mut db = Engine::new()?;
-    for (i, rows) in tables.iter().enumerate() {
-        db.load_values(&format!("t{}", i + 1), rows)?;
-    }
-    if !tables.is_empty() {
-        db.create_view("t", "SELECT * FROM t1")?;
+    let load = || {
+        let mut db = Engine::new()?;
+        for (i, rows) in tables.iter().enumerate() {
+            db.load_values(&format!("t{}", i + 1), rows)?;
+        }
+        if !tables.is_empty() {
+            db.create_view("t", "SELECT * FROM t1")?;
+        }
+        Ok::<Engine, String>(db)
+    };
+    let mut db = load()?;
+    if compat::uses_domains(sql)? {
+        db.attach_domains(load()?)?;
     }
     db.lock(false);
     run_on(&db, sql, &[])

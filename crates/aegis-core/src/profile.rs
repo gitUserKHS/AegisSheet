@@ -3,7 +3,6 @@
 //! skewness, MAD, 16-bin histogram), IQR and modified-Z outliers, duplicate rows and Pearson
 //! correlations. Encrypted columns are never read: they get a badge and zero statistics.
 
-use crate::json::Json;
 use crate::value::{CellCoord, StrongType, Value};
 use crate::workbook::{Sheet, Workbook};
 use std::collections::HashMap;
@@ -136,17 +135,27 @@ fn extent(sh: &Sheet) -> (u64, u32) {
     (rows.max(br), cols.max(bc).max(sh.columns.len() as u32))
 }
 
+/// The title row of the sheet's table and its column names, when row 1 is not a record.
+fn titles(sh: &Sheet) -> Option<(u64, Vec<String>)> {
+    crate::sql::title_row(sh, &crate::workbook::SecretResults::default())
+}
+
 fn column_name(sh: &Sheet, c: u32) -> String {
     sh.column(c).map_or_else(|| crate::workbook::ColumnSchema::new(c).name, |s| s.name.clone())
 }
 
-/// Profiles one column.
+/// Profiles one column. The row of titles is not counted.
 pub fn profile_column(sh: &Sheet, col: u32) -> ColumnProfile {
-    let (rows, _) = extent(sh);
+    profile_rows(sh, col, extent(sh).0, titles(sh).as_ref())
+}
+
+fn profile_rows(sh: &Sheet, col: u32, end: u64, titles: Option<&(u64, Vec<String>)>) -> ColumnProfile {
+    let first = titles.map_or(0, |(row, _)| row + 1).min(end);
+    let rows = end - first;
     let schema = sh.column(col).cloned().unwrap_or_else(|| crate::workbook::ColumnSchema::new(col));
     let mut p = ColumnProfile {
         col,
-        name: schema.name.clone(),
+        name: titles.and_then(|(_, names)| names.get(col as usize).cloned()).unwrap_or_else(|| schema.name.clone()),
         ty: schema.ty,
         unit: schema.unit.as_ref().map(|u| u.to_string()).unwrap_or_default(),
         total_rows: rows,
@@ -162,8 +171,8 @@ pub fn profile_column(sh: &Sheet, col: u32) -> ColumnProfile {
     let mut nums = Vec::new();
     let mut num_rows = Vec::new();
     let mut counts: HashMap<String, u64> = HashMap::new();
-    let mut r = 0;
-    while r < rows {
+    let mut r = first;
+    while r < end {
         let v = sh.value(CellCoord::new(r, col));
         match &v {
             Value::Empty => {}
@@ -303,10 +312,12 @@ pub fn profile_sheet(wb: &Workbook, sheet: &str, opts: &ProfileOptions) -> Resul
     let t0 = Instant::now();
     let sh = wb.sheet(sheet).ok_or_else(|| format!("Sheet not found: {sheet}"))?;
     let (rows, cols) = extent(sh);
-    let mut rep = SheetProfile { sheet: sh.name.clone(), rows, cols, ..Default::default() };
+    let titles = titles(sh);
+    let first = titles.as_ref().map_or(0, |(row, _)| row + 1);
+    let mut rep = SheetProfile { sheet: sh.name.clone(), rows: rows.saturating_sub(first), cols, ..Default::default() };
     let mut numeric_cols = Vec::new();
     for c in 0..cols {
-        let cp = profile_column(sh, c);
+        let cp = profile_rows(sh, c, rows, titles.as_ref());
         if !cp.encrypted && cp.has_numeric_stats && cp.non_empty >= 2 {
             numeric_cols.push(c);
         }
@@ -319,7 +330,7 @@ pub fn profile_sheet(wb: &Workbook, sheet: &str, opts: &ProfileOptions) -> Resul
         if !scan.is_empty() {
             let mut order: Vec<String> = Vec::new();
             let mut buckets: HashMap<String, DuplicateCluster> = HashMap::new();
-            for r in 0..rows {
+            for r in first..rows {
                 let mut any = false;
                 let mut sig = String::new();
                 for &c in &scan {
@@ -359,7 +370,9 @@ pub fn profile_sheet(wb: &Workbook, sheet: &str, opts: &ProfileOptions) -> Resul
                 let (a, b) = (numeric_cols[i], numeric_cols[j]);
                 let (r, n) = pearson(sh, a, b, rows);
                 if n >= 2 {
-                    rep.correlations.push(Correlation { col_a: a, col_b: b, name_a: column_name(sh, a), name_b: column_name(sh, b), r, n });
+                    let name = |c: u32| rep.columns.get(c as usize).map_or_else(|| column_name(sh, c), |p| p.name.clone());
+                    let (name_a, name_b) = (name(a), name(b));
+                    rep.correlations.push(Correlation { col_a: a, col_b: b, name_a, name_b, r, n });
                 }
             }
         }
@@ -420,55 +433,15 @@ fn is_exact_vlookup(f: &str) -> bool {
 pub fn bloat_summary(sh: &Sheet) -> BloatSummary {
     let mut out = BloatSummary::default();
     let (rows, cols) = sh.used_size();
-    let merges: Vec<(CellCoord, CellCoord)> = sh
-        .extras
+    out.ghost_style_cells = sh
+        .look
+        .styles
         .iter()
-        .find(|(k, _)| k == "merges")
-        .and_then(|(_, v)| Json::parse(v).ok())
-        .and_then(|j| {
-            j.as_arr().map(|a| {
-                a.iter()
-                    .filter_map(|p| Some((CellCoord::from_a1(p.as_arr()?.first()?.as_str()?)?, CellCoord::from_a1(p.as_arr()?.get(1)?.as_str()?)?)))
-                    .collect()
-            })
+        .filter(|(at, st)| {
+            let outside = !(at.row < rows && at.col < cols) && sh.cell(**at).is_none() && sh.blob(**at).is_none();
+            st.is_default() || (outside && sh.look.merge_at(**at).is_none())
         })
-        .unwrap_or_default();
-    let in_merge = |at: CellCoord| merges.iter().any(|(a, b)| a.row <= at.row && at.row <= b.row && a.col <= at.col && at.col <= b.col);
-    let mut count_style = |at: CellCoord, style: &Json| {
-        let empty_style = style.as_obj().is_some_and(|o| o.is_empty());
-        if empty_style || (!(at.row < rows && at.col < cols) && sh.cell(at).is_none() && sh.blob(at).is_none() && !in_merge(at)) {
-            out.ghost_style_cells += 1;
-        }
-    };
-    let get = |k: &str| sh.extras.iter().find(|(n, _)| n == k).and_then(|(_, v)| Json::parse(v).ok());
-    if let Some(Json::Arr(list)) = get("styles") {
-        for e in &list {
-            if let Some([r, c, st]) = e.as_arr().and_then(|a| <&[Json; 3]>::try_from(a).ok()) {
-                if let (Some(r), Some(c)) = (r.as_i64(), c.as_i64()) {
-                    count_style(CellCoord::new(r.max(0) as u64, c.clamp(0, 1023) as u32), st);
-                }
-            }
-        }
-    }
-    if let (Some(Json::Arr(table)), Some(Json::Arr(runs))) = (get("style_table"), get("style_runs")) {
-        let mut budget = 4_000_000u64;
-        for e in &runs {
-            let Some(a) = e.as_arr() else { continue };
-            let n = |i: usize| a.get(i).and_then(Json::as_i64).filter(|v| *v >= 0).map(|v| v as u64);
-            let (Some(c), Some(first), Some(last), Some(idx)) = (n(0), n(1), n(2), n(3)) else { continue };
-            let Some(st) = table.get(idx as usize) else { continue };
-            if c >= 1024 || last < first {
-                continue;
-            }
-            for r in first..=last.min(first + budget) {
-                count_style(CellCoord::new(r, c as u32), st);
-            }
-            budget = budget.saturating_sub(last - first + 1);
-            if budget == 0 {
-                break;
-            }
-        }
-    }
+        .count() as u64;
     let mut vlookup_runs: HashMap<u32, (u64, u64)> = HashMap::new();
     for (at, cell) in sh.cells() {
         if !cell.input.starts_with('=') || sh.is_encrypted(at.col) {
@@ -540,7 +513,11 @@ mod tests {
         for r in 2..12 {
             wb.set_a1("Sheet1", &format!("C{r}"), "=VLOOKUP(A1,A1:B1,2,FALSE)").unwrap();
         }
-        wb.sheet_mut("Sheet1").unwrap().extras.push(("styles".into(), "[[0,0,{\"bold\":true}],[500,0,{\"fill\":\"#FF0000\"}],[1,1,{}]]".into()));
+        let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
+        let bold = crate::present::CellStyle { bold: true, ..Default::default() };
+        for a in ["A1", "A501", "E3"] {
+            look.styles.set(CellCoord::from_a1(a).unwrap(), bold.clone());
+        }
         let b = bloat_summary(wb.sheet("Sheet1").unwrap());
         assert_eq!(b, BloatSummary { ghost_style_cells: 2, bottleneck_formulas: 11 });
     }

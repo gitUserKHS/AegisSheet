@@ -112,6 +112,19 @@ fn period(s: &IsoDate, e: &IsoDate, freq: f64, b: i64) -> f64 {
     }
 }
 
+/// Days of a 30/360 year; after the end of February the 31st stays the 31st.
+fn accrued_360(s: &IsoDate, e: &IsoDate) -> f64 {
+    let feb_end = |d: &IsoDate| d.month == 2 && last_day(d);
+    let (mut d1, mut d2) = (i64::from(s.day), i64::from(e.day));
+    if (d2 == 31 && d1 >= 30) || (feb_end(s) && feb_end(e)) {
+        d2 = 30;
+    }
+    if d1 == 31 || feb_end(s) {
+        d1 = 30;
+    }
+    ((i64::from(e.year) - i64::from(s.year)) * 360 + (i64::from(e.month) - i64::from(s.month)) * 30 + d2 - d1) as f64
+}
+
 struct Coupon {
     /// the coupon dates around the settlement
     before: IsoDate,
@@ -162,18 +175,11 @@ impl Coupon {
 
     fn accrued(&self) -> f64 {
         let (s, e) = (&self.before, &self.settle);
-        if self.basis != 0 {
-            return days(s, e, self.basis);
+        if self.basis == 0 {
+            accrued_360(s, e)
+        } else {
+            days(s, e, self.basis)
         }
-        let feb_end = |d: &IsoDate| d.month == 2 && last_day(d);
-        let (mut d1, mut d2) = (i64::from(s.day), i64::from(e.day));
-        if (d2 == 31 && d1 >= 30) || (feb_end(s) && feb_end(e)) {
-            d2 = 30;
-        }
-        if d1 == 31 || feb_end(s) {
-            d1 = 30;
-        }
-        ((i64::from(e.year) - i64::from(s.year)) * 360 + (i64::from(e.month) - i64::from(s.month)) * 30 + d2 - d1) as f64
     }
 
     fn to_next(&self) -> f64 {
@@ -246,10 +252,15 @@ fn accrint(v: &[Value]) -> Num {
     let (step, end, f) = (12 / freq, last_day(&first), freq as f64);
     let coupon = |k: i64| months(&first, k * step, end);
     let base = coupon(-1);
+    // the length of a period with a part before it; the other ones are a full 360 / f in basis 4
+    let length = |s: &IsoDate, e: &IsoDate| if b == 4 { days(s, e, b) } else { period(s, e, f, b) };
     let one = period(&base, &first, f, b);
     // from a date before or after, counted straight
+    let spell = |s: &IsoDate, e: &IsoDate| if b == 0 { accrued_360(s, e) } else { days(s, e, b) };
     let from = |s: &IsoDate| {
-        if b == 0 || b == 4 {
+        if b == 0 && *s <= settle {
+            accrued_360(s, &settle)
+        } else if b == 0 || b == 4 {
             days360_signed(s, &settle, b)
         } else {
             actual(s, &settle)
@@ -260,22 +271,28 @@ fn accrint(v: &[Value]) -> Num {
     let mut parts = 0.0;
     while coupon(k) > issue {
         let (p, n) = (coupon(k - 1), coupon(k));
-        parts += if p >= issue { 1.0 } else { days(&issue, &n, b) / period(&p, &n, f, b) };
+        parts += if p >= issue { 1.0 } else { spell(&issue, &n) / length(&p, &n) };
         k -= 1;
     }
     let share = if !whole {
-        let from_date = if coupon(k) == issue { base } else { issue };
-        from(&from_date) / one
+        // Excel counts from the last but one of the coupon dates between issue and first interest,
+        // reckoned from the issue
+        let (mut n, issued_last) = (0, last_day(&issue));
+        while months(&issue, (n + 1) * step, issued_last) <= first {
+            n += 1;
+        }
+        from(&months(&issue, (n - 1).max(0) * step, issued_last)) / one
     } else if settle <= first {
         parts + from(&start) / one
     } else {
-        parts += if start == base { 1.0 } else { days(&start, &first, b) / one };
+        parts += if start == base { 1.0 } else { spell(&start, &first) / length(&base, &first) };
         let mut k = 0;
-        while coupon(k + 1) <= settle {
+        // a period that ends on the settlement day is counted by its days, not as a whole
+        while coupon(k + 1) < settle {
             parts += 1.0;
             k += 1;
         }
-        parts + days(&coupon(k), &settle, b) / one
+        parts + spell(&coupon(k), &settle) / one
     };
     Ok(par * rate / f * share)
 }
@@ -323,7 +340,21 @@ fn bill(v: &[Value]) -> Result<(f64, f64), ErrorCode> {
 }
 
 /// First year's share of a year for the French depreciation functions.
-fn first_share(bought: IsoDate, end: IsoDate, b: i64) -> Num {
+fn first_share(mut bought: IsoDate, mut end: IsoDate, b: i64) -> Num {
+    if bought == end {
+        return Ok(1.0);
+    }
+    if b == 0 {
+        return Ok(accrued_360(&bought, &end) / 360.0);
+    }
+    if b == 1 || b == 3 {
+        // a leap day counts as the day before
+        for d in [&mut bought, &mut end] {
+            if d.month == 2 && d.day == 29 {
+                d.day = 28;
+            }
+        }
+    }
     if b == 1 {
         return Ok(actual(&bought, &end) / if is_leap(i64::from(bought.year)) { 366.0 } else { 365.0 });
     }
@@ -351,16 +382,15 @@ fn amortize(v: &[Value], declining: bool) -> Num {
         });
     }
     let life = 1.0 / rate;
-    let rate = rate
-        * match life {
-            l if l.ceil() < 3.0 => 1.0,
-            l if l < 5.0 => 1.5,
-            l if l <= 6.0 => 2.0,
-            _ => 2.5,
-        };
+    let faster = match life {
+        l if l.ceil() < 3.0 => 1.0,
+        l if l < 5.0 => 1.5,
+        l if l <= 6.0 => 2.0,
+        _ => 2.5,
+    };
     // half of the rest in the last year but one, all of it in the last
     let last = life.ceil() - 1.0;
-    let mut dep = (share * rate * cost).round();
+    let mut dep = (cost * rate * faster * share).round().min(cost - salvage);
     if per == 0.0 {
         return Ok(dep);
     }
@@ -369,18 +399,17 @@ fn amortize(v: &[Value], declining: bool) -> Num {
     }
     let mut book = cost - dep;
     for i in 1..=per as u64 {
-        if book <= salvage {
+        if book < salvage {
             return Ok(0.0);
         }
         let i = i as f64;
-        dep = book
-            * if i == last {
-                1.0
-            } else if i == last - 1.0 {
-                0.5
-            } else {
-                rate
-            };
+        dep = if i == last {
+            book
+        } else if i == last - 1.0 {
+            book * 0.5
+        } else {
+            book * rate * faster
+        };
         book -= dep;
     }
     Ok(dep.round())
@@ -389,7 +418,7 @@ fn amortize(v: &[Value], declining: bool) -> Num {
 /// Declining balance between two moments of an asset's life.
 fn vdb(v: &[Value]) -> Num {
     let (cost, salvage, life) = (at(v, 0)?, at(v, 1)?, at(v, 2)?);
-    let (mut start, mut end, factor) = (at(v, 3)?, at(v, 4)?, opt(v, 5, 2.0)?);
+    let (start, end, factor) = (at(v, 3)?, at(v, 4)?, opt(v, 5, 2.0)?);
     let stay = flag(v, 6, false)?;
     need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && start >= 0.0 && start <= end && end <= life && factor > 0.0 && end <= 1e6)?;
     if salvage > cost {
@@ -424,38 +453,37 @@ fn vdb(v: &[Value]) -> Num {
         }
         return Ok(sum);
     }
-    // straight line from the period in which that writes off more
-    let switched = |cost: f64, life: f64, until: f64| -> f64 {
-        let last = until.ceil();
-        let (mut sum, mut left, mut line) = (0.0, cost - salvage, None);
-        let mut i = 1.0;
-        while i <= last {
-            let mut dep = match line {
-                Some(d) => d,
-                None => {
-                    let (d, even) = (declining(cost, i), left / (life - (i - 1.0)));
-                    if even > d {
-                        line = Some(even);
-                        even
-                    } else {
-                        left -= d;
-                        d
-                    }
-                }
-            };
-            if i == last {
-                dep *= until + 1.0 - last;
-            }
-            sum += dep;
-            i += 1.0;
+    // Excel counts whole periods from the fraction of the start (for 3.25: 0.25, 1.25, 2.25, ...),
+    // and goes over to the straight line once that writes off as much
+    let (mut book, mut sum, mut line) = (cost, 0.0, None);
+    let mut write_off = |book: f64, t: f64| -> f64 {
+        if let Some(d) = line {
+            return d;
         }
-        sum
+        let (d, left) = (book * rate, book - salvage);
+        if d >= left {
+            return left.max(0.0);
+        }
+        let even = left / (life - t);
+        if even >= d * (1.0 - 1e-12) {
+            line = Some(even);
+            return even;
+        }
+        d
     };
-    if start != start.floor() && factor > 1.0 && start >= life / 2.0 {
-        (start, end) = (life / 2.0, end - (start - life / 2.0));
+    let mut t = start.fract();
+    if t > 0.0 {
+        book -= t * write_off(cost, 0.0);
     }
-    let book = cost - switched(cost, life, start);
-    Ok(switched(book, life - start, end - start))
+    while t < end - 1e-9 {
+        let d = write_off(book, t);
+        if t >= start - 1e-9 {
+            sum += d * (end - t).min(1.0);
+        }
+        book -= d;
+        t += 1.0;
+    }
+    Ok(sum)
 }
 
 /// `1.02` read as one and 2/16 and back.
