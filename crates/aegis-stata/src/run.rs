@@ -3,14 +3,29 @@
 
 use crate::dataset::{Column, Dataset};
 use crate::expr::{Constants, Env, Ex, Parser, TimeIndex, Val};
+use crate::matrix::{self, Mat};
+use crate::program::{self, Returns};
 use crate::script::{self, Command, Node};
-use crate::{data_cmds, graph_cmds, model, stat_cmds, Session};
+use crate::{data_cmds, graph_cmds, model, more_cmds, resample, stat_cmds, Session};
 use aegis_core::changes::{ChangeSet, FileAccess, ScriptOutcome};
 use aegis_core::value::Value;
 use aegis_core::workbook::Workbook;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 400_000;
+
+/// What follows the command that has just run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flow {
+    Next,
+    /// `continue`: the next turn of the loop
+    Continue,
+    /// `continue, break`
+    Break,
+    /// `exit`: the end of the program or do-file
+    Exit,
+}
 
 pub struct Ctx<'a> {
     pub s: &'a mut Session,
@@ -21,7 +36,11 @@ pub struct Ctx<'a> {
     pub out: String,
     /// the result table of the last command, for `STATA.RUN`
     pub table: Option<Vec<Vec<Value>>>,
-    quiet: u32,
+    pub quiet: u32,
+    /// what the running program returns, and how many programs are running
+    pub returns: Returns,
+    pub calls: u32,
+    flow: Flow,
     /// observations of the current `by` group
     pub group: Option<(usize, usize)>,
     steps: u64,
@@ -44,6 +63,14 @@ impl Constants for Session {
         let est = self.estimate.as_ref()?;
         let i = est.index_of(name)?;
         Some(if standard_error { est.v[i][i].max(0.0).sqrt() } else { est.b[i] })
+    }
+
+    fn matrix(&self, name: &str) -> Option<Arc<Mat>> {
+        matrix::find(self, name)
+    }
+
+    fn matrix_number(&self, text: &str) -> Result<f64, String> {
+        matrix::number(self, text)
     }
 
     fn scalar(&self, name: &str) -> Option<Val> {
@@ -128,7 +155,77 @@ const COMMANDS: &[(&str, usize)] = &[
     ("line", 4),
     ("twoway", 2),
     ("graph", 2),
+    ("kdensity", 4),
+    ("lowess", 6),
+    ("tsline", 6),
+    ("connected", 9),
+    ("levelsof", 7),
+    ("isid", 4),
+    ("ds", 2),
+    ("unab", 4),
+    ("misstable", 8),
+    ("centile", 7),
+    ("xtsum", 5),
+    ("table", 5),
+    ("winsor2", 7),
+    ("winsor", 6),
+    ("contract", 8),
+    ("cumul", 5),
+    ("tempvar", 7),
+    ("tempname", 8),
+    ("tempfile", 8),
+    ("sdtest", 6),
+    ("prtest", 6),
+    ("swilk", 5),
+    ("sktest", 6),
+    ("roctab", 6),
+    ("hausman", 7),
+    ("newey", 5),
+    ("lroc", 4),
+    ("esttab", 6),
+    ("outreg2", 7),
+    ("matrix", 3),
+    ("program", 2),
+    ("args", 4),
+    ("syntax", 6),
+    ("tokenize", 6),
+    ("gettoken", 8),
+    ("marksample", 10),
+    ("markout", 7),
+    ("confirm", 4),
+    ("error", 3),
+    ("exit", 4),
+    ("continue", 8),
+    ("macro", 3),
+    ("mkmat", 5),
+    ("svmat", 5),
+    ("postfile", 8),
+    ("post", 4),
+    ("postclose", 9),
+    ("bootstrap", 4),
+    ("jackknife", 9),
+    ("simulate", 5),
+    ("permute", 7),
+    ("statsby", 7),
+    ("stepwise", 6),
+    ("qreg", 4),
+    ("bsqreg", 6),
+    ("tobit", 5),
+    ("nbreg", 5),
+    ("glm", 3),
+    ("mixed", 5),
+    ("sureg", 5),
+    ("prais", 5),
+    ("rreg", 4),
+    ("pca", 3),
 ];
+
+/// Whether a name already means something, so that no program may take it.
+pub fn is_command(name: &str) -> bool {
+    const PREFIXES: [&str; 14] =
+        ["quietly", "noisily", "capture", "by", "bysort", "if", "else", "foreach", "forvalues", "while", "version", "eststo", "end", "mata"];
+    COMMANDS.iter().any(|c| c.0 == name) || PREFIXES.contains(&name)
+}
 
 fn full_name(word: &str) -> Option<&'static str> {
     if let Some(c) = COMMANDS.iter().find(|c| c.0 == word) {
@@ -175,7 +272,7 @@ pub fn numlist(text: &str) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
-fn macro_number(x: f64) -> String {
+pub fn macro_number(x: f64) -> String {
     if x.is_nan() {
         ".".into()
     } else if x.fract() == 0.0 && x.abs() < 1e16 {
@@ -196,6 +293,9 @@ impl<'a> Ctx<'a> {
             out: String::new(),
             table: None,
             quiet: 0,
+            returns: Returns::default(),
+            calls: 0,
+            flow: Flow::Next,
             group: None,
             steps: 0,
             max_steps: 200_000,
@@ -238,54 +338,130 @@ impl<'a> Ctx<'a> {
 
     pub fn run_script(&mut self, code: &str) -> Result<(), String> {
         let nodes = script::parse(code)?;
-        self.run_nodes(&nodes)
+        let result = self.run_nodes(&nodes);
+        more_cmds::drop_temporary_since(self, 0);
+        result
     }
 
-    fn run_nodes(&mut self, nodes: &[Node]) -> Result<(), String> {
-        let mut i = 0;
-        while i < nodes.len() {
+    pub fn clear_results(&mut self) {
+        self.s.r.clear();
+        self.s.r_mat.clear();
+    }
+
+    /// An `exit` ends the program it stands in, not the one that called it.
+    pub fn end_of_program(&mut self) {
+        self.flow = Flow::Next;
+    }
+
+    pub fn run_nodes(&mut self, nodes: &[Node]) -> Result<(), String> {
+        // whether a branch of the `if` before this line has run; an `else` looks at it
+        let mut taken: Option<bool> = None;
+        for node in nodes {
             self.step()?;
-            match &nodes[i] {
-                Node::Line { text, line } => {
-                    let echo = text.clone();
-                    self.execute(text).map_err(|e| at_line(*line, &echo, e))?;
-                    i += 1;
+            let (text, body, line) = match node {
+                Node::Program { header, body, line } => {
+                    program::define(self, header, body).map_err(|e| at_line(*line, header, e))?;
+                    taken = None;
+                    continue;
                 }
-                Node::Block { header, body, line } => {
-                    let (word, rest) = first_word(header);
-                    match word {
-                        "if" => {
-                            // consume the whole if / else if / else chain
-                            let mut taken = self.condition(rest).map_err(|e| at_line(*line, header, e))?;
-                            if taken {
-                                self.run_nodes(body)?;
-                            }
-                            i += 1;
-                            while let Some(Node::Block { header, body, line }) = nodes.get(i) {
-                                let (word, rest) = first_word(header);
-                                if word != "else" {
-                                    break;
-                                }
-                                if !taken {
-                                    let (w, cond) = first_word(rest);
-                                    let go = if w == "if" { self.condition(cond).map_err(|e| at_line(*line, header, e))? } else { true };
-                                    if go {
-                                        taken = true;
-                                        self.run_nodes(body)?;
-                                    }
-                                }
-                                i += 1;
-                            }
-                        }
-                        _ => {
-                            self.block(header, body, *line)?;
-                            i += 1;
-                        }
+                Node::Line { text, line } => (text, None, *line),
+                Node::Block { header, body, line } => (header, Some(body), *line),
+            };
+            let fail = |e: String| at_line(line, text, e);
+            let (word, rest) = first_word(text);
+            let (conditional, rest) = match (word, taken) {
+                ("if", _) => {
+                    taken = Some(false);
+                    (true, rest)
+                }
+                ("else", Some(true)) => continue,
+                ("else", Some(false)) => match first_word(rest) {
+                    ("if", rest) => (true, rest),
+                    _ => (false, rest),
+                },
+                ("else", None) => return Err(fail("else without if".into())),
+                _ => {
+                    taken = None;
+                    match body {
+                        Some(body) => self.block(text, body, line)?,
+                        None => self.execute(text).map_err(fail)?,
                     }
+                    if self.flow != Flow::Next {
+                        return Ok(());
+                    }
+                    continue;
                 }
+            };
+            // a condition stands before the braces, or before the command on the same line
+            let (go, command) = match (conditional, body) {
+                (true, Some(_)) => (self.condition(rest).map_err(fail)?, String::new()),
+                (true, None) => self.leading_condition(rest).map_err(fail)?,
+                (false, _) => (true, rest.to_string()),
+            };
+            if go {
+                taken = Some(true);
+                match body {
+                    Some(body) => self.run_nodes(body)?,
+                    None => self.execute(&command).map_err(fail)?,
+                }
+            }
+            if self.flow != Flow::Next {
+                return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// `exp command`: whether the expression holds, and the command.
+    fn leading_condition(&mut self, text: &str) -> Result<(bool, String), String> {
+        // macros in the command may belong to a branch that is not taken, but they expand the same
+        let text = self.expand(text)?;
+        let mut p = Parser::new(&text, &self.s.data, &*self.s)?;
+        let ex = p.expr()?;
+        let used = p.toks.get(p.pos).map_or(text.len(), |t| t.1);
+        let slots = p.slots;
+        let mut rng = self.s.rng.clone();
+        let truthy = Env::new(&self.s.data, None, &mut rng, slots).eval(&ex)?.truthy()?;
+        Ok((truthy, text[used..].to_string()))
+    }
+
+    /// Runs the body of a loop once; false when the loop is over.
+    fn turn(&mut self, body: &[Node]) -> Result<bool, String> {
+        self.step()?;
+        self.run_nodes(body)?;
+        Ok(match self.flow {
+            Flow::Next => true,
+            Flow::Continue => {
+                self.flow = Flow::Next;
+                true
+            }
+            Flow::Break => {
+                self.flow = Flow::Next;
+                false
+            }
+            Flow::Exit => false,
+        })
+    }
+
+    /// Runs something without output and turns an error into its return code.
+    fn captured(&mut self, noisy: bool, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let (quiet, group) = (self.quiet, self.group);
+        self.quiet = if noisy { 0 } else { quiet + 1 };
+        let result = f(self);
+        self.quiet = quiet;
+        self.group = group;
+        let code = match result {
+            Ok(()) => 0,
+            Err(e) => {
+                if noisy {
+                    self.print(&e);
+                }
+                program::error_code(&e)
+            }
+        };
+        self.s.scalars.insert("_rc".into(), Val::Num(f64::from(code)));
+        // a run that is out of time must not go on
+        self.step()
     }
 
     fn block(&mut self, header: &str, body: &[Node], line: u32) -> Result<(), String> {
@@ -315,9 +491,10 @@ impl<'a> Ctx<'a> {
                     _ => return Err(fail("foreach needs 'in' or 'of'".into())),
                 };
                 for item in items {
-                    self.step()?;
                     self.s.locals.insert(name.to_string(), item);
-                    self.run_nodes(body)?;
+                    if !self.turn(body)? {
+                        break;
+                    }
                 }
                 self.s.locals.remove(name);
                 Ok(())
@@ -327,17 +504,19 @@ impl<'a> Ctx<'a> {
                 let range = rest.trim().strip_prefix('=').ok_or_else(|| fail("forvalues needs name = range".into()))?;
                 let values = numlist(self.expand(range).map_err(fail)?.trim()).map_err(fail)?;
                 for v in values {
-                    self.step()?;
                     self.s.locals.insert(name.to_string(), macro_number(v));
-                    self.run_nodes(body)?;
+                    if !self.turn(body)? {
+                        break;
+                    }
                 }
                 self.s.locals.remove(name);
                 Ok(())
             }
             "while" => {
                 while self.condition(rest).map_err(fail)? {
-                    self.step()?;
-                    self.run_nodes(body)?;
+                    if !self.turn(body)? {
+                        break;
+                    }
                 }
                 Ok(())
             }
@@ -347,12 +526,16 @@ impl<'a> Ctx<'a> {
                 self.quiet -= 1;
                 r
             }
-            "capture" | "cap" => {
-                let failed = self.run_nodes(body).is_err();
-                self.s.scalars.insert("_rc".into(), Val::Num(f64::from(u8::from(failed))));
-                Ok(())
+            "noisily" | "noi" => {
+                let quiet = std::mem::take(&mut self.quiet);
+                let r = self.run_nodes(body);
+                self.quiet = quiet;
+                r
             }
-            "else" => Err(fail("else without if".into())),
+            "capture" | "cap" => {
+                let noisy = matches!(first_word(rest).0, "noisily" | "noi");
+                self.captured(noisy, |ctx| ctx.run_nodes(body))
+            }
             _ => Err(fail(format!("{word} {{ ... }} is not supported"))),
         }
     }
@@ -425,17 +608,7 @@ impl<'a> Ctx<'a> {
             });
         }
         if let Some(function) = name.strip_prefix(':') {
-            let words = script::words(function);
-            let lower: Vec<&str> = words.iter().map(String::as_str).collect();
-            return Ok(match lower.as_slice() {
-                ["word", "count", rest @ ..] => rest.iter().map(|w| script::words(&script::unquote(w)).len().max(1)).sum::<usize>().to_string(),
-                ["word", n, "of", rest @ ..] => {
-                    let n: usize = n.parse().map_err(|_| "word # of: not a number")?;
-                    rest.get(n.wrapping_sub(1)).map_or(String::new(), |w| script::unquote(w))
-                }
-                ["variable", "label", v] => self.s.data.var(v)?.label.clone(),
-                _ => return Err(format!("the macro function ':{function}' is not supported")),
-            });
+            return program::macro_function(self, function);
         }
         for (prefix, delta) in [("++", 1.0), ("--", -1.0)] {
             if let Some(inner) = name.strip_prefix(prefix) {
@@ -482,43 +655,88 @@ impl<'a> Ctx<'a> {
         match word {
             "quietly" | "qui" | "quiet" => {
                 self.quiet += 1;
-                let r = self.execute(rest);
+                let r = self.execute(after_colon(rest));
                 self.quiet -= 1;
                 return r;
             }
-            "noisily" | "noi" => return self.execute(rest),
+            "noisily" | "noi" => {
+                let quiet = std::mem::take(&mut self.quiet);
+                let r = self.execute(after_colon(rest));
+                self.quiet = quiet;
+                return r;
+            }
             "capture" | "cap" => {
-                let quiet_before = self.quiet;
-                self.quiet += 1;
-                let failed = self.execute(rest).is_err();
-                self.quiet = quiet_before;
-                self.s.scalars.insert("_rc".into(), Val::Num(f64::from(u8::from(failed))));
-                return Ok(());
+                let rest = after_colon(rest).to_string();
+                let noisy = matches!(first_word(&rest).0, "noisily" | "noi");
+                return self.captured(noisy, |ctx| ctx.execute(&rest));
             }
             "version" => return Ok(()),
             "by" | "bysort" | "bys" => return self.by(rest, word != "by"),
+            "eststo" => return model::eststo(self, rest),
             "if" => {
-                // the programming `if`: `if exp command`
-                let mut p = Parser::new(rest, &self.s.data, &*self.s)?;
-                let ex = p.expr()?;
-                let used = p.toks.get(p.pos).map_or(rest.len(), |t| t.1);
-                let slots = p.slots;
-                let mut rng = self.s.rng.clone();
-                let truthy = Env::new(&self.s.data, None, &mut rng, slots).eval(&ex)?.truthy()?;
-                return if truthy { self.execute(&rest[used..]) } else { Ok(()) };
+                let (go, command) = self.leading_condition(rest)?;
+                return if go { self.execute(&command) } else { Ok(()) };
             }
+            "mata" => return Err("Mata is not supported; matrix and program cover the common uses".into()),
             _ => {}
         }
         // `help`-like words that only affect the screen
         if matches!(word, "set") && matches!(first_word(rest).0, "more" | "linesize" | "scheme" | "varabbrev" | "type") {
             return Ok(());
         }
+        if let Some(program) = self.s.programs.get(word).cloned() {
+            return program::call(self, &program, rest);
+        }
         let name = full_name(word).ok_or_else(|| format!("command {word} is not supported"))?;
         match name {
             "display" => return self.display(rest),
+            "matrix" => return matrix::matrix(self, rest),
+            "program" => return program::manage(self, rest),
+            "args" => return program::args(self, rest),
+            "syntax" => return program::syntax(self, rest),
+            "tokenize" => return program::tokenize(self, rest),
+            "gettoken" => return program::gettoken(self, rest),
+            "marksample" => return program::marksample(self, rest),
+            "markout" => return program::markout(self, rest),
+            "confirm" => return program::confirm(self, rest),
+            "error" => {
+                let code = self.evaluate(rest)?.num()?;
+                return if code == 0.0 { Ok(()) } else { Err(program::error_text(code as i32)) };
+            }
+            "exit" => {
+                let code = rest.split(',').next().unwrap_or("").trim();
+                let code = if code.is_empty() { 0.0 } else { self.evaluate(code)?.num()? };
+                if code != 0.0 {
+                    return Err(program::error_text(code as i32));
+                }
+                self.flow = Flow::Exit;
+                return Ok(());
+            }
+            "continue" => {
+                self.flow = if rest.trim_start_matches(',').trim() == "break" { Flow::Break } else { Flow::Continue };
+                return Ok(());
+            }
+            "macro" => return self.manage_macros(rest),
+            "post" => return more_cmds::post(self, rest),
+            "bootstrap" | "jackknife" | "simulate" | "permute" | "statsby" => return resample::prefix(self, name, rest),
+            "stepwise" => return model::stepwise(self, rest),
+            "mixed" => {
+                self.ensure_data()?;
+                return model::mixed(self, rest);
+            }
+            // graphs drawn over each other are cut at || and brackets first
+            "scatter" | "line" | "connected" | "tsline" | "twoway" | "graph" => {
+                let loaded = self.ensure_data();
+                // these draw without any data
+                if !["function", "scatteri"].iter().any(|k| rest.contains(k)) {
+                    loaded?;
+                }
+                return if name == "graph" { graph_cmds::graph(self, rest) } else { graph_cmds::twoway(self, name, rest) };
+            }
             "local" | "global" => return self.define_macro(name == "global", rest),
             "scalar" => return self.define_scalar(rest),
-            "return" | "ereturn" => return self.return_list(name == "ereturn", rest),
+            "return" | "ereturn" if rest.trim() == "list" => return self.return_list(name == "ereturn"),
+            "return" | "ereturn" => return program::give_back(self, name == "ereturn", rest),
             _ => {}
         }
         let command = script::command(name, rest)?;
@@ -528,11 +746,16 @@ impl<'a> Ctx<'a> {
     fn dispatch(&mut self, c: &Command) -> Result<(), String> {
         // commands that work without any data loaded
         let needs_data =
-            !matches!(c.name.as_str(), "use" | "import" | "clear" | "set" | "preserve" | "restore" | "estimates" | "assert" | "test" | "lincom" | "ci");
+            !matches!(c.name.as_str(), "use" | "import" | "clear" | "set" | "preserve" | "restore" | "estimates" | "assert" | "test" | "lincom" | "ci")
+                && !matches!(c.name.as_str(), "tempvar" | "tempname" | "tempfile" | "hausman" | "esttab" | "outreg2" | "svmat" | "postfile" | "postclose");
         if needs_data {
             self.ensure_data()?;
         }
         self.s_clear_table(&c.name);
+        // `regress y x, vce(bootstrap, reps(200))` is the prefix written as an option
+        if let Some(text) = c.option("vce", 3).filter(|t| t.starts_with("boot") || t.starts_with("jack")) {
+            return resample::variance_option(self, c, text);
+        }
         match c.name.as_str() {
             "use" => data_cmds::use_data(self, c),
             "import" => data_cmds::import(self, c),
@@ -595,17 +818,51 @@ impl<'a> Ctx<'a> {
             "estimates" => model::estimates(self, c),
             "estat" => model::estat(self, c),
             "histogram" => graph_cmds::histogram(self, c),
-            "scatter" => graph_cmds::scatter(self, c, false),
-            "line" => graph_cmds::scatter(self, c, true),
-            "twoway" => graph_cmds::twoway(self, c),
-            "graph" => graph_cmds::graph(self, c),
+            "kdensity" => graph_cmds::kdensity(self, c),
+            "lowess" => graph_cmds::lowess(self, c),
+            "levelsof" => more_cmds::levelsof(self, c),
+            "isid" => more_cmds::isid(self, c),
+            "ds" => more_cmds::ds(self, c),
+            "unab" => more_cmds::unab(self, c),
+            "misstable" => more_cmds::misstable(self, c),
+            "centile" => more_cmds::centile(self, c),
+            "xtsum" => more_cmds::xtsum(self, c),
+            "table" => more_cmds::table(self, c),
+            "winsor2" => more_cmds::winsor2(self, c),
+            "winsor" => more_cmds::winsor(self, c),
+            "contract" => more_cmds::contract(self, c),
+            "cumul" => more_cmds::cumul(self, c),
+            "tempvar" | "tempname" | "tempfile" => more_cmds::temporary(self, c),
+            "sdtest" => more_cmds::sdtest(self, c),
+            "prtest" => more_cmds::prtest(self, c),
+            "swilk" => more_cmds::swilk(self, c),
+            "sktest" => more_cmds::sktest(self, c),
+            "roctab" => more_cmds::roctab(self, c),
+            "hausman" => model::hausman(self, c),
+            "newey" => model::newey(self, c),
+            "lroc" => model::lroc(self, c),
+            "esttab" => model::esttab(self, c),
+            "outreg2" => model::outreg2(self, c),
+            "mkmat" => matrix::mkmat(self, c),
+            "svmat" => matrix::svmat(self, c),
+            "postfile" => more_cmds::postfile(self, c),
+            "postclose" => more_cmds::postclose(self, c),
+            "qreg" | "bsqreg" => model::qreg(self, c),
+            "tobit" => model::tobit(self, c),
+            "nbreg" => model::nbreg(self, c),
+            "glm" => model::glm(self, c),
+            "sureg" => model::sureg(self, c),
+            "prais" => model::prais(self, c),
+            "rreg" => model::rreg(self, c),
+            "pca" => model::pca(self, c),
             other => Err(format!("command {other} is not supported")),
         }
     }
 
     /// A new command with results replaces the table `STATA.RUN` would return.
     fn s_clear_table(&mut self, name: &str) {
-        if !matches!(name, "set" | "xtset" | "tsset" | "preserve" | "restore" | "estimates" | "label" | "format" | "save") {
+        if !matches!(name, "set" | "xtset" | "tsset" | "preserve" | "restore" | "estimates" | "label" | "format" | "save" | "tempvar" | "tempname" | "tempfile")
+        {
             self.table = None;
         }
     }
@@ -663,8 +920,9 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    fn display(&mut self, text: &str) -> Result<(), String> {
+    pub fn display(&mut self, text: &str) -> Result<(), String> {
         let mut out = String::new();
+        let mut goes_on = false;
         let mut format: Option<String> = None;
         let mut rest = text.trim();
         let mut values = Vec::new();
@@ -682,6 +940,20 @@ impl<'a> Ctx<'a> {
             if let Some(r) = rest.strip_prefix("_newline") {
                 out.push('\n');
                 rest = r.trim_start();
+                continue;
+            }
+            if let ("_c" | "_cont" | "_continue", r) = first_word(rest) {
+                goes_on = true;
+                rest = r;
+                continue;
+            }
+            if let Some((n, r)) = rest.strip_prefix("_dup(").and_then(|r| r.split_once(')')) {
+                // repeats the text that follows
+                let n = self.evaluate(n)?.num()?.clamp(0.0, 1000.0) as usize;
+                let toks = crate::expr::tokenize(r)?;
+                let Some(crate::expr::Tok::Str(s)) = toks.first().map(|t| &t.0) else { return Err("_dup(#) needs a text after it".into()) };
+                out.push_str(&s.repeat(n));
+                rest = r[toks.get(1).map_or(r.len(), |t| t.1)..].trim_start();
                 continue;
             }
             if let Some(r) = rest.strip_prefix("_col(").or_else(|| rest.strip_prefix("_skip(")) {
@@ -709,7 +981,8 @@ impl<'a> Ctx<'a> {
                 let used = toks.get(1).map_or(rest.len(), |t| t.1);
                 // a lone literal; `"a" + "b"` is an expression
                 if !matches!(toks.get(1).map(|t| &t.0), Some(crate::expr::Tok::Op(_))) {
-                    out.push_str(&script::unquote(rest[..used].trim_end()));
+                    let text = plain(&script::unquote(rest[..used].trim_end()));
+                    out.push_str(&crate::table::filled(&text, format.take().as_deref().unwrap_or("")));
                     rest = rest[used..].trim_start();
                     continue;
                 }
@@ -722,8 +995,11 @@ impl<'a> Ctx<'a> {
             let value = Env::new(&self.s.data, None, &mut rng, slots).eval(&ex)?;
             self.s.rng = rng;
             match &value {
-                Val::Str(s) => out.push_str(s),
-                Val::Num(x) => out.push_str(&crate::table::format_number(*x, format.take().as_deref().unwrap_or(""))),
+                Val::Str(s) => out.push_str(&crate::table::filled(s, format.take().as_deref().unwrap_or(""))),
+                Val::Num(x) => {
+                    let format = format.take().unwrap_or_default();
+                    out.push_str(&crate::table::filled(&crate::table::format_number(*x, &format), &format));
+                }
             }
             values.push(match value {
                 Val::Str(s) => Value::text(s),
@@ -731,7 +1007,13 @@ impl<'a> Ctx<'a> {
             });
             rest = rest[used..].trim_start();
         }
-        self.print(&format!("{out}\n"));
+        if goes_on {
+            if self.quiet == 0 && self.out.len() < MAX_OUTPUT {
+                self.out.push_str(&out);
+            }
+        } else {
+            self.print(&format!("{out}\n"));
+        }
         self.table = Some(vec![if values.len() == 1 { values } else { vec![Value::text(out)] }]);
         Ok(())
     }
@@ -779,10 +1061,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// `return list`, `ereturn list`: the stored results.
-    fn return_list(&mut self, estimation: bool, rest: &str) -> Result<(), String> {
-        if rest.trim() != "list" {
-            return Err("only 'return list' and 'ereturn list' are supported".into());
-        }
+    fn return_list(&mut self, estimation: bool) -> Result<(), String> {
         let class = if estimation { "e" } else { "r" };
         let stored = if estimation { &self.s.e } else { &self.s.r };
         let mut names: Vec<(String, Val)> = stored.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
@@ -809,12 +1088,83 @@ impl<'a> Ctx<'a> {
         if !texts.is_empty() {
             self.print(&format!("\nmacros:\n{texts}"));
         }
+        let mut names: Vec<String> = if estimation { self.s.e_mat.keys().cloned().collect() } else { self.s.r_mat.keys().cloned().collect() };
+        if estimation && self.s.estimate.is_some() {
+            names.extend(["b".to_string(), "V".to_string()]);
+        }
+        let mut matrices = String::new();
+        for name in names {
+            if let Some(m) = matrix::find(self.s, &format!("{class}({name})")) {
+                matrices.push_str(&format!("{:>20} : {} x {}\n", format!("{class}({name})"), m.rows, m.cols));
+            }
+        }
+        if !matrices.is_empty() {
+            self.print(&format!("\nmatrices:\n{matrices}"));
+        }
         self.table = Some(table);
         Ok(())
     }
 
+    /// `macro drop a b`, `macro shift`, `macro dir`
+    fn manage_macros(&mut self, rest: &str) -> Result<(), String> {
+        let (word, rest) = first_word(rest);
+        match word {
+            "drop" => {
+                for name in rest.split_whitespace() {
+                    if name == "_all" {
+                        self.s.globals.clear();
+                    } else if let Some(local) = name.strip_prefix('_') {
+                        self.s.locals.remove(local);
+                    } else {
+                        self.s.globals.remove(name);
+                    }
+                }
+                Ok(())
+            }
+            "shift" => {
+                // `2' becomes `1', and so on
+                let by: usize = if rest.is_empty() { 1 } else { rest.parse().map_err(|_| "macro shift #")? };
+                let words: Vec<String> = (1..).map_while(|i| self.s.locals.remove(&i.to_string())).collect();
+                let left: Vec<String> = words.into_iter().skip(by).collect();
+                self.s.locals.insert("*".into(), left.join(" "));
+                for (i, w) in left.into_iter().enumerate() {
+                    self.s.locals.insert((i + 1).to_string(), w);
+                }
+                Ok(())
+            }
+            "dir" | "list" => {
+                let mut lines: Vec<String> = self.s.globals.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                lines.extend(self.s.locals.iter().map(|(k, v)| format!("_{k}: {v}")));
+                lines.sort();
+                self.print(&lines.join("\n"));
+                Ok(())
+            }
+            _ => Err("macro drop|shift|dir".into()),
+        }
+    }
+
     fn define_scalar(&mut self, text: &str) -> Result<(), String> {
         let text = text.trim();
+        let (word, rest) = first_word(text);
+        if matches!(word, "drop" | "list" | "dir") && !rest.starts_with('=') {
+            let names: Vec<String> = match rest {
+                "" | "_all" => self.s.scalars.keys().filter(|k| *k != "_rc").cloned().collect(),
+                list => list.split_whitespace().map(String::from).collect(),
+            };
+            let mut lines = Vec::new();
+            for name in &names {
+                let value = if word == "drop" { self.s.scalars.remove(name) } else { self.s.scalars.get(name).cloned() };
+                let shown = match value.ok_or_else(|| format!("scalar {name} not found"))? {
+                    Val::Num(x) => crate::table::general(x, 10),
+                    Val::Str(s) => s,
+                };
+                lines.push(format!("{name:>12} = {shown}"));
+            }
+            if word != "drop" {
+                self.print(&lines.join("\n"));
+            }
+            return Ok(());
+        }
         let text = text.strip_prefix("define ").unwrap_or(text);
         let (name, expression) = text.split_once('=').ok_or("scalar name = expression")?;
         let value = self.evaluate(expression.trim())?;
@@ -942,6 +1292,48 @@ impl<'a> Ctx<'a> {
     pub fn column(&self, i: usize) -> &Column {
         &self.s.data.vars[i].data
     }
+}
+
+/// What stands after the colon of `quietly: command`, or the command itself.
+fn after_colon(text: &str) -> &str {
+    text.trim_start().strip_prefix(':').map_or(text, str::trim_start)
+}
+
+/// Text without the marks of Stata's results window: `{txt}`, `{bf:x}`, `{hline 20}`, `{col 5}`.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('}').map(|i| open + i) else {
+            rest = &rest[open..];
+            break;
+        };
+        let inside = &rest[open + 1..close];
+        let (word, argument) = inside.split_once([' ', ':']).unwrap_or((inside, ""));
+        let count = |otherwise: usize| argument.trim().parse::<usize>().unwrap_or(otherwise).min(500);
+        match word {
+            "hline" => out.push_str(&"-".repeat(count(78))),
+            "space" => out.push_str(&" ".repeat(count(1))),
+            "col" => {
+                let at = out.chars().count() - out.rfind('\n').map_or(0, |i| out[..=i].chars().count());
+                out.push_str(&" ".repeat(count(1).saturating_sub(at + 1)));
+            }
+            "c" => out.push(match argument.trim() {
+                "|" => '|',
+                "-" => '-',
+                _ => '+',
+            }),
+            "ralign" | "lalign" | "center" => out.push_str(argument.split_once(':').map_or(argument, |x| x.1)),
+            "txt" | "text" | "res" | "result" | "err" | "error" | "inp" | "input" | "bf" | "it" | "sf" | "ul" | "cmd" | "p_end" | "smcl" | "com" | "hi"
+            | "hilite" | "opt" | "ulon" | "reset" | "browse" | "p" | "pstd" | "phang" => out.push_str(argument),
+            // not one of them: ordinary text in braces
+            _ => out.push_str(&rest[open..=close]),
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn at_line(line: u32, text: &str, e: String) -> String {

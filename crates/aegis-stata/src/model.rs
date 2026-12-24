@@ -6,7 +6,8 @@
 
 use crate::data_cmds::evaluate_rows;
 use crate::dataset::{number_value, Column, Dataset, Variable};
-use crate::expr::Val;
+use crate::expr::{chi2_tail, f_tail, t_tail, Val};
+use crate::matrix::Mat;
 use crate::run::{key_of, numlist, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, fixed, num, pad_left, pad_right, render};
@@ -15,6 +16,16 @@ use aegis_econ::engine::arima_fit;
 use aegis_stem::linalg::Matrix;
 use aegis_stem::special;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod after;
+mod limited;
+mod more;
+mod quantile;
+pub use after::{ereturn_display, ereturn_post, eststo, esttab, hausman, lroc, newey, outreg2, show_and_post, OutregColumn};
+pub use limited::{glm, nbreg, tobit};
+pub use more::{mixed, pca, prais, rreg, split_bars, stepwise, sureg};
+pub use quantile::qreg;
 
 const MAX_TERMS: usize = 500;
 const MAX_CELLS: usize = 5_000_000;
@@ -25,6 +36,8 @@ pub enum Factor {
     Cont { var: String, op: String },
     /// indicator of one level of a categorical variable
     Level { var: String, level: f64 },
+    /// a parameter outside the regression, such as `/lnalpha`: it takes no part in predictions
+    Outside,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +53,10 @@ pub enum Link {
     Logit,
     Probit,
     Log,
+    Cloglog,
+    Loglog,
+    /// `mu = xb^(1/p)`
+    Power(f64),
     /// no prediction from a coefficient vector (ARIMA)
     None,
 }
@@ -50,7 +67,10 @@ impl Link {
             Link::Logit => 1.0 / (1.0 + (-xb).exp()),
             Link::Probit => special::norm_cdf(xb),
             Link::Log => xb.exp(),
-            _ => xb,
+            Link::Cloglog => -(-xb.exp()).exp_m1(),
+            Link::Loglog => (-(-xb).exp()).exp(),
+            Link::Power(p) => xb.powf(1.0 / p),
+            Link::Identity | Link::None => xb,
         }
     }
 
@@ -62,7 +82,24 @@ impl Link {
             }
             Link::Probit => special::norm_pdf(xb),
             Link::Log => xb.exp(),
-            _ => 1.0,
+            Link::Cloglog => (xb - xb.exp()).exp(),
+            Link::Loglog => (-xb - (-xb).exp()).exp(),
+            Link::Power(p) => xb.powf(1.0 / p - 1.0) / p,
+            Link::Identity | Link::None => 1.0,
+        }
+    }
+
+    /// The second derivative of the mean.
+    fn curve(self, xb: f64) -> f64 {
+        let slope = self.slope(xb);
+        match self {
+            Link::Logit => slope * (1.0 - 2.0 * self.value(xb)),
+            Link::Probit => -xb * slope,
+            Link::Log => slope,
+            Link::Cloglog => slope * (1.0 - xb.exp()),
+            Link::Loglog => slope * ((-xb).exp() - 1.0),
+            Link::Power(p) => slope * (1.0 / p - 1.0) / xb,
+            Link::Identity | Link::None => 0.0,
         }
     }
 }
@@ -85,6 +122,12 @@ pub struct Estimate {
     /// absorbed or panel variable and its estimated effect per group
     pub group: Option<String>,
     pub effects: HashMap<String, f64>,
+    /// an expression added to the index with coefficient 1: `exposure()` and `offset()`
+    pub offset: Option<String>,
+    /// what holds the number of trials of grouped binomial data
+    pub trials: Option<String>,
+    /// the distribution `glm` assumed, for its residuals
+    pub family: Option<limited::Family>,
 }
 
 /// `c.x` and `x` name the same coefficient.
@@ -102,14 +145,35 @@ impl Estimate {
         self.stats.iter().find(|s| s.0 == name).map(|s| s.1)
     }
 
-    fn se(&self, i: usize) -> f64 {
+    /// Results that belong to no regressors: names, values and their covariance.
+    pub fn named(cmd: &str, depvar: &str, names: Vec<String>, b: Vec<f64>, v: Vec<Vec<f64>>, df_r: Option<f64>) -> Estimate {
+        Estimate {
+            cmd: cmd.into(),
+            depvar: depvar.into(),
+            terms: names.into_iter().map(|name| Term { name, factors: Vec::new() }).collect(),
+            b,
+            v,
+            df_r,
+            link: Link::None,
+            stats: Vec::new(),
+            vce: "Classical".into(),
+            xtx_inv: None,
+            group: None,
+            effects: HashMap::new(),
+            offset: None,
+            trials: None,
+            family: None,
+        }
+    }
+
+    pub fn se(&self, i: usize) -> f64 {
         self.v[i][i].max(0.0).sqrt()
     }
 
     fn p_value(&self, t: f64) -> f64 {
         match self.df_r {
-            Some(df) => 2.0 * (1.0 - special::t_cdf(t.abs(), df)),
-            None => 2.0 * (1.0 - special::norm_cdf(t.abs())),
+            Some(df) => 2.0 * t_tail(t.abs(), df),
+            None => 2.0 * special::norm_cdf(-t.abs()),
         }
     }
 
@@ -388,6 +452,7 @@ fn columns_of(data_cache: &HashMap<(String, String), Vec<f64>>, rows: &[usize], 
                         .map(|f| match f {
                             Factor::Cont { var, op } => data_cache[&(var.clone(), op.clone())][i],
                             Factor::Level { var, level } => f64::from(u8::from(data_cache[&(var.clone(), String::new())][i] == *level)),
+                            Factor::Outside => 0.0,
                         })
                         .product()
                 })
@@ -651,10 +716,15 @@ fn coefficient_table(ctx: &mut Ctx, est: &Estimate, level: f64, ratio: Option<&s
     let title = ratio.unwrap_or("Coefficient");
     let crit = est.critical(level);
     let name_width = est.terms.iter().map(|t| table::width(&t.name)).chain([table::width(&est.depvar), 12]).max().unwrap_or(12);
-    let robust = est.vce != "Classical";
+    let above = match est.vce.as_str() {
+        "Classical" => "",
+        "Bootstrap" => "Bootstrap",
+        "Jackknife" => "Jackknife",
+        _ => "Robust",
+    };
     let mut out = format!("{}\n", "-".repeat(name_width + 67));
-    if robust {
-        out.push_str(&format!("{} |             {}\n", " ".repeat(name_width), "Robust"));
+    if !above.is_empty() {
+        out.push_str(&format!("{} |             {above}\n", " ".repeat(name_width)));
     }
     out.push_str(&format!(
         "{} | {}  Std. err.      {stat}    P>|{stat}|     [{level}% conf. interval]\n{}+{}\n",
@@ -669,16 +739,31 @@ fn coefficient_table(ctx: &mut Ctx, est: &Estimate, level: f64, ratio: Option<&s
         let t = b / se;
         let p = est.p_value(t);
         let (mut shown, mut shown_se, mut lo, mut hi) = (b, se, b - crit * se, b + crit * se);
-        if ratio.is_some() {
+        let apart = term.name.starts_with('/');
+        if apart && term.name.contains("var(") {
+            // a variance is never negative: its interval is symmetric in logarithms
+            (lo, hi) = (b * (-crit * se / b).exp(), b * (crit * se / b).exp());
+        } else if ratio.is_some() && !apart {
             (shown, shown_se, lo, hi) = (b.exp(), b.exp() * se, lo.exp(), hi.exp());
+        }
+        if apart && !est.terms[..i].iter().any(|t| t.name.starts_with('/')) {
+            out.push_str(&format!("{}+{}\n", "-".repeat(name_width + 1), "-".repeat(65)));
+        }
+        // equations are set apart by a line with their name
+        let (equation, short) = term.name.split_once(':').unwrap_or(("", &term.name));
+        if !equation.is_empty() && !est.terms[..i].iter().any(|t| t.name.split_once(':').is_some_and(|x| x.0 == equation)) {
+            if i > 0 {
+                out.push_str(&format!("{}+{}\n", "-".repeat(name_width + 1), "-".repeat(65)));
+            }
+            out.push_str(&format!("{} |\n", pad_right(equation, name_width)));
         }
         out.push_str(&format!(
             "{} | {}  {}  {}   {}    {}   {}\n",
-            pad_left(&term.name, name_width),
+            pad_left(short, name_width),
             pad_left(&num(shown), 11),
             pad_left(&num(shown_se), 9),
-            pad_left(&fixed(t, 2), 7),
-            pad_left(&fixed(p, 3), 5),
+            pad_left(&if apart { String::new() } else { fixed(t, 2) }, 7),
+            pad_left(&if apart { String::new() } else { fixed(p, 3) }, 5),
             pad_left(&num(lo), 9),
             pad_left(&num(hi), 9)
         ));
@@ -688,6 +773,12 @@ fn coefficient_table(ctx: &mut Ctx, est: &Estimate, level: f64, ratio: Option<&s
     }
     out.push_str(&"-".repeat(name_width + 67));
     ctx.print(&out);
+    // the same numbers as r(table), with a column for each coefficient
+    let column = |k: usize| -> Vec<f64> { rows[1..].iter().map(|r| r[k].as_f64().unwrap_or(f64::NAN)).collect() };
+    let mut m: Vec<Vec<f64>> = (1..=6).map(column).collect();
+    m.extend([est.df_r.unwrap_or(f64::NAN), crit, f64::from(u8::from(ratio.is_some()))].map(|x| vec![x; est.terms.len()]));
+    let labels = ["b", "se", stat, "pvalue", "ll", "ul", "df", "crit", "eform"].map(String::from).to_vec();
+    ctx.s.r_mat.insert("table".into(), Arc::new(Mat::from_rows(&m).named(labels, est.terms.iter().map(|t| t.name.clone()).collect())));
     rows
 }
 
@@ -700,11 +791,24 @@ fn summary_lines(ctx: &mut Ctx, title: &str, lines: &[(String, String)]) {
     ctx.print(&out);
 }
 
-/// Stores the results as the current estimate: `e()`, `_b[]`, `e(sample)`.
-fn post(ctx: &mut Ctx, est: Estimate, rows: &[usize], mut table: Vec<Vec<Value>>) {
+/// Fills `e()` from an estimate.
+fn publish(ctx: &mut Ctx, est: &Estimate) {
     ctx.s.e.clear();
+    ctx.s.e_mat.clear();
     for (name, value) in &est.stats {
         ctx.s.e.insert(name.clone(), Val::Num(*value));
+    }
+    if let Some(df) = est.df_r {
+        ctx.s.e.insert("df_r".into(), Val::Num(df));
+    }
+    ctx.s.e.insert("cmd".into(), Val::Str(est.cmd.clone()));
+    ctx.s.e.insert("depvar".into(), Val::Str(est.depvar.clone()));
+}
+
+/// Stores the results as the current estimate: `e()`, `_b[]`, `e(sample)`.
+fn post(ctx: &mut Ctx, est: Estimate, rows: &[usize], mut table: Vec<Vec<Value>>) {
+    publish(ctx, &est);
+    for (name, value) in &est.stats {
         if matches!(
             name.as_str(),
             "N" | "r2"
@@ -728,11 +832,6 @@ fn post(ctx: &mut Ctx, est: Estimate, rows: &[usize], mut table: Vec<Vec<Value>>
             table.push(vec![Value::text(name.clone()), number_value(*value)]);
         }
     }
-    if let Some(df) = est.df_r {
-        ctx.s.e.insert("df_r".into(), Val::Num(df));
-    }
-    ctx.s.e.insert("cmd".into(), Val::Str(est.cmd.clone()));
-    ctx.s.e.insert("depvar".into(), Val::Str(est.depvar.clone()));
     let mut sample = vec![false; ctx.s.data.n];
     rows.iter().for_each(|&i| sample[i] = true);
     ctx.s.data.sample = sample;
@@ -812,7 +911,7 @@ pub fn regress(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let df_m = slopes.len();
     let f = if df_m == 0 { Some(0.0) } else { quadratic(&v, &b, &slopes).map(|w| w / df_m as f64) };
     let f = f.unwrap_or(f64::NAN);
-    let prob_f = if df_m == 0 || !f.is_finite() { f64::NAN } else { 1.0 - special::f_cdf(f, df_m as f64, df_r) };
+    let prob_f = if df_m == 0 || !f.is_finite() { f64::NAN } else { f_tail(f, df_m as f64, df_r) };
     let r2 = if tss > 0.0 { 1.0 - rss / tss } else { f64::NAN };
     let r2_a = 1.0 - (1.0 - r2) * (n - usize::from(d.constant)) as f64 / df_resid;
     let rmse = (rss / df_resid).sqrt();
@@ -877,6 +976,9 @@ pub fn regress(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         xtx_inv: Some(xtx),
         group: None,
         effects: HashMap::new(),
+        offset: None,
+        trials: None,
+        family: None,
     };
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &est, level, None);
@@ -993,7 +1095,7 @@ pub fn ivregress(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         &[
             ("Number of obs".into(), n.to_string()),
             (format!("Wald chi2({})", slopes.len()), fixed(wald, 2)),
-            ("Prob > chi2".into(), fixed(1.0 - special::chi2_cdf(wald, slopes.len() as f64), 4)),
+            ("Prob > chi2".into(), fixed(chi2_tail(wald, slopes.len() as f64), 4)),
             ("R-squared".into(), fixed(r2, 4)),
             ("Root MSE".into(), num(rmse)),
         ],
@@ -1012,6 +1114,9 @@ pub fn ivregress(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         xtx_inv: None,
         group: None,
         effects: HashMap::new(),
+        offset: None,
+        trials: None,
+        family: None,
     };
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &est, level, None);
@@ -1062,20 +1167,21 @@ fn softplus(v: f64) -> f64 {
     }
 }
 
-fn newton(ctx: &mut Ctx, x: &[Vec<f64>], y: &[f64], link: Link) -> Result<Ml, String> {
+fn newton(ctx: &mut Ctx, x: &[Vec<f64>], y: &[f64], link: Link, offset: &[f64]) -> Result<Ml, String> {
     let (n, k) = (y.len(), x.len());
     // work with columns of unit size
     let scale: Vec<f64> = x.iter().map(|c| (dot(c, c) / n as f64).sqrt().max(1e-300)).collect();
     let z: Vec<Vec<f64>> = x.iter().zip(&scale).map(|(c, s)| c.iter().map(|v| v / s).collect()).collect();
+    let index = |b: &[f64]| -> Vec<f64> { fitted(&z, b, n).iter().zip(offset).map(|(v, o)| v + o).collect() };
     let total = |b: &[f64]| -> f64 {
-        let xb = fitted(&z, b, n);
+        let xb = index(b);
         y.iter().zip(&xb).map(|(&y, &v)| likelihood(link, y, v).0).sum()
     };
     let mut b = vec![0.0; k];
     let mut ll = total(&b);
     for _ in 0..100 {
         ctx.step()?;
-        let xb = fitted(&z, &b, n);
+        let xb = index(&b);
         let parts: Vec<(f64, f64, f64)> = y.iter().zip(&xb).map(|(&y, &v)| likelihood(link, y, v)).collect();
         let gradient: Vec<f64> = z.iter().map(|c| c.iter().zip(&parts).map(|(v, p)| v * p.1).sum()).collect();
         let hessian: Vec<Vec<f64>> = (0..k).map(|a| (0..k).map(|m| (0..n).map(|i| z[a][i] * parts[i].2 * z[m][i]).sum()).collect()).collect();
@@ -1100,7 +1206,7 @@ fn newton(ctx: &mut Ctx, x: &[Vec<f64>], y: &[f64], link: Link) -> Result<Ml, St
             break;
         }
     }
-    let xb = fitted(&z, &b, n);
+    let xb = index(&b);
     let parts: Vec<(f64, f64, f64)> = y.iter().zip(&xb).map(|(&y, &v)| likelihood(link, y, v)).collect();
     if link != Link::Log && y.iter().zip(&xb).all(|(&y, &v)| (y - link.value(v)).abs() < 1e-4) {
         return Err("the outcome is perfectly predicted; estimates do not exist".into());
@@ -1116,13 +1222,21 @@ fn newton(ctx: &mut Ctx, x: &[Vec<f64>], y: &[f64], link: Link) -> Result<Ml, St
 }
 
 pub fn maximum_likelihood(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("robust", 1), ("vce", 3), ("cluster", 2), ("noconstant", 4), ("level", 3), ("or", 2), ("irr", 3)])?;
+    c.allow(&[
+        ("robust", 1),
+        ("vce", 3),
+        ("cluster", 2),
+        ("noconstant", 4),
+        ("level", 3),
+        ("or", 2),
+        ("irr", 3),
+        ("offset", 3),
+        ("exposure", 1),
+        ("nolog", 5),
+    ])?;
     let (depvar, words) = split_words(&c.body)?;
     let vce = vce_option(ctx, c)?;
-    let extra: Vec<usize> = match vce {
-        Vce::Cluster(v) => vec![v],
-        _ => Vec::new(),
-    };
+    let extra = limited::extra_variables(ctx, c, &vce)?;
     let constant = !c.has("noconstant", 4);
     let mut d = design(ctx, c, &depvar, &words, constant, &extra)?;
     let link = match c.name.as_str() {
@@ -1147,7 +1261,15 @@ pub fn maximum_likelihood(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             return Err("outcome does not vary".into());
         }
     }
-    let fit = newton(ctx, &d.x, &d.y, link)?;
+    if link != Link::Log && c.has("exposure", 1) {
+        return Err("option exposure not allowed".into());
+    }
+    let offset = limited::offset_option(ctx, c)?;
+    let shift = limited::offset_values(ctx, offset.as_deref(), &d.rows)?;
+    if shift.iter().any(|v| !v.is_finite()) {
+        return Err("exposure() must be greater than zero".into());
+    }
+    let fit = newton(ctx, &d.x, &d.y, link, &shift)?;
     let mut clusters = None;
     let v = match vce {
         Vce::Classical => fit.cov.clone(),
@@ -1164,7 +1286,15 @@ pub fn maximum_likelihood(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     check_finite(&v)?;
     // log-likelihood of the constant-only model
     let ybar = mean(&d.y);
-    let ll_0: f64 = if link == Link::Log {
+    let ll_0: f64 = if offset.is_some() {
+        // with an offset it has no closed form
+        let one = if constant { vec![vec![1.0; n]] } else { Vec::new() };
+        if constant {
+            newton(ctx, &one, &d.y, link, &shift)?.ll
+        } else {
+            d.y.iter().zip(&shift).map(|(&y, &o)| likelihood(link, y, o).0).sum()
+        }
+    } else if link == Link::Log {
         d.y.iter().map(|&y| if constant { y * ybar.ln() - ybar } else { -1.0 } - special::ln_gamma(y + 1.0)).sum()
     } else {
         let p: f64 = if constant { ybar } else { 0.5 };
@@ -1174,7 +1304,7 @@ pub fn maximum_likelihood(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let chi2 = if vce == Vce::Classical { 2.0 * (fit.ll - ll_0) } else { quadratic(&v, &fit.b, &slopes).unwrap_or(f64::NAN) };
     let pseudo = 1.0 - fit.ll / ll_0;
     let df_m = slopes.len();
-    let prob = if df_m == 0 { f64::NAN } else { 1.0 - special::chi2_cdf(chi2, df_m as f64) };
+    let prob = if df_m == 0 { f64::NAN } else { chi2_tail(chi2, df_m as f64) };
     note_omitted(ctx, &d.omitted);
     let title = match c.name.as_str() {
         "probit" => "Probit regression",
@@ -1228,6 +1358,9 @@ pub fn maximum_likelihood(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         xtx_inv: None,
         group: None,
         effects: HashMap::new(),
+        offset,
+        trials: None,
+        family: None,
     };
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &est, level, ratio);
@@ -1397,6 +1530,9 @@ fn fixed_effects(ctx: &mut Ctx, c: &Command, group: usize, areg: bool) -> Result
         xtx_inv: None,
         group: Some(ctx.s.data.vars[group].name.clone()),
         effects: keys,
+        offset: None,
+        trials: None,
+        family: None,
     };
     Ok(Absorbed {
         est,
@@ -1507,7 +1643,7 @@ pub fn xtreg(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             num(rho),
             r.groups.saturating_sub(1),
             fixed(f_u, 2),
-            fixed(1.0 - special::f_cdf(f_u, (r.groups.max(2) - 1) as f64, df), 4)
+            fixed(f_tail(f_u, (r.groups.max(2) - 1) as f64, df), 4)
         ));
         post(ctx, r.est, &r.rows, table);
         return Ok(());
@@ -1598,7 +1734,7 @@ fn random_effects(ctx: &mut Ctx, c: &Command, group: usize, panel: &str) -> Resu
             ("R-squared: Between".into(), fixed(r2_b, 4)),
             ("R-squared: Overall".into(), fixed(r2_o, 4)),
             (format!("Wald chi2({})", slopes.len()), fixed(wald, 2)),
-            ("Prob > chi2".into(), fixed(1.0 - special::chi2_cdf(wald, slopes.len() as f64), 4)),
+            ("Prob > chi2".into(), fixed(chi2_tail(wald, slopes.len() as f64), 4)),
         ],
     );
     let mut stats = vec![
@@ -1611,6 +1747,7 @@ fn random_effects(ctx: &mut Ctx, c: &Command, group: usize, panel: &str) -> Resu
         ("sigma_u", sigma_u),
         ("sigma_e", sigma_e),
         ("rho", rho),
+        ("rmse", (dot(&resid, &resid) / (n - k) as f64).sqrt()),
         ("rank", k as f64),
     ];
     if let Some(g) = clusters {
@@ -1629,6 +1766,9 @@ fn random_effects(ctx: &mut Ctx, c: &Command, group: usize, panel: &str) -> Resu
         xtx_inv: None,
         group: None,
         effects: HashMap::new(),
+        offset: None,
+        trials: None,
+        family: None,
     };
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &est, level, None);
@@ -1736,6 +1876,9 @@ pub fn arima(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         xtx_inv: None,
         group: None,
         effects: HashMap::new(),
+        offset: None,
+        trials: None,
+        family: None,
     };
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &est, level, None);
@@ -1756,6 +1899,7 @@ fn estimate_columns(ctx: &mut Ctx, est: &Estimate, cache: &mut HashMap<(String, 
             match f {
                 Factor::Cont { var, op } => series(ctx, cache, var, op)?,
                 Factor::Level { var, .. } => series(ctx, cache, var, "")?,
+                Factor::Outside => {}
             }
         }
     }
@@ -1765,6 +1909,7 @@ fn estimate_columns(ctx: &mut Ctx, est: &Estimate, cache: &mut HashMap<(String, 
 /// The value of one factor in an observation (NaN when the variable is missing).
 fn observed(cache: &HashMap<(String, String), Vec<f64>>, row: usize, f: &Factor) -> f64 {
     match f {
+        Factor::Outside => 0.0,
         Factor::Cont { var, op } => cache[&(var.clone(), op.clone())][row],
         Factor::Level { var, level } => {
             let v = cache[&(var.clone(), String::new())][row];
@@ -1793,11 +1938,38 @@ fn design_row(est: &Estimate, base: &dyn Fn(&Factor) -> f64, change: Option<(&st
 }
 
 pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("xb", 2), ("residuals", 1), ("pr", 2), ("stdp", 4), ("n", 1), ("e", 1), ("u", 1), ("ue", 2), ("xbu", 3)])?;
+    let mut allowed = vec![
+        ("xb", 2),
+        ("residuals", 1),
+        ("pr", 2),
+        ("stdp", 4),
+        ("n", 1),
+        ("e", 1),
+        ("u", 1),
+        ("ue", 2),
+        ("xbu", 3),
+        ("mu", 2),
+        ("ystar", 2),
+        ("reffects", 3),
+        ("fitted", 3),
+    ];
+    allowed.push(("equation", 2));
+    allowed.push(("nooffset", 5));
+    allowed.push(("score", 2));
+    allowed.extend([("response", 3), ("pearson", 1), ("deviance", 1)]);
+    allowed.extend(after::INFLUENCE);
+    c.allow(&allowed)?;
     let est = current(ctx)?;
-    if est.link == Link::None {
-        return Err("predict is not supported after arima (see the ECON.ARIMA function for forecasts)".into());
+    if est.cmd == "pca" {
+        return more::scores(ctx, c);
     }
+    if est.link == Link::None {
+        return Err(format!(
+            "predict is not supported after {} (see the ECON.ARIMA function for forecasts)",
+            if est.cmd.is_empty() { "these results" } else { &est.cmd }
+        ));
+    }
+    let est = one_equation(est, c.option("equation", 2))?;
     let words: Vec<&str> = c.body.split_whitespace().collect();
     let name = words.last().ok_or("predict newvar")?.to_string();
     crate::dataset::valid_name(&name)?;
@@ -1806,9 +1978,43 @@ pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     }
     let mut cache = HashMap::new();
     estimate_columns(ctx, &est, &mut cache)?;
-    let kind = c.options.first().map(|o| o.0.as_str()).unwrap_or("");
+    let mut kind =
+        c.options.iter().map(|o| o.0.as_str()).find(|o| !script::matches_abbrev(o, "equation", 2) && !script::matches_abbrev(o, "nooffset", 5)).unwrap_or("");
+    // other names of the same predictions
+    if script::matches_abbrev(kind, "reffects", 3) {
+        kind = "u";
+    } else if script::matches_abbrev(kind, "fitted", 3) {
+        kind = "xbu";
+    } else if kind == "mu" {
+        kind = "n";
+    } else if let Some(full) = ["response", "pearson", "deviance"].into_iter().find(|f| est.family.is_some() && !kind.is_empty() && f.starts_with(kind)) {
+        kind = full;
+    }
+    let glm = est.family.filter(|_| matches!(kind, "response" | "pearson" | "deviance"));
+    // pr(a,b), e(a,b) and ystar(a,b) after tobit
+    let range = match (c.options.iter().find(|o| o.0 == kind).and_then(|o| o.1.as_deref()), est.stat("sigma")) {
+        (Some(text), Some(sigma)) if est.cmd == "tobit" => {
+            let (a, b) = text.split_once(',').ok_or_else(|| format!("{kind}(a,b) needs two limits; a period means no limit"))?;
+            let mut end = |t: &str, otherwise: f64| -> Result<f64, String> {
+                if t.trim() == "." {
+                    Ok(otherwise)
+                } else {
+                    ctx.evaluate(t)?.num()
+                }
+            };
+            Some((end(a, f64::NEG_INFINITY)?, end(b, f64::INFINITY)?, sigma))
+        }
+        (Some(_), _) => return Err(format!("option {kind} takes no argument here")),
+        _ => None,
+    };
     let residuals = !kind.is_empty() && "residuals".starts_with(kind);
-    let y = if residuals || kind == "e" || kind == "ue" {
+    let influence = after::INFLUENCE.iter().find(|(full, min)| script::matches_abbrev(kind, full, *min)).map(|f| f.0);
+    let xtx = match (&est.xtx_inv, influence) {
+        (Some(xtx), Some(_)) if est.cmd == "regress" => xtx.clone(),
+        (_, Some(name)) => return Err(format!("predict, {name} follows regress")),
+        _ => Vec::new(),
+    };
+    let y = if residuals || glm.is_some() || influence.is_some() || kind == "e" || kind == "ue" {
         let all: Vec<usize> = (0..ctx.s.data.n).collect();
         let mut out = Vec::new();
         for v in evaluate_rows(ctx, &est.depvar, &all)? {
@@ -1826,11 +2032,33 @@ pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         None => None,
     };
     let rows = ctx.selection(c)?;
+    let everybody: Vec<usize> = (0..ctx.s.data.n).collect();
+    let shift = limited::offset_values(ctx, est.offset.as_deref().filter(|_| !c.has("nooffset", 5)), &everybody)?;
+    let trials = match est.trials.clone() {
+        Some(t) => limited::offset_values(ctx, Some(&t), &everybody)?,
+        None => vec![1.0; ctx.s.data.n],
+    };
     let mut out = vec![f64::NAN; ctx.s.data.n];
     let mut x = vec![0.0; est.terms.len()];
     for i in rows {
         design_row(&est, &|f| observed(&cache, i, f), None, &mut x);
-        let xb = dot(&x, &est.b);
+        let xb = dot(&x, &est.b) + shift[i];
+        if let Some((a, b, sigma)) = range {
+            out[i] = limited::between(kind, a, b, xb, sigma);
+            continue;
+        }
+        if let Some(name) = influence {
+            // all but the standard error of a forecast belong to the estimation sample
+            if !xb.is_nan() && (name == "stdf" || ctx.s.data.sample.get(i).copied().unwrap_or(false)) {
+                let h: f64 = (0..x.len()).map(|a| x[a] * dot(&xtx[a], &x)).sum();
+                out[i] = after::influence(&est, name, h, y[i] - xb)?;
+            }
+            continue;
+        }
+        if let Some(family) = glm {
+            out[i] = family.residual(kind, y[i], trials[i] * est.link.value(xb), trials[i]);
+            continue;
+        }
         let effect = || effects.as_ref().map(|e| e[i]).ok_or_else(|| "this model has no fixed effects".to_string());
         out[i] = match kind {
             "xb" => xb,
@@ -1849,14 +2077,15 @@ pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             _ if residuals => match &effects {
                 // areg residuals exclude the absorbed effect
                 Some(e) if est.cmd == "areg" => y[i] - xb - e[i],
-                _ => y[i] - est.link.value(xb),
+                _ => y[i] - trials[i] * est.link.value(xb),
             },
-            "pr" | "n" => est.link.value(xb),
+            "pr" => est.link.value(xb),
+            "n" => trials[i] * est.link.value(xb),
             "" => {
                 if est.link == Link::Identity {
                     xb
                 } else {
-                    est.link.value(xb)
+                    trials[i] * est.link.value(xb)
                 }
             }
             other => return Err(format!("predict option {other} is not supported")),
@@ -1868,6 +2097,37 @@ pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         ctx.print(&format!("({missing} missing values generated)"));
     }
     Ok(())
+}
+
+/// The part of a model with several equations that belongs to one of them: `equation(name)` or
+/// `equation(#2)`, else the first.
+fn one_equation(est: Estimate, wanted: Option<&str>) -> Result<Estimate, String> {
+    let names: Vec<&str> = est.terms.iter().filter_map(|t| t.name.split_once(':').filter(|x| !x.0.starts_with('/')).map(|x| x.0)).collect();
+    let mut unique: Vec<&str> = Vec::new();
+    names.iter().for_each(|n| {
+        if !unique.contains(n) {
+            unique.push(n)
+        }
+    });
+    if unique.is_empty() {
+        return if wanted.is_some() { Err("this model has one equation".into()) } else { Ok(est) };
+    }
+    let at = match wanted.map(str::trim) {
+        None => 0,
+        Some(w) => match w.strip_prefix('#') {
+            Some(k) => k.parse::<usize>().ok().filter(|k| (1..=unique.len()).contains(k)).ok_or_else(|| format!("equation {w} not found"))? - 1,
+            None => unique.iter().position(|n| *n == w).ok_or_else(|| format!("equation {w} not found"))?,
+        },
+    };
+    let keep: Vec<usize> = (0..est.terms.len()).filter(|&i| est.terms[i].name.split_once(':').is_some_and(|x| x.0 == unique[at])).collect();
+    let depvar = est.depvar.split_whitespace().nth(at).unwrap_or("").to_string();
+    Ok(Estimate {
+        depvar,
+        terms: keep.iter().map(|&i| est.terms[i].clone()).collect(),
+        b: keep.iter().map(|&i| est.b[i]).collect(),
+        v: keep.iter().map(|&i| keep.iter().map(|&j| est.v[i][j]).collect()).collect(),
+        ..est
+    })
 }
 
 /// A linear combination of coefficients plus a number: `2*x1 - x2 + 3`.
@@ -1902,6 +2162,12 @@ fn linear_form(est: &Estimate, text: &str) -> Result<(Vec<f64>, f64), String> {
         let mut name = None;
         for part in term.trim_matches(['(', ')']).split('*') {
             let part = part.strip_prefix("_b[").and_then(|p| p.strip_suffix(']')).unwrap_or(part);
+            // [equation]name, also [equation]_b[name]
+            let whole = part.strip_prefix('[').and_then(|p| p.split_once(']')).map(|(eq, name)| {
+                let name = name.strip_prefix("_b[").and_then(|n| n.strip_suffix(']')).unwrap_or(name);
+                format!("{eq}:{name}")
+            });
+            let part = whole.as_deref().unwrap_or(part);
             if let Ok(v) = part.parse::<f64>() {
                 factor *= v;
             } else if let Some((a, b)) = part.split_once('/').and_then(|(a, b)| b.parse::<f64>().ok().map(|b| (a, b))) {
@@ -1987,18 +2253,18 @@ pub fn test(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let middle: Vec<Vec<f64>> = used.iter().map(|a| used.iter().map(|b| (0..est.b.len()).map(|i| a.0[i] * dot(&est.v[i], &b.0)).sum()).collect()).collect();
     let solved = Matrix::from_rows(&middle).and_then(|m| m.solve(&difference)).map_err(|_| "the constraints cannot be tested (singular variance)")?;
     let wald = dot(&difference, &solved);
-    ctx.s.r.clear();
+    ctx.clear_results();
     let (stat, p, name) = match est.df_r {
         Some(df) => {
             let f = wald / q as f64;
-            let p = 1.0 - special::f_cdf(f, q as f64, df);
+            let p = f_tail(f, q as f64, df);
             out.push_str(&format!("\n\n       F({q}, {df:.0}) = {}\n            Prob > F = {}", fixed(f, 2), fixed(p, 4)));
             ctx.s.r.insert("F".into(), Val::Num(f));
             ctx.s.r.insert("df_r".into(), Val::Num(df));
             (f, p, "F")
         }
         None => {
-            let p = 1.0 - special::chi2_cdf(wald, q as f64);
+            let p = chi2_tail(wald, q as f64);
             out.push_str(&format!("\n\n           chi2({q}) = {}\n         Prob > chi2 = {}", fixed(wald, 2), fixed(p, 4)));
             ctx.s.r.insert("chi2".into(), Val::Num(wald));
             (wald, p, "chi2")
@@ -2022,7 +2288,7 @@ pub fn lincom(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print(&format!("\n ( 1)  {}", c.body));
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &single, level, c.has("or", 2).then_some("Odds ratio"));
-    ctx.s.r.clear();
+    ctx.clear_results();
     ctx.s.r.insert("estimate".into(), Val::Num(value));
     ctx.s.r.insert("se".into(), Val::Num(se));
     ctx.s.r.insert("p".into(), Val::Num(est.p_value(value / se)));
@@ -2034,11 +2300,9 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("dydx", 4), ("atmeans", 6), ("level", 3)])?;
     let est = current(ctx)?;
     if est.link == Link::None {
-        return Err("margins is not supported after arima".into());
+        return Err(format!("margins is not supported after {}", if est.cmd.is_empty() { "these results" } else { &est.cmd }));
     }
-    if !c.body.trim().is_empty() {
-        return Err("margins varlist is not supported; use margins, dydx(varlist)".into());
-    }
+    let est = one_equation(est, None)?;
     let mut cache = HashMap::new();
     estimate_columns(ctx, &est, &mut cache)?;
     let rows: Vec<usize> = ctx.selection(c)?.into_iter().filter(|&i| ctx.s.data.sample.get(i).copied().unwrap_or(false)).collect();
@@ -2051,7 +2315,7 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         for f in &term.factors {
             let (var, level) = match f {
                 Factor::Cont { var, op } if op.is_empty() => (var, None),
-                Factor::Cont { .. } => continue,
+                Factor::Cont { .. } | Factor::Outside => continue,
                 Factor::Level { var, level } => (var, Some(*level)),
             };
             match variables.iter_mut().find(|v| &v.0 == var) {
@@ -2078,6 +2342,10 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     }
     let sample_rows = rows;
     let rows: Vec<usize> = if atmeans { vec![0] } else { sample_rows.clone() };
+    let mut shift = limited::offset_values(ctx, est.offset.as_deref(), &sample_rows)?;
+    if atmeans {
+        shift = vec![mean(&shift)];
+    }
     let base = |i: usize, f: &Factor| -> f64 {
         if atmeans {
             means.iter().find(|m| &m.0 == f).map_or(f64::NAN, |m| m.1)
@@ -2110,17 +2378,36 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let average = |change: &dyn Fn(usize) -> Option<(String, f64)>, x: &mut Vec<f64>| -> (f64, Vec<f64>) {
         let mut total = 0.0;
         let mut gradient = vec![0.0; k];
-        for &i in &rows {
+        for (&i, offset) in rows.iter().zip(&shift) {
             let changed = change(i);
             design_row(&est, &|f| base(i, f), changed.as_ref().map(|c| (c.0.as_str(), c.1)), x);
-            let xb = dot(x, &est.b);
+            let xb = dot(x, &est.b) + offset;
             total += est.link.value(xb);
             let slope = est.link.slope(xb);
             gradient.iter_mut().zip(x.iter()).for_each(|(g, v)| *g += slope * v);
         }
         (total / n, gradient.into_iter().map(|g| g / n).collect())
     };
-    if wanted.is_empty() {
+    let by_level = !c.body.trim().is_empty();
+    if by_level {
+        if c.has("dydx", 4) {
+            return Err("margins takes either a variable list or dydx(), not both".into());
+        }
+        // the average prediction with everybody moved to one level at a time
+        for word in c.body.split_whitespace() {
+            let var = ctx.s.data.vars[ctx.s.data.index_of(word.strip_prefix("i.").unwrap_or(word))?].name.clone();
+            if !variables.iter().any(|v| v.0 == var && v.1.is_some()) {
+                return Err(format!("{var} is not a factor variable of the model; write i.{var} in it, or use margins, dydx({var})"));
+            }
+            let mut levels: Vec<f64> = sample_rows.iter().map(|&i| cache[&(var.clone(), String::new())][i]).collect();
+            levels.sort_by(f64::total_cmp);
+            levels.dedup();
+            for l in levels {
+                let (value, gradient) = average(&|_| Some((var.clone(), l)), &mut x);
+                effects.push((format!("{}.{var}", table::general(l, 16)), value, gradient));
+            }
+        }
+    } else if wanted.is_empty() {
         if c.has("dydx", 4) {
             return Err("dydx() needs variables".into());
         }
@@ -2173,7 +2460,7 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print(&format!("\n{what}    Number of obs = {}\n", ctx.s.data.sample.iter().filter(|s| **s).count()));
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &result, level, None);
-    ctx.s.r.clear();
+    ctx.clear_results();
     for e in &effects {
         ctx.s.r.insert(format!("b_{}", e.0), Val::Num(e.1));
     }
@@ -2198,6 +2485,7 @@ pub fn estimates(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         Some("restore") => {
             let name = words.get(1).ok_or("estimates restore name")?;
             let est = ctx.s.stored.iter().find(|s| &s.0 == name).ok_or_else(|| format!("estimation result {name} not found"))?.1.clone();
+            publish(ctx, &est);
             ctx.s.estimate = Some(est);
             Ok(())
         }
@@ -2312,8 +2600,15 @@ fn estimates_table(ctx: &mut Ctx, c: &Command, names: &[String]) -> Result<(), S
 }
 
 pub fn estat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[])?;
     let est = current(ctx)?;
+    if script::matches_abbrev(c.body.trim(), "bootstrap", 4) {
+        return crate::resample::estat(ctx, c);
+    }
+    if script::matches_abbrev(c.body.trim(), "classification", 4) {
+        c.allow(&[("cutoff", 3)])?;
+        return after::classification(ctx, &est, c.option("cutoff", 3));
+    }
+    c.allow(&[])?;
     match c.body.trim() {
         "ic" => {
             let ll = est.stat("ll").ok_or("this model has no log likelihood")?;
@@ -2358,6 +2653,8 @@ pub fn estat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             ctx.table = Some(result);
             Ok(())
         }
+        "icc" => more::icc(ctx, &est),
+        "ovtest" => after::ovtest(ctx, &est),
         "hettest" => {
             if est.cmd != "regress" {
                 return Err("estat hettest follows regress".into());
@@ -2385,14 +2682,14 @@ pub fn estat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             let g: Vec<f64> = squared.iter().map(|s| s / scale).collect();
             // explained sum of squares of g on the fitted values, halved
             let chi2 = squared_correlation(&hat, &g) * total_squares(&g, true) / 2.0;
-            let p = 1.0 - special::chi2_cdf(chi2, 1.0);
+            let p = chi2_tail(chi2, 1.0);
             ctx.print(&format!(
                 "\nBreusch-Pagan/Cook-Weisberg test for heteroskedasticity\nAssumption: Normal error terms\nVariable: Fitted values of {}\n\nH0: Constant variance\n\n    chi2(1) = {}\nProb > chi2 = {}",
                 est.depvar,
                 fixed(chi2, 2),
                 fixed(p, 4)
             ));
-            ctx.s.r.clear();
+            ctx.clear_results();
             ctx.s.r.insert("chi2".into(), Val::Num(chi2));
             ctx.s.r.insert("p".into(), Val::Num(p));
             ctx.table = Some(vec![vec![Value::text("chi2"), number_value(chi2)], vec![Value::text("p"), number_value(p)]]);
@@ -2406,6 +2703,6 @@ pub fn estat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             ctx.print(&render(&header, &body));
             Ok(())
         }
-        other => Err(format!("estat {other} is not supported (ic, vif, hettest, vce)")),
+        other => Err(format!("estat {other} is not supported (ic, vif, hettest, ovtest, classification, vce)")),
     }
 }

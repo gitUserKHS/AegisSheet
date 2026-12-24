@@ -55,6 +55,9 @@ pub fn format_number(x: f64, format: &str) -> String {
     if x.is_nan() {
         return ".".into();
     }
+    if let Some(text) = crate::dates::text(x, format) {
+        return text;
+    }
     let spec = spec.trim_start_matches('-').trim_start_matches('0');
     let width: usize = spec.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(10);
     let rest: String = spec.chars().skip_while(char::is_ascii_digit).collect();
@@ -63,7 +66,15 @@ pub fn format_number(x: f64, format: &str) -> String {
     let kind: String = rest.chars().skip_while(char::is_ascii_digit).collect();
     let body = match kind.chars().next() {
         Some('f') => format!("{x:.*}", decimals.min(30)),
-        Some('e') => format!("{x:.*e}", decimals.min(30)),
+        // two digits of exponent at least, with its sign
+        Some('e') => {
+            let text = format!("{x:.*e}", decimals.min(30));
+            let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
+            let power: i32 = power.parse().unwrap_or(0);
+            format!("{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
+        }
+        // %21.12g: at most so many significant digits
+        Some('g') if decimals > 0 => general(format!("{x:.*e}", decimals.min(17) - 1).parse().unwrap_or(x), width),
         _ if decimals > 0 => format!("{x:.*}", decimals.min(30)),
         _ => general(x, width),
     };
@@ -71,6 +82,21 @@ pub fn format_number(x: f64, format: &str) -> String {
         commas(&body)
     } else {
         body
+    }
+}
+
+/// `text` filled up to the width its display format asks for: on the left, or on the right with
+/// `%-9.2f`, on both sides with `%~9s`, and with zeros with `%09.2f`.
+pub fn filled(text: &str, format: &str) -> String {
+    let Some(spec) = format.strip_prefix('%') else { return text.to_string() };
+    let body = spec.trim_start_matches(['-', '~']);
+    let want: usize = body.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+    let gap = want.min(500).saturating_sub(width(text));
+    match spec.chars().next() {
+        Some('-') => pad_right(text, want.min(500)),
+        Some('~') => format!("{}{text}{}", " ".repeat(gap / 2), " ".repeat(gap - gap / 2)),
+        Some('0') if !text.starts_with(['.', '-']) => format!("{}{text}", "0".repeat(gap)),
+        _ => pad_left(text, want.min(500)),
     }
 }
 
@@ -174,5 +200,9 @@ mod tests {
         assert_eq!(general(f64::NAN, 9), ".");
         assert_eq!(format_number(1234567.891, "%12.2fc"), "1,234,567.89");
         assert_eq!(format_number(2.5, "%9.3f"), "2.500");
+        assert_eq!(format_number(3.5, "%12.3e"), "3.500e+00");
+        assert_eq!(format_number(0.1 + 0.2, "%21.12g"), ".3");
+        assert_eq!((filled("ab", "%5s"), filled("ab", "%-5s"), filled("2.5", "%05.1f")), ("   ab".into(), "ab   ".into(), "002.5".into()));
+        assert_eq!((filled("ab", "%~6s"), filled("abcdef", "%3s"), filled("ab", "")), ("  ab  ".into(), "abcdef".into(), "ab".into()));
     }
 }

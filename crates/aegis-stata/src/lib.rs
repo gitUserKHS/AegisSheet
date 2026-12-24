@@ -1,7 +1,8 @@
 //! Stata-compatible package (`package = "stata"`): data management, descriptive statistics,
 //! estimation, post-estimation and graphs written in Stata's command language, working on
 //! sheets, CSV and `.dta` files. It is an independent implementation of the commonly used
-//! commands; Mata, ado programs and survey estimation are not supported.
+//! commands and of its programming language; Mata, ado packages and survey estimation are not supported. `docs/PACKAGES.md` lists
+//! the commands; `run.rs` maps their names (and abbreviations) to the functions that carry them out.
 
 // `!(x > 0.0)` is used on purpose so that NaN (missing) takes the failing branch, and the
 // estimators index parallel columns by position.
@@ -9,10 +10,15 @@
 
 mod data_cmds;
 mod dataset;
+mod dates;
 mod dta_file;
 mod expr;
 mod graph_cmds;
+mod matrix;
 mod model;
+mod more_cmds;
+mod program;
+mod resample;
 mod run;
 mod script;
 mod stat_cmds;
@@ -42,12 +48,24 @@ pub struct Session {
     pub(crate) scalars: BTreeMap<String, Val>,
     pub(crate) r: BTreeMap<String, Val>,
     pub(crate) e: BTreeMap<String, Val>,
+    /// matrices in `r()` and `e()`, and those made with `matrix`
+    pub(crate) r_mat: BTreeMap<String, Arc<matrix::Mat>>,
+    pub(crate) e_mat: BTreeMap<String, Arc<matrix::Mat>>,
+    pub(crate) matrices: BTreeMap<String, Arc<matrix::Mat>>,
+    pub(crate) programs: BTreeMap<String, program::Program>,
+    /// datasets saved under a name from `tempfile`
+    pub(crate) files: BTreeMap<String, Dataset>,
+    pub(crate) posts: BTreeMap<String, more_cmds::Posting>,
+    /// tables `outreg2` has written, for its `append`
+    pub(crate) outreg: Vec<(String, Vec<model::OutregColumn>)>,
     pub(crate) estimate: Option<model::Estimate>,
     pub(crate) stored: Vec<(String, model::Estimate)>,
     pub(crate) panel: Option<String>,
     pub(crate) time: Option<String>,
     pub(crate) preserved: Option<(Dataset, Option<data_cmds::Source>)>,
     pub(crate) rng: Rng,
+    /// names handed out by `tempvar`
+    pub(crate) temporary: u32,
 }
 
 impl Default for Session {
@@ -60,12 +78,20 @@ impl Default for Session {
             scalars: BTreeMap::new(),
             r: BTreeMap::new(),
             e: BTreeMap::new(),
+            r_mat: BTreeMap::new(),
+            e_mat: BTreeMap::new(),
+            matrices: BTreeMap::new(),
+            programs: BTreeMap::new(),
+            files: BTreeMap::new(),
+            posts: BTreeMap::new(),
+            outreg: Vec::new(),
             estimate: None,
             stored: Vec::new(),
             panel: None,
             time: None,
             preserved: None,
             rng: Rng::new(0),
+            temporary: 0,
         }
     }
 }
