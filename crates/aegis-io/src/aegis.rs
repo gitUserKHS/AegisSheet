@@ -834,6 +834,7 @@ mod tests {
             value_col: 1,
             op: PivotOp::Sum,
             caption: String::new(),
+            more: Default::default(),
         };
         wb.create_pivot("Pivot", p).unwrap();
         wb.sheet_mut(&name).unwrap().look.filter = Some(AutoFilter { c1: 1, ..Default::default() });

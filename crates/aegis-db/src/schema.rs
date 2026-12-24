@@ -710,6 +710,7 @@ pub fn create_report(
         value_col,
         op: PivotOp::Sum,
         caption: format!("합계: {}", if val_hdr.is_empty() { "값" } else { &val_hdr }),
+        more: Default::default(),
     };
     wb.create_pivot(report_sheet, pivot)?;
     let p_rows = wb.sheet(report_sheet).map(|s| s.used_size().0).unwrap_or(2);

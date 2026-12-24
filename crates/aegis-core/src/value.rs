@@ -552,6 +552,27 @@ pub fn parse_input(raw: &str) -> Value {
     parse_typed(raw, StrongType::Any, None).unwrap_or_else(|_| Value::text(raw))
 }
 
+/// A number written with digits, an optional point and an optional exponent (`-7.2e-05`), without
+/// a unit; codes with leading zeros are not numbers.
+pub fn plain_number(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let numeric = digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && digits.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+    if !numeric || leading_zero_code(t) {
+        return None;
+    }
+    t.parse().ok().filter(|v: &f64| v.is_finite())
+}
+
+/// Reads a field of a text file for a script: like typed text, but `1e-05` is a number.
+pub fn parse_field(raw: &str) -> Value {
+    match parse_input(raw) {
+        Value::Text(t) if !raw.starts_with('\'') => plain_number(raw).map_or(Value::Text(t), Value::num),
+        other => other,
+    }
+}
+
 /// Strict parse for a typed column; Err carries the message shown to the user.
 pub fn parse_typed(raw: &str, ty: StrongType, col_unit: Option<&Unit>) -> Result<Value, String> {
     if matches!(ty, StrongType::Any | StrongType::String) {
@@ -572,6 +593,7 @@ pub fn parse_typed(raw: &str, ty: StrongType, col_unit: Option<&Unit>) -> Result
             "FALSE" => Ok(Value::Bool(false)),
             _ => Err(format!("Expected Bool TRUE/FALSE (got '{t}')")),
         },
+        StrongType::Double if t.contains(['e', 'E']) && plain_number(t).is_some() => Ok(Value::Double(plain_number(t).unwrap_or(0.0), unit_arc(None))),
         StrongType::Int64 | StrongType::Double | StrongType::Decimal128 => {
             let (num, unit) = split_number_unit(t).ok_or_else(|| format!("Invalid numeric literal: '{t}'"))?;
             if let (Some(cu), Some(iu)) = (col_unit, unit.as_ref()) {
@@ -679,6 +701,12 @@ mod tests {
         assert_eq!(parse_input("00123"), Value::text("00123"));
         assert_eq!(parse_input("1-2"), Value::text("1-2"));
         assert_eq!(parse_input("1e5"), Value::text("1e5"));
+        assert_eq!(parse_field("-7.2e-05"), Value::num(-7.2e-5));
+        assert_eq!(parse_field("007"), Value::text("007"));
+        assert_eq!(
+            (plain_number("1E3"), plain_number(".5"), plain_number("1-2"), plain_number("e5"), plain_number("5 kg")),
+            (Some(1000.0), Some(0.5), None, None, None)
+        );
         assert_eq!(parse_input("0.5"), Value::dec(Decimal128::parse("0.5").unwrap()));
         assert_eq!(parse_input("true"), Value::Bool(true));
         assert_eq!(parse_input("#N/A"), Value::err(ErrorCode::NA));

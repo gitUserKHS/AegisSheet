@@ -215,6 +215,53 @@ fn access_type(t: jetdb::ColumnType) -> StrongType {
     }
 }
 
+/// The `Required` and `DefaultValue` settings of the columns. Access keeps them as properties of the
+/// table, not in the flags of the column.
+fn column_rules(columns: &mut [DbColumnDef], entry: &jetdb::CatalogEntry, text: jetdb::TextEncoding, notes: &mut Vec<String>) -> Result<(), String> {
+    let properties = jetdb::entry_properties(entry, text).map_err(|e| e.to_string())?;
+    for map in properties.maps.iter().filter(|m| m.map_type == jetdb::prop::PropMapType::Column) {
+        let Some(column) = columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&map.name)) else { continue };
+        for p in &map.properties {
+            match (p.name.as_str(), &p.value) {
+                ("Required", jetdb::Value::Bool(true)) => column.not_null = true,
+                ("DefaultValue", jetdb::Value::Text(t)) if !t.trim().is_empty() => match plain_default(t, column.ty) {
+                    Some(value) => column.default_value = value,
+                    None => notes.push(format!(
+                        "{}: the default value of '{}' ({}) is calculated by Access and was not imported",
+                        entry.name,
+                        column.name,
+                        t.trim()
+                    )),
+                },
+                ("ValidationRule", jetdb::Value::Text(t)) if !t.trim().is_empty() => {
+                    notes.push(format!("{}: the validation rule of '{}' ({}) was not imported", entry.name, column.name, t.trim()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A default that is a plain number, text or Yes/No; `=Date()` and the like give `None`.
+fn plain_default(text: &str, ty: StrongType) -> Option<String> {
+    let t = text.trim();
+    let t = t.strip_prefix('=').unwrap_or(t).trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        // `"a" & "b"` is an expression; a doubled quote is part of the text
+        return (!inner.replace("\"\"", "").contains('"')).then(|| inner.replace("\"\"", "\""));
+    }
+    if t.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Some(if ty == StrongType::Bool { if t == "0" { "FALSE" } else { "TRUE" }.into() } else { t.to_string() });
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "on" => Some("TRUE".into()),
+        "no" | "false" | "off" => Some("FALSE".into()),
+        _ => None,
+    }
+}
+
 fn read_access(wb: &Workbook, path: &Path, password: Option<&str>) -> Result<Imported, String> {
     let fail = |e: jetdb::FileError| format!("cannot read the Access file: {e}");
     let mut reader = jetdb::PageReader::open_with_password(path, password).map_err(fail)?;
@@ -233,6 +280,9 @@ fn read_access(wb: &Workbook, path: &Path, password: Option<&str>) -> Result<Imp
             return Err(format!("the database is too large (the limit is {MAX_CHANGE_CELLS} cells)"));
         }
         let mut columns: Vec<DbColumnDef> = keep.iter().map(|&i| column(&def.columns[i].name, access_type(def.columns[i].col_type))).collect();
+        if let Err(e) = column_rules(&mut columns, entry, reader.text_encoding(), &mut out.notes) {
+            out.notes.push(format!("{}: which columns are required could not be read ({e}), so they accept empty values", entry.name));
+        }
         let name_of = |num: u16| def.columns.iter().find(|c| c.col_num == num).map(|c| c.name.clone());
         let mut primary_key = Vec::new();
         for index in &def.indexes {
@@ -253,7 +303,14 @@ fn read_access(wb: &Workbook, path: &Path, password: Option<&str>) -> Result<Imp
         if read.skipped_rows > 0 {
             out.notes.push(format!("{}: {} damaged row(s) were skipped", entry.name, read.skipped_rows));
         }
-        let rows = read.rows.iter().map(|row| keep.iter().map(|&i| row.get(i).map_or_else(String::new, access_input)).collect()).collect();
+        let rows: Vec<Vec<String>> = read.rows.iter().map(|row| keep.iter().map(|&i| row.get(i).map_or_else(String::new, access_input)).collect()).collect();
+        for (c, column) in columns.iter().enumerate().filter(|(_, column)| column.not_null) {
+            // Access checks a rule only when a record is written, so older records may break it
+            let empty = rows.iter().filter(|r| r[c].is_empty()).count();
+            if empty > 0 {
+                out.notes.push(format!("{}: {empty} row(s) have no value in the required column '{}'", entry.name, column.name));
+            }
+        }
         sources.push(Source { name: entry.name.clone(), columns, primary_key, rows });
     }
     let mut links = Vec::new();

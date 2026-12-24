@@ -168,9 +168,9 @@ pub const SPECS: &[(&str, usize, usize)] = &[
     ("FVSCHEDULE", 2, 2),
 ];
 
-type Num = Result<f64, ErrorCode>;
+pub(super) type Num = Result<f64, ErrorCode>;
 
-fn num(v: f64) -> R {
+pub(super) fn num(v: f64) -> R {
     if v.is_finite() {
         Ok(Value::num(v))
     } else {
@@ -179,7 +179,7 @@ fn num(v: f64) -> R {
 }
 
 /// `ok` or #NUM!
-fn need(ok: bool) -> Result<(), ErrorCode> {
+pub(super) fn need(ok: bool) -> Result<(), ErrorCode> {
     if ok {
         Ok(())
     } else {
@@ -188,19 +188,19 @@ fn need(ok: bool) -> Result<(), ErrorCode> {
 }
 
 /// The number at `i`, or `default` when the argument is left out.
-fn opt(v: &[Value], i: usize, default: f64) -> Num {
+pub(super) fn opt(v: &[Value], i: usize, default: f64) -> Num {
     v.get(i).filter(|x| !x.is_empty()).map_or(Ok(default), to_number)
 }
 
-fn at(v: &[Value], i: usize) -> Num {
+pub(super) fn at(v: &[Value], i: usize) -> Num {
     v.get(i).map_or(Err(ErrorCode::Value), to_number)
 }
 
-fn flag(v: &[Value], i: usize, default: bool) -> Result<bool, ErrorCode> {
+pub(super) fn flag(v: &[Value], i: usize, default: bool) -> Result<bool, ErrorCode> {
     v.get(i).filter(|x| !x.is_empty()).map_or(Ok(default), Value::truthy)
 }
 
-fn text(v: &Value) -> Result<String, ErrorCode> {
+pub(super) fn text(v: &Value) -> Result<String, ErrorCode> {
     match v {
         Value::Error(e) => Err(*e),
         v => Ok(v.text_value()),
@@ -208,7 +208,7 @@ fn text(v: &Value) -> Result<String, ErrorCode> {
 }
 
 /// Numeric functions of scalar arguments, applied element by element to arrays.
-fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
+pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
     Some(match name {
         "SQRTPI" => |v| {
             let x = at(v, 0)?;
@@ -1134,7 +1134,7 @@ fn mode_mult(ev: &mut Evaluator, a: &[Expr]) -> R {
 
 // ---- dates -------------------------------------------------------------------------------------
 
-fn days360(s: IsoDate, e: IsoDate, european: bool) -> i64 {
+pub(super) fn days360(s: IsoDate, e: IsoDate, european: bool) -> i64 {
     let (mut d1, mut d2) = (i64::from(s.day), i64::from(e.day));
     let (mut m2, mut y2) = (i64::from(e.month), i64::from(e.year));
     if european {
@@ -1158,7 +1158,7 @@ fn days360(s: IsoDate, e: IsoDate, european: bool) -> i64 {
     (y2 - i64::from(s.year)) * 360 + (m2 - i64::from(s.month)) * 30 + d2 - d1
 }
 
-fn year_frac(s: IsoDate, e: IsoDate, basis: i64) -> Num {
+pub(super) fn year_frac(s: IsoDate, e: IsoDate, basis: i64) -> Num {
     let (s, e) = if s <= e { (s, e) } else { (e, s) };
     let days = (e.to_days() - s.to_days()) as f64;
     let (y1, y2) = (i64::from(s.year), i64::from(e.year));

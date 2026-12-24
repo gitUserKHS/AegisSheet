@@ -54,6 +54,36 @@ impl Token {
     }
 }
 
+/// The closing bracket of a query written as `[SELECT ...].` at `open`. Names in brackets inside it
+/// nest, and a `]` in quoted text does not count.
+fn derived_table(chars: &[char], open: usize) -> Option<usize> {
+    if chars.get(open) != Some(&'[') {
+        return None;
+    }
+    let first: String = chars[open + 1..].iter().skip_while(|c| c.is_whitespace() || **c == '(').take_while(|c| c.is_ascii_alphabetic()).take(10).collect();
+    if !["select", "transform", "parameters"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut quote = None;
+    for (i, &c) in chars.iter().enumerate().skip(open) {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => {
+                depth -= 1;
+                if depth == 0 {
+                    return (chars.get(i + 1) == Some(&'.')).then_some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     if sql.len() > 100_000 {
         return Err("the SQL text is too long".into());
@@ -83,6 +113,13 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             }
             i += 2;
             Kind::Space
+        } else if let Some(end) = derived_table(&chars, i) {
+            // the way Access stores a query in FROM: `[SELECT ...]. AS x`
+            out.push(Token::new(Kind::Punct, "("));
+            out.extend(tokenize(&take(i + 1, end))?);
+            out.push(Token::new(Kind::Punct, ")"));
+            i = end + 2;
+            continue;
         } else if matches!(c, '\'' | '"' | '`' | '[') {
             let close = if c == '[' { ']' } else { c };
             i += 1;
@@ -935,6 +972,8 @@ mod tests {
             t("SELECT Left(n,1) & UCase(n) FROM t LEFT JOIN (u) ON 1"),
             "SELECT access_concat(access_left(n,1) , access_ucase(n)) FROM t LEFT JOIN (u) ON 1"
         );
+        assert_eq!(t("SELECT x.a FROM [SELECT a FROM t WHERE b = '].'].  AS x"), "SELECT x.a FROM (SELECT a FROM t WHERE b = '].') AS x");
+        assert_eq!(t("SELECT [Order Date] FROM [Select one]"), "SELECT [Order Date] FROM [Select one]");
         assert_eq!(t("SELECT '&' , \"a&b\", [x&y]"), "SELECT '&' , \"a&b\", [x&y]");
         let p = translate("PARAMETERS [Min amount] Long; SELECT * FROM t WHERE a > [Min amount]").unwrap();
         assert_eq!(p.parameters, ["Min_amount"]);

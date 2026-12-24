@@ -265,6 +265,13 @@ pub(crate) fn parse_styles(text: &str, keep_format: &dyn Fn(&str) -> bool) -> Re
                         _ => HAlign::General,
                     };
                     st.wrap = matches!(attr(&a, "wrapText"), Some("1" | "true"));
+                    st.indent = attr(&a, "indent").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(250);
+                }
+            }
+            Event::Start("protection", a, _) if section == "cellXfs" => {
+                if let Some(st) = xf.as_mut() {
+                    st.unlocked = matches!(attr(&a, "locked"), Some("0" | "false"));
+                    st.hide_formula = matches!(attr(&a, "hidden"), Some("1" | "true"));
                 }
             }
             Event::End("xf") if section == "cellXfs" => {
@@ -404,6 +411,9 @@ struct XfKey {
     border: usize,
     align: HAlign,
     wrap: bool,
+    indent: u8,
+    unlocked: bool,
+    hide_formula: bool,
 }
 
 /// The `styles.xml` of an export, built up as cells ask for formats.
@@ -419,7 +429,7 @@ pub(crate) struct StyleSheet {
 
 impl StyleSheet {
     pub(crate) fn new() -> StyleSheet {
-        let base = XfKey { fmt: 0, font: 0, fill: 0, border: 0, align: HAlign::General, wrap: false };
+        let base = XfKey { fmt: 0, font: 0, fill: 0, border: 0, align: HAlign::General, wrap: false, indent: 0, unlocked: false, hide_formula: false };
         StyleSheet {
             fmts: Vec::new(),
             fonts: vec![FontKey { bold: false, italic: false, underline: false, color: None, name: "Calibri".into(), tenths: 110 }],
@@ -463,6 +473,9 @@ impl StyleSheet {
             border: if st.borders == 0 { 0 } else { 1 + Self::intern(&mut self.borders, &(st.borders, st.pens)) },
             align: st.align,
             wrap: st.wrap,
+            indent: st.indent,
+            unlocked: st.unlocked,
+            hide_formula: st.hide_formula,
         };
         if let Some(&i) = self.index.get(&key) {
             return i;
@@ -541,19 +554,29 @@ impl StyleSheet {
                     a.push_str(&format!(r#" {name}="1""#));
                 }
             }
-            if k.align != HAlign::General || k.wrap {
+            let mut inside = String::new();
+            if k.align != HAlign::General || k.wrap || k.indent != 0 {
                 let h = match k.align {
                     HAlign::Left => r#" horizontal="left""#,
                     HAlign::Center => r#" horizontal="center""#,
                     HAlign::Right => r#" horizontal="right""#,
+                    // an indent counts from a side
+                    HAlign::General if k.indent != 0 => r#" horizontal="left""#,
                     HAlign::General => "",
                 };
                 let w = if k.wrap { r#" wrapText="1""# } else { "" };
-                x.push_str(&format!(r#"{a} applyAlignment="1"><alignment{h}{w}/></xf>"#));
-            } else {
-                x.push_str(&a);
-                x.push_str("/>");
+                a.push_str(r#" applyAlignment="1""#);
+                let i = if k.indent != 0 { format!(r#" indent="{}""#, k.indent) } else { String::new() };
+                inside.push_str(&format!("<alignment{h}{w}{i}/>"));
             }
+            if k.unlocked || k.hide_formula {
+                let l = if k.unlocked { r#" locked="0""# } else { "" };
+                let h = if k.hide_formula { r#" hidden="1""# } else { "" };
+                a.push_str(r#" applyProtection="1""#);
+                inside.push_str(&format!("<protection{l}{h}/>"));
+            }
+            x.push_str(&a);
+            x.push_str(&if inside.is_empty() { "/>".to_string() } else { format!(">{inside}</xf>") });
         }
         x.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#);
         if !self.dxfs.is_empty() {
@@ -634,6 +657,7 @@ mod tests {
             num_format: "#,##0.00".into(),
             align: HAlign::Right,
             wrap: true,
+            indent: 2,
             font_name: "Malgun Gothic".into(),
             font_tenths: 140,
             borders: BORDER_TOP | BORDER_BOTTOM,

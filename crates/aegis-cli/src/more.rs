@@ -1,8 +1,10 @@
-//! Versioning, query and analysis commands: `branch`, `diff`, `merge`, `sql`, `tidy`, `brief`,
+//! Versioning, query and analysis commands: `branch`, `draft`, `diff`, `merge`, `sql`, `tidy`, `pivot`, `brief`,
 //! `xray` and `wasm`.
 
 use crate::{load_any, render_grid, Fail, Opts};
-use aegis_core::history::{diff_snapshots_3way, MergeChoice};
+use aegis_core::history::{diff_snapshots_3way, DiffEntry, MergeChoice};
+use aegis_core::pivot::PivotPlan;
+use aegis_core::present::Area;
 use aegis_core::profile::{bloat_summary, profile_sheet, ProfileOptions};
 use aegis_core::sql::{self, SqlOptions};
 use aegis_core::tidy::{self, TidyRecipe};
@@ -60,9 +62,20 @@ pub fn branch(o: &Opts) -> Result<String, Fail> {
             }
             out.push('\n');
         }
+        let drafts = pending_drafts(&wb);
+        if !drafts.is_empty() {
+            let _ = write!(out, "Drafts waiting for approval ({}):\n{}", drafts.len(), drafts.concat());
+            let _ = writeln!(out, "  review them with: aegis draft {path} show|approve|reject <name>");
+        }
         return Ok(out);
     }
     let name = arg(o, 3, "a branch name")?;
+    if let ("checkout" | "delete", Some(b)) = (sub.as_str(), wb.history.staging(name)) {
+        if wb.history.scenario(name).is_none() {
+            let done = if b.merged { "an approved" } else { "a" };
+            return Err(format!("'{name}' is {done} draft, not a scenario branch (use: aegis draft {path} show|approve|reject {name})").into());
+        }
+    }
     match sub.as_str() {
         "create" => wb.create_scenario(name, o.positional.get(4).map_or("", String::as_str)).map_err(|e| format!("Branch create failed: {e}"))?,
         "checkout" => wb.checkout_scenario(name).map_err(|e| format!("Branch checkout failed: {e}"))?,
@@ -71,6 +84,89 @@ pub fn branch(o: &Opts) -> Result<String, Fail> {
     }
     aegis::save(&wb, &ks, Path::new(path), version)?;
     Ok(format!("Updated scenario branches in {path} (active: {})\n", wb.history.active_scenario()))
+}
+
+fn pending_drafts(wb: &Workbook) -> Vec<String> {
+    wb.history.staging_branches(true).iter().map(|b| format!("    {} [{}] {} cell(s) - {}\n", b.name, b.author, b.overlay.len(), b.description)).collect()
+}
+
+/// `aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reason T]]`
+pub fn draft(o: &Opts) -> Result<String, Fail> {
+    let path = arg(o, 1, "a .aegis file")?;
+    let sub = o.positional.get(2).map_or("list".to_string(), |s| s.to_ascii_lowercase());
+    let mut ks = KeyStore::new();
+    let (mut wb, version) = load_aegis(path, &mut ks)?;
+    if sub == "list" {
+        let list = pending_drafts(&wb);
+        return Ok(if list.is_empty() { "No drafts are waiting for approval\n".into() } else { format!("Drafts waiting for approval:\n{}", list.concat()) });
+    }
+    if !matches!(sub.as_str(), "show" | "approve" | "reject") {
+        return Err(format!("Unknown draft subcommand: {sub} (list, show, approve, reject)").into());
+    }
+    let given = arg(o, 3, "the name of a draft")?;
+    let name = if wb.history.staging(given).is_none() { format!("draft/{given}") } else { given.to_string() };
+    let Some(b) = wb.history.staging(&name).cloned() else {
+        return Err(format!("Draft not found: {given} (list them with: aegis draft {path})").into());
+    };
+    let state = if b.merged { "approved" } else { "rejected" };
+    if (b.merged || b.rejected) && sub != "show" {
+        return Err(format!("'{name}' was {state} before").into());
+    }
+    match sub.as_str() {
+        "show" => {
+            let mut out = format!("{name} [{}] {}\n", b.author, b.description);
+            if b.merged || b.rejected {
+                let _ = writeln!(out, "  already {state}");
+                return Ok(out);
+            }
+            let rep = wb.diff_branch(&name);
+            if !rep.ok {
+                return Err(rep.error.into());
+            }
+            let secret = wb.secret_results();
+            let line = |e: &DiffEntry| {
+                let hidden = wb.sheet(&e.sheet).is_some_and(|s| s.is_encrypted(e.at.col) || secret.has(s, e.at));
+                let text = |st: &aegis_core::history::RawCellState| match st.exists {
+                    false => "(empty)".to_string(),
+                    true if hidden => "<REDACTED:ENCRYPTED>".to_string(),
+                    true if st.is_formula => format!("{} [{}]", st.raw_input, st.value.display()),
+                    true => st.value.display(),
+                };
+                format!("  {}!{}: {} -> {}\n", e.sheet, e.at.to_a1(), text(&e.before), text(&e.after))
+            };
+            let few = |out: &mut String, title: &str, list: &[DiffEntry]| {
+                if !list.is_empty() {
+                    let _ = writeln!(out, "{title}: {}", list.len());
+                    list.iter().take(o.rows).for_each(|e| out.push_str(&line(e)));
+                    if list.len() > o.rows {
+                        let _ = writeln!(out, "  ... {} more (--rows N)", list.len() - o.rows);
+                    }
+                }
+            };
+            few(&mut out, "changed cells", &rep.direct);
+            few(&mut out, "results that change with them", &rep.cascaded);
+            Ok(out)
+        }
+        "approve" => {
+            let broken = aegis_db::check_integrity(&wb, None).violations.len();
+            let who = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let reviewer = o.get("reviewer").map(str::to_string).or_else(|| who("USERNAME")).or_else(|| who("USER")).unwrap_or_else(|| "cli".into());
+            let commit = wb.approve_branch(&name, &reviewer, false).map_err(|e| format!("Approve failed: {e}"))?;
+            wb.recalc();
+            let after = aegis_db::check_integrity(&wb, None).violations;
+            let saved = save_back(&wb, &ks, path, version, o)?;
+            let mut out = format!("approved '{name}': {} cell(s), commit {commit} by {reviewer}; saved {saved}\n", b.overlay.len());
+            if after.len() > broken {
+                let _ = writeln!(out, "note: the tables changed since the draft was made; {} integrity violation(s) now (aegis db check {saved})", after.len());
+            }
+            Ok(out)
+        }
+        _ => {
+            wb.history.reject_branch(&name, o.get("reason").unwrap_or("rejected on the command line"))?;
+            let saved = save_back(&wb, &ks, path, version, o)?;
+            Ok(format!("rejected '{name}'; saved {saved}\n"))
+        }
+    }
 }
 
 pub fn diff(o: &Opts) -> Result<String, Fail> {
@@ -162,6 +258,35 @@ fn load_version(path: &str) -> aegis::Version {
     match std::fs::read(path) {
         Ok(b) if b.first() == Some(&b'{') => aegis::Version::V2,
         _ => aegis::Version::V3,
+    }
+}
+
+pub fn pivot(o: &Opts) -> Result<String, Fail> {
+    let path = Path::new(arg(o, 1, "a file")?);
+    let mut ks = KeyStore::new();
+    let (mut wb, _) = load_any(path, &mut ks)?;
+    let sheet = o.need("sheet")?;
+    let sh = wb.sheet(sheet).ok_or_else(|| format!("no sheet named '{sheet}'"))?;
+    let (rows, cols) = sh.used_size();
+    if rows == 0 || cols == 0 {
+        return Err(format!("sheet '{sheet}' is empty").into());
+    }
+    let source = Area::new(CellCoord::new(0, 0), CellCoord::new(rows - 1, cols - 1));
+    let field = |k: &str| o.get(k).unwrap_or("");
+    let plan =
+        PivotPlan { rows: o.need("by")?, cols: field("across"), values: o.need("values")?, filters: field("filter"), tabular: o.get("tabular").is_some() };
+    let p = wb.plan_pivot(sheet, source, plan)?;
+    let to = match o.get("to") {
+        Some(t) => t.to_string(),
+        None => (1..).map(|i| if i == 1 { "Pivot".to_string() } else { format!("Pivot{i}") }).find(|n| wb.sheet(n).is_none()).unwrap_or_default(),
+    };
+    wb.create_pivot(&to, p)?;
+    match o.get("output") {
+        Some(f) => {
+            crate::save_any(&wb, &ks, Path::new(f), o)?;
+            Ok(format!("wrote {f} with the pivot table on '{to}'\n"))
+        }
+        None => Ok(render_grid(&wb.grid(&to), o.rows, true)),
     }
 }
 

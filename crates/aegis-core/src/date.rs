@@ -39,6 +39,69 @@ pub fn days_in_month(y: i64, m: u8) -> u8 {
     }
 }
 
+/// The clock of this computer in its own time zone.
+#[cfg(windows)]
+pub fn local_now() -> IsoDate {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        weekday: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        millisecond: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(out: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    // SAFETY: the call only fills the structure, whose layout is that of SYSTEMTIME
+    unsafe { GetLocalTime(&mut t) };
+    let secs = i32::from(t.hour) * 3600 + i32::from(t.minute) * 60 + i32::from(t.second).min(59);
+    IsoDate { year: i32::from(t.year), month: t.month as u8, day: t.day as u8, secs }
+}
+
+/// The clock of this computer in its own time zone.
+#[cfg(unix)]
+pub fn local_now() -> IsoDate {
+    use std::os::raw::{c_char, c_int, c_long};
+    /// `struct tm`; the last two fields exist on Linux, the BSDs and macOS.
+    #[repr(C)]
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        mday: c_int,
+        mon: c_int,
+        year: c_int,
+        wday: c_int,
+        yday: c_int,
+        isdst: c_int,
+        gmtoff: c_long,
+        zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut t = Tm { sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    // SAFETY: both pointers are valid for the call and `Tm` is laid out as `struct tm` (64-bit time_t)
+    if cfg!(target_pointer_width = "64") && !unsafe { localtime_r(&secs, &mut t) }.is_null() {
+        return IsoDate { year: t.year + 1900, month: (t.mon + 1) as u8, day: t.mday as u8, secs: t.hour * 3600 + t.min * 60 + t.sec.min(59) };
+    }
+    IsoDate::from_days_secs(secs.div_euclid(86_400), secs.rem_euclid(86_400))
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn local_now() -> IsoDate {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    IsoDate::from_days_secs(secs.div_euclid(86_400), secs.rem_euclid(86_400))
+}
+
 impl IsoDate {
     pub fn ymd(year: i32, month: u8, day: u8) -> IsoDate {
         IsoDate { year, month, day, secs: -1 }
@@ -270,6 +333,9 @@ mod tests {
         assert_eq!(IsoDate::ymd(2026, 1, 1).to_excel_serial(), 46_023.0);
         assert_eq!(IsoDate::from_excel_serial(46_023.0), Some(IsoDate::ymd(2026, 1, 1)));
         assert_eq!(IsoDate::ymd(1900, 1, 1).to_excel_serial(), 1.0);
+        // no time zone is more than 14 hours from UTC
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as f64 / 86_400.0;
+        assert!((local_now().to_days_fraction() - utc).abs() < 0.6);
         assert_eq!(IsoDate::ymd(2026, 12, 9).iso_weekday(), 3);
     }
 }

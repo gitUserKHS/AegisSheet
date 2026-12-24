@@ -3,6 +3,7 @@
 //! open the whole menu, and the command search (`pop`) reads the same lists. Labels are Korean.
 
 use super::sys::{pcwstr, wide};
+use aegis_core::icons::SETS;
 use aegis_core::packages::PackageSet;
 use aegis_core::present::ChartKind;
 use windows::core::PCWSTR;
@@ -90,6 +91,8 @@ pub const ID_HIDE_COLS: usize = 249;
 pub const ID_UNHIDE_COLS: usize = 250;
 pub const ID_AUTOFIT: usize = 251;
 pub const ID_CLEAR_FORMATS: usize = 252;
+pub const ID_INDENT_MORE: usize = 253;
+pub const ID_INDENT_LESS: usize = 254;
 pub const ID_COND_GREATER: usize = 260;
 pub const ID_COND_LESS: usize = 261;
 pub const ID_COND_EQUAL: usize = 262;
@@ -99,6 +102,8 @@ pub const ID_COND_BAR: usize = 265;
 pub const ID_COND_SCALE2: usize = 266;
 pub const ID_COND_SCALE3: usize = 267;
 pub const ID_COND_CLEAR: usize = 268;
+/// the icon sets of `aegis_core::icons::SETS`
+pub const ID_COND_ICONS_BASE: usize = 940;
 /// toolbar buttons that open a menu
 pub const ID_BORDERS_MENU: usize = 290;
 pub const ID_NUMFMT_MENU: usize = 291;
@@ -114,6 +119,8 @@ pub const ID_PIVOT: usize = 320;
 pub const ID_NOTE: usize = 321;
 pub const ID_LINK: usize = 322;
 pub const ID_DELETE_SHEET: usize = 323;
+pub const ID_HIDE_SHEET: usize = 871;
+pub const ID_SHOW_SHEETS: usize = 872;
 pub const ID_RENAME_SHEET: usize = 324;
 pub const ID_SHEET_LEFT: usize = 325;
 pub const ID_SHEET_RIGHT: usize = 326;
@@ -378,6 +385,10 @@ pub fn chart_items(base: usize) -> Vec<Item> {
     ChartKind::ALL.iter().enumerate().map(|(i, k)| cmd(base + i, chart_kind_label(*k))).collect()
 }
 
+fn icon_items() -> Vec<Item> {
+    SETS.iter().enumerate().map(|(i, s)| cmd(ID_COND_ICONS_BASE + i, s.label)).collect()
+}
+
 fn cond_items() -> Vec<Item> {
     vec![
         cmd(ID_COND_GREATER, "보다 큼..."),
@@ -389,6 +400,7 @@ fn cond_items() -> Vec<Item> {
         cmd(ID_COND_BAR, "데이터 막대"),
         cmd(ID_COND_SCALE2, "색조 (2색)"),
         cmd(ID_COND_SCALE3, "색조 (3색)"),
+        Item::Sub("아이콘 집합".into(), icon_items()),
         Item::Sep,
         cmd(ID_COND_CLEAR, "선택 영역의 규칙 지우기"),
     ]
@@ -416,6 +428,9 @@ fn format_items() -> Vec<Item> {
                 cmd(ID_ALIGN_LEFT, "왼쪽"),
                 cmd(ID_ALIGN_CENTER, "가운데"),
                 cmd(ID_ALIGN_RIGHT, "오른쪽"),
+                Item::Sep,
+                cmd(ID_INDENT_MORE, "들여쓰기"),
+                cmd(ID_INDENT_LESS, "내어쓰기"),
                 Item::Sep,
                 cmd(ID_WRAP, "텍스트 줄 바꿈"),
             ],
@@ -555,6 +570,8 @@ pub fn menus(pkgs: &PackageSet, recent: &[String]) -> Vec<Menu> {
             cmd(ID_NEW_SHEET, "새 시트(&S)\tShift+F11"),
             cmd(ID_RENAME_SHEET, "시트 이름 바꾸기..."),
             cmd(ID_DELETE_SHEET, "시트 삭제"),
+            cmd(ID_HIDE_SHEET, "시트 숨기기"),
+            cmd(ID_SHOW_SHEETS, "숨긴 시트 모두 표시"),
             cmd(ID_SHEET_LEFT, "시트를 왼쪽으로"),
             cmd(ID_SHEET_RIGHT, "시트를 오른쪽으로"),
             super::extra::insert_items().remove(0),
@@ -650,8 +667,11 @@ pub(super) fn state(a: &super::App, id: usize) -> (bool, Option<bool>) {
         ID_NAV_BACK => (v.nav.back_label().is_some(), None),
         ID_NAV_FORWARD => (v.nav.forward_label().is_some(), None),
         ID_DELETE_SHEET => (v.wb.sheets().len() > 1, None),
-        ID_SHEET_LEFT => (v.sheet > 0, None),
-        ID_SHEET_RIGHT => (v.sheet + 1 < v.wb.sheets().len(), None),
+        // a hidden sheet on the screen can be shown again
+        ID_HIDE_SHEET => (v.look().page.hidden() || v.shown_sheets().len() > 1, v.look().page.hidden().then_some(true)),
+        ID_SHOW_SHEETS => (v.wb.sheets().iter().any(|s| s.look.page.hidden()), None),
+        ID_SHEET_LEFT => (v.shown_sheets().first().is_some_and(|i| *i < v.sheet), None),
+        ID_SHEET_RIGHT => (v.shown_sheets().last().is_some_and(|i| *i > v.sheet), None),
         ID_FILTER_CLEAR => (v.look().filter.as_ref().is_some_and(|f| !f.criteria.is_empty() || !f.values.is_empty() || !f.second.is_empty()), None),
         ID_FILTER => switch(v.look().filter.is_some()),
         ID_DARK => switch(a.settings.dark),
@@ -876,11 +896,14 @@ pub fn header_menu(rows: bool) -> Vec<Item> {
     }
 }
 
-pub fn tab_menu(can_delete: bool) -> Vec<Item> {
+pub fn tab_menu(can_delete: bool, hidden: bool, others_hidden: bool) -> Vec<Item> {
     vec![
         cmd(ID_NEW_SHEET, "삽입"),
         cmd(ID_RENAME_SHEET, "이름 바꾸기..."),
         if can_delete { cmd(ID_DELETE_SHEET, "삭제") } else { Item::Grey("삭제".into()) },
+        Item::Sep,
+        if hidden || can_delete { cmd(ID_HIDE_SHEET, if hidden { "숨기기 취소" } else { "숨기기" }) } else { Item::Grey("숨기기".into()) },
+        if hidden || others_hidden { cmd(ID_SHOW_SHEETS, "숨긴 시트 모두 표시") } else { Item::Grey("숨긴 시트 모두 표시".into()) },
         Item::Sep,
         cmd(ID_SHEET_LEFT, "왼쪽으로 이동"),
         cmd(ID_SHEET_RIGHT, "오른쪽으로 이동"),

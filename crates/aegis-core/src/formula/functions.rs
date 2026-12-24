@@ -10,6 +10,7 @@ use crate::date::{days_in_month, IsoDate};
 use crate::decimal::Decimal128;
 use crate::value::{format_general, Array, CellCoord, ErrorCode, Value};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 fn w(r: R) -> Value {
@@ -35,14 +36,20 @@ fn num(v: f64) -> R {
 /// Every function name (for help and autocomplete).
 pub const NAMES: &[&str] = &[
     "ABS",
+    "ACCRINT",
+    "ACCRINTM",
     "ACOS",
     "ACOSH",
     "ACOT",
+    "ACOTH",
     "ADDRESS",
     "AGGREGATE",
+    "AMORDEGRC",
+    "AMORLINC",
     "AND",
     "ARABIC",
     "AREAS",
+    "ASC",
     "ASIN",
     "ASINH",
     "ATAN",
@@ -61,6 +68,7 @@ pub const NAMES: &[&str] = &[
     "BIN2HEX",
     "BIN2OCT",
     "BINOM.DIST",
+    "BINOM.DIST.RANGE",
     "BINOM.INV",
     "BINOMDIST",
     "BITAND",
@@ -73,6 +81,7 @@ pub const NAMES: &[&str] = &[
     "CEILING",
     "CEILING.MATH",
     "CEILING.PRECISE",
+    "CELL",
     "CHAR",
     "CHIDIST",
     "CHIINV",
@@ -108,6 +117,12 @@ pub const NAMES: &[&str] = &[
     "COUNTBLANK",
     "COUNTIF",
     "COUNTIFS",
+    "COUPDAYBS",
+    "COUPDAYS",
+    "COUPDAYSNC",
+    "COUPNCD",
+    "COUPNUM",
+    "COUPPCD",
     "COVAR",
     "COVARIANCE.P",
     "COVARIANCE.S",
@@ -117,11 +132,16 @@ pub const NAMES: &[&str] = &[
     "CUMPRINC",
     "DATE",
     "DATEDIF",
+    "DATESTRING",
     "DATEVALUE",
+    "DAVERAGE",
     "DAY",
     "DAYS",
     "DAYS360",
     "DB",
+    "DBCS",
+    "DCOUNT",
+    "DCOUNTA",
     "DDB",
     "DEC2BIN",
     "DEC2HEX",
@@ -130,13 +150,28 @@ pub const NAMES: &[&str] = &[
     "DEGREES",
     "DELTA",
     "DEVSQ",
+    "DGET",
+    "DISC",
+    "DMAX",
+    "DMIN",
     "DOLLAR",
+    "DOLLARDE",
+    "DOLLARFR",
+    "DPRODUCT",
     "DROP",
+    "DSTDEV",
+    "DSTDEVP",
+    "DSUM",
+    "DURATION",
+    "DVAR",
+    "DVARP",
     "EDATE",
     "EFFECT",
     "EOMONTH",
     "ERF",
+    "ERF.PRECISE",
     "ERFC",
+    "ERFC.PRECISE",
     "ERROR.TYPE",
     "EVEN",
     "EXACT",
@@ -155,6 +190,7 @@ pub const NAMES: &[&str] = &[
     "FDIST",
     "FILTER",
     "FIND",
+    "FINDB",
     "FINV",
     "FISHER",
     "FISHERINV",
@@ -173,8 +209,10 @@ pub const NAMES: &[&str] = &[
     "GAMMA.DIST",
     "GAMMA.INV",
     "GAMMALN",
+    "GAMMALN.PRECISE",
     "GAUSS",
     "GCD",
+    "GETPIVOTDATA",
     "GEOMEAN",
     "GESTEP",
     "GROWTH",
@@ -195,6 +233,7 @@ pub const NAMES: &[&str] = &[
     "INDIRECT",
     "INT",
     "INTERCEPT",
+    "INTRATE",
     "IPMT",
     "IRR",
     "ISBLANK",
@@ -216,6 +255,7 @@ pub const NAMES: &[&str] = &[
     "LARGE",
     "LCM",
     "LEFT",
+    "LEFTB",
     "LEN",
     "LENB",
     "LET",
@@ -234,8 +274,10 @@ pub const NAMES: &[&str] = &[
     "MAX",
     "MAXA",
     "MAXIFS",
+    "MDURATION",
     "MEDIAN",
     "MID",
+    "MIDB",
     "MIN",
     "MINA",
     "MINIFS",
@@ -266,6 +308,7 @@ pub const NAMES: &[&str] = &[
     "NOW",
     "NPER",
     "NPV",
+    "NUMBERSTRING",
     "NUMBERVALUE",
     "OCT2BIN",
     "OCT2DEC",
@@ -290,6 +333,10 @@ pub const NAMES: &[&str] = &[
     "POISSON.DIST",
     "POWER",
     "PPMT",
+    "PRICE",
+    "PRICEDISC",
+    "PRICEMAT",
+    "PROB",
     "PRODUCT",
     "PROPER",
     "PV",
@@ -305,10 +352,13 @@ pub const NAMES: &[&str] = &[
     "RANK.AVG",
     "RANK.EQ",
     "RATE",
+    "RECEIVED",
     "REDUCE",
     "REPLACE",
+    "REPLACEB",
     "REPT",
     "RIGHT",
+    "RIGHTB",
     "ROMAN",
     "ROUND",
     "ROUNDDOWN",
@@ -319,6 +369,7 @@ pub const NAMES: &[&str] = &[
     "RSQ",
     "SCAN",
     "SEARCH",
+    "SEARCHB",
     "SEC",
     "SECH",
     "SECOND",
@@ -370,6 +421,9 @@ pub const NAMES: &[&str] = &[
     "TAKE",
     "TAN",
     "TANH",
+    "TBILLEQ",
+    "TBILLPRICE",
+    "TBILLYIELD",
     "TDIST",
     "TEXT",
     "TEXTAFTER",
@@ -402,6 +456,7 @@ pub const NAMES: &[&str] = &[
     "VARA",
     "VARP",
     "VARPA",
+    "VDB",
     "VLOOKUP",
     "VSTACK",
     "WEEKDAY",
@@ -418,6 +473,9 @@ pub const NAMES: &[&str] = &[
     "XOR",
     "YEAR",
     "YEARFRAC",
+    "YIELD",
+    "YIELDDISC",
+    "YIELDMAT",
     "Z.TEST",
     "ZTEST",
 ];
@@ -980,26 +1038,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }),
         "FIND" | "SEARCH" => {
             let ci = name == "SEARCH";
-            ev.lift(a, &move |v| {
-                let (needle, hay) = (text1(&v[0])?, text1(&v[1])?);
-                let start = v.get(2).map_or(Ok(1.0), to_number)? as usize;
-                let hc: Vec<char> = hay.chars().collect();
-                if start < 1 || start > hc.len() + 1 {
-                    return Err(ErrorCode::Value);
-                }
-                let tail: String = hc[start - 1..].iter().collect();
-                let pos = if ci {
-                    if needle.contains(['*', '?']) {
-                        (0..=tail.chars().count()).find(|&i| wildcard_prefix(&tail.chars().skip(i).collect::<String>(), &needle))
-                    } else {
-                        let (t, n) = (tail.to_lowercase(), needle.to_lowercase());
-                        t.find(&n).map(|b| t[..b].chars().count())
-                    }
-                } else {
-                    tail.find(&needle).map(|b| tail[..b].chars().count())
-                };
-                pos.map(|p| Value::int((p + start) as i64)).ok_or(ErrorCode::Value)
-            })
+            ev.lift(a, &move |v| find_text(v, ci))
         }
         "REPT" => ev.lift(a, &|v| {
             let n = to_number(&v[1])?;
@@ -1191,7 +1230,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             irr(&vals, guess)
         })()),
         "XNPV" | "XIRR" => w(xnpv_xirr(ev, a, name == "XIRR")),
-        _ => return super::functions_more::call(ev, name, a),
+        _ => {
+            return super::functions_more::call(ev, name, a)
+                .or_else(|| super::functions_finance::call(ev, name, a))
+                .or_else(|| super::functions_db::call(ev, name, a))
+        }
     })
 }
 
@@ -2343,11 +2386,33 @@ fn wildcard_match(text: &str, pat: &str) -> bool {
     rec(&t, &p)
 }
 
+/// FIND, and SEARCH with `ci`: text, text to look in, first character.
+pub(super) fn find_text(v: &[Value], ci: bool) -> R {
+    let (needle, hay) = (text1(&v[0])?, text1(&v[1])?);
+    let start = v.get(2).map_or(Ok(1.0), to_number)? as usize;
+    let hc: Vec<char> = hay.chars().collect();
+    if start < 1 || start > hc.len() + 1 {
+        return Err(ErrorCode::Value);
+    }
+    let tail: String = hc[start - 1..].iter().collect();
+    let pos = if ci {
+        if needle.contains(['*', '?']) {
+            (0..=tail.chars().count()).find(|&i| wildcard_prefix(&tail.chars().skip(i).collect::<String>(), &needle))
+        } else {
+            let (t, n) = (tail.to_lowercase(), needle.to_lowercase());
+            t.find(&n).map(|b| t[..b].chars().count())
+        }
+    } else {
+        tail.find(&needle).map(|b| tail[..b].chars().count())
+    };
+    pos.map(|p| Value::int((p + start) as i64)).ok_or(ErrorCode::Value)
+}
+
 fn wildcard_prefix(text: &str, pat: &str) -> bool {
     wildcard_match(text, &format!("{pat}*"))
 }
 
-fn criterion_match(op: &str, operand: &Value, v: &Value) -> bool {
+pub(super) fn criterion_match(op: &str, operand: &Value, v: &Value) -> bool {
     match operand {
         Value::Text(s) if op == "=" || op == "<>" => {
             let eq = if s.is_empty() {
@@ -2825,6 +2890,58 @@ pub(super) fn xfind(key: &Value, items: &[&Value], mode: i64, search: i64) -> Re
     Ok(best)
 }
 
+/// Where each value of a lookup range stands, for a formula that looks up many keys at once.
+/// Finds what `values_equal` finds; keys it cannot answer are searched one by one.
+struct ExactIndex<'a> {
+    items: &'a [&'a Value],
+    text: HashMap<String, (usize, usize)>,
+    /// by the number both sides are compared as; several exact decimals can share one
+    number: HashMap<u64, Vec<usize>>,
+    blank: Option<(usize, usize)>,
+}
+
+impl<'a> ExactIndex<'a> {
+    /// None when an index is not worth it or units need converting.
+    fn new(items: &'a [&'a Value], keys: usize) -> Option<ExactIndex<'a>> {
+        if keys < 8 || items.len() < 32 {
+            return None;
+        }
+        let mut ix = ExactIndex { items, text: HashMap::new(), number: HashMap::new(), blank: None };
+        for (i, v) in items.iter().enumerate() {
+            match v {
+                Value::Text(t) => ix.text.entry(t.to_lowercase()).or_insert((i, i)).1 = i,
+                Value::Empty => ix.blank.get_or_insert((i, i)).1 = i,
+                v if lookup_kind(v) == Some(0) => ix.number.entry(Self::number_key(v)?).or_default().push(i),
+                _ => {}
+            }
+        }
+        Some(ix)
+    }
+
+    fn number_key(v: &Value) -> Option<u64> {
+        let x = ops::order_number(v).filter(|x| v.unit().is_none() && !x.is_nan())?;
+        // 0 and -0 are the same number
+        Some((x + 0.0).to_bits())
+    }
+
+    fn find(&self, key: &Value, last: bool) -> Option<usize> {
+        let pick = |p: (usize, usize)| if last { p.1 } else { p.0 };
+        let same = |i: &&usize| values_equal(key, self.items[**i]);
+        match key {
+            Value::Text(t) => self.text.get(&t.to_lowercase()).copied().map(pick),
+            Value::Empty => self.blank.map(pick),
+            k => match Self::number_key(k).filter(|_| lookup_kind(k) == Some(0)) {
+                Some(x) => {
+                    let list = self.number.get(&x)?;
+                    if last { list.iter().rev().find(same) } else { list.iter().find(same) }.copied()
+                }
+                None if last => self.items.iter().rposition(|v| values_equal(key, v)),
+                None => self.items.iter().position(|v| values_equal(key, v)),
+            },
+        }
+    }
+}
+
 fn xlookup(ev: &mut Evaluator, a: &[Expr]) -> R {
     arity(a, 3, 6)?;
     let keyv = ev.eval(&a[0]);
@@ -2842,8 +2959,16 @@ fn xlookup(ev: &mut Evaluator, a: &[Expr]) -> R {
     let mode = ev.int_or(a, 4, 0)?;
     let search = ev.int_or(a, 5, 1)?;
     let items: Vec<&Value> = look.data.iter().collect();
+    let index = match &keyv {
+        Value::Array(keys) if mode == 0 && matches!(search, -2 | -1 | 1 | 2) => ExactIndex::new(&items, keys.data.len()),
+        _ => None,
+    };
     let one = |key: &Value| -> Value {
-        let hit = match xfind(key, &items, mode, search) {
+        let found = match (&index, key) {
+            (Some(ix), k) if !k.is_error() => Ok(ix.find(k, search < 0)),
+            _ => xfind(key, &items, mode, search),
+        };
+        let hit = match found {
             Ok(h) => h,
             Err(e) => return Value::Error(e),
         };
@@ -3037,7 +3162,7 @@ fn unique(ev: &mut Evaluator, a: &[Expr]) -> R {
     let rows: Vec<Vec<Value>> = (0..t.rows).map(|r| t.row(r).to_vec()).collect();
     let same = |x: &Vec<Value>, y: &Vec<Value>| x.iter().zip(y).all(|(p, q)| values_equal(p, q));
     // rows that may be equal share a bucket; `same` decides inside it
-    let mut buckets: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
     let mut found: Vec<(usize, usize)> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let slot = buckets.entry(r.iter().map(match_key).collect::<Vec<_>>().join("\u{1}")).or_default();

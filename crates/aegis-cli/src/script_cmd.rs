@@ -80,7 +80,11 @@ pub fn script(o: &Opts) -> Result<String, Fail> {
     let destination = o.get("output").or_else(|| if o.get("save").is_some() { book } else { None });
     match destination {
         Some(path) => {
+            let before = wb.clone();
             outcome.changes.apply(&mut wb)?;
+            let label = if language == "stata" { "Stata script" } else { "MATLAB script" };
+            let source = o.positional.get(1).map_or("--code", String::as_str);
+            wb.record_since(&before, aegis_core::history::CLI_AUTHOR, &format!("{label}: {}", describe(&outcome.changes)), source);
             let saved = save_any(&wb, &ks, Path::new(path), o)?;
             let _ = write!(out, "applied {}; {saved}", describe(&outcome.changes));
         }

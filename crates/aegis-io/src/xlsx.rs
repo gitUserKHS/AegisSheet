@@ -21,7 +21,9 @@ use crate::xlsx_extra::{self, PivotParts, SCHEMA_HEADER};
 use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
 use crate::zip::{self, Entry};
+use aegis_core::formula::rewrite::sheet_prefix;
 use aegis_core::json::Json;
+use aegis_core::page::{Page, SheetState, HEADER_TEXTS};
 use aegis_core::pivot;
 use aegis_core::present::{link_allowed, AutoFilter, CellStyle, Chart};
 use aegis_core::value::{col_name, format_roundtrip, input_text};
@@ -306,7 +308,15 @@ const FUTURE: &[&str] = &[
     "FORECAST.LINEAR",
     "CEILING.PRECISE",
     "FLOOR.PRECISE",
+    "BINOM.DIST.RANGE",
+    "ERF.PRECISE",
+    "ERFC.PRECISE",
+    "GAMMALN.PRECISE",
+    "MUNIT",
 ];
+
+/// Functions of packages that Excel has as well.
+const ALSO_IN_EXCEL: &[&str] = &["MDETERM", "MINVERSE", "MMULT", "MUNIT"];
 
 /// Functions of the core engine that Excel does not have.
 const NOT_IN_EXCEL: &[&str] = &["CONVERT_FX", "CONVERT_UNIT", "STRIP_UNIT", "UNIT"];
@@ -578,6 +588,14 @@ fn number_value(text: &str) -> Option<Value> {
     t.parse::<f64>().ok().filter(|v| v.is_finite()).map(Value::num)
 }
 
+/// The cells a defined name stands for.
+fn named_area(wb: &Workbook, name: &str) -> Option<(String, aegis_core::present::Area)> {
+    let def = wb.names().find(|d| d.name.eq_ignore_ascii_case(name))?;
+    let (sheet, cells) = def.formula.trim_start_matches('=').rsplit_once('!')?;
+    let sheet = sheet.trim_matches('\'').replace("''", "'");
+    Some((sheet, xlsx_style::area_ref(&cells.replace('$', ""))?))
+}
+
 pub(crate) struct Xlsx {
     parts: HashMap<String, Vec<u8>>,
 }
@@ -656,6 +674,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         .unwrap_or_default();
 
     let mut sheets: Vec<(String, String)> = Vec::new();
+    let mut pages: Vec<Page> = Vec::new();
+    let mut print_names: Vec<(usize, bool, String)> = Vec::new();
+    let mut lock: Vec<(String, String)> = Vec::new();
     let mut names: Vec<(String, String)> = Vec::new();
     let mut date1904 = false;
     let mut code_name = String::new();
@@ -671,12 +692,15 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 if let (Some(n), Some(id)) = (attr(&a, "name"), attr(&a, "id")) {
                     if let Some(t) = wb_rels.get(id) {
                         sheets.push((n.to_string(), t.clone()));
+                        pages.push(Page { state: SheetState::parse(attr(&a, "state").unwrap_or("")), ..Default::default() });
                     }
                 }
             }
+            Event::Start("workbookProtection", a, _) => lock = a.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
             Event::Start("definedName", a, false) => {
                 let n = attr(&a, "name").unwrap_or("").to_string();
                 let local = attr(&a, "localSheetId").is_some();
+                let own = attr(&a, "localSheetId").and_then(|v| v.parse::<usize>().ok());
                 let text = r.text_until_end("definedName")?;
                 if n == SCHEMA_HEADER {
                     if let Some(i) = attr(&a, "localSheetId").and_then(|v| v.parse().ok()) {
@@ -686,6 +710,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     // markers written by C++ AegisSheet (e.g. the schema header row)
                 } else if n == "_xlnm._FilterDatabase" {
                     // the AutoFilter's range, read from the sheet's autoFilter element
+                } else if let ("_xlnm.Print_Area" | "_xlnm.Print_Titles", Some(i)) = (n.as_str(), own) {
+                    print_names.push((i, n.ends_with("Area"), text));
                 } else if n.starts_with("_xlnm.") || local {
                     rep.warnings.push(format!("defined name '{n}' (sheet-level or built-in) not imported"));
                 } else {
@@ -697,6 +723,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     }
     if sheets.is_empty() {
         return Err("the workbook has no worksheets".into());
+    }
+    for (i, area, text) in print_names {
+        let Some(p) = pages.get_mut(i) else { continue };
+        if !(if area { p.read_print_area(&text) } else { p.read_print_titles(&text) }) {
+            rep.warnings.push(format!("{}: the print {} are a formula and were not imported: {text}", sheets[i].0, if area { "areas" } else { "titles" }));
+        }
     }
 
     // shared strings
@@ -770,7 +802,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut wb = Workbook::empty();
     let mut header_sheets: Vec<String> = Vec::new();
     let mut name_map: HashMap<String, String> = HashMap::new();
-    let mut pending_pivots: Vec<(String, pivot::PivotTable)> = Vec::new();
+    let mut pending_pivots: Vec<(String, xlsx_extra::RawPivot)> = Vec::new();
+    // tables of the file (name, sheet, cells): pivot tables may read them by name
+    let mut tables: Vec<(String, String, aegis_core::present::Area)> = Vec::new();
     let mut pending_charts: Vec<(String, xlsx_extra::RawChart)> = Vec::new();
     for (k, (name, part)) in sheets.iter().enumerate() {
         let Some(text) = x.text(part)? else {
@@ -785,6 +819,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             header_sheets.push(sname.clone());
         }
         let mut cf_ranges: Vec<aegis_core::present::Area> = Vec::new();
+        let (mut cf_newer, mut newer_rules) = (false, Vec::new());
         let mut widths: Vec<(u32, u32, u32)> = Vec::new();
         let to_px = |w: f64| (w * 7.0 + 5.0).round().clamp(40.0, 1790.0) as u32;
         let mut default_px: Option<u32> = None;
@@ -797,6 +832,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             None => HashMap::new(),
         };
         let sh = &mut wb.sheets_mut()[si];
+        let mut page = std::mem::take(&mut pages[k]);
+        let own = |a: &[(&str, String)]| a.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>();
+        let mut breaks = "";
         let mut r = Reader::new(&text);
         let mut row: u64 = 0;
         let mut next_col: u32 = 0;
@@ -805,6 +843,34 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 Event::Start("pane", a, _) if attr(&a, "state").is_some_and(|s| s.starts_with("frozen")) => {
                     sh.frozen_cols = attr(&a, "xSplit").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 1024.0) as u32;
                     sh.frozen_rows = attr(&a, "ySplit").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0).clamp(0.0, 2e6) as u64;
+                }
+                Event::Start(e @ ("sheetProtection" | "printOptions" | "pageMargins" | "pageSetup" | "tabColor" | "pageSetUpPr" | "sheetView"), a, _) => {
+                    page.set_part(e, own(&a));
+                }
+                Event::Start("headerFooter", a, empty) => {
+                    let mut list = own(&a);
+                    loop {
+                        if empty {
+                            break;
+                        }
+                        match r.next().ok_or("unterminated <headerFooter>")?? {
+                            Event::Start(t, _, false) if HEADER_TEXTS.contains(&t) => list.push((t.to_string(), r.text_until_end(t)?)),
+                            Event::End("headerFooter") => break,
+                            _ => {}
+                        }
+                    }
+                    page.set_part("headerFooter", list);
+                }
+                Event::Start(e @ ("rowBreaks" | "colBreaks"), _, empty) => breaks = if empty { "" } else { e },
+                Event::End("rowBreaks" | "colBreaks") => breaks = "",
+                Event::Start("brk", a, _) if !breaks.is_empty() => {
+                    if let Some(id) = attr(&a, "id").and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0) {
+                        if breaks == "rowBreaks" {
+                            page.row_breaks.insert(u64::from(id));
+                        } else {
+                            page.col_breaks.insert(id);
+                        }
+                    }
                 }
                 Event::Start("sheetFormatPr", a, _) => {
                     default_px = attr(&a, "defaultColWidth").and_then(|v| v.parse::<f64>().ok()).filter(|w| *w > 0.0).map(to_px);
@@ -851,13 +917,31 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 }
                 Event::Start("conditionalFormatting", a, _) => {
                     cf_ranges = attr(&a, "sqref").unwrap_or("").split_whitespace().filter_map(xlsx_style::area_ref).collect();
+                    cf_newer = attr(&a, "sqref").is_none();
+                    newer_rules.clear();
                 }
                 Event::Start("cfRule", a, empty) => {
                     let c = xlsx_extra::read_cf_rule(&mut r, &a, empty)?;
+                    if cf_newer {
+                        newer_rules.push(c);
+                        continue;
+                    }
                     match xlsx_extra::cond_rules_from(&c, &cf_ranges, &dxfs) {
                         Ok(list) => sh.look.cond_rules.extend(list),
                         Err(ty) => rep.warnings.push(format!("{sname}: conditional format rule '{ty}' is not supported and was skipped")),
                     }
+                }
+                // the rules Excel 2010 added name their cells after themselves
+                Event::Start("sqref", _, false) if cf_newer => {
+                    let text = r.text_until_end("sqref")?;
+                    let ranges: Vec<_> = text.split_whitespace().filter_map(xlsx_style::area_ref).collect();
+                    for c in newer_rules.drain(..).filter(|c| !c.repeats_older_rule()) {
+                        match xlsx_extra::cond_rules_from(&c, &ranges, &dxfs) {
+                            Ok(list) => sh.look.cond_rules.extend(list),
+                            Err(ty) => rep.warnings.push(format!("{sname}: conditional format rule '{ty}' is not supported and was skipped")),
+                        }
+                    }
+                    cf_newer = false;
                 }
                 Event::Start("autoFilter", a, _) => {
                     if let Some(f) = attr(&a, "ref").and_then(xlsx_style::area_ref) {
@@ -988,6 +1072,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 _ => {}
             }
         }
+        if page.protected() {
+            rep.warnings.push(format!("{sname}: the sheet protection is kept for Excel; this app does not refuse changes to the sheet"));
+        }
+        sh.look.page = page;
         for (at, url) in hyperlinks {
             if link_allowed(&url) {
                 sh.look.links.insert(at, url);
@@ -1007,6 +1095,14 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 pending_charts.extend(list.into_iter().map(|c| (sname.clone(), c)));
                 if other > 0 {
                     rep.warnings.push(format!("{sname}: {other} chart(s) of a kind that is not supported were not imported"));
+                }
+            } else if rel.ty.ends_with("/table") {
+                let Some(t) = x.text(&rel.target)? else { continue };
+                let mut r = Reader::new(&t);
+                if let Some(Event::Start("table", a, _)) = r.next().transpose()? {
+                    if let (Some(n), Some(area)) = (attr(&a, "displayName").or(attr(&a, "name")), attr(&a, "ref").and_then(xlsx_style::area_ref)) {
+                        tables.push((n.to_string(), sname.clone(), area));
+                    }
                 }
             } else if rel.ty.ends_with("/pivotTable") {
                 match xlsx_extra::read_pivot(&x, &rel.target)? {
@@ -1034,12 +1130,23 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     if wb.sheets().is_empty() {
         return Err("no readable worksheets".into());
     }
-    for (sheet, mut p) in pending_pivots {
-        p.source_sheet = name_map.get(&p.source_sheet).cloned().unwrap_or(p.source_sheet);
-        if wb.sheet(&p.source_sheet).is_none() {
-            rep.warnings.push(format!("{sheet}: pivot '{}' reads a sheet that is not in the file; kept as values", p.name));
+    for (sheet, mut raw) in pending_pivots {
+        let source = match &raw.source_name {
+            Some(n) => tables.iter().find(|t| t.0.eq_ignore_ascii_case(n)).map(|t| (t.1.clone(), t.2)).or_else(|| named_area(&wb, n)),
+            None => {
+                let s = &raw.table.source_sheet;
+                Some((name_map.get(s).cloned().unwrap_or_else(|| s.clone()), raw.table.source))
+            }
+        };
+        let Some((from, area)) = source.filter(|s| wb.sheet(&s.0).is_some()) else {
+            rep.warnings.push(format!("{sheet}: pivot '{}' reads a sheet that is not in the file; kept as values", raw.table.name));
+            continue;
+        };
+        if !raw.place(from, area) {
+            rep.warnings.push(format!("{sheet}: pivot '{}' does not fit its source; kept as values", raw.table.name));
             continue;
         }
+        let p = raw.table;
         if let Some(sh) = wb.sheet_mut(&sheet) {
             let mut list = pivot::pivots(sh);
             list.push(p);
@@ -1057,6 +1164,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     }
     if !code_name.is_empty() {
         set_extra_str(&mut wb.extras, "code_name", &code_name);
+    }
+    if !lock.is_empty() {
+        let mut o = Json::obj();
+        lock.iter().for_each(|(k, v)| o.set(k, Json::str(v)));
+        wb.extras.retain(|(k, _)| k != WORKBOOK_LOCK);
+        wb.extras.push((WORKBOOK_LOCK.into(), o.dump()));
     }
     wb.recalc();
     let known = |s: &str| name_map.get(s).or_else(|| name_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(s)).map(|(_, v)| v)).cloned();
@@ -1147,13 +1260,45 @@ fn cell_xml(at: CellCoord, v: &Value, formula: Option<(&str, Option<String>)>, l
         Value::Error(e) => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), e.as_str()),
         Value::Text(s) if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), escape(s, false)),
         Value::Text(s) => format!(r#"<c r="{r}"{} t="s"><v>{}</v></c>"#, style(styles, v), sst.id(s)),
-        Value::Empty if f.is_some() => format!(r#"<c r="{r}"{}>{fx}</c>"#, style(styles, v)),
+        // without a value Excel would calculate the cell when the file is opened
+        Value::Empty if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v></v></c>"#, style(styles, v)),
         Value::Empty => match style(styles, v) {
             s if s.is_empty() => String::new(),
             s => format!(r#"<c r="{r}"{s}/>"#),
         },
         Value::Array(_) => String::new(),
     }
+}
+
+/// Where the attributes of `workbookProtection` are kept.
+const WORKBOOK_LOCK: &str = "workbook_protection";
+
+fn attrs_xml<'a>(attrs: impl IntoIterator<Item = &'a (String, String)>) -> String {
+    attrs.into_iter().map(|(k, v)| format!(r#" {k}="{}""#, escape(v, true))).collect()
+}
+
+/// An element of the page settings, or "" when the sheet has none.
+fn part_xml(page: &Page, name: &str) -> String {
+    page.parts.get(name).map_or(String::new(), |a| format!("<{name}{}/>", attrs_xml(a)))
+}
+
+/// Header and footer, whose texts are elements of their own.
+fn header_footer_xml(page: &Page) -> String {
+    let Some(list) = page.parts.get("headerFooter") else { return String::new() };
+    let is_text = |k: &str| HEADER_TEXTS.contains(&k);
+    let texts: String = HEADER_TEXTS.iter().filter_map(|t| page.attr("headerFooter", t).map(|v| format!("<{t}>{}</{t}>", escape(v, false)))).collect();
+    format!("<headerFooter{}>{texts}</headerFooter>", attrs_xml(list.iter().filter(|(k, _)| !is_text(k))))
+}
+
+fn breaks_xml(page: &Page) -> String {
+    let one = |name: &str, ids: Vec<u64>, max: u32| {
+        if ids.is_empty() {
+            return String::new();
+        }
+        let list: String = ids.iter().map(|i| format!(r#"<brk id="{i}" max="{max}" man="1"/>"#)).collect();
+        format!(r#"<{name} count="{n}" manualBreakCount="{n}">{list}</{name}>"#, n = ids.len())
+    };
+    one("rowBreaks", page.row_breaks.iter().copied().collect(), 16_383) + &one("colBreaks", page.col_breaks.iter().map(|c| u64::from(*c)).collect(), 1_048_575)
 }
 
 /// Exports the workbook as an .xlsx archive.
@@ -1207,7 +1352,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     let mut sheet_rels: Vec<Option<String>> = Vec::new();
     let mut sst = Sst { list: Vec::new(), index: HashMap::new(), refs: 0 };
     let mut sheet_xml: Vec<String> = Vec::new();
-    let mut sheet_meta: Vec<(String, bool)> = Vec::new();
+    let mut sheet_meta: Vec<(String, SheetState)> = Vec::new();
     // (sheet, a1, packages, formula) recorded when `ValuesWithHiddenSheet` is active
     let mut hidden_formulas: Vec<(String, String, String, String)> = Vec::new();
     // cells of encrypted columns that stay out of the file
@@ -1235,6 +1380,12 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             let mut pkg_ids = if is_formula { wb.packages_for_cell(&sh.name, *at) } else { Vec::new() };
             if let (true, Some(expr)) = (is_formula, cell.formula.as_ref()) {
                 let mut own = false;
+                let also = |n: &str| ALSO_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x));
+                let mut lacks = cell.missing_functions.iter().any(|n| !also(n));
+                expr.visit_calls(&mut |n| lacks |= !also(n) && wb.registry.package_of(n).is_some_and(|p| p != "core"));
+                if !lacks {
+                    pkg_ids.clear();
+                }
                 expr.visit_calls(&mut |n| own |= NOT_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x)) || wb.wasm.udf(n).is_some());
                 if own && pkg_ids.is_empty() {
                     pkg_ids.push("core".into());
@@ -1329,9 +1480,13 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         let mut x = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
         );
-        if let Some(cn) = extra_str(&sh.extras, "code_name") {
-            x.push_str(&format!(r#"<sheetPr codeName="{}"/>"#, escape(&cn, true)));
+        let page = &look.page;
+        let about = part_xml(page, "tabColor") + &part_xml(page, "pageSetUpPr");
+        let code = extra_str(&sh.extras, "code_name").map_or(String::new(), |cn| format!(r#" codeName="{}""#, escape(&cn, true)));
+        if !about.is_empty() || !code.is_empty() {
+            x.push_str(&format!("<sheetPr{code}>{about}</sheetPr>"));
         }
+        let view = page.parts.get("sheetView").map_or(String::new(), attrs_xml);
         if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
             let tl = CellCoord::new(sh.frozen_rows, sh.frozen_cols).to_a1();
             let pane = match (sh.frozen_rows > 0, sh.frozen_cols > 0) {
@@ -1340,10 +1495,12 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 _ => "topRight",
             };
             x.push_str(&format!(
-                r#"<sheetViews><sheetView workbookViewId="0"><pane{}{} topLeftCell="{tl}" activePane="{pane}" state="frozen"/></sheetView></sheetViews>"#,
+                r#"<sheetViews><sheetView{view} workbookViewId="0"><pane{}{} topLeftCell="{tl}" activePane="{pane}" state="frozen"/></sheetView></sheetViews>"#,
                 if sh.frozen_cols > 0 { format!(r#" xSplit="{}""#, sh.frozen_cols) } else { String::new() },
                 if sh.frozen_rows > 0 { format!(r#" ySplit="{}""#, sh.frozen_rows) } else { String::new() },
             ));
+        } else if !view.is_empty() {
+            x.push_str(&format!(r#"<sheetViews><sheetView{view} workbookViewId="0"/></sheetViews>"#));
         }
         // the width of a new column here; Excel's own is narrower
         x.push_str(r#"<sheetFormatPr defaultColWidth="15" defaultRowHeight="15"/>"#);
@@ -1396,6 +1553,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             }
         }
         x.push_str("</sheetData>");
+        x.push_str(&part_xml(page, "sheetProtection"));
         if let Some(f) = &look.filter {
             x.push_str(&xlsx_style::filter_xml(f, sh.used_size().0.saturating_sub(1)));
         }
@@ -1421,6 +1579,11 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             }
             x.push_str("</hyperlinks>");
         }
+        for name in ["printOptions", "pageMargins", "pageSetup"] {
+            x.push_str(&part_xml(page, name));
+        }
+        x.push_str(&header_footer_xml(page));
+        x.push_str(&breaks_xml(page));
         for p in pivot::pivots(sh) {
             match pivots.add(wb, &p, &secret) {
                 Ok(r) => rel.push_str(&r),
@@ -1465,9 +1628,10 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             ));
         }
         sheet_rels.push(if rel.is_empty() { None } else { Some(xlsx_extra::rels_doc(&rel)) });
+        x.push_str(&xlsx_extra::cond_ext_xml(&look.cond_rules));
         x.push_str("</worksheet>");
         sheet_xml.push(x);
-        sheet_meta.push((sh.name.clone(), false));
+        sheet_meta.push((sh.name.clone(), page.state));
     }
 
     if !hidden_formulas.is_empty() {
@@ -1494,19 +1658,36 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         hx.push_str("</sheetData></worksheet>");
         sheet_xml.push(hx);
         sheet_rels.push(None);
-        sheet_meta.push(("_AegisFormulas".to_string(), true));
+        sheet_meta.push(("_AegisFormulas".to_string(), SheetState::Hidden));
     }
+    // Excel does not open a workbook without a visible sheet
+    if sheet_meta.iter().all(|m| m.1 != SheetState::Visible) {
+        if let Some(m) = sheet_meta.first_mut() {
+            m.1 = SheetState::Visible;
+        }
+    }
+    let first_shown = sheet_meta.iter().position(|m| m.1 == SheetState::Visible).unwrap_or(0);
 
     let n = sheet_xml.len();
     let mut wbx = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
     );
+    if rep.foreign_formulas > 0 {
+        // a file that does not say which Excel wrote it is calculated as soon as it is opened
+        wbx.push_str(r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="26026"/>"#);
+    }
     if let Some(cn) = extra_str(&wb.extras, "code_name") {
         wbx.push_str(&format!(r#"<workbookPr codeName="{}"/>"#, escape(&cn, true)));
     }
-    wbx.push_str("<bookViews><workbookView/></bookViews><sheets>");
-    for (i, (name, hidden)) in sheet_meta.iter().enumerate() {
-        let state = if *hidden { r#" state="hidden""# } else { "" };
+    if let Some(Json::Obj(list)) = wb.extras.iter().find(|(k, _)| k == WORKBOOK_LOCK).and_then(|(_, v)| Json::parse(v).ok()) {
+        let plain = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric());
+        let list: Vec<(String, String)> = list.into_iter().filter(|(k, _)| plain(k)).filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect();
+        wbx.push_str(&format!("<workbookProtection{}/>", attrs_xml(&list)));
+    }
+    let active = if first_shown > 0 { format!(r#" firstSheet="{first_shown}" activeTab="{first_shown}""#) } else { String::new() };
+    wbx.push_str(&format!("<bookViews><workbookView{active}/></bookViews><sheets>"));
+    for (i, (name, state)) in sheet_meta.iter().enumerate() {
+        let state = if *state == SheetState::Visible { String::new() } else { format!(r#" state="{}""#, state.name()) };
         wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, escape(name, true), i + 1, state, i + 1));
     }
     wbx.push_str("</sheets>");
@@ -1514,18 +1695,28 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         .names()
         .map(|d| format!(r#"<definedName name="{}">{}</definedName>"#, escape(&d.name, true), escape(&formula_to_ooxml(&d.formula), false)))
         .collect();
-    for (i, sh) in wb.sheets().iter().enumerate().filter(|(_, sh)| header_sheets.contains(&sh.name)) {
+    // position of a sheet in the file
+    let place = |sh: &Sheet| sheet_meta.iter().position(|m| m.0 == sh.name);
+    for (i, sh) in wb.sheets().iter().filter_map(|sh| Some((place(sh)?, sh))).filter(|(_, sh)| header_sheets.contains(&sh.name)) {
         let last = CellCoord::new(0, (sh.columns.len() as u32).max(1) - 1);
         names.push(format!(
             r#"<definedName name="{SCHEMA_HEADER}" localSheetId="{i}" hidden="1">{}</definedName>"#,
             escape(&xlsx_extra::sheet_ref(&sh.name, CellCoord::new(0, 0), last), false)
         ));
     }
+    for (i, sh) in wb.sheets().iter().filter_map(|sh| Some((place(sh)?, sh))) {
+        let at = sheet_prefix(&sh.name);
+        for (name, text) in [("Print_Area", sh.look.page.print_area_text(&at)), ("Print_Titles", sh.look.page.print_titles_text(&at))] {
+            if let Some(text) = text {
+                names.push(format!(r#"<definedName name="_xlnm.{name}" localSheetId="{i}">{}</definedName>"#, escape(&text, false)));
+            }
+        }
+    }
     if !names.is_empty() {
         wbx.push_str(&format!("<definedNames>{}</definedNames>", names.concat()));
     }
     // Excel shows the saved value of a function it does not have until it calculates the cell, so a
-    // file with such functions does not ask for that when it is opened
+    // file with such functions does not ask for that when it is opened (see `fileVersion` above)
     wbx.push_str(if rep.foreign_formulas > 0 { r#"<calcPr calcId="191029"/>"# } else { r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"# });
     if !pivots.caches.is_empty() {
         wbx.push_str(&format!("<pivotCaches>{}</pivotCaches>", pivots.caches));
@@ -1715,6 +1906,59 @@ mod tests {
     }
 
     #[test]
+    fn pivots_of_several_fields_round_trip() {
+        use aegis_core::pivot::{pivots, PivotPlan};
+        use aegis_core::present::Area;
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let mut wb = Workbook::new();
+        wb.add_sheet("원본").unwrap();
+        let data = "지역,제품,분기,날짜,매출,수량;서울,사과,1,2024-01-05,100.5,3;서울,배,1,2024-01-05,50,2;부산,사과,2,2024-02-01,70,;,배,2,2024-02-01,30,5";
+        for (r, line) in data.split(';').enumerate() {
+            for (c, v) in line.split(',').enumerate() {
+                wb.set("원본", CellCoord::new(r as u64, c as u32), v).unwrap();
+            }
+        }
+        let plan = |rows, cols, values, filters, tabular| PivotPlan { rows, cols, values, filters, tabular };
+        let shapes = [
+            ("하나", plan("지역,제품", "분기", "매출", "", false)),
+            ("둘", plan("지역,제품", "", "합계:매출,평균:수량", "", false)),
+            ("셋", plan("지역,날짜,제품", "분기", "count:매출,max:수량", "", true)),
+            ("넷", plan("날짜", "지역", "stdDev:매출", "제품=배,분기", false)),
+        ];
+        for (name, p) in shapes {
+            let mut p = wb.plan_pivot("원본", Area::new(at("A1"), at("F5")), p).unwrap();
+            if name == "셋" {
+                p.more.no_subtotals = true;
+                p.more.no_total_col = true;
+                p.more.hidden = vec![(0, "부산".into())];
+            }
+            wb.create_pivot(name, p).unwrap();
+        }
+        wb.set("하나", at("H1"), "=GETPIVOTDATA(\"매출\",$A$1,\"지역\",\"서울\",\"제품\",\"배\")").unwrap();
+        wb.recalc();
+        assert_eq!(wb.value_a1("하나", "H1").display(), "50");
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let (mut back, rep) = import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!(back.value_a1("하나", "H1").display(), "50");
+        back.set("원본", at("E3"), "51").unwrap();
+        wb.set("원본", at("E3"), "51").unwrap();
+        for (name, _) in shapes {
+            let of = |wb: &Workbook| {
+                let mut p = pivots(wb.sheet(name).unwrap()).remove(0);
+                p.name.clear();
+                p
+            };
+            assert_eq!(of(&back), of(&wb), "{name}");
+            back.refresh_pivot(name, 0).unwrap();
+            wb.refresh_pivot(name, 0).unwrap();
+            assert_eq!(back.to_csv(name), wb.to_csv(name), "{name}");
+        }
+        assert_eq!(back.value_a1("하나", "H1").display(), "51");
+    }
+
+    #[test]
     fn a_pivot_and_a_chart_over_named_columns_round_trip() {
         use aegis_core::pivot::{pivots, PivotOp, PivotTable};
         use aegis_core::present::{Area, Chart, ChartKind};
@@ -1732,6 +1976,7 @@ mod tests {
             value_col: 1,
             op: PivotOp::Sum,
             caption: String::new(),
+            more: Default::default(),
         };
         wb.create_pivot("Pivot", p.clone()).unwrap();
         wb.sheet_mut(&name).unwrap().look.charts.push(Chart::new(ChartKind::Column, Area::new(at("A1"), at("B2")), at("D1")));
@@ -1810,6 +2055,63 @@ mod tests {
     }
 
     #[test]
+    fn hidden_sheets_protection_and_page_setup_round_trip() {
+        use aegis_core::page::SheetState;
+        use aegis_core::present::Area;
+        let at = |s: &str| CellCoord::from_a1(s).unwrap();
+        let attrs = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let mut wb = Workbook::new();
+        for name in ["Rates", "Macro", "Report 1"] {
+            wb.add_sheet(name).unwrap();
+            wb.set_a1(name, "A1", "1").unwrap();
+        }
+        wb.sheet_mut("Rates").unwrap().look.page.state = SheetState::Hidden;
+        wb.sheet_mut("Macro").unwrap().look.page.state = SheetState::VeryHidden;
+        let look = &mut wb.sheet_mut("Report 1").unwrap().look;
+        look.page.set_part("sheetProtection", attrs(&[("sheet", "1"), ("objects", "1"), ("password", "CC1A")]));
+        look.page.set_part("pageSetup", attrs(&[("paperSize", "9"), ("orientation", "landscape"), ("fitToHeight", "0")]));
+        look.page.set_part("headerFooter", attrs(&[("oddFooter", "&P / &N <원>")]));
+        look.page.print_areas = vec![Area::new(at("A1"), at("F40")), Area::new(at("H1"), at("I9"))];
+        look.page.title_rows = Some((0, 1));
+        look.page.title_cols = Some((0, 0));
+        look.page.row_breaks.insert(20);
+        look.styles.set(at("B2"), CellStyle { unlocked: true, ..Default::default() });
+        look.styles.set(at("B3"), CellStyle { hide_formula: true, ..Default::default() });
+        wb.recalc();
+        let before = wb.sheet("Report 1").unwrap().look.clone();
+        assert!(before.page.protected() && before.page.landscape());
+
+        let (bytes, _) = export(&wb, &ExportOptions::default()).unwrap();
+        let (back, _) = import(&bytes, &ImportOptions::default()).unwrap();
+        let state = |n: &str| back.sheet(n).unwrap().look.page.state;
+        assert_eq!((state("Rates"), state("Macro"), state("Report 1")), (SheetState::Hidden, SheetState::VeryHidden, SheetState::Visible));
+        let after = &back.sheet("Report 1").unwrap().look;
+        assert_eq!(after.page.print_areas, before.page.print_areas);
+        assert_eq!((after.page.title_rows, after.page.title_cols), (before.page.title_rows, before.page.title_cols));
+        assert_eq!(after.page.row_breaks, before.page.row_breaks);
+        for part in ["sheetProtection", "pageSetup", "headerFooter"] {
+            let sorted = |p: &aegis_core::page::Page| {
+                let mut v = p.parts[part].clone();
+                v.sort();
+                v
+            };
+            assert_eq!(sorted(&after.page), sorted(&before.page), "{part}");
+        }
+        assert!(after.styles.get(at("B2")).is_some_and(|s| s.unlocked) && after.styles.get(at("B3")).is_some_and(|s| s.hide_formula));
+
+        // the workbook file keeps them as well, and a file always has one sheet to look at
+        let mut keys = aegis_security::keystore::KeyStore::default();
+        let bytes = crate::aegis::to_bytes(&back, &keys, crate::aegis::Version::V3).unwrap();
+        let (again, _) = crate::aegis::load_bytes(&bytes, &mut keys).unwrap();
+        assert_eq!(again.sheet("Report 1").unwrap().look.page, after.page);
+        let mut all = back.clone();
+        let names: Vec<String> = all.sheets().iter().map(|s| s.name.clone()).collect();
+        names.iter().for_each(|n| all.sheet_mut(n).unwrap().look.page.state = SheetState::Hidden);
+        let (back, _) = import(&export(&all, &ExportOptions::default()).unwrap().0, &ImportOptions::default()).unwrap();
+        assert!(back.sheets().iter().any(|s| !s.look.page.hidden()));
+    }
+
+    #[test]
     fn charts_rules_notes_pivots_and_vba_round_trip() {
         use aegis_core::pivot::{PivotOp, PivotTable};
         use aegis_core::present::{Area, CondKind, CondRule};
@@ -1829,6 +2131,7 @@ mod tests {
             value_col: 1,
             op: PivotOp::Sum,
             caption: String::new(),
+            more: Default::default(),
         };
         wb.create_pivot("Pivot", p).unwrap();
         let sales = wb.sheet_mut("Sales").unwrap();
@@ -1926,18 +2229,35 @@ mod tests {
         wb.set_a1("요약", "A3", "=MDETERM({4,7;2,6})").unwrap();
         wb.recalc();
         let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
-        assert_eq!(rep.foreign_formulas, 2);
-        assert!(!part(&bytes, "xl/workbook.xml").contains("fullCalcOnLoad"));
+        assert_eq!(rep.foreign_formulas, 1);
+        let book = part(&bytes, "xl/workbook.xml");
+        assert!(!book.contains("fullCalcOnLoad") && book.contains("<fileVersion appName=\"xl\""), "{book}");
         let (bytes, rep) = export(&wb, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithNotes, ..Default::default() }).unwrap();
         assert_eq!(rep.foreign_formulas, 0);
         assert!(part(&bytes, "xl/workbook.xml").contains("fullCalcOnLoad"));
         assert!(!part(&bytes, "xl/worksheets/sheet2.xml").contains("CONVERT_UNIT"));
     }
 
+    /// `excel_names.txt` holds the functions of Excel 2016 that this app has, as Excel writes them.
+    #[test]
+    fn function_names_are_written_as_excel_writes_them() {
+        let names = include_str!("../tests/data/excel_names.txt").lines().filter(|l| !l.starts_with('#'));
+        let mut n = 0;
+        for name in names {
+            let plain = name.trim_start_matches("_xlfn.");
+            assert_eq!(formula_to_ooxml(&format!("={plain}(A1)")), format!("{name}(A1)"));
+            assert_eq!(formula_from_ooxml(&format!("{name}(A1)")), format!("{plain}(A1)"));
+            n += 1;
+        }
+        assert!(n > 390, "{n}");
+    }
+
     #[test]
     fn package_formulas_export_as_values_with_notes_or_hidden_sheet() {
         let mut wb = Workbook::with_registry(aegis_stem_fns::registry_with_stem());
-        wb.set_a1("Sheet1", "A1", "=MDETERM({4,7;2,6})").unwrap();
+        // Excel has MDETERM as well, so this one stays a formula
+        wb.set_a1("Sheet1", "C1", "=MDETERM({4,7;2,6})").unwrap();
+        wb.set_a1("Sheet1", "A1", "=SUM(DESCRIBE({4;7;2;6}))*0+10").unwrap();
         wb.set_a1("Sheet1", "B1", "=A1*2").unwrap();
         wb.recalc();
 
@@ -1946,7 +2266,8 @@ mod tests {
         // A1 exported as static value 10 (no formula that Excel would fail with #NAME?), formula kept in note; B1 keeps Excel formula
         assert_eq!(back_notes.value_a1("Sheet1", "A1").display(), "10");
         assert_eq!(back_notes.input("Sheet1", CellCoord::from_a1("A1").unwrap()), Some("10"));
-        assert!(back_notes.sheet("Sheet1").unwrap().look.notes.get(&CellCoord::from_a1("A1").unwrap()).is_some_and(|n| n.contains("=MDETERM(")));
+        assert!(back_notes.sheet("Sheet1").unwrap().look.notes.get(&CellCoord::from_a1("A1").unwrap()).is_some_and(|n| n.contains("=SUM(DESCRIBE(")));
+        assert_eq!(back_notes.input("Sheet1", CellCoord::from_a1("C1").unwrap()), Some("=MDETERM({4,7;2,6})"));
         assert_eq!(back_notes.input("Sheet1", CellCoord::from_a1("B1").unwrap()), Some("=A1*2"));
 
         let (bytes_sheet, _) = export(&wb, &ExportOptions { package_formulas: PackageFormulaExport::ValuesWithHiddenSheet, ..Default::default() }).unwrap();
@@ -1954,7 +2275,7 @@ mod tests {
         assert_eq!(back_sheet.value_a1("Sheet1", "A1").display(), "10");
         assert_eq!(back_sheet.input("Sheet1", CellCoord::from_a1("A1").unwrap()), Some("10"));
         assert!(back_sheet.sheet("_AegisFormulas").is_some());
-        assert_eq!(back_sheet.value_a1("_AegisFormulas", "D2").display(), "=MDETERM({4,7;2,6})");
+        assert_eq!(back_sheet.value_a1("_AegisFormulas", "D2").display(), "=SUM(DESCRIBE({4;7;2;6}))*0+10");
 
         // Re-exporting a workbook that already contains `_AegisFormulas` must not duplicate the sheet
         let mut wb_dup = wb.clone();

@@ -191,6 +191,7 @@ fn exports_hide_the_results_too() {
         value_col: 4,
         op: PivotOp::Count,
         caption: String::new(),
+        more: Default::default(),
     };
     // its result would copy the hidden labels into ordinary cells
     assert!(wb.create_pivot("Pivot", pivot.clone()).unwrap_err().contains("encrypted"));

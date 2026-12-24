@@ -29,9 +29,10 @@ mod sys;
 mod theme;
 
 use crate::files;
-use crate::model::{PivotOp, Rect, View, MAX_COLS, MAX_ROWS};
+use crate::model::{Rect, View, MAX_COLS, MAX_ROWS};
 use crate::settings::{self, Settings};
 use crate::{reports, updater};
+use aegis_core::icons::{IconRule, SETS};
 use aegis_core::present::{CellStyle, ChartKind, CondKind, CondRule, HAlign};
 use aegis_core::{CellCoord, Workbook, LOCKED_TEXT};
 use aegis_security::KeyStore;
@@ -145,7 +146,7 @@ enum Ctx {
     Cell { note: bool, link: bool, list: bool },
     Rows,
     Cols,
-    Tab { can_delete: bool },
+    Tab { can_delete: bool, hidden: bool, others_hidden: bool },
     Chart { legend: bool, grid: bool, labels: bool },
 }
 
@@ -278,10 +279,6 @@ fn hi(v: isize) -> i32 {
 
 fn key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
-}
-
-fn col_of(letters: &str) -> Option<u32> {
-    CellCoord::from_a1(&format!("{}1", letters.trim().to_ascii_uppercase())).map(|c| c.col)
 }
 
 impl App {
@@ -632,9 +629,9 @@ impl App {
             VK_TAB => v.step_within(0, if shift { -1 } else { 1 }),
             VK_RETURN => v.step_within(if shift { -1 } else { 1 }, 0),
             VK_PRIOR | VK_NEXT if ctrl => {
-                let n = v.wb.sheets().len();
-                let i = if vk == VK_PRIOR { (v.sheet + n - 1) % n } else { (v.sheet + 1) % n };
-                v.select_sheet(i);
+                let tabs = v.shown_sheets();
+                let (n, at) = (tabs.len(), tabs.iter().position(|i| *i == v.sheet).unwrap_or(0));
+                v.select_sheet(tabs[if vk == VK_PRIOR { at + n - 1 } else { at + 1 } % n]);
                 self.chart_sel = None;
                 self.refresh(false);
                 return true;
@@ -1252,7 +1249,9 @@ impl App {
             self.view.select_sheet(i);
             self.chart_sel = None;
             self.refresh(false);
-            return Some(Ctx::Tab { can_delete: self.view.wb.sheets().len() > 1 });
+            let v = &self.view;
+            let others = v.wb.sheets().iter().enumerate().any(|(i, s)| i != v.sheet && s.look.page.hidden());
+            return Some(Ctx::Tab { can_delete: v.wb.sheets().len() > 1, hidden: v.look().page.hidden(), others_hidden: others });
         }
         if y < l.top || y >= l.grid_bottom || x >= l.cells_x + l.cells_w {
             return None;
@@ -1351,11 +1350,13 @@ impl App {
     fn autofit(&mut self, col: u32) {
         let (rows, _) = self.view.sheet().used_size();
         let mut w: f32 = 40.0;
+        let icons = self.view.look().cond_rules.iter().any(|r| r.icons.is_some() && (r.area.c0..=r.area.c1).contains(&col));
         for r in 0..rows.min(5000) {
             let at = CellCoord::new(r, col);
             let (text, _) = self.view.shown(at);
             if !text.is_empty() {
                 let st = self.view.style(at);
+                let beside = (st.indent as f32 * paint::INDENT + if icons { 17.0 } else { 0.0 }) * self.view.zoom;
                 let wd = if st.font_name.is_empty() && st.font_tenths == 0 && !st.bold && !st.italic {
                     self.gfx.measure(&text, Font::CellLeft)
                 } else {
@@ -1364,7 +1365,7 @@ impl App {
                     self.gfx.measure_styled(&text, &spec)
                 };
                 let pad = if self.filter_button(at) { paint::CELL_BUTTON_W + 10.0 } else { 14.0 };
-                w = w.max(wd + pad);
+                w = w.max(wd + pad + beside);
             }
         }
         self.view.set_col_w(col, w.min(800.0 * self.view.zoom));
@@ -1645,6 +1646,13 @@ impl App {
                 let a = if a != HAlign::General && v.style(v.cursor).align == a { HAlign::General } else { a };
                 v.format("Align", |s| s.align = a)
             }
+            ID_INDENT_MORE => v.format("Indent", |s| {
+                if s.align == HAlign::General {
+                    s.align = HAlign::Left;
+                }
+                s.indent = (s.indent + 1).min(15);
+            }),
+            ID_INDENT_LESS => v.format("Indent", |s| s.indent = s.indent.saturating_sub(1)),
             ID_MERGE => {
                 if v.merge_at(v.cursor).is_some() {
                     v.unmerge_selection().map(|_| ())
@@ -1684,6 +1692,9 @@ impl App {
                     ..CondRule::highlight(v.selection().area(), "", CellStyle { fill_color: Some(0x63BE7B), ..Default::default() })
                 })
             }
+            _ if (ID_COND_ICONS_BASE..ID_COND_ICONS_BASE + SETS.len()).contains(&id) => {
+                v.add_cond_rule(CondRule::icons(v.selection().area(), IconRule::new(&SETS[id - ID_COND_ICONS_BASE])))
+            }
             ID_COND_CLEAR => v.clear_cond_rules().map(|n| self.status = format!("규칙 {n}개를 지웠습니다")),
             // rows, columns, sheets
             ID_INSERT_ROWS => v.insert_rows(),
@@ -1694,9 +1705,24 @@ impl App {
                 let i = v.sheet;
                 v.delete_sheet(i)
             }
+            ID_HIDE_SHEET => {
+                let hide = !v.look().page.hidden();
+                let name = v.sheet_name();
+                v.hide_sheet(hide).map(|_| {
+                    self.status = if hide {
+                        format!("'{name}' 시트를 숨겼습니다: 시트 목록(☰)이나 탭 메뉴에서 다시 볼 수 있습니다")
+                    } else {
+                        format!("'{name}' 시트를 표시했습니다")
+                    };
+                })
+            }
+            ID_SHOW_SHEETS => v
+                .show_all_sheets()
+                .map(|n| self.status = if n > 0 { format!("시트 {n}개를 표시했습니다") } else { "숨긴 시트가 없습니다".into() }),
             ID_SHEET_LEFT | ID_SHEET_RIGHT => {
                 let i = v.sheet;
-                let to = if id == ID_SHEET_LEFT { i.checked_sub(1) } else { (i + 1 < v.wb.sheets().len()).then_some(i + 1) };
+                let tabs = v.shown_sheets();
+                let to = if id == ID_SHEET_LEFT { tabs.iter().rev().find(|t| **t < i) } else { tabs.iter().find(|t| **t > i) }.copied();
                 match to {
                     Some(t) => v.move_sheet(i, t),
                     None => Ok(()),
@@ -2019,6 +2045,38 @@ fn act(f: impl FnOnce(&mut App) -> Result<String, String>) {
     });
 }
 
+/// Asks for the fields of a pivot table over the current region.
+fn pivot_dialog(hwnd: HWND) {
+    use aegis_packages::forms::{FormField, FormSpec};
+    let Some((titles, font, scale)) = with(|a| (a.view.region_titles(), a.font, a.scale())) else { return };
+    let text = |key: &str, label: &str, default: String| FormField::Text { key: key.into(), label: label.into(), default, password: false };
+    let names: Vec<&str> = titles.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    let spec = FormSpec {
+        title: "피벗 테이블".into(),
+        ok_label: "만들기".into(),
+        fields: vec![
+            FormField::Info { text: format!("표의 열: {}", names.join(", ").chars().take(300).collect::<String>()) },
+            text("rows", "행 (여러 개는 쉼표로)", names.first().map_or(String::new(), |t| t.to_string())),
+            text("cols", "열 (없어도 됩니다)", String::new()),
+            text("values", "값 (예: 합계:매출, 평균:수량)", names.last().map_or(String::new(), |t| t.to_string())),
+            text("filters", "필터 (예: 제품=사과)", String::new()),
+            FormField::Check { key: "tabular".into(), label: "행 필드마다 열을 따로 두기".into(), default: false },
+        ],
+    };
+    let Some(sub) = form::run_form_spec(hwnd, &spec, font, scale) else { return };
+    act(|a| {
+        let get = |k: &str| sub.str_of(k).unwrap_or("");
+        let plan = aegis_core::pivot::PivotPlan {
+            rows: get("rows"),
+            cols: get("cols"),
+            values: get("values"),
+            filters: get("filters"),
+            tabular: sub.bool_of("tabular").unwrap_or(false),
+        };
+        a.view.pivot_plan(plan).map(|name| format!("{name}에 피벗 테이블을 만들었습니다 (데이터 > 피벗 테이블 모두 새로 고침)"))
+    });
+}
+
 /// Offers to save unsaved changes. False: the user cancelled.
 fn confirm_discard(hwnd: HWND) -> bool {
     if with(App::commit) != Some(true) {
@@ -2319,8 +2377,8 @@ fn context_menu(hwnd: HWND, ctx: Ctx, at_pointer: bool) {
         Ctx::Cell { note, link, list } => cell_menu(note, link, list),
         Ctx::Rows => header_menu(true),
         Ctx::Cols => header_menu(false),
-        Ctx::Tab { can_delete } => {
-            let mut items = tab_menu(can_delete);
+        Ctx::Tab { can_delete, hidden, others_hidden } => {
+            let mut items = tab_menu(can_delete, hidden, others_hidden);
             let actions = with(|a| packages_ui::sheet_menu_items(a)).unwrap_or_default();
             if !actions.is_empty() {
                 items.push(Item::Sep);
@@ -2576,25 +2634,7 @@ fn run_command(hwnd: HWND, id: usize) {
                 });
             }
         }
-        ID_PIVOT => {
-            let label = "그룹 열, 값 열, 집계 (예: A B 합계 — 합계/개수/평균)";
-            if let Some(s) = ask(hwnd, "피벗 테이블", label, "A B 합계") {
-                act(|a| {
-                    let parts: Vec<&str> = s.split([' ', ',', '\t']).filter(|p| !p.is_empty()).collect();
-                    let (g, v) = match parts.as_slice() {
-                        [g, v, ..] => (col_of(g).ok_or("그룹 열을 알 수 없습니다")?, col_of(v).ok_or("값 열을 알 수 없습니다")?),
-                        _ => return Err("그룹 열과 값 열을 적으세요 (예: A B 합계)".into()),
-                    };
-                    let op = match parts.get(2).map(|o| o.to_lowercase()).as_deref() {
-                        None | Some("합계") | Some("sum") => PivotOp::Sum,
-                        Some("개수") | Some("count") => PivotOp::Count,
-                        Some("평균") | Some("average") | Some("avg") => PivotOp::Average,
-                        Some(o) => return Err(format!("집계 '{o}'을(를) 알 수 없습니다 (합계, 개수, 평균)")),
-                    };
-                    a.view.pivot(g, v, op).map(|name| format!("{name}에 피벗 테이블을 만들었습니다 (데이터 > 피벗 테이블 모두 새로 고침)"))
-                });
-            }
-        }
+        ID_PIVOT => pivot_dialog(hwnd),
         ID_NOTE => {
             let cur = with(|a| a.view.look().notes.get(&at).cloned().unwrap_or_default()).unwrap_or_default();
             if let Some(t) = ask(hwnd, "메모", &format!("{}의 메모 (비우면 삭제)", at.to_a1()), &cur) {
@@ -3233,6 +3273,10 @@ fn smoke_scene(a: &mut App) -> Result<(), String> {
         kind: CondKind::DataBar,
         ..CondRule::highlight(a.view.selection().area(), "", CellStyle { fill_color: Some(0x638EC6), ..Default::default() })
     })?;
+    // every icon set is drawn once
+    for set in SETS {
+        a.view.add_cond_rule(CondRule::icons(a.view.selection().area(), IconRule::new(set)))?;
+    }
     a.view.select(at("C2")?, at("C5")?);
     a.view.format("smoke", |s| {
         s.num_format = "#,##0.00".into();
@@ -3384,6 +3428,7 @@ fn smoke_screen(a: &mut App, at: &dyn Fn(&str) -> Result<CellCoord, &'static str
         grid: ch.grid,
         labels: ch.labels,
         switch_rc: ch.switch_rc,
+        axis_titles: ("월".into(), "수량".into()),
     };
     a.view.edit_chart(0, e)?;
     a.view.set_cursor(at("B7")?, false);

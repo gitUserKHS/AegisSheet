@@ -516,8 +516,11 @@ pub struct MergeResult {
     pub unresolved: Vec<ThreeWayEntry>,
 }
 
+/// Author of drafts and commits made with the command-line tool.
+pub const CLI_AUTHOR: &str = "cli";
+
 fn valid_branch_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
+    !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
 }
 
 // ---- the history ------------------------------------------------------------------------------
@@ -1309,6 +1312,45 @@ impl Workbook {
         Ok(done)
     }
 
+    /// Commits every cell that differs from `before`, a copy of the workbook made before a change
+    /// that touched whole sheets. Returns the number of cells; encrypted ones are named, not shown.
+    pub fn record_since(&mut self, before: &Workbook, author: &str, message: &str, rationale: &str) -> usize {
+        let mut changes = Vec::new();
+        for sh in self.sheets() {
+            let old = before.sheet(&sh.name);
+            let mut cells: BTreeSet<CellCoord> = sh.cells().map(|(at, _)| *at).chain(sh.blobs().map(|(at, _)| *at)).collect();
+            if let Some(o) = old {
+                cells.extend(o.cells().map(|(at, _)| *at).chain(o.blobs().map(|(at, _)| *at)));
+            }
+            for at in cells {
+                let (a, b) = (old.and_then(|o| o.cell(at)), sh.cell(at));
+                let same_blob = old.and_then(|o| o.blob(at)) == sh.blob(at);
+                if same_blob && a.map(|c| c.input.as_str()) == b.map(|c| c.input.as_str()) {
+                    continue;
+                }
+                let mut ch = CellChange {
+                    sheet: sh.name.clone(),
+                    at,
+                    before: before.capture_raw_state(&sh.name, at),
+                    after: self.capture_raw_state(&sh.name, at),
+                    ..Default::default()
+                };
+                if sh.is_encrypted(at.col) || old.is_some_and(|o| o.is_encrypted(at.col)) {
+                    ch.encrypted = true;
+                    for st in [&mut ch.before, &mut ch.after].into_iter().filter(|st| st.exists) {
+                        st.raw_input = ENCRYPTED_TEXT.into();
+                        st.value = Value::text(ENCRYPTED_TEXT);
+                    }
+                }
+                changes.push(ch);
+            }
+        }
+        let n = changes.len();
+        let meta = AuditMeta { actor_id: author.to_string(), rationale: rationale.to_string(), ..Default::default() };
+        self.history.record_commit("main", author, "User", format!("{message} ({n} cells)"), changes, meta);
+        n
+    }
+
     fn open_branch(&self, name: &str) -> Result<StagingBranch, String> {
         let b = self.history.staging(name).ok_or_else(|| format!("Branch not found: {name}"))?;
         if b.merged {
@@ -1331,7 +1373,8 @@ impl Workbook {
             sb.merged = true;
         }
         let meta = AuditMeta {
-            actor_kind: Some(ActorKind::AI),
+            // a person's own change made on the command line waits as a draft too
+            actor_kind: Some(if b.author == CLI_AUTHOR { ActorKind::User } else { ActorKind::AI }),
             actor_id: if b.author.is_empty() { reviewer.to_string() } else { b.author.clone() },
             capability_token_id: b.capability_token_id.clone(),
             rationale: if b.rationale.is_empty() { b.description.clone() } else { b.rationale.clone() },
@@ -1374,7 +1417,8 @@ impl Workbook {
             sb.description.push_str(&format!(" [Partial: {approved} approved, {remaining} pending]"));
         }
         let meta = AuditMeta {
-            actor_kind: Some(ActorKind::AI),
+            // a person's own change made on the command line waits as a draft too
+            actor_kind: Some(if b.author == CLI_AUTHOR { ActorKind::User } else { ActorKind::AI }),
             actor_id: if b.author.is_empty() { reviewer.to_string() } else { b.author.clone() },
             capability_token_id: b.capability_token_id.clone(),
             rationale: if b.rationale.is_empty() { sb.description.clone() } else { b.rationale.clone() },
@@ -1537,10 +1581,11 @@ impl Workbook {
 
     /// Saves the live state into the active branch and switches to another one.
     pub fn checkout_scenario(&mut self, name: &str) -> Result<(), String> {
-        let target = self.history.scenarios.get(name).ok_or_else(|| format!("Scenario branch not found: {name}"))?.head.clone();
+        // the branch a workbook starts on is stored once another one is made
         if name == self.history.active_scenario {
             return Ok(());
         }
+        let target = self.history.scenarios.get(name).ok_or_else(|| format!("Scenario branch not found: {name}"))?.head.clone();
         let cur = self.capture_snapshot();
         self.history.sync_active(&cur);
         self.apply_snapshot(&target)?;
@@ -1836,6 +1881,31 @@ mod tests {
         }
         wb.recalc();
         wb
+    }
+
+    #[test]
+    fn whole_sheet_changes_are_recorded() {
+        let before = wb();
+        let mut after = before.clone();
+        after.set_a1("Sheet1", "A1", "999").unwrap();
+        after.add_sheet("새 표").unwrap();
+        after.set_a1("새 표", "A1", "주민번호").unwrap();
+        after.recalc();
+        assert_eq!(after.record_since(&before, CLI_AUTHOR, "Import", "hanbit.accdb"), 2);
+        let last = after.history.commits().last().unwrap();
+        assert!(last.message.contains("Import (2 cells)") && last.author == CLI_AUTHOR, "{last:?}");
+        let mut same = after.clone();
+        assert_eq!(same.record_since(&after, CLI_AUTHOR, "Nothing", ""), 0);
+    }
+
+    #[test]
+    fn branch_names_may_be_korean() {
+        let mut wb = wb();
+        wb.create_scenario("결산 검토".replace(' ', "-").as_str(), "").unwrap();
+        assert!(wb.create_scenario("a b", "").is_err() && wb.create_scenario(&"가".repeat(65), "").is_err());
+        wb.checkout_scenario("main").unwrap();
+        wb.checkout_scenario("결산-검토").unwrap();
+        wb.checkout_scenario("결산-검토").unwrap();
     }
 
     #[test]

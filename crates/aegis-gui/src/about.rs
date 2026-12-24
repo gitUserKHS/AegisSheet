@@ -16,14 +16,20 @@ fn lines() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 const TEXT: &str = "\
 ABS 절댓값
+ACCRINT 정기적으로 이자를 주는 채권의 경과 이자
+ACCRINTM 만기에 이자를 주는 채권의 경과 이자
 ACOS 아크코사인 (라디안)
 ACOSH 역쌍곡코사인
 ACOT 아크코탄젠트 (라디안)
+ACOTH 역쌍곡코탄젠트
 ADDRESS 행과 열 번호로 셀 주소 글자 만들기
 AGGREGATE 오류나 숨긴 행을 빼고 합계·평균 등 집계
+AMORDEGRC 프랑스식 체감 감가상각비
+AMORLINC 프랑스식 정액 감가상각비
 AND 모든 조건이 참이면 TRUE
 ARABIC 로마 숫자를 숫자로
 AREAS 참조에 든 범위의 개수
+ASC 전각 영문·숫자를 반각으로
 ASIN 아크사인 (라디안)
 ASINH 역쌍곡사인
 ATAN 아크탄젠트 (라디안)
@@ -42,6 +48,7 @@ BIN2DEC 2진수를 10진수로
 BIN2HEX 2진수를 16진수로
 BIN2OCT 2진수를 8진수로
 BINOM.DIST 이항 분포 확률
+BINOM.DIST.RANGE 성공 횟수가 범위 안에 들 이항 확률
 BINOM.INV 누적 이항 분포가 기준값 이상이 되는 최소 성공 횟수
 BINOMDIST 이항 분포 확률 (이전 이름)
 BITAND 비트 단위 AND
@@ -54,6 +61,7 @@ BYROW 행마다 LAMBDA를 적용
 CEILING 배수로 올림
 CEILING.MATH 배수로 올림 (음수 방향 선택)
 CEILING.PRECISE 배수로 올림 (부호와 관계없이 위로)
+CELL 셀의 주소, 내용, 표시 형식 등의 정보
 CHAR 코드 번호에 해당하는 문자
 CHIDIST 카이제곱 분포 오른쪽 확률 (이전 이름)
 CHIINV 카이제곱 분포 오른쪽 확률의 역함수 (이전 이름)
@@ -89,6 +97,12 @@ COUNTA 비어 있지 않은 셀의 개수
 COUNTBLANK 빈 셀의 개수
 COUNTIF 조건에 맞는 셀의 개수
 COUNTIFS 여러 조건에 모두 맞는 셀의 개수
+COUPDAYBS 이자 기간 시작부터 결산일까지의 날수
+COUPDAYS 결산일이 든 이자 기간의 날수
+COUPDAYSNC 결산일부터 다음 이자 지급일까지의 날수
+COUPNCD 결산일 다음의 이자 지급일
+COUPNUM 결산일부터 만기일까지 남은 이자 지급 횟수
+COUPPCD 결산일 직전의 이자 지급일
 COVAR 모집단 공분산 (이전 이름)
 COVARIANCE.P 모집단 공분산
 COVARIANCE.S 표본 공분산
@@ -98,11 +112,16 @@ CUMIPMT 기간 사이에 낸 이자의 합
 CUMPRINC 기간 사이에 갚은 원금의 합
 DATE 연·월·일로 날짜 만들기
 DATEDIF 두 날짜 사이의 연·월·일 수
+DATESTRING 날짜를 26년12월24일 같은 글자로
 DATEVALUE 글자로 된 날짜를 날짜로
+DAVERAGE 조건 범위에 맞는 레코드의 평균
 DAY 날짜의 일
 DAYS 두 날짜 사이의 일수
 DAYS360 1년을 360일로 본 일수
 DB 정률법 감가상각 (고정 비율)
+DBCS 반각 영문·숫자를 전각으로
+DCOUNT 조건 범위에 맞는 레코드의 숫자 개수
+DCOUNTA 조건 범위에 맞는 레코드의 비어 있지 않은 셀 개수
 DDB 이중 체감법 감가상각
 DEC2BIN 10진수를 2진수로
 DEC2HEX 10진수를 16진수로
@@ -111,13 +130,28 @@ DECIMAL 다른 진법의 글자를 10진수로
 DEGREES 라디안을 도로
 DELTA 두 값이 같으면 1, 다르면 0
 DEVSQ 평균과의 차이를 제곱한 합 (편차 제곱합)
+DGET 조건 범위에 맞는 단 하나의 레코드 값
+DISC 채권의 할인율
+DMAX 조건 범위에 맞는 레코드의 최댓값
+DMIN 조건 범위에 맞는 레코드의 최솟값
 DOLLAR 통화 형식의 글자로
+DOLLARDE 분수로 적은 시세를 소수로
+DOLLARFR 소수로 적은 시세를 분수로
+DPRODUCT 조건 범위에 맞는 레코드의 곱
 DROP 앞뒤의 행이나 열 버리기
+DSTDEV 조건 범위에 맞는 레코드의 표본 표준편차
+DSTDEVP 조건 범위에 맞는 레코드의 모집단 표준편차
+DSUM 조건 범위에 맞는 레코드의 합계
+DURATION 채권의 듀레이션 (맥컬리, 연)
+DVAR 조건 범위에 맞는 레코드의 표본 분산
+DVARP 조건 범위에 맞는 레코드의 모집단 분산
 EDATE 몇 달 뒤나 앞의 날짜
 EFFECT 명목 이율을 실효 이율로
 EOMONTH 몇 달 뒤나 앞 달의 마지막 날
 ERF 오차 함수
+ERF.PRECISE 오차 함수 (0부터 x까지)
 ERFC 여오차 함수
+ERFC.PRECISE 여오차 함수
 ERROR.TYPE 오류 종류의 번호
 EVEN 가장 가까운 짝수로 올림
 EXACT 대소문자까지 같은 글자인지
@@ -136,6 +170,7 @@ FALSE 논리값 거짓
 FDIST F 분포 오른쪽 확률 (이전 이름)
 FILTER 조건에 맞는 행만 뽑기
 FIND 글자의 위치 (대소문자 구분)
+FINDB 글자의 바이트 위치 (대소문자 구분)
 FINV F 분포 오른쪽 확률의 역함수 (이전 이름)
 FISHER 피셔 변환
 FISHERINV 피셔 역변환
@@ -154,8 +189,10 @@ GAMMA 감마 함수
 GAMMA.DIST 감마 분포
 GAMMA.INV 감마 누적 분포의 역함수
 GAMMALN 감마 함수의 자연로그
+GAMMALN.PRECISE 감마 함수의 자연로그
 GAUSS 표준 정규 분포에서 평균부터 z까지의 확률
 GCD 최대공약수
+GETPIVOTDATA 피벗 테이블에 요약된 값 찾기
 GEOMEAN 기하 평균
 GESTEP 기준값 이상이면 1
 GROWTH 지수 추세로 예측한 값
@@ -176,6 +213,7 @@ INDEX 행과 열 번호로 값 가져오기
 INDIRECT 글자로 쓴 주소의 셀
 INT 정수로 내림
 INTERCEPT 회귀 직선의 y절편
+INTRATE 만기까지 투자한 채권의 이율
 IPMT 대출 상환금 가운데 이자
 IRR 내부 수익률
 ISBLANK 빈 셀인지
@@ -197,6 +235,7 @@ KURT 첨도 (분포의 뾰족한 정도)
 LARGE k번째로 큰 값
 LCM 최소공배수
 LEFT 왼쪽부터 글자 가져오기
+LEFTB 왼쪽에서 바이트 수만큼 (한글은 2)
 LEN 글자 수
 LENB 바이트 수 (한글은 2)
 LET 수식 안에서 이름 붙여 쓰기
@@ -215,8 +254,10 @@ MATCH 값이 있는 위치 (몇 번째인지)
 MAX 최댓값
 MAXA 글자는 0, TRUE는 1로 본 최댓값
 MAXIFS 조건에 맞는 셀의 최댓값
+MDURATION 채권의 수정 듀레이션
 MEDIAN 중앙값
 MID 가운데 글자 가져오기
+MIDB 가운데에서 바이트 수만큼 (한글은 2)
 MIN 최솟값
 MINA 글자는 0, TRUE는 1로 본 최솟값
 MINIFS 조건에 맞는 셀의 최솟값
@@ -247,6 +288,7 @@ NOT 참과 거짓 뒤집기
 NOW 지금 날짜와 시각
 NPER 상환이나 투자에 걸리는 기간 수
 NPV 순현재 가치
+NUMBERSTRING 숫자를 한글이나 한자로 읽기 (일백이십삼만)
 NUMBERVALUE 구분 기호를 지정해 글자를 숫자로
 OCT2BIN 8진수를 2진수로
 OCT2DEC 8진수를 10진수로
@@ -271,6 +313,10 @@ POISSON 포아송 분포 (이전 이름)
 POISSON.DIST 포아송 분포
 POWER 거듭제곱
 PPMT 대출 상환금 가운데 원금
+PRICE 정기적으로 이자를 주는 채권의 가격 (액면 100당)
+PRICEDISC 할인 채권의 가격 (액면 100당)
+PRICEMAT 만기에 이자를 주는 채권의 가격 (액면 100당)
+PROB 값이 두 한계 사이에 들 확률
 PRODUCT 곱
 PROPER 낱말의 첫 글자를 대문자로
 PV 현재 가치
@@ -286,10 +332,13 @@ RANK 순위 (이전 이름)
 RANK.AVG 순위 (같으면 평균 순위)
 RANK.EQ 순위 (같으면 높은 순위)
 RATE 기간 이율
+RECEIVED 만기까지 투자한 채권에서 받을 금액
 REDUCE LAMBDA로 값을 하나로 모으기
 REPLACE 위치로 글자 바꾸기
+REPLACEB 바이트 위치의 글자를 바꾸기
 REPT 글자 되풀이하기
 RIGHT 오른쪽부터 글자 가져오기
+RIGHTB 오른쪽에서 바이트 수만큼 (한글은 2)
 ROMAN 숫자를 로마 숫자로
 ROUND 반올림
 ROUNDDOWN 내림 (0 쪽으로)
@@ -300,6 +349,7 @@ RRI 목표 금액이 되는 기간당 성장률
 RSQ 결정 계수 (R 제곱)
 SCAN LAMBDA로 누적한 값을 모두 보이기
 SEARCH 글자의 위치 (대소문자 무시, 와일드카드)
+SEARCHB 글자의 바이트 위치 (대소문자 무시)
 SEC 시컨트
 SECH 쌍곡시컨트
 SECOND 시각의 초
@@ -351,6 +401,9 @@ T.TEST 두 집단의 평균이 같은지 t 검정
 TAKE 앞뒤의 행이나 열만 가져오기
 TAN 탄젠트
 TANH 쌍곡탄젠트
+TBILLEQ 국채의 채권 환산 수익률
+TBILLPRICE 국채의 가격 (액면 100당)
+TBILLYIELD 국채의 수익률
 TDIST t 분포 확률 (이전 이름)
 TEXT 표시 형식을 적용한 글자로
 TEXTAFTER 구분 글자 뒤의 글자
@@ -383,6 +436,7 @@ VAR.S 표본 분산
 VARA 글자는 0, TRUE는 1로 본 표본 분산
 VARP 모집단 분산 (이전 이름)
 VARPA 글자는 0, TRUE는 1로 본 모집단 분산
+VDB 두 시점 사이의 감가상각비 (이중 체감, 정액 전환)
 VLOOKUP 첫 열에서 찾아 오른쪽 열의 값 가져오기
 VSTACK 배열을 아래로 이어 붙이기
 WEEKDAY 요일 번호
@@ -399,6 +453,9 @@ XNPV 날짜가 고르지 않은 현금 흐름의 순현재 가치
 XOR 참이 홀수 개이면 TRUE
 YEAR 날짜의 연도
 YEARFRAC 두 날짜 사이의 연수 (소수)
+YIELD 정기적으로 이자를 주는 채권의 수익률
+YIELDDISC 할인 채권의 연 수익률
+YIELDMAT 만기에 이자를 주는 채권의 연 수익률
 Z.TEST 평균에 대한 z 검정의 p값
 ZTEST 평균에 대한 z 검정의 p값 (이전 이름)
 MMULT 행렬의 곱

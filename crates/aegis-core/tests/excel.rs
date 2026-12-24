@@ -57,6 +57,65 @@ fn formulas_give_the_expected_results() {
     assert!(bad.is_empty(), "{} of {count}:\n{}", bad.len(), bad.join("\n"));
 }
 
+/// XLOOKUP over a list of keys uses an index; every key must find what a lookup of its own finds.
+#[test]
+fn a_list_of_keys_finds_what_single_keys_find() {
+    let mut wb = Workbook::new();
+    let items = ["3", "apple", "APPLE", "3", "'3", "TRUE", "", "2026-01-02", "1.5", "kim", "0", "-0", "5 kg", "5000 g", "=1/0", "=NA()", "~a*", "a?"];
+    for r in 0..120usize {
+        let text = items[(r * 7 + r / 9) % items.len()];
+        wb.set("Sheet1", CellCoord::new(r as u64, 0), &if r % 5 == 0 { format!("k{r}") } else { text.to_string() }).unwrap();
+        wb.set("Sheet1", CellCoord::new(r as u64, 1), &format!("{r}")).unwrap();
+        wb.set("Sheet1", CellCoord::new(r as u64, 3), &if r % 4 == 0 { format!("K{}", r + 1 - r % 3) } else { items[r % items.len()].to_string() }).unwrap();
+        wb.set("Sheet1", CellCoord::new(r as u64, 5), &format!("=XLOOKUP(D{0},$A$1:$A$120,$B$1:$B$120,\"none\")", r + 1)).unwrap();
+    }
+    wb.set_a1("Sheet1", "E1", "=XLOOKUP(D1:D120,A1:A120,B1:B120,\"none\")").unwrap();
+    wb.recalc();
+    let mut found = 0;
+    for r in 0..120 {
+        let shown = |c: u32| wb.value("Sheet1", CellCoord::new(r, c)).display();
+        assert_eq!(shown(4), shown(5), "key {:?}", shown(3));
+        found += usize::from(shown(4).parse::<f64>().is_ok());
+    }
+    assert!(found > 40, "{found}");
+}
+
+/// Bond, depreciation, database and Korean text functions against answers read from Excel itself.
+#[test]
+fn answers_of_excel_itself() {
+    let mut wb = Workbook::new();
+    wb.add_sheet("D").unwrap();
+    let mut testing = false;
+    let mut cases = Vec::new();
+    for line in include_str!("data/excel_answers.txt").lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.starts_with("# ")) {
+        match line {
+            "[data]" => testing = false,
+            "[tests]" => testing = true,
+            _ if !testing => {
+                let (at, input) = line.split_once(": ").unwrap();
+                wb.set_a1("D", at, input).unwrap();
+            }
+            _ => cases.push(line.split_once(" => ").unwrap()),
+        }
+    }
+    assert!(cases.len() > 500);
+    wb.add_sheet("T").unwrap();
+    for (r, (formula, _)) in cases.iter().enumerate() {
+        wb.set("T", CellCoord::new(r as u64, 0), formula).unwrap();
+    }
+    wb.recalc();
+    let mut bad = Vec::new();
+    for (r, (formula, want)) in cases.iter().enumerate() {
+        let got = wb.value("T", CellCoord::new(r as u64, 0));
+        let number = |t: &str| t.parse::<f64>().ok();
+        let same = got.display() == *want || matches!((got.as_f64(), number(want)), (Some(a), Some(b)) if (a - b).abs() <= 1e-7 * b.abs().max(1.0));
+        if !same {
+            bad.push(format!("{formula}\n   got {:?} want {want:?}", got.display()));
+        }
+    }
+    assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), cases.len(), bad.join("\n"));
+}
+
 #[test]
 fn every_function_has_an_argument_hint() {
     let missing: Vec<&&str> = NAMES.iter().filter(|n| !SIGNATURES.iter().any(|s| s.0 == **n)).collect();

@@ -440,8 +440,27 @@ impl Workbook {
         reads.extend(spills.into_iter().map(|(rs, a)| (name(rs), a.col, u32::MAX)));
         let mut calls = Vec::new();
         expr.visit_calls(&mut |c| calls.push(c.to_string()));
-        for e in names.iter().filter_map(|n| crate::formula::parser::parse_name_formula(&self.names.get(n)?.formula).ok()) {
+        let named: Vec<Expr> = names.iter().filter_map(|n| crate::formula::parser::parse_name_formula(&self.names.get(n)?.formula).ok()).collect();
+        for e in &named {
             e.visit_calls(&mut |c| calls.push(c.to_string()));
+        }
+        // GETPIVOTDATA names a cell of the pivot table and reads the source of the table
+        for e in std::iter::once(&expr).chain(&named) {
+            e.visit(&mut |e| {
+                let Expr::Call(n, args) = e else { return };
+                if !n.eq_ignore_ascii_case("GETPIVOTDATA") {
+                    return;
+                }
+                let Some(Expr::Ref(r)) = args.get(1) else {
+                    calls.push("INDIRECT".into());
+                    return;
+                };
+                let on = r.sheet.as_deref().unwrap_or(sheet);
+                let at = CellCoord::new(r.start.row, r.start.col);
+                if let Some(p) = crate::formula::eval::Host::pivot_table(self, on, at) {
+                    reads.push((p.source_sheet, p.source.c0, p.source.c1));
+                }
+            });
         }
         // `DB.SUM("Orders", ...)` reads a sheet too. It refuses encrypted columns itself, so no column
         // is listed. A table name that is calculated can be any sheet, like an INDIRECT address.

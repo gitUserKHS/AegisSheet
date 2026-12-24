@@ -13,8 +13,9 @@ use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
 use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
 use aegis_core::packages::ExtensionMap;
-use aegis_core::pivot::PivotTable;
-use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, CondRule, DataBar, HAlign, Look, Validation, ValidationKind};
+use aegis_core::page::SheetState;
+use aegis_core::pivot::{PivotPlan, PivotTable};
+use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, CondLook, CondRule, Extents, HAlign, Look, Validation, ValidationKind};
 use aegis_core::sql::{SqlOptions, SqlResult};
 use aegis_core::structure::Layout;
 use aegis_core::tidy::TidyResult;
@@ -219,6 +220,8 @@ pub struct ChartEdit {
     pub grid: bool,
     pub labels: bool,
     pub switch_rc: bool,
+    /// titles of the category and the value axis
+    pub axis_titles: (String, String),
 }
 
 /// `A1:C10` (also `$A$1:$C$10`, `Sheet!A1:C10`) as the sheet it is on (empty = `own`, the chart's
@@ -330,8 +333,43 @@ impl View {
             border_rgb: None,
             nav: Nav::default(),
         };
+        v.sheet = v.shown_sheets().first().copied().unwrap_or(0);
         v.refilter();
         v
+    }
+
+    /// The sheets with a tab: all but the hidden ones, and the active one even when it is hidden.
+    pub fn shown_sheets(&self) -> Vec<usize> {
+        self.wb.sheets().iter().enumerate().filter(|(i, s)| *i == self.sheet || !s.look.page.hidden()).map(|(i, _)| i).collect()
+    }
+
+    /// Hides the active sheet and moves to a neighbour, or shows it again.
+    pub fn hide_sheet(&mut self, hide: bool) -> Result<(), String> {
+        let next = self.wb.sheets().iter().enumerate().filter(|(i, s)| *i != self.sheet && !s.look.page.hidden()).map(|(i, _)| i);
+        let next = next.min_by_key(|i| (i.abs_diff(self.sheet), *i < self.sheet));
+        if hide && next.is_none() {
+            return Err("마지막으로 보이는 시트는 숨길 수 없습니다".into());
+        }
+        self.change_look(if hide { "Hide sheet" } else { "Show sheet" }, |l| {
+            l.page.state = if hide { SheetState::Hidden } else { SheetState::Visible };
+            Ok(())
+        })?;
+        if let Some(i) = next.filter(|_| hide) {
+            self.select_sheet(i);
+        }
+        Ok(())
+    }
+
+    /// Shows every hidden sheet; returns how many there were.
+    pub fn show_all_sheets(&mut self) -> Result<usize, String> {
+        let hidden: Vec<String> = self.wb.sheets().iter().filter(|s| s.look.page.hidden()).map(|s| s.name.clone()).collect();
+        if !hidden.is_empty() {
+            self.change_layout("Show sheets", |wb| {
+                hidden.iter().filter_map(|n| wb.sheet_mut(n).map(|s| s.look.page.state = SheetState::Visible)).for_each(drop);
+                Ok(())
+            })?;
+        }
+        Ok(hidden.len())
     }
 
     pub fn sheet(&self) -> &Sheet {
@@ -498,6 +536,11 @@ impl View {
             let pie = |k: ChartKind| matches!(k, ChartKind::Pie | ChartKind::Doughnut);
             let (moved, was_pie) = ((&c.sheet, c.data) != (&e.sheet, e.data), pie(c.kind));
             c.title = e.title.trim().to_string();
+            (c.x_title, c.y_title) = (e.axis_titles.0.trim().to_string(), e.axis_titles.1.trim().to_string());
+            if c.kind != e.kind {
+                // the type asked for holds for every series
+                c.marks.clear();
+            }
             c.kind = e.kind;
             (c.sheet, c.data) = (e.sheet, e.data);
             c.skip = e.skip;
@@ -926,13 +969,13 @@ impl View {
         self.look().style(at).cloned().unwrap_or_default()
     }
 
-    /// The style a cell is drawn with: its own plus what conditional formats add, and a data bar.
-    /// `extents` caches colour-scale ranges for one paint.
-    pub fn paint_style(&self, at: CellCoord, extents: &mut HashMap<usize, (f64, f64, f64)>) -> (CellStyle, Option<DataBar>) {
+    /// The style a cell is drawn with, its own plus what conditional formats add, and the data bar
+    /// and icon they ask for. `extents` caches the points of the scales for one paint.
+    pub fn paint_style(&self, at: CellCoord, extents: &mut Extents) -> (CellStyle, CondLook) {
         let s = self.sheet();
         let mut st = s.look.style(at).cloned().unwrap_or_default();
         if s.look.cond_rules.is_empty() {
-            return (st, None);
+            return (st, CondLook::default());
         }
         let v = s.value(at);
         let name = s.name.clone();
@@ -941,8 +984,8 @@ impl View {
             let moved = translate(&src, cell.row as i64 - origin.row as i64, cell.col as i64 - origin.col as i64);
             self.wb.evaluate(&name, &moved).is_ok_and(|v| truthy(&v))
         };
-        let (cs, bar) = s.look.cond_style(at, &v, &|c| s.value(c), &formula, extents);
-        if let Some(c) = cs {
+        let look = s.look.cond_style(at, &v, &|c| s.value(c), &formula, extents);
+        if let Some(c) = &look.style {
             st.bold |= c.bold;
             st.italic |= c.italic;
             st.underline |= c.underline;
@@ -953,7 +996,7 @@ impl View {
                 st.fill_color = c.fill_color;
             }
         }
-        (st, bar)
+        (st, look)
     }
 
     // ---- edits, undo and redo ----------------------------------------------------------------
@@ -1995,6 +2038,7 @@ impl View {
             value_col,
             op,
             caption: String::new(),
+            more: Default::default(),
         };
         self.change_layout(&format!("Pivot table {name}"), |wb| {
             wb.create_pivot(&name, p)?;
@@ -2004,6 +2048,37 @@ impl View {
             sh.look.styles.set(CellCoord::new(0, 1), bold);
             sh.column_mut(0).width_px = 160;
             sh.column_mut(1).width_px = 140;
+            Ok(())
+        })?;
+        if let Some(i) = self.wb.sheet_index(&name) {
+            self.select_sheet(i);
+        }
+        Ok(name)
+    }
+
+    /// Titles of the current region, for choosing the fields of a pivot table.
+    pub fn region_titles(&self) -> Vec<String> {
+        let r = self.current_region();
+        let sh = self.sheet();
+        let named = sh.titled_by_names(r.r0, r.c0, r.c1);
+        (r.c0..=r.c1).map(|c| if named { sh.column_title(c) } else { sh.value(CellCoord::new(r.r0, c)).display() }).collect()
+    }
+
+    /// Creates a live pivot table of the current region with the fields named in `plan` on a new
+    /// sheet; returns the sheet's name.
+    pub fn pivot_plan(&mut self, plan: PivotPlan) -> Result<String, String> {
+        let r = self.current_region();
+        let p = self.wb.plan_pivot(&self.sheet_name(), Area::new(CellCoord::new(r.r0, r.c0), CellCoord::new(r.r1, r.c1)), plan)?;
+        if p.is_plain() {
+            return self.pivot(p.group_col, p.value_col, p.op);
+        }
+        let name = self.free_name("Pivot");
+        self.change_layout(&format!("Pivot table {name}"), |wb| {
+            wb.create_pivot(&name, p)?;
+            let sh = wb.sheet_mut(&name).ok_or("pivot sheet missing")?;
+            let width = sh.used_size().1;
+            sh.column_mut(0).width_px = 160;
+            (1..width).for_each(|c| sh.column_mut(c).width_px = 110);
             Ok(())
         })?;
         if let Some(i) = self.wb.sheet_index(&name) {
@@ -2108,7 +2183,7 @@ impl View {
             n += 1;
         }
         copy.name = format!("{base} ({n})");
-        copy.extras.retain(|(k, _)| k != "pivots" && k != "sql_binding");
+        copy.extras.retain(|(k, _)| k != "pivots" && k != "pivot_tables" && k != "sql_binding");
         let at = self.sheet + 1;
         let mut name = String::new();
         self.change_layout("Duplicate sheet", |wb| {
@@ -2881,9 +2956,11 @@ mod tests {
             grid: true,
             labels: true,
             switch_rc: false,
+            axis_titles: ("Month".into(), String::new()),
         };
         v.edit_chart(i, e).unwrap();
         let c = &v.look().charts[i];
+        assert_eq!((c.x_title.as_str(), c.y_title.as_str()), ("Month", ""));
         assert_eq!((c.title.as_str(), c.kind, c.width, c.labels, c.legend), ("Totals", ChartKind::Line, 640, true, false));
         assert_eq!(c.series_names, vec!["Amount"]);
         assert_eq!(v.undo().unwrap().as_deref(), Some("Edit chart"));
@@ -3022,6 +3099,26 @@ mod tests {
         assert_eq!(v.hit(5.0, 49.0, 500.0, 300.0), Some(at("A1")));
         v.undo().unwrap();
         assert!(!v.row_hidden(1));
+    }
+
+    #[test]
+    fn hiding_and_showing_sheets() {
+        let mut v = view();
+        assert!(v.hide_sheet(true).is_err(), "the last visible sheet stays");
+        v.add_sheet().unwrap();
+        v.select_sheet(1);
+        v.hide_sheet(true).unwrap();
+        assert_eq!((v.sheet, v.shown_sheets()), (0, vec![0]));
+        v.undo().unwrap();
+        assert_eq!(v.shown_sheets(), [0, 1]);
+        v.redo().unwrap();
+        // a jump to a hidden sheet shows its tab while it is open
+        v.select_sheet(1);
+        assert_eq!(v.shown_sheets(), [0, 1]);
+        v.select_sheet(0);
+        assert_eq!(v.show_all_sheets().unwrap(), 1);
+        assert_eq!(v.shown_sheets(), [0, 1]);
+        assert_eq!(v.show_all_sheets().unwrap(), 0);
     }
 
     #[test]
@@ -3203,6 +3300,14 @@ mod tests {
         t.set_cursor(at("B2"), false);
         t.set_input(at("B2"), "100").unwrap();
         assert_eq!(t.refresh_pivots().unwrap(), 1);
+        t.select_sheet(0);
+        assert_eq!(t.region_titles().len(), t.current_region().c1 as usize + 1);
+        let title = t.region_titles()[0].clone();
+        let plan = PivotPlan { rows: &title, values: "B, 평균:B", filters: "", ..Default::default() };
+        let many = t.pivot_plan(plan).unwrap();
+        assert_eq!((t.sheet_name(), t.sheet().value(at("C1")).display().starts_with("평균: ")), (many, true));
+        assert!(t.sheet().look.style(at("A1")).unwrap().bold);
+        assert!(t.pivot_plan(PivotPlan { rows: "없는 열", values: "B", ..Default::default() }).is_err());
         let pi = t.wb.sheet_index(&p).unwrap();
         t.select_sheet(pi);
         assert_ne!(t.input(at("B5")), "23", "refresh reads the new source");

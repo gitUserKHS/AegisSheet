@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -311,6 +312,21 @@ impl Gfx {
 
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, width: f32) {
         unsafe { self.rt().DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, self.brush(rgb, 1.0), width, None) };
+    }
+
+    /// One centred line of text that reads upwards inside a box.
+    pub fn text_up(&self, s: &str, [x0, y0, x1, y1]: [f32; 4], rgb: u32) {
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (half_w, half_h) = ((y1 - y0) / 2.0, (x1 - x0) / 2.0);
+        let turn = Matrix3x2 { M11: 0.0, M12: -1.0, M21: 1.0, M22: 0.0, M31: cx - cy, M32: cx + cy };
+        let mut before = Matrix3x2::default();
+        unsafe {
+            self.rt().GetTransform(&mut before);
+            // what is drawn is turned first and then placed as everything else is
+            self.rt().SetTransform(&(turn * before));
+        }
+        self.text(s, Font::UiCenter, cx - half_w, cy - half_h, cx + half_w, cy + half_h, rgb);
+        unsafe { self.rt().SetTransform(&before) };
     }
 
     /// Text inside a box, clipped to it.

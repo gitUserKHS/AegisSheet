@@ -1,6 +1,7 @@
 //! Package manager (`pkg`), relational database (`db`) and BI dashboard (`bi`) CLI commands.
 
 use crate::{column_arg, load_any, render_grid, Fail, Opts};
+use aegis_core::history::CLI_AUTHOR;
 use aegis_core::present::ChartKind;
 use aegis_core::value::{parse_input, Value};
 use aegis_core::Workbook;
@@ -182,7 +183,10 @@ pub fn db(o: &Opts) -> Result<String, Fail> {
             if imported.changes.new_sheets.is_empty() {
                 return Err(Fail::from("the database holds no tables"));
             }
+            let before = wb.clone();
             imported.apply(&mut wb)?;
+            let file = Path::new(source).file_name().map_or(source.into(), |n| n.to_string_lossy());
+            wb.record_since(&before, CLI_AUTHOR, &format!("Import {file}: {}", imported.summary()), "aegis db import");
             aegis::save(&wb, &ks, Path::new(target), version)?;
             let mut out = format!("imported {}; saved {target}\n", imported.summary());
             notes(&mut out, &imported.notes);
@@ -205,7 +209,9 @@ pub fn db(o: &Opts) -> Result<String, Fail> {
             let mut ks = KeyStore::new();
             let (mut wb, ver) = load_aegis(path, &mut ks)?;
             let changes = aegis_db::make_table(&wb, sql, &parameters(o)?)?;
+            let before = wb.clone();
             changes.apply(&mut wb)?;
+            wb.record_since(&before, CLI_AUTHOR, &format!("Make table: {}", crate::script_cmd::describe(&changes)), sql.trim());
             let saved = save_back(&wb, &ks, path, ver, o)?;
             Ok(format!("made {}; saved {saved}\n", crate::script_cmd::describe(&changes)))
         }
@@ -216,7 +222,10 @@ pub fn db(o: &Opts) -> Result<String, Fail> {
             let mut ks = KeyStore::new();
             let (mut wb, ver) = load_aegis(path, &mut ks)?;
             let changes = aegis_db::grouped_report(&wb, source, group, &totals, o.get("out-sheet").unwrap_or("Report"))?;
+            let before = wb.clone();
             changes.apply(&mut wb)?;
+            let how = format!("records of {source} grouped by {group}");
+            wb.record_since(&before, CLI_AUTHOR, &format!("Group report: {}", crate::script_cmd::describe(&changes)), &how);
             let saved = save_back(&wb, &ks, path, ver, o)?;
             Ok(format!("report: {}; saved {saved}\n", crate::script_cmd::describe(&changes)))
         }
@@ -260,11 +269,13 @@ pub fn db(o: &Opts) -> Result<String, Fail> {
             let sql = arg(o, 3, "\"INSERT|UPDATE|DELETE ...\"")?;
             let mut ks = KeyStore::new();
             let (mut wb, ver) = load_aegis(path, &mut ks)?;
-            let outcome = aegis_db::stage_sql_write_with(&mut wb, sql, &parameters(o)?, "cli")?;
+            let outcome = aegis_db::stage_sql_write_with(&mut wb, sql, &parameters(o)?, CLI_AUTHOR)?;
             let saved = save_back(&wb, &ks, path, ver, o)?;
+            let name = &outcome.branch_name;
             Ok(format!(
-                "staged DB write onto draft branch '{}' ({} row(s), {} cell(s)); saved {saved}\n  {}\n",
-                outcome.branch_name, outcome.affected_rows, outcome.staged_cells, outcome.summary
+                "staged DB write onto draft branch '{name}' ({} row(s), {} cell(s)); saved {saved}\n  {}\n  \
+                 aegis draft {saved} show {name}\n  aegis draft {saved} approve {name}\n",
+                outcome.affected_rows, outcome.staged_cells, outcome.summary
             ))
         }
         "report" => {
@@ -274,7 +285,9 @@ pub fn db(o: &Opts) -> Result<String, Fail> {
             let out_sheet = o.get("out-sheet").unwrap_or("DBReport");
             let mut ks = KeyStore::new();
             let (mut wb, ver) = load_aegis(path, &mut ks)?;
+            let before = wb.clone();
             let msg = aegis_db::create_report(&mut wb, sheet, group_col, value_col, out_sheet, ChartKind::Column)?;
+            wb.record_since(&before, CLI_AUTHOR, &format!("Report: {msg}"), &format!("aegis db report over {sheet}"));
             let saved = save_back(&wb, &ks, path, ver, o)?;
             Ok(format!("{msg}; saved {saved}\n"))
         }
