@@ -30,8 +30,8 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 5. **Excel(`.xlsx`/`.xlsm`) 내보내기 옵션**: 패키지 수식이 포함된 문서를 Excel로 저장할 때 다음 세 가지 중 선택할 수 있습니다(CLI: `aegis convert --package-formulas keep|notes|sheet`).
    - `notes`: 계산된 값을 내보내고 수식 원문은 셀 메모에 보존 (권장)
    - `sheet`: 계산된 값을 내보내고 수식 원문은 숨은 시트 `_AegisFormulas`에 보존
-   - `keep`: 수식과 캐시 값을 그대로 유지. 이때 파일을 열자마자 전부 다시 계산하라는 표시(`fullCalcOnLoad`)를 쓰지 않으므로 저장된 값이 보이지만, Excel이 그 셀을 다시 계산하면 `#NAME?`이 됩니다. CLI는 그런 수식이 몇 개인지 알려 줍니다.
-   - `CONVERT_FX`, `CONVERT_UNIT`, `STRIP_UNIT`, `UNIT`과 WASM 사용자 함수처럼 Excel에 없는 코어 함수도 같은 방식으로 다룹니다.
+   - `keep`: 수식과 캐시 값을 그대로 유지. 이때 파일을 열자마자 전부 다시 계산하라는 표시(`fullCalcOnLoad`)를 쓰지 않고 `fileVersion`을 넣으므로 저장된 값이 보이지만(Excel 2016에서 확인), Excel이 그 셀을 다시 계산하면 `#NAME?`이 됩니다. CLI는 그런 수식이 몇 개인지 알려 줍니다.
+   - `CONVERT_FX`, `CONVERT_UNIT`, `STRIP_UNIT`, `UNIT`과 WASM 사용자 함수처럼 Excel에 없는 코어 함수도 같은 방식으로 다룹니다. 반대로 `MMULT`, `MDETERM`, `MINVERSE`, `MUNIT`은 Excel에도 있으므로 항상 수식으로 내보냅니다.
 
 ---
 
@@ -63,17 +63,17 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
 시트를 표로 지정하면 Access처럼 관계·쿼리·폼·보고서를 쓸 수 있습니다. SQL은 내장 SQLite 엔진이 실행합니다.
 
 - **파일 가져오기·내보내기**: Access(`.accdb`/`.mdb`, 암호 파일 포함)와 SQLite 파일의 표·열 형식·기본 키·관계·저장 쿼리를 가져옵니다. SQLite 파일로 내보낼 수 있습니다. 원본 데이터베이스 파일은 바꾸지 않습니다. `.accdb` 쓰기는 지원하지 않습니다(`.xlsx`로 저장하면 Access에서 가져올 수 있습니다).
-- **스키마 & 무결성**: 열 형식·`NOT NULL`·`UNIQUE`·복합 `PRIMARY KEY`·복합 `FOREIGN KEY`(`ON DELETE`/`ON UPDATE` 제한·연쇄·NULL)를 검사합니다(`Workbook.extensions["db"]`).
+- **스키마 & 무결성**: 열 형식·`NOT NULL`·`UNIQUE`·복합 `PRIMARY KEY`·복합 `FOREIGN KEY`(`ON DELETE`/`ON UPDATE` 제한·연쇄·NULL)를 검사합니다(`Workbook.extensions["db"]`). Access 파일의 **필수** 속성은 `NOT NULL`로, 단순한 기본값은 열 기본값으로 가져오고, 옮기지 못한 기본값이나 규칙은 가져올 때 알려 줍니다.
 - **조회 쿼리**: 조인·하위 쿼리·그룹·창 함수를 포함한 `SELECT`, 저장 쿼리, `:이름` 또는 `PARAMETERS` 매개 변수 쿼리, `TRANSFORM … PIVOT` 크로스탭. `SUM`/`AVG`는 10진수로 정확히 더합니다.
 - SQLite의 실수 범위에서 원래 자릿수를 보존할 수 없는 `Decimal128` 값은 조회 엔진이 별도로 보존합니다. 집계 안의 산술식이나 `CAST(... AS REAL)`은 SQLite의 정밀도를 따릅니다.
-- **Access SQL 호환**: `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
+- **Access SQL 호환**: Access가 저장 쿼리에 쓰는 `[SELECT …]. AS x` 하위 쿼리, `TOP n`, `#2026-01-31#` 날짜, `&` 문자열 연결, `LIKE '*?'`, `Nz` `Left` `Right` `Mid` `Len` `UCase` `LCase` `Format` `IsNull` `Int` `Now()` `Date()` `First` `Last` `StDev` `Var` 등.
   - 연산자: `/`는 항상 소수로 나눕니다(`7/2` = 3.5). 몫은 `\`, 나머지는 `Mod`, 거듭제곱은 `^`입니다.
   - `TOP n`과 `TOP n PERCENT`(행 수는 올림)가 됩니다. `WHERE n IN (SELECT TOP 50 PERCENT n FROM 표 AS b WHERE b.그룹=a.그룹 ORDER BY n)`처럼 그룹마다 고를 수도 있습니다. Access와 달리 마지막 순위가 같은 행을 더 붙이지는 않습니다.
   - 날짜: `[끝] - [시작]`은 날짜 수, `날짜 + 30`은 30일 뒤입니다. `DateDiff` `DateAdd` `DatePart` `DateSerial` `Weekday` `WeekdayName` `MonthName` `Hour` `Minute` `Second` `CDate` `IsDate`를 씁니다.
   - 글자·값: `InStr` `InStrRev` `StrReverse` `StrConv` `StrComp` `String` `Chr` `Asc` `Fix` `Sgn` `Log`(자연로그) `Exp` `CBool` `CCur` `Choose` `Switch` `IIf`. `Format`은 셀 서식과 같은 형식과 `Percent`, `Short Date` 같은 이름을 받습니다.
   - `LIKE`의 `#`(숫자 한 자)와 `[a-c]`, `[!a]`도 됩니다. `Round`는 Excel처럼 0.5를 올립니다(Access는 짝수 쪽으로 맞춥니다).
 - 문자열을 연결하기 전에 산술식을 계산합니다. `1 + 2 & '원'`은 `3원`입니다. `&` 양쪽이 모두 NULL이면 NULL을 반환하고 한쪽만 NULL이면 빈 문자열로 처리합니다.
-- **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
+- **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다(화면의 AI 초안 검토 또는 `aegis draft`). 가져오기와 승인은 감사 기록에 남습니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
 - **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산), 피벗 + 차트 보고서.
 - **함수**: `DB.LOOKUP` `DB.COUNT` `DB.SUM` `DB.EXISTS` `DB.UNIQUE_CHECK`, `DB.SQL(쿼리, 범위1, ...)`(범위는 `t1`, `t2`, … 표, 첫 범위는 `t`), `DB.CROSSTAB(범위, 행필드, 열필드, 값필드, [집계])`. 범위의 첫 행이 제목입니다. CSV처럼 제목이 열 이름에만 있는 시트의 범위는 열 이름을 제목으로 쓰고 첫 행부터 데이터로 읽습니다(`STATA.RUN`도 같습니다).
 - **메뉴**: 데이터 → 관계형 데이터베이스 (DB). `.accdb`/`.mdb`/`.sqlite` 파일은 **열기**로도 새 통합 문서가 됩니다.
@@ -85,6 +85,8 @@ aegis db import shop.aegis shop.accdb               (암호는 AEGIS_DB_PASSWORD
 aegis db tables shop.aegis
 aegis db query shop.aegis "SELECT TOP 5 * FROM Orders WHERE amount > :min" --param min=1000
 aegis db write shop.aegis "UPDATE Orders SET amount = amount * 2 WHERE id = 1"
+aegis draft shop.aegis                              (대기 중인 초안 목록)
+aegis draft shop.aegis approve draft/db-... --reviewer 김검토
 aegis db make-table shop.aegis "SELECT region, SUM(amount) AS total INTO ByRegion FROM Orders GROUP BY region"
 aegis db group-report shop.aegis --source Orders --group region --total amount --out-sheet Report
 aegis db export shop.aegis shop.sqlite
@@ -107,18 +109,22 @@ aegis db check shop.aegis
 
 | 분류 | 명령 |
 |---|---|
-| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `set obs/seed` `input … end` `xtile` |
-| 기술통계·검정 | `summarize` `tabulate` `tabstat` `correlate` `pwcorr` `ttest` `oneway` `ranksum` `kwallis` `signrank` `ci` `dfuller` `return list` |
-| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `areg` `xtset`+`xtreg fe/re` `tsset` `arima` |
-| 추정 후 | `predict` `test` `lincom` `margins, dydx()` `estat vif/hettest/ic` `estimates store/table` |
-| 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]`, 날짜 상수 `td(01jan2024)` `tm(2024m3)` `tq(2024q1)` |
-| 그림 | `histogram` `scatter` `line` `twoway` `graph bar` → 시트 차트 |
+| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `isid` `levelsof` `misstable summarize` `contract` `cumul` `winsor2` `tempvar` `set obs/seed` `input … end` `xtile` |
+| 기술통계·검정 | `summarize` `centile` `tabulate`(`chi2` `exact`) `table` `tabstat` `xtsum` `correlate` `pwcorr` `ttest`(`unpaired` `unequal`) `sdtest` `prtest` `oneway` `ranksum` `kwallis` `signrank` `sktest` `swilk` `ci` `dfuller` `return list` |
+| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `nbreg` `glm`(분포·연결 함수) `tobit` `qreg` `rreg` `areg` `xtset`+`xtreg fe/re` `mixed`(임의 절편·기울기) `sureg` `prais` `tsset` `newey` `arima` `pca` `stepwise` |
+| 반복 추정 | `bootstrap` `jackknife` `permute` `simulate` `statsby` 접두 명령, `bsqreg` |
+| 추정 후 | `predict`(`xb` `residuals` `rstandard` `rstudent` `leverage` `cooksd` `dfits` 등) `test` `lincom` `margins`(그룹 평균 예측, `dydx()`) `hausman` `estat vif/hettest/ic/ovtest/classification` `lroc` `roctab` `estimates store/table` `eststo` `esttab`(화면 표) `outreg2`(시트로 저장) |
+| 행렬 | `matrix A = (1,2\3,4)`, `'` `*` `#` `inv()` `det()` `trace()` `diag()` `cholesky()` 등, `matrix list/rownames/colnames`, `matrix accum`, `symeigen` `svd`, `e(b)` `e(V)` `r(table)`, `mkmat` `svmat` |
+| 프로그램 | `program define … end`(`rclass` `eclass`), `args` `syntax` `marksample` `tokenize` `gettoken` `confirm` `return`/`ereturn`, `postfile`/`post`, `while` `continue` `exit` |
+| 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]`, 날짜 상수 `td(01jan2024)` `tm(2024m3)` `tq(2024q1)`, 날짜 함수 `date` `mdy` `mofd` `qofd` `dofm` `ym` `clock` 등과 `%td` `%tm` `%tq` `%tdCCYY-NN-DD` 서식 |
+| 그림 | `histogram` `scatter` `line` `connected` `tsline` `kdensity` `lowess` `lfit` `qfit` `graph bar`, 겹쳐 그리기 `twoway (scatter y x) (lfit y x)`와 `\|\|`, `title()` `xtitle()` `ytitle()` `mcolor()` `lcolor()` → 시트 차트 |
 
+- **`import delimited`**: `delimiters()` `varnames()` `rowrange()` `colrange()` `stringcols()` `numericcols()` `case()`를 받습니다. Stata처럼 CSV의 날짜는 글자로 읽으므로 `generate d = date(날짜, "YMD")`로 바꿉니다. 시트에서 읽는 날짜는 날짜입니다.
 - **명령 창**: 데이터 → Stata 명령 창. 첫 명령은 지금 보는 시트를 읽습니다. 데이터는 메모리에 남으므로 시트를 고친 뒤에는 `use 시트이름, clear`로 다시 읽습니다. `save 시트이름, replace`로 시트에 다시 씁니다.
 - **함수**: `=STATA.RUN(A1:C20, "regress y x1 x2")` — 첫 행이 변수 이름인 범위에 명령을 실행해 결과 표를 돌려줍니다.
 - **CLI**: `aegis stata analysis.do --book data.xlsx [--sheet 이름] [--output 결과.aegis]`. `.dta`·`.csv` 읽기·쓰기는 CLI에서 do 파일이 있는 폴더 안에서만 됩니다.
 
-**하지 않는 것**: Mata, ado 패키지 설치, 설문 가중치(`svy`), 그래프의 세부 옵션. 결과 수치는 Stata와 같은 공식을 쓰지만 Stata로 대조 검증한 것은 아닙니다.
+**하지 않는 것**: Mata, ado 패키지 설치, 가중치(`[aw=]` 등)와 설문 분석(`svy`), `mixed`의 교차 임의 효과, `nbreg`의 `dispersion(constant)`, `graph combine`·`graph export`와 그래프의 세부 옵션(겹쳐 그린 막대는 테두리만 나옵니다). 결과 수치는 Stata와 같은 공식을 씁니다. Stata 프로그램으로 직접 대조하지는 않았고, 공개 자료(Grunfeld)의 Stata 공식 출력(`xtreg` `hausman`)과 scipy·numpy 계산값으로 확인합니다.
 
 ### 3.6 행렬 언어 — MATLAB 방식 (`aegis-matlab`, 함수 1개 + 명령 창)
 
@@ -128,17 +134,24 @@ MATLAB 문법 스크립트를 실행합니다. MATLAB 프로그램은 필요 없
 
 | 분류 | 내용 |
 |---|---|
-| 문법 | 행렬 `[ ]`, `:` 범위, 색인·`end`·논리 색인·삭제, 요소별 연산, `if`/`for`/`while`/`switch`/`try`, 사용자 `function`, 익명 함수, 셀 배열, 구조체, 복소수 |
+| 문법 | 행렬 `[ ]`, `:` 범위, 색인·`end`·논리 색인·삭제, 요소별 연산, `if`/`for`/`while`/`switch`/`try`, 사용자 `function`, 익명 함수, 셀 배열, 구조체와 구조체 배열(`s(2).a = 5`, `[s.a]`), `containers.Map`, 3차원 이상 배열(`A(:,:,2)`), 표(`table`), 복소수 |
 | 수학 | `\` `inv` `det` `eig` `svd` `qr` `lu` `chol` `expm`, 통계, `polyfit`/`polyval`/`roots`, `interp1`/`spline`, `trapz`/`integral`, `histc`, `magic`, `null`, 비트 연산(`bitand` 등), 분포 함수(`normcdf` `tcdf` `chi2cdf` `fcdf` `binocdf` `poisscdf`와 역함수·밀도), `fzero` `fminsearch` `fminbnd` `ode45`, `fft`/`ifft` |
-| 문자열 | `sprintf` `fprintf` `disp` `num2str` `strsplit` `strjoin` `regexp` `regexprep` |
+| 회귀·최적화 | `regress`(신뢰 구간·이상치 구간·R²·F·p) `fitlm` `linprog` `quadprog` `lsqnonneg` `fsolve` |
+| 재무 | `irr` `xirr` `pvvar` `fvvar` `pvfix` `fvfix` `payper` `amortize` `blsprice` |
+| 다차원·모음 | `cat` `permute` `squeeze` `reshape` `repmat` `pagemtimes` `ndgrid`, 차원을 지정한 집계(`sum(A,3)`, `mean(A,[1 2])`), `keys` `values` `isKey` `remove`, `struct2cell` `cell2struct` `orderfields` `arrayfun` `cellfun` |
+| 표·묶음 | 색인 `T(1:3,:)` `T{:,'이름'}` `T(T.나이>30,:)`, 행·열 추가와 삭제, `T.Properties.VariableNames`, `table` `array2table` `table2array` `struct2table` `cell2table` `sortrows` `head` `innerjoin` `outerjoin` `varfun` `height` `width` `groupsummary` `findgroups` `splitapply` `join` `accumarray` `ismember` `unique` `fillmissing` `rmmissing` |
+| 문자열 | `"큰따옴표"`는 문자열 배열, `'작은따옴표'`는 문자 배열. `+`로 잇기, `strlength` `split` `replace` `erase` `extractBefore` `extractAfter` `pad`, `sprintf` `fprintf` `disp` `num2str` `strsplit` `strjoin` `regexp` `regexprep` |
+| 날짜 | `datetime`(`'InputFormat'` `'ConvertFrom'`) `days` `hours` `minutes` `calmonths` `calyears` `dateshift` `datenum` `datestr` `year` `month` `weekday` `eomday`, 날짜끼리 빼기와 `시작:calmonths(1):끝` |
 | 통합 문서 | `readmatrix` `readcell` `readtable`, `writematrix` `writecell` `writetable` (`'Sheet1!A1:C9'`) |
-| 그림 | `plot` `scatter` `bar` `histogram` `title` `xlabel` `ylabel` `legend` → 시트 차트(분산형 포함) |
+| 그림 | `plot`(`'r--o'` 같은 선·표식·색 지정, 점선은 실선으로 나옵니다) `scatter` `stairs` `bar` `histogram` `title` `xlabel` `ylabel` `legend` → 시트 차트(분산형, 축 제목 포함) |
 
 - **명령 창**: 데이터 → MATLAB 명령 창. 변수와 함수는 다음 실행에도 남습니다.
 - **함수**: `=MATLAB.EVAL("x \ y", A1:B2, C1:C2)` — 인수는 `x1`, `x2`, …(처음 셋은 `x`, `y`, `z`)로 받고 마지막 값을 돌려줍니다.
 - **CLI**: `aegis matlab script.m --book data.xlsx [--output 결과.aegis]` 또는 `--code "..."`. `.mat`(v5)·`.csv` 읽기·쓰기는 CLI에서 스크립트 폴더 안에서만 됩니다.
 
-**하지 않는 것**: 툴박스, Simulink, `classdef`, MEX, 3차원 이상 배열, 정수형 연산 규칙. `ode23`·`ode113`은 `ode45`와 같은 풀이를, `ode15s`·`ode23s`는 음해법을 씁니다.
+- **저장**: `.mat`에는 3차원 이상 배열과 구조체 배열도 저장합니다. 표는 구조체로 저장하고 `containers.Map`은 저장하지 않습니다. 시트에는 `A(:,:,1)`처럼 한 장씩 씁니다.
+
+**하지 않는 것**: 툴박스(위에 적은 함수는 됩니다), Simulink, `classdef`, MEX, 행 이름이 있는 표, `dictionary`, 정수형 연산 규칙. `ode23`·`ode113`은 `ode45`와 같은 풀이를, `ode15s`·`ode23s`는 음해법을 씁니다.
 
 ### 3.7 스크립트와 쿼리의 안전 규칙
 

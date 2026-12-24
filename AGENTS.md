@@ -19,7 +19,7 @@ code, comments and these agent docs are English.
 | Crate | Role | Start reading at |
 |---|---|---|
 | `aegis-stem` | numerical engine: expression parser, ODE/PDE, linear algebra, Monte Carlo, optimization, LP, FEM, statistics | `lib.rs`, `expr.rs` |
-| `aegis-core` | std-only workbook model, `FunctionRegistry`/`FunctionProvider`, formula parser/evaluator, ~385 Excel functions, SQL, history, lineage, tidy data, WASM sandbox, shared JSON-RPC framing | `workbook.rs`, `formula/registry.rs`, `packages.rs` |
+| `aegis-core` | std-only workbook model, `FunctionRegistry`/`FunctionProvider`, formula parser/evaluator, ~440 Excel functions, SQL, history, lineage, tidy data, WASM sandbox, shared JSON-RPC framing | `workbook.rs`, `formula/registry.rs`, `packages.rs` |
 | `aegis-stem-fns` | built-in STEM `FunctionProvider` (62 functions + examples + STEM template), bridging `aegis-core` and `aegis-stem` | `lib.rs`, `bridge.rs` |
 | `aegis-econ` | built-in Economics `FunctionProvider` (11 `ECON.*` functions: ARIMA, ADF/KPSS, HC/cluster OLS, 1/2-way FE panel, HP filter, lag/diff/ACF/PACF) | `lib.rs`, `engine.rs` |
 | `aegis-db` | built-in database package (Access-style): in-memory SQLite engine (`engine.rs`), Access SQL translation (`compat.rs`), `.accdb/.mdb` and SQLite import/export, PK/FK schema in `Workbook.extensions["db"]`, draft-staged writes, forms and reports, 7 `DB.*` functions | `lib.rs`, `query.rs`, `write.rs` |

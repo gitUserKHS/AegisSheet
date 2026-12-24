@@ -78,21 +78,22 @@
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y`로 편집, 서식, 정렬, 행·열·시트 편집, 피벗, 가져오기, BI·DB 지정과 해제를 되돌리거나 다시 실행합니다. 암호화·키 잠금 뒤에는 평문이 남지 않도록 되돌리기 기록을 비웁니다. |
 | 자동 저장 | 저장하지 않은 문서를 5분마다 복구용으로 저장하고, 비정상 종료 뒤 다음 실행에서 복구를 묻습니다. |
 
-### 지원 함수 (스프레드시트 함수 386개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
+### 지원 함수 (스프레드시트 함수 443개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
 
 - **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, VSTACK/HSTACK, TAKE/DROP, WRAPROWS/WRAPCOLS, EXPAND, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
 - **집계**: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, PRODUCT, MEDIAN, SUMPRODUCT, LARGE, SMALL, STDEV(.S/.P), VAR(.S/.P)
 - **조건부**: SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS, MINIFS — `">=2000"`, `"<>서울"`, `"*과일*"` 같은 조건과 와일드카드 지원
-- **찾기/참조**: VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, XMATCH, LOOKUP, OFFSET, INDIRECT, ADDRESS, ROW(S), COLUMN(S), CHOOSE, FORMULATEXT, HYPERLINK. `A1:INDEX(A:A,5)`처럼 계산으로 정한 범위도 됩니다
+- **찾기/참조**: VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, XMATCH, LOOKUP, OFFSET, INDIRECT, ADDRESS, ROW(S), COLUMN(S), CHOOSE, FORMULATEXT, HYPERLINK, GETPIVOTDATA. `A1:INDEX(A:A,5)`처럼 계산으로 정한 범위도 됩니다
 - **논리/정보**: IF, IFS, IFERROR, IFNA, SWITCH, AND, OR, NOT, XOR, ISBLANK, ISNUMBER, ISTEXT, ISERROR, ISNA
 - **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, NUMBERVALUE, TEXTSPLIT, TEXTBEFORE, TEXTAFTER, CLEAN, FIXED, DOLLAR, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
 - **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI, FACT, COMBIN, GCD, LCM, SUMX2MY2, SERIESSUM, 비트 연산(BITAND …), 진법 변환(DEC2BIN, BASE …)
 - **통계 분포·검정**: NORM, T, CHISQ, F, BINOM, POISSON, GAMMA, BETA, LOGNORM, WEIBULL 등의 `.DIST`/`.INV`, T.TEST, F.TEST, CHISQ.TEST, Z.TEST, LINEST, LOGEST, TREND, GROWTH, FREQUENCY, PERCENTRANK, TRIMMEAN, SKEW.P, 글자를 0으로 세는 STDEVA·VARA 계열
 - **여러 범위 묶음**: `=SUM((A1:A4,D1:D4))`, `=LARGE((A1:A4,D1:D4),2)`, `=INDEX((A1:B4,D1:E4),1,2,2)`, AREAS — `=A1:A4,D1:D4`처럼 정의한 이름과 `=LET(r,(A1:A4,D1:D4),SUM(r))`, LAMBDA 인수도 됩니다
-- **날짜·시간**: TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS(.INTL), WORKDAY(.INTL), WEEKNUM, ISOWEEKNUM, YEARFRAC, DAYS360. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)
+- **날짜·시간**: TODAY, NOW(이 컴퓨터의 현지 시각), DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS(.INTL), WORKDAY(.INTL), WEEKNUM, ISOWEEKNUM, YEARFRAC, DAYS360. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)
 - **필터 연동 집계**: SUBTOTAL(1–11, 101–111), AGGREGATE(1–19, 옵션 0–7) — 필터로 숨긴 행, 직접 숨긴 행, 중첩 부분합, 오류 값을 골라서 제외. 그 밖에 MODE(.SNGL), PERCENTILE(.INC/.EXC), QUARTILE(.INC/.EXC)
-- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR, MIRR, SLN, SYD, DB, DDB, EFFECT, NOMINAL, CUMIPMT, CUMPRINC (Excel과 같은 배정밀도)
+- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR, MIRR, SLN, SYD, DB, DDB, VDB, AMORLINC, AMORDEGRC, EFFECT, NOMINAL, CUMIPMT, CUMPRINC, 채권(PRICE, YIELD, DURATION, MDURATION, ACCRINT, DISC, COUPNUM 등 COUP 계열, TBILL 계열) (Excel과 같은 배정밀도, Excel 2016이 직접 계산한 값과 대조)
+- **조건 표 집계와 한글 금액**: DSUM, DAVERAGE, DCOUNT, DGET 등 데이터베이스 함수 12개, `NUMBERSTRING(1234567,1)` = 일백이십삼만사천오백육십칠, `TEXT(A1,"[DBNum4]")`, 바이트로 세는 LEFTB·MIDB·LENB 계열
 - **이름과 함수 만들기**: LET(이름, 값, …, 계산), LAMBDA(매개변수, …, 계산) — `=LAMBDA(x, x*2)(5)`, `=LET(f, LAMBDA(x, x+1), f(f(1)))`. MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY와 함께 씁니다. **수식 → 이름 정의 / 이름 관리자**로 범위·상수·수식에 이름을 붙이고(`=SUM(매출)*세율`), `=LAMBDA(…)`로 정의하면 함수처럼 부릅니다(`=부가세(100)`)
 - **구조적 열 참조**: `=SUM(Sales[Revenue])`, 같은 시트에서 `=[@수량]*[@단가]`. 열 이름으로 찾으므로 열을 끼워 넣어도 깨지지 않고, 열 이름을 바꾸면 수식도 함께 바뀝니다. Excel로 내보낼 때는 `Sales!$C:$C`와 같은 행의 셀 주소로 바뀝니다
 - **연산자/참조**: `+ - * / ^ & %`, 비교 연산, `A1`, `$A$1`, `A1:C10`, `A:A`(열 전체), `1:3`(행 전체), `시트!A1`, `'시트 이름'!A1`, `#N/A` 같은 오류 값
@@ -121,11 +122,12 @@
 
 ### Excel 파일 호환 범위
 
-값·수식·날짜·열 너비·행 높이·숨긴 행/열·셀 서식(글꼴·색·테두리·숫자 형식·맞춤·줄 바꿈)·병합·링크·데이터 유효성 검사·자동 필터·틀 고정을 읽고 씁니다.
+값·수식·날짜·열 너비·행 높이·숨긴 행/열·숨긴 시트·셀 서식(글꼴·색·테두리·숫자 형식·맞춤·줄 바꿈)·병합·링크·데이터 유효성 검사·자동 필터·틀 고정을 읽고 씁니다.
 
-- **조건부 서식**: 비교·텍스트 포함·빈 셀·수식 규칙, 데이터 막대, 2·3색 눈금(3색은 50번째 백분위수가 중간점).
-- **메모와 차트**: 메모, 세로·가로·누적 막대·꺾은선·원형·도넛·영역 차트(제목·범례와 위치·눈금선·레이블·계열 이름·계열과 조각의 색, 떨어진 열, 다른 시트의 데이터). 파일에 값도 함께 써서 미리 보기에서도 그려집니다. 방사형처럼 지원하지 않는 차트는 가져올 때 알려 줍니다.
-- **피벗 테이블**: 워크시트 범위 하나, 그룹 열 하나, 값 열 하나로 합계·개수·평균. 피벗 정의와 캐시를 함께 쓰므로 Excel에서도 새로 고칠 수 있습니다. 암호화된 열과 그 열을 읽는 수식의 결과는 피벗 원본으로 내보내지 않습니다.
+- **조건부 서식**: 비교·텍스트 포함·빈 셀·수식 규칙, 데이터 막대, 2·3색 눈금(3색은 50번째 백분위수가 중간점), 아이콘 집합(화살표·신호등·깃발·별 등, 거꾸로·아이콘만 보기 포함).
+- **메모와 차트**: 메모, 세로·가로·누적 막대·꺾은선·원형·도넛·영역 차트(제목·축 제목·범례와 위치·눈금선·레이블·계열 이름·계열과 조각의 색·분산형의 선과 표식, 떨어진 열, 다른 시트의 데이터). 파일에 값도 함께 써서 미리 보기에서도 그려집니다. 방사형처럼 지원하지 않는 차트는 가져올 때 알려 줍니다.
+- **피벗 테이블**: 워크시트 범위 하나를 행·열·필터·값 필드 여러 개로 요약합니다(합계·개수·평균·최대·최소 등, 압축 또는 표 형식). `GETPIVOTDATA`로 그 값을 읽습니다. 피벗 정의와 캐시를 함께 쓰므로 Excel에서도 새로 고칠 수 있습니다. 암호화된 열과 그 열을 읽는 수식의 결과는 피벗 원본으로 내보내지 않습니다.
+- **시트 보호와 인쇄 설정**: 시트 보호(암호 해시 포함)·잠그지 않은 셀·수식 숨김, 용지·방향·여백·배율, 인쇄 영역·반복할 행/열·페이지 나누기, 머리글/바닥글, 탭 색, 눈금선 표시를 그대로 보존해 다시 내보냅니다. AegisSheet 안에서는 보호를 강제하지 않으며 인쇄 기능도 없습니다. 숨긴 시트는 화면에서도 숨고, 시트 탭을 오른쪽 클릭하면 **시트 숨기기 / 숨긴 시트 모두 표시**가 나옵니다.
 - **열 이름**: 이름이 있는 열은 첫 행에 머리글을 넣고 숨은 이름 `_AegisSchemaHeader`로 표시합니다. 다시 열면 머리글이 열 이름으로 돌아갑니다.
 - **VBA**: `.xlsm`의 VBA 프로젝트와 코드 이름을 `.xlsm`·`.aegis`에 보존합니다. VBA를 `.xlsx`로 저장하려고 하면 거부합니다(`.xlsm` 또는 `.aegis`로 저장). VBA 편집과 실행에는 데스크톱 Excel이 필요합니다: **데이터 → Excel에서 VBA 매크로 편집·실행 (복사본)**이 `.xlsm` 사본을 저장해 Excel로 엽니다. VBA 서명·ActiveX 컨트롤은 보존 범위 밖입니다.
 - 이 엔진이 계산하지 못하는 수식은 값으로 가져오고 개수를 알려 줍니다. `aegis convert --fail-on-formula-loss`는 이때 변환을 멈춥니다.
@@ -149,9 +151,12 @@ aegis_cli.exe convert data.xlsx data.aegis           # 형식 변환 (.aegis .xl
 aegis_cli.exe db import shop.aegis shop.accdb         # Access·SQLite 파일 가져오기
 aegis_cli.exe db query shop.aegis "SELECT TOP 5 * FROM Orders ORDER BY amount DESC"
 aegis_cli.exe db check db.aegis                      # DB 관계 무결성 검사 (write, make-table, group-report, export 지원)
+aegis_cli.exe db write shop.aegis "UPDATE Orders SET qty = 3 WHERE id = 1"   # 초안으로 저장
+aegis_cli.exe draft shop.aegis                       # 승인 대기 중인 초안 보기 (show, approve, reject)
 aegis_cli.exe stata analysis.do --book data.xlsx     # Stata 문법 do 파일 실행
 aegis_cli.exe matlab script.m --book data.xlsx       # MATLAB 문법 스크립트 실행
 aegis_cli.exe bi refresh bi.aegis --slicer region --select 서울
+aegis_cli.exe pivot sales.xlsx --sheet 매출 --by 지역,담당 --across 분기 --values sum:금액,average:수량   # 피벗 테이블 만들기
 aegis_cli.exe pkg list                               # 제3자 WASM/프로세스 패키지 관리 (install, keygen, trust)
 aegis_cli.exe pii data.aegis                         # 개인정보 열 찾기
 aegis_cli.exe validate-schema schema.json data.csv --output checked.aegis
@@ -160,7 +165,7 @@ aegis_cli.exe sql data.aegis "SELECT region, SUM(sales) FROM Sheet1 GROUP BY reg
 aegis_cli.exe bench                                  # 200만 행 벤치마크
 ```
 
-전체 명령은 `aegis_cli.exe help`로 봅니다: 수식·스크립트(`eval`, `book`, `template`, `functions`), 파일(`open`, `convert`, `import-jsonl`, `encrypt`, `decrypt`, `pii`, `audit`), 데이터 품질(`validate-schema` — 종료 코드 0 통과, 2 위반, 1 오류; `optimize`; `bench`), 버전과 분석(`branch`, `diff`, `merge`, `sql`, `tidy`, `brief`, `xray`, `wasm`). 암호는 명령줄 인자로 받지 않고 환경 변수 `AEGIS_PASSPHRASE`(또는 `--pass-env 이름`)로 받습니다.
+전체 명령은 `aegis_cli.exe help`로, 명령 하나의 사용법은 `aegis_cli.exe draft --help`처럼 봅니다: 수식·스크립트(`eval`, `book`, `template`, `functions`), 파일(`open`, `convert`, `import-jsonl`, `encrypt`, `decrypt`, `pii`, `audit`), 데이터 품질(`validate-schema` — 종료 코드 0 통과, 2 위반, 1 오류; `optimize`; `bench`), 버전과 분석(`branch`, `draft`, `diff`, `merge`, `sql`, `tidy`, `brief`, `xray`, `wasm`). 암호는 명령줄 인자로 받지 않고 환경 변수 `AEGIS_PASSPHRASE`(또는 `--pass-env 이름`)로 받습니다.
 
 ## AI(MCP) 연결
 
