@@ -37,6 +37,10 @@ pub trait Host {
     fn is_aggregate_cell(&self, _sheet: &str, _at: CellCoord) -> bool {
         false
     }
+    fn pivot_table(&self, _sheet: &str, _at: CellCoord) -> Option<crate::pivot::PivotTable> {
+        None
+    }
+    /// the filter hides the row, or with `_include_manual` a person did
     fn row_hidden(&self, _sheet: &str, _row: u64, _include_manual: bool) -> bool {
         false
     }
@@ -44,10 +48,10 @@ pub trait Host {
     fn name_formula(&self, _name: &str) -> Option<String> {
         None
     }
-    /// Current date-time (UTC by default; hosts may supply local time).
+    /// The current date and time where the person is, as in Excel (`TODAY` in Seoul must not be
+    /// yesterday until nine in the morning).
     fn now(&self) -> IsoDate {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        IsoDate::from_days_secs(secs.div_euclid(86_400), secs.rem_euclid(86_400))
+        crate::date::local_now()
     }
     /// A sandboxed WASM call: `module` is empty for a registered UDF (`=WASM.NAME(...)`).
     /// Hosts without a sandbox refuse it.
@@ -66,6 +70,10 @@ pub trait Host {
     /// The name of a column, or its letter.
     fn column_title(&self, _sheet: &str, col: u32) -> String {
         crate::value::col_name(col)
+    }
+    /// How a cell looks, for `CELL("format", A1)`: color, format, parentheses, prefix, protect, width.
+    fn cell_look(&self, _sheet: &str, _at: CellCoord, _what: &str) -> Option<Value> {
+        None
     }
     /// Whether `col` on `sheet` is an encrypted column (formula providers that scan sheets must refuse it).
     fn is_encrypted(&self, _sheet: &str, _col: u32) -> bool {

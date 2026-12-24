@@ -305,7 +305,7 @@ impl Parser<'_> {
                 self.expect(Tok::Op("="), "'='")?;
                 let value = self.expr()?;
                 let show = self.terminator()?;
-                Ok(Stmt::Assign { targets, value, show, line })
+                Ok(Stmt::Assign { targets, bracket: true, value, show, line })
             }
             _ => {
                 let expr = self.expr()?;
@@ -313,7 +313,7 @@ impl Parser<'_> {
                     let target = self.target(expr)?;
                     let value = self.expr()?;
                     let show = self.terminator()?;
-                    Ok(Stmt::Assign { targets: vec![target], value, show, line })
+                    Ok(Stmt::Assign { targets: vec![target], bracket: false, value, show, line })
                 } else {
                     let show = self.terminator()?;
                     Ok(Stmt::Expr { expr, show, line })
@@ -538,6 +538,7 @@ impl Parser<'_> {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Imag(v) => Ok(Expr::Imag(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::DStr(s) => Ok(Expr::DStr(s)),
             Tok::Ident(s) => Ok(Expr::Ident(s)),
             Tok::Keyword("end") if self.index_depth > 0 => Ok(Expr::End),
             Tok::LParen => {

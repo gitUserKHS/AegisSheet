@@ -3,11 +3,14 @@
 //!
 //! None of it changes values. It is stored in .aegis files under the same JSON keys the C++ app
 //! uses (`styles` or `style_table` + `style_runs`, `merges`, `row_heights`, `hidden_rows`,
-//! `hidden_cols`, `notes`, `links`, `cond_rules`, `validations`, `filter`, `charts`).
+//! `hidden_cols`, `notes`, `links`, `cond_rules`, `validations`, `filter`, `charts`), plus
+//! `icon_rules` and `page`.
 
 use crate::formula::functions::{format_pattern, Criterion};
 use crate::formula::rewrite::{shift_line, shift_span, Axis, LAST_COL, LAST_ROW};
+use crate::icons::{Icon, IconRule};
 use crate::json::Json;
+use crate::page::Page;
 use crate::value::{CellCoord, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -71,6 +74,12 @@ pub struct CellStyle {
     /// point size in tenths; 0 = grid default
     pub font_tenths: u16,
     pub wrap: bool,
+    /// steps the text stands in from its side of the cell
+    pub indent: u8,
+    /// may be changed while the sheet is protected in Excel
+    pub unlocked: bool,
+    /// Excel does not show the formula while the sheet is protected
+    pub hide_formula: bool,
 }
 
 impl CellStyle {
@@ -111,6 +120,15 @@ impl CellStyle {
         if self.wrap {
             o.set("wrap", Json::Bool(true));
         }
+        if self.indent != 0 {
+            o.set("indent", Json::Int(self.indent as i64));
+        }
+        if self.unlocked {
+            o.set("unlocked", Json::Bool(true));
+        }
+        if self.hide_formula {
+            o.set("hide_formula", Json::Bool(true));
+        }
         o
     }
 
@@ -137,6 +155,9 @@ impl CellStyle {
         st.align = HAlign::from_i64(o.get("al").and_then(Json::as_i64).unwrap_or(0));
         st.num_format = o.str_of("nf").unwrap_or_default().to_string();
         st.wrap = flag("wrap");
+        st.indent = o.get("indent").and_then(Json::as_i64).unwrap_or(0).clamp(0, 250) as u8;
+        st.unlocked = flag("unlocked");
+        st.hide_formula = flag("hide_formula");
         st
     }
 
@@ -302,6 +323,8 @@ pub enum CondKind {
     Formula = 1,
     DataBar = 2,
     ColorScale = 3,
+    /// an icon for each part of the values
+    Icons = 4,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -315,11 +338,25 @@ pub struct CondRule {
     pub mid_color: Option<u32>,
     /// where a data bar or colour scale starts, turns and ends
     pub ends: ScaleEnds,
+    pub icons: Option<IconRule>,
 }
 
 impl CondRule {
     pub fn highlight(area: Area, criterion: &str, style: CellStyle) -> CondRule {
-        CondRule { area, kind: CondKind::Highlight, criterion: criterion.to_string(), style, low_color: 0xFFFFFF, mid_color: None, ends: ScaleEnds::default() }
+        CondRule {
+            area,
+            kind: CondKind::Highlight,
+            criterion: criterion.to_string(),
+            style,
+            low_color: 0xFFFFFF,
+            mid_color: None,
+            ends: ScaleEnds::default(),
+            icons: None,
+        }
+    }
+
+    pub fn icons(area: Area, icons: IconRule) -> CondRule {
+        CondRule { kind: CondKind::Icons, icons: Some(icons), ..CondRule::highlight(area, "", CellStyle::default()) }
     }
 }
 
@@ -359,7 +396,7 @@ impl ScalePoint {
         }
     }
 
-    fn to_json(self) -> Json {
+    pub fn to_json(self) -> Json {
         let (kind, v) = match self {
             ScalePoint::Min => return Json::str("min"),
             ScalePoint::Max => return Json::str("max"),
@@ -370,7 +407,7 @@ impl ScalePoint {
         Json::Arr(vec![Json::str(kind), Json::Num(v)])
     }
 
-    fn from_json(j: &Json) -> Option<ScalePoint> {
+    pub fn from_json(j: &Json) -> Option<ScalePoint> {
         match j.as_str() {
             Some("min") => return Some(ScalePoint::Min),
             Some("max") => return Some(ScalePoint::Max),
@@ -386,6 +423,19 @@ impl ScalePoint {
         }
     }
 }
+
+/// What conditional formats add to a cell.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CondLook {
+    pub style: Option<CellStyle>,
+    pub bar: Option<DataBar>,
+    pub icon: Option<Icon>,
+    /// the value itself is not shown
+    pub no_text: bool,
+}
+
+/// The points of the scales and icon sets of a sheet, by rule: found once for a whole screen.
+pub type Extents = HashMap<usize, Vec<f64>>;
 
 /// Bar drawn in a cell by a data-bar rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -591,6 +641,24 @@ impl ChartKind {
     }
 }
 
+/// How one series of an XY chart is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    /// as the type of the chart says
+    #[default]
+    Usual = 0,
+    Points = 1,
+    Line = 2,
+    /// points joined by lines
+    Both = 3,
+}
+
+impl Mark {
+    pub fn from_i64(v: i64) -> Mark {
+        [Mark::Usual, Mark::Points, Mark::Line, Mark::Both].get(v.clamp(0, 3) as usize).copied().unwrap_or_default()
+    }
+}
+
 /// A chart drawn over the grid from a block of cells.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
@@ -617,6 +685,12 @@ pub struct Chart {
     pub colors: Vec<Option<u32>>,
     /// where Excel puts the legend (`b`, `t`, `l`, `r`, `tr`; empty = the usual place)
     pub legend_pos: String,
+    /// points or lines for each series of an XY chart
+    pub marks: Vec<Mark>,
+    /// title of the category (x) axis
+    pub x_title: String,
+    /// title of the value (y) axis
+    pub y_title: String,
 }
 
 impl Chart {
@@ -638,6 +712,19 @@ impl Chart {
             titles: None,
             colors: Vec::new(),
             legend_pos: String::new(),
+            marks: Vec::new(),
+            x_title: String::new(),
+            y_title: String::new(),
+        }
+    }
+
+    /// Whether series `i` of an XY chart shows (points, lines).
+    pub fn drawn(&self, i: usize) -> (bool, bool) {
+        match self.marks.get(i).copied().unwrap_or_default() {
+            Mark::Usual => (true, self.kind != ChartKind::Scatter),
+            Mark::Points => (true, false),
+            Mark::Line => (false, true),
+            Mark::Both => (true, true),
         }
     }
 
@@ -704,10 +791,12 @@ pub struct Look {
     pub validations: Vec<Validation>,
     pub filter: Option<AutoFilter>,
     pub charts: Vec<Chart>,
+    /// hidden tab, protection and page setup
+    pub page: Page,
 }
 
 /// Keys of a sheet's JSON object the presentation layer owns.
-pub const LOOK_KEYS: [&str; 13] = [
+pub const LOOK_KEYS: [&str; 15] = [
     "styles",
     "style_table",
     "style_runs",
@@ -718,9 +807,11 @@ pub const LOOK_KEYS: [&str; 13] = [
     "notes",
     "links",
     "cond_rules",
+    "icon_rules",
     "validations",
     "filter",
     "charts",
+    "page",
 ];
 
 /// Sheets with more styled cells than this are written as a style table plus runs.
@@ -760,6 +851,7 @@ impl Look {
             && self.validations.is_empty()
             && self.filter.is_none()
             && self.charts.is_empty()
+            && self.page.is_empty()
     }
 
     pub fn style(&self, at: CellCoord) -> Option<&CellStyle> {
@@ -816,7 +908,7 @@ impl Look {
         out
     }
 
-    /// The style conditional formats add to a cell (and a data bar), given the sheet's values.
+    /// What conditional formats add to a cell, given the sheet's values.
     /// `formula(criterion, rule origin, cell)` evaluates a Formula rule's criterion moved to the cell.
     pub fn cond_style(
         &self,
@@ -824,10 +916,9 @@ impl Look {
         v: &Value,
         value: &dyn Fn(CellCoord) -> Value,
         formula: &dyn Fn(&str, CellCoord, CellCoord) -> bool,
-        extents: &mut HashMap<usize, (f64, f64, f64)>,
-    ) -> (Option<CellStyle>, Option<DataBar>) {
-        let mut out: Option<CellStyle> = None;
-        let mut bar = None;
+        extents: &mut Extents,
+    ) -> CondLook {
+        let mut look = CondLook::default();
         for (i, r) in self.cond_rules.iter().enumerate() {
             if !r.area.contains(at) {
                 continue;
@@ -838,9 +929,9 @@ impl Look {
                         continue;
                     }
                 }
-                CondKind::ColorScale | CondKind::DataBar => {
+                CondKind::ColorScale | CondKind::DataBar | CondKind::Icons => {
                     let Some(x) = v.as_f64().filter(|_| v.is_numeric()) else { continue };
-                    let (lo0, hi0, median) = *extents.entry(i).or_insert_with(|| {
+                    let points = extents.entry(i).or_insert_with(|| {
                         let mut s: Vec<f64> = Vec::new();
                         for row in r.area.r0..=r.area.r1.min(r.area.r0 + 1_000_000) {
                             for c in r.area.c0..=r.area.c1 {
@@ -853,12 +944,21 @@ impl Look {
                             }
                         }
                         if s.is_empty() {
-                            return (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+                            return Vec::new();
                         }
                         s.sort_by(f64::total_cmp);
                         let at = |p: Option<ScalePoint>, usual: ScalePoint| p.unwrap_or(usual).of(&s);
-                        (at(r.ends.low, ScalePoint::Min), at(r.ends.high, ScalePoint::Max), at(r.ends.mid, ScalePoint::Percentile(50.0)))
+                        match &r.icons {
+                            Some(icons) => icons.from.iter().map(|(p, _)| p.of(&s)).collect(),
+                            None => vec![at(r.ends.low, ScalePoint::Min), at(r.ends.high, ScalePoint::Max), at(r.ends.mid, ScalePoint::Percentile(50.0))],
+                        }
                     });
+                    if let Some(icons) = &r.icons {
+                        look.icon = icons.icon(x, points);
+                        look.no_text = icons.only_icon;
+                        continue;
+                    }
+                    let [lo0, hi0, median] = points[..] else { continue };
                     if hi0 < lo0 {
                         continue;
                     }
@@ -876,7 +976,7 @@ impl Look {
                     }
                     let fraction = if hi == lo { 1.0 } else { ((x - lo) / (hi - lo)).clamp(0.0, 1.0) };
                     if r.kind == CondKind::DataBar {
-                        bar = Some(DataBar { fraction, color });
+                        look.bar = Some(DataBar { fraction, color });
                     } else {
                         let mut rgb = 0u32;
                         for shift in [0, 8, 16] {
@@ -884,7 +984,7 @@ impl Look {
                             let b = ((color >> shift) & 255) as f64;
                             rgb |= ((a + (b - a) * fraction).round() as u32) << shift;
                         }
-                        out.get_or_insert_with(CellStyle::default).fill_color = Some(rgb);
+                        look.style.get_or_insert_with(CellStyle::default).fill_color = Some(rgb);
                     }
                     continue;
                 }
@@ -894,7 +994,7 @@ impl Look {
                     }
                 }
             }
-            let o = out.get_or_insert_with(CellStyle::default);
+            let o = look.style.get_or_insert_with(CellStyle::default);
             o.bold |= r.style.bold;
             o.italic |= r.style.italic;
             o.underline |= r.style.underline;
@@ -905,7 +1005,7 @@ impl Look {
                 o.fill_color = r.style.fill_color;
             }
         }
-        (out, bar)
+        look
     }
 
     /// Whether a chart's block has a header row (series names) and a first column of categories.
@@ -977,6 +1077,7 @@ impl Look {
         }
         let sc = |c: CellCoord| shift_coord(c, axis, at, count);
         self.styles.remap(sc);
+        self.page.shift(axis, at, count);
         self.merges = self.merges.iter().filter_map(|m| m.shifted(axis, at, count)).filter(|m| m.cell_count() > 1).collect();
         for map in [&mut self.notes, &mut self.links] {
             *map = std::mem::take(map).into_iter().filter_map(|(k, v)| Some((sc(k)?, v))).collect();
@@ -1147,7 +1248,15 @@ impl Look {
                             mid: o.get("mid_at").and_then(ScalePoint::from_json),
                             high: o.get("high_at").and_then(ScalePoint::from_json),
                         },
+                        icons: None,
                     });
+                }
+            }
+            "icon_rules" => {
+                for o in arr {
+                    if let (Some(area), Some(icons)) = (area_of(o), IconRule::from_json(o)) {
+                        self.cond_rules.push(CondRule::icons(area, icons));
+                    }
                 }
             }
             "validations" => {
@@ -1185,6 +1294,7 @@ impl Look {
                 }
                 self.filter = Some(f);
             }
+            "page" => self.page = Page::from_json(v),
             "charts" => {
                 for o in arr {
                     let Some(data) = area_of(o) else { continue };
@@ -1208,6 +1318,9 @@ impl Look {
                     ch.titles = flag("title_row").zip(flag("title_col"));
                     ch.colors = list("colors").map(|c| c.as_i64().map(|c| (c as u32) & 0xFF_FFFF)).collect();
                     ch.legend_pos = o.str_of("legend_pos").unwrap_or_default().to_string();
+                    ch.marks = list("marks").map(|m| Mark::from_i64(m.as_i64().unwrap_or(0))).collect();
+                    ch.x_title = o.str_of("x_title").unwrap_or_default().to_string();
+                    ch.y_title = o.str_of("y_title").unwrap_or_default().to_string();
                     self.charts.push(ch);
                 }
             }
@@ -1255,6 +1368,7 @@ impl Look {
         let rules = self
             .cond_rules
             .iter()
+            .filter(|r| r.icons.is_none())
             .map(|r| {
                 let mut o = Json::obj();
                 o.set("from", a1(r.area.start()));
@@ -1275,6 +1389,15 @@ impl Look {
             })
             .collect();
         out.push(("cond_rules", Json::Arr(rules)));
+        let icons = |r: &CondRule| {
+            let mut o = r.icons.as_ref()?.to_json();
+            o.set("from", a1(r.area.start()));
+            o.set("to", a1(r.area.end()));
+            Some(o)
+        };
+        if self.cond_rules.iter().any(|r| r.icons.is_some()) {
+            out.push(("icon_rules", Json::Arr(self.cond_rules.iter().filter_map(icons).collect())));
+        }
         out.push(("row_heights", Json::Arr(self.row_heights.iter().map(|(r, h)| Json::Arr(vec![Json::Int(*r as i64), Json::Int(*h as i64)])).collect())));
         if !self.hidden_rows.is_empty() {
             out.push(("hidden_rows", Json::Arr(self.hidden_rows.iter().map(|r| Json::Int(*r as i64)).collect())));
@@ -1368,10 +1491,21 @@ impl Look {
                 if !ch.legend_pos.is_empty() {
                     o.set("legend_pos", Json::str(&ch.legend_pos));
                 }
+                if ch.marks.iter().any(|m| *m != Mark::Usual) {
+                    o.set("marks", Json::Arr(ch.marks.iter().map(|m| Json::Int(*m as i64)).collect()));
+                }
+                for (key, title) in [("x_title", &ch.x_title), ("y_title", &ch.y_title)] {
+                    if !title.is_empty() {
+                        o.set(key, Json::str(title));
+                    }
+                }
                 o
             })
             .collect();
         out.push(("charts", Json::Arr(charts)));
+        if !self.page.is_empty() {
+            out.push(("page", self.page.to_json()));
+        }
         out
     }
 }
@@ -1402,6 +1536,15 @@ mod tests {
         f.second.insert(1, FilterClause { criterion: "<9".into(), and: true });
         look.filter = Some(f);
         look.charts.push(Chart::new(ChartKind::Line, Area::new(at("A1"), at("C9")), at("E2")));
+        // a chart without them is written as before
+        assert!(look.to_json_keys().iter().all(|(_, v)| !v.dump().contains("marks") && !v.dump().contains("x_title")));
+        let marks = vec![Mark::Points, Mark::Usual, Mark::Line, Mark::Both];
+        look.charts.push(Chart {
+            marks,
+            x_title: "시간 (s)".into(),
+            y_title: "y".into(),
+            ..Chart::new(ChartKind::ScatterLine, Area::new(at("A1"), at("E9")), at("E20"))
+        });
         let mut extras: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
         extras.push(("pivots".into(), "[]".into()));
         let back = Look::take_from(&mut extras);
@@ -1471,8 +1614,35 @@ mod tests {
             ..CondRule::highlight(Area::new(at("A2"), at("A4")), "", CellStyle { fill_color: Some(0x0000FF), ..Default::default() })
         });
         let mut ext = HashMap::new();
-        let (st, _) = look.cond_style(at("A3"), &Value::num(12.0), &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty), &|_, _, _| false, &mut ext);
-        assert_eq!(st.unwrap().fill_color, Some(0x0000FF));
+        let shown = look.cond_style(at("A3"), &Value::num(12.0), &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty), &|_, _, _| false, &mut ext);
+        assert_eq!(shown.style.unwrap().fill_color, Some(0x0000FF));
+    }
+
+    #[test]
+    fn icons_by_value() {
+        use crate::icons::{icon_set, IconRule, Shape, SETS};
+        let vals: Vec<Value> = [10.0, 40.0, 70.0, 100.0].map(Value::num).into();
+        let value = |c: CellCoord| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty);
+        let shapes = |rule: IconRule| {
+            let look = Look { cond_rules: vec![CondRule::icons(Area::new(at("A1"), at("A5")), rule)], ..Default::default() };
+            // what is saved is what is read
+            let mut extras: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+            assert!(extras.iter().any(|(k, _)| k == "icon_rules") && extras.iter().all(|(k, v)| k != "cond_rules" || v == "[]"));
+            assert_eq!(Look::take_from(&mut extras).cond_rules, look.cond_rules);
+            let mut ext = Extents::new();
+            let icon = |r: u64, ext: &mut Extents| look.cond_style(CellCoord::new(r, 0), &value(CellCoord::new(r, 0)), &value, &|_, _, _| false, ext).icon;
+            (0..5).map(|r| icon(r, &mut ext).map(|i| i.shape)).collect::<Vec<_>>()
+        };
+        let arrows = IconRule::new(icon_set("3Arrows").unwrap());
+        // 33% and 67% of the way from 10 to 100 are 39.7 and 70.3
+        assert_eq!(shapes(arrows.clone()), [Some(Shape::Arrow(4)), Some(Shape::Arrow(2)), Some(Shape::Arrow(2)), Some(Shape::Arrow(0)), None]);
+        assert_eq!(shapes(IconRule { reverse: true, ..arrows.clone() })[0], Some(Shape::Arrow(0)));
+        let from = vec![(ScalePoint::Number(40.0), false), (ScalePoint::Number(70.0), true)];
+        assert_eq!(shapes(IconRule { from, ..arrows }), [Some(Shape::Arrow(4)), Some(Shape::Arrow(4)), Some(Shape::Arrow(0)), Some(Shape::Arrow(0)), None]);
+        for s in SETS {
+            assert_eq!(IconRule::new(s).from.len() + 1, s.icons.len(), "{}", s.name);
+            assert!(s.name.starts_with(&s.icons.len().to_string()));
+        }
     }
 
     #[test]

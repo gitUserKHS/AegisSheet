@@ -16,6 +16,7 @@ use aegis_io::{aegis, audit, csv, jsonl, xlsx};
 use aegis_security::{keystore, pii, KeyStore};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -62,6 +63,8 @@ DATA QUALITY AND PERFORMANCE:
 VERSIONS AND ANALYSIS:
   aegis branch <file.aegis> [list | create <name> [desc] | checkout <name> | delete <name>]
                                              scenario branches stored inside the workbook
+  aegis draft <file.aegis> [list | show <name> | approve <name> [--reviewer N] | reject <name> [--reason T]]
+                                             changes waiting for approval (db write, AI agents)
   aegis diff <left.aegis> <right.aegis>      cell-by-cell diff (values, formulas, styles)
   aegis merge <base.aegis> <ours.aegis> <theirs.aegis> [--output F] [--strategy ours|theirs]
                                              3-way merge (exit 2 on unresolved conflicts)
@@ -71,6 +74,11 @@ VERSIONS AND ANALYSIS:
   aegis tidy <file> --sheet S [--dry-run] [--recipe F.json] [--output F]
                                              turn a report (titles, merged headers, subtotals, wide
                                              months) into a tidy table and check the totals
+  aegis pivot <file> --sheet S --by a,b [--across c] --values sum:x,average:y [--filter d=label]
+             [--tabular] [--to SHEET] [--output F]
+                                             pivot table on a new sheet (sum, count, average, max,
+                                             min, product, countNums, stdDev, stdDevp, var, varp);
+                                             it stays live and is kept in .aegis and .xlsx files
   aegis brief <file> [--sheet S]             data profile: types, missing values, quartiles,
                                              outliers, duplicates, correlations
   aegis xray <file> --sheet S --cell A1 [--depth N]
@@ -134,15 +142,38 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(out) => {
-            print!("{out}");
+            say(&out);
             ExitCode::SUCCESS
         }
         Err(f) => {
-            print!("{}", f.out);
-            eprintln!("error: {}", f.msg);
+            say(&f.out);
+            let _ = writeln!(std::io::stderr(), "error: {}", f.msg);
             ExitCode::from(f.code)
         }
     }
+}
+
+/// Prints a command's output. A reader that stops early (`| head`) is no error.
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+}
+
+/// The part of the usage text about one command.
+fn usage_of(cmd: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut on = false;
+    for l in USAGE.lines() {
+        match l.strip_prefix("  aegis ") {
+            Some(rest) => on = rest.trim_start_matches('(').split([' ', '|', ')']).next() == Some(cmd),
+            None => on &= l.starts_with("    "),
+        }
+        if on {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then(|| format!("USAGE:\n{out}"))
 }
 
 /// A failed command: the exit code, what it printed before failing and the error message.
@@ -166,13 +197,21 @@ impl From<&str> for Fail {
 }
 
 fn dispatch(args: &[String]) -> Result<String, Fail> {
+    if let [cmd, rest @ ..] = args {
+        let asked = |a: Option<&String>| a.is_some_and(|a| a == "--help" || a == "-h");
+        if asked(rest.first()) || asked(rest.last()) {
+            return Ok(usage_of(&cmd.to_ascii_lowercase()).unwrap_or_else(|| USAGE.to_string()));
+        }
+    }
     let o = parse_opts(args)?;
     match o.positional.first().map(String::as_str) {
         Some("branch") => more::branch(&o),
+        Some("draft") => more::draft(&o),
         Some("diff") => more::diff(&o),
         Some("merge") => more::merge(&o),
         Some("sql") => more::sql(&o),
         Some("tidy") => more::tidy(&o),
+        Some("pivot") => more::pivot(&o),
         Some("brief") => more::brief(&o),
         Some("xray") => more::xray(&o),
         Some("wasm") => more::wasm(&o),
@@ -210,7 +249,7 @@ impl Opts {
 }
 
 const SWITCHES: &[&str] =
-    &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force", "no-header"];
+    &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force", "no-header", "tabular"];
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new(), params: Vec::new() };
@@ -218,6 +257,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--help" if i == 0 => o.positional.push("help".into()),
+            "--version" if i == 0 => o.positional.push("version".into()),
             "--csv" => match args.get(i + 1).filter(|a| !a.starts_with("--")) {
                 Some(dir) if o.positional.first().map(String::as_str) != Some("eval") => {
                     o.csv = Some(PathBuf::from(dir));

@@ -65,15 +65,12 @@ fn thumb_position(t0: f32, t1: f32, at: f32, max: i64, page: i64) -> i64 {
 
 /// Reserves space for the list and the add button. Anchors at the active tab, then fits its
 /// neighbours without measuring the whole book.
-pub fn sheet_tabs(count: usize, active: usize, end: f32, width: impl Fn(usize) -> f32) -> Vec<(usize, f32, f32)> {
+pub fn sheet_tabs(shown: &[usize], active: usize, end: f32, width: impl Fn(usize) -> f32) -> Vec<(usize, f32, f32)> {
     let room = end - TABS_X - 36.0;
-    if room < 32.0 || active >= count {
-        return Vec::new();
-    }
-    let mut first = active;
+    let Some(mut first) = shown.iter().position(|i| *i == active).filter(|_| room >= 32.0) else { return Vec::new() };
     let mut used = width(active).min(room);
     while first > 0 {
-        let w = width(first - 1) + 2.0;
+        let w = width(shown[first - 1]) + 2.0;
         if used + w > room {
             break;
         }
@@ -82,7 +79,7 @@ pub fn sheet_tabs(count: usize, active: usize, end: f32, width: impl Fn(usize) -
     }
     let mut x = TABS_X;
     let mut tabs = Vec::new();
-    for i in first..count {
+    for &i in &shown[first..] {
         let w = width(i).min(room);
         if x + w > end - 36.0 + 0.01 {
             break;
@@ -465,7 +462,7 @@ impl App {
         self.icon_button(0xE700, [8.0, y0 + 4.0, 36.0, y1 - 4.0], ID_SHEET_LIST, 13.0);
         let sheets = v.wb.sheets();
         let mark = self.tab_target();
-        let tabs = sheet_tabs(sheets.len(), v.sheet, l.tabs_w, |i| (g.measure(&sheets[i].name, Font::UiBold) + 28.0).clamp(56.0, 220.0));
+        let tabs = sheet_tabs(&v.shown_sheets(), v.sheet, l.tabs_w, |i| (g.measure(&sheets[i].name, Font::UiBold) + 28.0).clamp(56.0, 220.0));
         for &(i, x0, x1) in &tabs {
             let active = i == v.sheet;
             let hit = Hit::SheetTab(i);
@@ -477,7 +474,14 @@ impl App {
             } else if self.hover == Some(hit) {
                 g.rounded([x0 + 1.0, y0 + 4.0, x1 - 1.0, y1 - 4.0], 5.0, p.hover);
             }
-            let color = if active { p.accent } else { p.text };
+            // a hidden sheet opened from the list keeps its tab while it is on the screen
+            let color = if sheets[i].look.page.hidden() {
+                p.muted
+            } else if active {
+                p.accent
+            } else {
+                p.text
+            };
             g.text(&sheets[i].name, if active { Font::UiBold } else { Font::UiCenter }, x0 + 8.0, y0, x1 - 8.0, y1 - 2.0, color);
             self.ui.hit(x0, y0, x1, y1, hit);
         }
@@ -798,13 +802,16 @@ mod tests {
 
     #[test]
     fn the_active_sheet_always_has_a_tab() {
+        let all: Vec<usize> = (0..100).collect();
         for end in [200.0, 270.0, 460.0, 760.0, 1280.0] {
             for active in [0, 5, 99] {
-                let tabs = sheet_tabs(100, active, end, |i| if i % 2 == 0 { 64.0 } else { 220.0 });
+                let tabs = sheet_tabs(&all, active, end, |i| if i % 2 == 0 { 64.0 } else { 220.0 });
                 assert!(tabs.iter().any(|t| t.0 == active), "{active} at {end}");
                 assert!(tabs.last().unwrap().2 + 32.0 <= end + 0.01, "room for the add button at {end}");
             }
         }
+        let tabs = sheet_tabs(&[0, 2, 5], 2, 760.0, |_| 64.0);
+        assert_eq!(tabs.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 2, 5], "hidden sheets have no tab");
     }
 
     #[test]

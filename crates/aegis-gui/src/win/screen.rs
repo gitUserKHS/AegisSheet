@@ -354,6 +354,8 @@ fn edit_chart(hwnd: HWND) {
         check("데이터 레이블", ch.labels),
         check("행/열 전환 (행마다 계열 하나)", ch.switch_rc),
         text("그리지 않을 열 (예: C, D; 행/열을 전환했으면 행 번호)", skip_text(&ch)),
+        text("항목(가로) 축 제목", ch.x_title.clone()),
+        text("값(세로) 축 제목", ch.y_title.clone()),
     ];
     loop {
         if !form(hwnd, "차트 편집", &mut fields, "적용", font, scale) {
@@ -379,6 +381,7 @@ fn edit_chart(hwnd: HWND) {
                     grid: fields[6].on(),
                     labels: fields[7].on(),
                     switch_rc: fields[8].on(),
+                    axis_titles: (fields[10].text().to_string(), fields[11].text().to_string()),
                 };
                 act(|a| a.view.edit_chart(i, e).map(|_| "차트를 고쳤습니다 (Ctrl+Z로 되돌리기)".to_string()));
                 return;

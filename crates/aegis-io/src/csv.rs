@@ -5,7 +5,7 @@
 //! as `00123`. Fields that look like formulas (`=cmd|...`, `@x`, `+82-...`) are stored as text and
 //! never evaluated. Export neutralises such fields with a leading `'`.
 
-use aegis_core::value::{excess_fraction, parse_typed, StrongType};
+use aegis_core::value::{excess_fraction, parse_typed, plain_number, StrongType};
 use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::is_formula_injection;
 use std::collections::BTreeMap;
@@ -135,8 +135,22 @@ fn field_value(raw: &str, ty: StrongType, schema: &ColumnSchema) -> Value {
     parse_typed(raw, ty, schema.unit.as_ref()).unwrap_or_else(|_| Value::text(raw))
 }
 
+/// Digits that carry the value of a number: 0.00120 has 3.
+fn significant_digits(v: &str) -> usize {
+    let mantissa = v.split(['e', 'E']).next().unwrap_or(v);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_start_matches('0');
+    if mantissa.contains('.') {
+        digits.trim_end_matches('0').len()
+    } else {
+        digits.len()
+    }
+}
+
 fn infer(rows: &[Vec<String>], c: usize) -> StrongType {
     let (mut any, mut int, mut dec, mut date, mut code, mut unit) = (false, true, true, true, false, false);
+    // numbers with more digits than Decimal128 keeps, or with an exponent
+    let (mut double, mut scientific, mut plain) = (true, false, false);
     for r in rows {
         let Some(v) = r.get(c).map(|v| v.trim()).filter(|v| !v.is_empty()) else { continue };
         any = true;
@@ -154,6 +168,13 @@ fn infer(rows: &[Vec<String>], c: usize) -> StrongType {
             Ok(d) if !excess_fraction(v) => unit |= d.unit().is_some_and(|u| !u.is_empty()),
             _ => dec = false,
         }
+        if plain_number(v).is_none() || significant_digits(v) > 17 {
+            double = false;
+        } else if let Some((mantissa, exponent)) = v.split_once(['e', 'E']) {
+            // 5E3 alone may be a code, 7.2e-05 is not
+            scientific |= mantissa.contains('.') || exponent.starts_with(['+', '-']);
+            plain = true;
+        }
     }
     match () {
         _ if !any => StrongType::Any,
@@ -162,6 +183,7 @@ fn infer(rows: &[Vec<String>], c: usize) -> StrongType {
         _ if date => StrongType::IsoDate,
         _ if int => StrongType::Int64,
         _ if dec => StrongType::Decimal128,
+        _ if double && (scientific || !plain) => StrongType::Double,
         _ => StrongType::String,
     }
 }
@@ -298,6 +320,24 @@ mod tests {
         let out = export(&wb, "Data", true, true).unwrap();
         assert!(out.starts_with("code,qty,price,when,note\n00123,5,1.25,2026-01-02,"));
         assert!(out.contains("'=cmd|"), "{out}");
+    }
+
+    #[test]
+    fn long_fractions_and_exponents_are_numbers() {
+        let csv = "ratio,small,mixed,code,id,note\n0.1234567890123,-7.2e-05,1e-05,12E3,1234567890.12345678901,1.5e-3\n0.5,0.25,100,5E4,1.5,x\n";
+        let mut wb = Workbook::new();
+        import(&mut wb, "Data", csv.as_bytes(), &ImportOptions::default()).unwrap();
+        let types: Vec<StrongType> = wb.sheet("Data").unwrap().columns.iter().map(|c| c.ty).collect();
+        use StrongType::{Double, String};
+        assert_eq!(types, vec![Double, Double, Double, String, String, String]);
+        assert_eq!(wb.value_a1("Data", "A1").as_f64(), Some(0.1234567890123));
+        assert_eq!(wb.value_a1("Data", "B1").as_f64(), Some(-7.2e-5));
+        assert_eq!(wb.value_a1("Data", "E1").display(), "1234567890.12345678901");
+        // and back out without losing a digit
+        let mut again = Workbook::new();
+        import(&mut again, "Data", export(&wb, "Data", true, true).unwrap().as_bytes(), &ImportOptions::default()).unwrap();
+        assert_eq!(again.value_a1("Data", "A1"), wb.value_a1("Data", "A1"));
+        assert_eq!(again.value_a1("Data", "B1").as_f64(), Some(-7.2e-5));
     }
 
     #[test]

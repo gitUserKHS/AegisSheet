@@ -1,9 +1,18 @@
 //! Number formatting and the display of values in the command window.
 
-use crate::value::{char_of, Class, MValue, Matrix};
+use crate::value::{char_of, Class, MValue, Matrix, NdArray};
+use crate::{nd, strings, tables, time};
 
 const MAX_ROWS: usize = 100;
 const MAX_COLS: usize = 20;
+/// Pages of an array with more dimensions.
+const MAX_PAGES: usize = 40;
+
+/// Characters a text takes up in the command window (Korean and CJK take two).
+pub fn width(s: &str) -> usize {
+    let wide = |c: char| matches!(c, '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ff60}');
+    s.chars().map(|c| if wide(c) { 2 } else { 1 }).sum()
+}
 
 /// C-style `%.*g`.
 pub fn fmt_g(v: f64, precision: usize) -> String {
@@ -75,6 +84,9 @@ pub fn complex_str(re: f64, im: f64, f: &dyn Fn(f64) -> String) -> String {
 
 /// Formats every element of a numeric matrix with one common style.
 fn cells_of(m: &Matrix, long: bool) -> Vec<String> {
+    if time::is_time(m.class) {
+        return m.re.iter().map(|&x| time::text(m.class, x)).collect();
+    }
     let finite = |v: &&f64| v.is_finite();
     let parts = m.re.iter().chain(m.im.iter().flatten());
     let integers = parts.clone().filter(finite).all(|v| v.fract() == 0.0 && v.abs() < 1e10);
@@ -140,10 +152,55 @@ pub fn brief(v: &MValue, long: bool) -> String {
         MValue::Num(m) if m.is_scalar() => cells_of(m, long)[0].clone(),
         MValue::Num(m) if m.rows == 1 && m.cols <= 8 => format!("[{}]", cells_of(m, long).join(" ")),
         MValue::Num(m) => format!("[{}x{} {}]", m.rows, m.cols, v.class_name()),
+        MValue::Str(s) => strings::short(s),
         MValue::Cell(c) => format!("{{{}x{} cell}}", c.rows, c.cols),
-        MValue::Struct(_) => "[1x1 struct]".into(),
+        MValue::Struct(s) if s.table => format!("[{} table]", v.size_text()),
+        MValue::Struct(_) | MValue::Structs(_) => format!("[{} struct]", v.size_text()),
+        MValue::Nd(a) if matches!(a.flat, MValue::Cell(_)) => format!("{{{} cell}}", v.size_text()),
+        MValue::Nd(_) => format!("[{} {}]", v.size_text(), v.class_name()),
+        MValue::Map(m) => format!("[containers.Map with {} keys]", m.borrow().items.len()),
         MValue::Func(f) => f.describe(),
     }
+}
+
+/// The first `count` rows of a table column, one text each.
+pub fn rows(v: &MValue, count: usize, long: bool) -> Vec<String> {
+    match v {
+        MValue::Num(m) if m.class == Class::Char => m.text().lines().take(count).map(String::from).collect(),
+        MValue::Num(m) => {
+            let cells = cells_of(m, long);
+            (0..count).map(|r| (0..m.cols).map(|c| cells[c * m.rows + r].clone()).collect::<Vec<_>>().join("    ")).collect()
+        }
+        MValue::Str(s) => (0..count).map(|r| (0..s.cols).map(|c| format!("\"{}\"", s.data[c * s.rows + r])).collect::<Vec<_>>().join("    ")).collect(),
+        MValue::Cell(a) => {
+            (0..count).map(|r| (0..a.cols).map(|c| format!("{{{}}}", brief(&a.data[c * a.rows + r], long))).collect::<Vec<_>>().join("    ")).collect()
+        }
+        other => vec![brief(other, long); count],
+    }
+}
+
+/// Every page of an array with more than two dimensions under its subscripts.
+fn pages(name: &str, a: &NdArray, long: bool) -> String {
+    let size = a.dims[0] * a.dims[1];
+    let total: usize = a.dims[2..].iter().product();
+    let mut out = String::new();
+    for k in 0..total.min(MAX_PAGES) {
+        let mut left = k;
+        let at: Vec<String> = a.dims[2..]
+            .iter()
+            .map(|d| {
+                let i = left % d + 1;
+                left /= d;
+                i.to_string()
+            })
+            .collect();
+        let page = nd::gather(&a.flat, &(k * size..(k + 1) * size).collect::<Vec<_>>(), a.dims[..2].to_vec()).unwrap_or_default();
+        out.push_str(&format!("{name}(:,:,{}) =\n{}", at.join(","), body(&page, long)));
+    }
+    if total > MAX_PAGES {
+        out.push_str(&format!("... {} more pages\n", total - MAX_PAGES));
+    }
+    out
 }
 
 /// What `disp` prints.
@@ -159,6 +216,7 @@ pub fn body(v: &MValue, long: bool) -> String {
         }
         MValue::Num(m) if m.is_empty() => String::new(),
         MValue::Num(m) => grid(m, long),
+        MValue::Str(s) => strings::body(s, MAX_ROWS, MAX_COLS),
         MValue::Cell(c) => {
             let mut out = String::new();
             for r in 0..c.rows.min(MAX_ROWS) {
@@ -173,10 +231,20 @@ pub fn body(v: &MValue, long: bool) -> String {
             }
             out
         }
+        MValue::Struct(s) if s.table => tables::body(s, long, MAX_ROWS),
         MValue::Struct(s) => {
             let width = s.fields.iter().map(|f| f.0.chars().count()).max().unwrap_or(0);
             s.fields.iter().map(|f| format!("    {:>width$}: {}\n", f.0, brief(&f.1, long))).collect()
         }
+        MValue::Structs(a) => {
+            let fields: String = a.keys.iter().map(|k| format!("    {k}\n")).collect();
+            format!("  {} struct array with fields:\n{fields}", v.size_text())
+        }
+        MValue::Map(m) => {
+            let m = m.borrow();
+            format!("  Map with properties:\n        Count: {}\n      KeyType: {}\n    ValueType: {}\n", m.items.len(), m.key_type, m.value_type)
+        }
+        MValue::Nd(a) => pages("", a, long),
         MValue::Func(f) => format!("    {}\n", f.describe()),
     }
 }
@@ -190,7 +258,10 @@ pub fn show(name: &str, v: &MValue, long: bool) -> String {
         }
         MValue::Num(m) if m.class == Class::Char && m.rows == 1 => format!("{name} = '{}'\n", m.text()),
         MValue::Num(m) if m.is_scalar() => format!("{name} = {}\n", cells_of(m, long)[0]),
+        MValue::Str(s) if s.data.len() < 2 => format!("{name} = {}\n", strings::short(s)),
         MValue::Func(f) => format!("{name} = {}\n", f.describe()),
+        MValue::Nd(a) if v.is_empty() => format!("{name} = []({})\n", a.dims.iter().map(usize::to_string).collect::<Vec<_>>().join("x")),
+        MValue::Nd(a) => pages(name, a, long),
         _ => format!("{name} =\n{}", body(v, long)),
     }
 }

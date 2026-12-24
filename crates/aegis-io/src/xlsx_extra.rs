@@ -7,9 +7,10 @@ use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, Event, Reader};
 use aegis_core::formula::parser::parse_formula;
 use aegis_core::formula::rewrite::translate;
-use aegis_core::pivot::{PivotOp, PivotTable};
-use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, ScaleEnds, ScalePoint};
-use aegis_core::value::{col_name, format_roundtrip};
+use aegis_core::icons::{icon_set, IconRule};
+use aegis_core::pivot::{label_text, Line, LineKind, PivotMore, PivotOp, PivotTable, PivotValue, Side};
+use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, Mark, ScaleEnds, ScalePoint};
+use aegis_core::value::{col_name, format_roundtrip, parse_input};
 use aegis_core::{CellCoord, SecretResults, Sheet, Value, Workbook};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -135,8 +136,11 @@ pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
     let mut x = String::new();
     let mut priority = 1u32;
     for rule in rules {
-        let (a, b) = (rule.area.start(), rule.area.end());
-        let sqref = if a == b { a.to_a1() } else { format!("{}:{}", a.to_a1(), b.to_a1()) };
+        if is_newer(rule) {
+            priority += 1;
+            continue;
+        }
+        let (a, sqref) = (rule.area.start(), rule.area.label());
         x.push_str(&format!(r#"<conditionalFormatting sqref="{sqref}">"#));
         match rule.kind {
             CondKind::Highlight => x.push_str(&cf_rules_xml(&rule.criterion, styles.dxf(&rule.style), &mut priority, a)),
@@ -167,10 +171,75 @@ pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
                 x.push_str(&color(rule.style.fill_color.unwrap_or(0x638EC6)));
                 x.push_str(&format!("</{tag}></cfRule>"));
             }
+            CondKind::Icons => {
+                let Some(icons) = &rule.icons else { continue };
+                x.push_str(&format!(r#"<cfRule type="iconSet" priority="{priority}">{}</cfRule>"#, icon_set_xml(icons, "")));
+                priority += 1;
+            }
         }
         x.push_str("</conditionalFormatting>");
     }
     x
+}
+
+/// An icon set only the newer part of the file knows (`3Stars` ...).
+fn is_newer(rule: &CondRule) -> bool {
+    rule.icons.as_ref().is_some_and(|i| icon_set(&i.set).is_some_and(|s| s.newer))
+}
+
+fn icon_set_xml(icons: &IconRule, prefix: &str) -> String {
+    let mut x = format!(r#"<{prefix}iconSet iconSet="{}""#, icons.set);
+    if icons.only_icon {
+        x.push_str(r#" showValue="0""#);
+    }
+    if icons.reverse {
+        x.push_str(r#" reverse="1""#);
+    }
+    x.push('>');
+    for (p, at) in std::iter::once(&(ScalePoint::Percent(0.0), true)).chain(&icons.from) {
+        let (ty, v) = match p {
+            ScalePoint::Min => ("min", 0.0),
+            ScalePoint::Max => ("max", 0.0),
+            ScalePoint::Number(v) => ("num", *v),
+            ScalePoint::Percent(v) => ("percent", *v),
+            ScalePoint::Percentile(v) => ("percentile", *v),
+        };
+        let above = if *at { "" } else { r#" gte="0""# };
+        x.push_str(&match prefix {
+            "" => format!(r#"<cfvo type="{ty}" val="{v}"{above}/>"#),
+            _ => format!(r#"<{prefix}cfvo type="{ty}"{above}><xm:f>{v}</xm:f></{prefix}cfvo>"#),
+        });
+    }
+    x.push_str(&format!("</{prefix}iconSet>"));
+    x
+}
+
+/// The `<extLst>` of a sheet: the icon sets Excel 2010 added ("" when it has none).
+pub(crate) fn cond_ext_xml(rules: &[CondRule]) -> String {
+    let mut x = String::new();
+    for (i, rule) in rules.iter().enumerate().filter(|(_, r)| is_newer(r)) {
+        let Some(icons) = &rule.icons else { continue };
+        x.push_str(&format!(
+            concat!(
+                r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">"#,
+                r#"<x14:cfRule type="iconSet" priority="{}" id="{{A3615000-0000-4000-8000-{:012X}}}">{}</x14:cfRule><xm:sqref>{}</xm:sqref></x14:conditionalFormatting>"#
+            ),
+            i + 1,
+            i + 1,
+            icon_set_xml(icons, "x14:"),
+            rule.area.label()
+        ));
+    }
+    if x.is_empty() {
+        return x;
+    }
+    format!(
+        concat!(
+            r#"<extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">"#,
+            r#"<x14:conditionalFormattings>{}</x14:conditionalFormattings></ext></extLst>"#
+        ),
+        x
+    )
 }
 
 fn cfvo_xml(p: ScalePoint) -> String {
@@ -207,6 +276,18 @@ pub(crate) struct CfRule {
     colors: Vec<u32>,
     /// `None` = a point this app has no equivalent for
     points: Vec<Option<ScalePoint>>,
+    /// for each point: whether the point itself belongs to what starts there
+    at_point: Vec<bool>,
+    icons: String,
+    reverse: bool,
+    only_icon: bool,
+}
+
+impl CfRule {
+    /// The newer part of a file repeats data bars with more detail.
+    pub(crate) fn repeats_older_rule(&self) -> bool {
+        self.ty == "dataBar"
+    }
 }
 
 /// Reads a `<cfRule>` whose start tag was just read.
@@ -234,8 +315,24 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
                     c.colors.push(v);
                 }
             }
-            Event::Start("cfvo", ca, _) => {
-                c.points.push(scale_point(attr(&ca, "type").unwrap_or(""), attr(&ca, "val").unwrap_or("")));
+            Event::Start("iconSet", ca, _) => {
+                c.icons = attr(&ca, "iconSet").unwrap_or("3TrafficLights1").to_string();
+                c.reverse = matches!(attr(&ca, "reverse"), Some("1" | "true"));
+                c.only_icon = matches!(attr(&ca, "showValue"), Some("0" | "false"));
+                if matches!(attr(&ca, "custom"), Some("1" | "true")) {
+                    c.icons = "custom".into();
+                }
+            }
+            Event::Start("cfvo", ca, empty) => {
+                let ty = attr(&ca, "type").unwrap_or("").to_string();
+                let val = match attr(&ca, "val") {
+                    Some(v) => v.to_string(),
+                    // the newer part has it in an element
+                    None if !empty => r.text_until_end("cfvo")?,
+                    None => String::new(),
+                };
+                c.points.push(scale_point(&ty, &val));
+                c.at_point.push(!matches!(attr(&ca, "gte"), Some("0" | "false")));
             }
             Event::End("cfRule") => break,
             _ => {}
@@ -254,6 +351,13 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
     let mut kind = CondKind::Highlight;
     let mut ends = ScaleEnds::default();
     let crit = match c.ty.as_str() {
+        "iconSet" => {
+            let Some(set) = icon_set(&c.icons).filter(|s| s.icons.len() == c.points.len()) else { return unsupported() };
+            let from: Option<Vec<(ScalePoint, bool)>> = c.points.iter().zip(&c.at_point).skip(1).map(|(p, at)| Some(((*p)?, *at))).collect();
+            let Some(from) = from else { return unsupported() };
+            let icons = IconRule { set: set.name.to_string(), from, reverse: c.reverse, only_icon: c.only_icon };
+            return Ok(ranges.iter().map(|a| CondRule::icons(*a, icons.clone())).collect());
+        }
         "dataBar" | "colorScale" => {
             kind = if c.ty == "dataBar" { CondKind::DataBar } else { CondKind::ColorScale };
             let colors = if kind == CondKind::DataBar { 1 } else { c.points.len() };
@@ -318,6 +422,7 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
             low_color: c.colors.first().copied().unwrap_or(0xFFFFFF),
             mid_color: if c.colors.len() == 3 { Some(c.colors[1]) } else { None },
             ends,
+            icons: None,
         })
         .collect())
 }
@@ -435,8 +540,9 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
             ser.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", escape(name, false)));
         }
         let color = ch.colors.get(i).copied().flatten().filter(|_| !pie);
+        let (points, line_on) = if ch.kind.is_xy() { ch.drawn(i) } else { (true, true) };
         match (color, ch.kind) {
-            (_, ChartKind::Scatter) => ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
+            (_, _) if !line_on => ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
             (Some(c), _) if lined => ser.push_str(&format!(r#"<c:spPr><a:ln w="28575">{}</a:ln></c:spPr>"#, fill(c))),
             (Some(c), _) => ser.push_str(&format!("<c:spPr>{}</c:spPr>", fill(c))),
             _ => {}
@@ -446,8 +552,9 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
             ser.push_str(r#"<c:invertIfNegative val="0"/>"#);
         }
         if lined {
-            let paint = color.map_or_else(String::new, |c| format!("<c:spPr>{0}<a:ln>{0}</a:ln></c:spPr>", fill(c)));
-            ser.push_str(&format!(r#"<c:marker><c:symbol val="circle"/>{paint}</c:marker>"#));
+            let paint = color.filter(|_| points).map_or_else(String::new, |c| format!("<c:spPr>{0}<a:ln>{0}</a:ln></c:spPr>", fill(c)));
+            let symbol = if points { "circle" } else { "none" };
+            ser.push_str(&format!(r#"<c:marker><c:symbol val="{symbol}"/>{paint}</c:marker>"#));
         }
         if pie {
             for (k, c) in ch.colors.iter().enumerate().filter_map(|(k, c)| Some((k, (*c)?))) {
@@ -486,18 +593,27 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
     };
     let ids = r#"<c:axId val="500000001"/><c:axId val="500000002"/>"#;
     let bar = ch.kind == ChartKind::Bar;
+    let axis_title = |text: &str| {
+        if text.is_empty() {
+            return String::new();
+        }
+        let text = escape(text, false);
+        format!(r#"<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#)
+    };
     let axes = format!(
         concat!(
-            r#"<c:catAx><c:axId val="500000001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{}"/>"#,
+            r#"<c:catAx><c:axId val="500000001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{}"/>{}"#,
             r#"<c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000002"/><c:crosses val="autoZero"/>"#,
             r#"<c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/></c:catAx>"#,
-            r#"<c:valAx><c:axId val="500000002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{}"/>{}"#,
+            r#"<c:valAx><c:axId val="500000002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{}"/>{}{}"#,
             r#"<c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000001"/><c:crosses val="autoZero"/>"#,
             r#"<c:crossBetween val="between"/></c:valAx>"#
         ),
         if bar { "l" } else { "b" },
+        axis_title(&ch.x_title),
         if bar { "b" } else { "l" },
-        if ch.grid { "<c:majorGridlines/>" } else { "" }
+        if ch.grid { "<c:majorGridlines/>" } else { "" },
+        axis_title(&ch.y_title)
     );
     let plot = match ch.kind {
         ChartKind::Column | ChartKind::Bar => format!(
@@ -517,15 +633,16 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
         }
         ChartKind::Scatter | ChartKind::ScatterLine => {
             let grid = if ch.grid { "<c:majorGridlines/>" } else { "" };
-            let axis = |id: &str, cross: &str, pos: &str| {
+            let axis = |id: &str, cross: &str, pos: &str, title: &str| {
+                let title = axis_title(title);
                 format!(
-                    r#"<c:valAx><c:axId val="{id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{pos}"/>{grid}<c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="{cross}"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>"#
+                    r#"<c:valAx><c:axId val="{id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{pos}"/>{grid}{title}<c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="{cross}"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>"#
                 )
             };
             format!(
                 r#"<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>{sers}{dlbls}{ids}</c:scatterChart>{}{}"#,
-                axis("500000001", "500000002", "b"),
-                axis("500000002", "500000001", "l")
+                axis("500000001", "500000002", "b", &ch.x_title),
+                axis("500000002", "500000001", "l", &ch.y_title)
             )
         }
     };
@@ -667,6 +784,9 @@ struct RawSeries {
     marker: Option<u32>,
     /// slices with a colour of their own
     points: Vec<(usize, Option<u32>)>,
+    /// an XY series without a line, without points
+    unlined: bool,
+    unmarked: bool,
 }
 
 /// A chart as it is in the file. `resolve` makes a `Chart` of it once every sheet is read.
@@ -680,6 +800,8 @@ pub(crate) struct RawChart {
     legend: bool,
     legend_pos: String,
     grid: bool,
+    x_title: String,
+    y_title: String,
     series: Vec<RawSeries>,
 }
 
@@ -703,8 +825,12 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
         legend: false,
         legend_pos: String::new(),
         grid: false,
+        x_title: String::new(),
+        y_title: String::new(),
         series: Vec::new(),
     };
+    // the side of the chart the axis being read is on
+    let mut side = String::new();
     // the elements the reader is in, outermost first
     let mut path: Vec<String> = Vec::new();
     let mut r = Reader::new(text);
@@ -735,6 +861,13 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
                     "legend" => ch.legend = true,
                     "legendPos" => ch.legend_pos = attr(&a, "val").filter(|v| LEGEND_PLACES.contains(v)).unwrap_or("").to_string(),
                     "majorGridlines" => ch.grid = true,
+                    "axPos" if in_axis => side = attr(&a, "val").unwrap_or("").to_string(),
+                    "t" | "v" if in_axis && inside("title") && !empty => {
+                        let text = r.text_until_end(tag)?;
+                        let across = if kind.is_some_and(ChartKind::is_xy) { matches!(side.as_str(), "b" | "t") } else { !inside("valAx") };
+                        if across { &mut ch.x_title } else { &mut ch.y_title }.push_str(&text);
+                        continue;
+                    }
                     "t" if in_title && !empty => {
                         ch.title.push_str(&r.text_until_end("t")?);
                         continue;
@@ -749,9 +882,8 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
                 if let Some(s) = ch.series.last_mut().filter(|_| inside("ser")) {
                     let note = ["dLbls", "trendline", "errBars"].iter().any(|t| inside(t));
                     match tag {
-                        "noFill" if inside("ln") && !note && !inside("marker") && !inside("dPt") && kind == Some(ChartKind::ScatterLine) => {
-                            kind = Some(ChartKind::Scatter)
-                        }
+                        "noFill" if inside("ln") && !note && !inside("marker") && !inside("dPt") => s.unlined = true,
+                        "symbol" if inside("marker") && !note && !inside("dPt") => s.unmarked = attr(&a, "val") == Some("none"),
                         "idx" if path.last().is_some_and(|p| p == "dPt") => {
                             if let Some(i) = attr(&a, "val").and_then(|v| v.parse().ok()).filter(|i| *i < 10_000) {
                                 s.points.push((i, None));
@@ -807,8 +939,12 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
         }
     }
     let Some(kind) = kind else { return Ok(None) };
-    ch.kind = kind;
-    ch.title = ch.title.trim().to_string();
+    // points only when no series has a line
+    let bare = kind == ChartKind::ScatterLine && !ch.series.is_empty() && ch.series.iter().all(|s| s.unlined);
+    ch.kind = if bare { ChartKind::Scatter } else { kind };
+    for t in [&mut ch.title, &mut ch.x_title, &mut ch.y_title] {
+        *t = t.trim().to_string();
+    }
     ch.grid |= matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
     Ok(Some(ch))
 }
@@ -891,7 +1027,7 @@ impl RawChart {
             (CellCoord::new(lo, first as u32), CellCoord::new(hi, last as u32))
         };
         let mut ch = Chart::new(self.kind, Area::new(from, to), self.anchor);
-        ch.title = self.title.clone();
+        (ch.title, ch.x_title, ch.y_title) = (self.title.clone(), self.x_title.clone(), self.y_title.clone());
         (ch.width, ch.height) = (self.width, self.height);
         (ch.labels, ch.legend, ch.grid, ch.switch_rc) = (self.labels, self.legend, self.grid, by_row);
         let usual = if matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut) { "r" } else { "b" };
@@ -899,6 +1035,17 @@ impl RawChart {
         ch.skip = skip;
         if names.iter().any(|s| !s.is_empty()) {
             ch.series_names = names;
+        }
+        if self.kind == ChartKind::ScatterLine {
+            let marks = list.iter().map(|(.., s)| match (s.unlined, s.unmarked) {
+                (true, _) => Mark::Points,
+                (_, true) => Mark::Line,
+                _ => Mark::Usual,
+            });
+            ch.marks = marks.collect();
+            if ch.marks.iter().all(|m| *m == Mark::Usual) {
+                ch.marks.clear();
+            }
         }
         let pie = matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut);
         let lined = self.kind == ChartKind::Line || xy;
@@ -942,6 +1089,100 @@ fn pivot_item(v: &Value) -> String {
     format!(r#"<{tag} v="{}"/>"#, escape(&text, true))
 }
 
+/// The rows and columns of a pivot table as its part lists them.
+struct Axes {
+    rows: String,
+    row_count: usize,
+    cols: String,
+    col_count: usize,
+    titles: usize,
+    beside: usize,
+}
+
+/// `<i>` elements for lines, each repeated for every value. `place(level, label)` numbers a label
+/// among the items of its field; labels shared with the line before are only counted (`r`).
+fn items_xml(lines: &[Line], values: usize, place: &dyn Fn(usize, usize) -> usize) -> String {
+    let x = |v: usize| if v == 0 { "<x/>".to_string() } else { format!(r#"<x v="{v}"/>"#) };
+    let mut out = String::new();
+    let mut before: &[usize] = &[];
+    for l in lines {
+        let same = before.iter().zip(&l.key).take_while(|(a, b)| a == b).count();
+        let same = if l.kind == LineKind::Subtotal { l.key.len() - 1 } else { same.min(l.key.len().saturating_sub(1)) };
+        let kind = match l.kind {
+            LineKind::Subtotal => r#" t="default""#,
+            LineKind::Grand => r#" t="grand""#,
+            _ => "",
+        };
+        let own: String = l.key.iter().enumerate().skip(same).map(|(level, k)| x(place(level, *k))).collect();
+        let r = |n: usize| if n == 0 { String::new() } else { format!(r#" r="{n}""#) };
+        let leaf = l.kind == LineKind::Leaf;
+        for k in 0..values {
+            let i = if k == 0 { String::new() } else { format!(r#" i="{k}""#) };
+            out.push_str(&match () {
+                _ if l.kind == LineKind::Grand => format!("<i{kind}{i}><x/></i>"),
+                _ if leaf && values > 1 && k > 0 => format!("<i{}{i}>{}</i>", r(l.key.len()), x(k)),
+                _ if leaf && values > 1 => format!("<i{}>{own}<x/></i>", r(same)),
+                _ => format!("<i{kind}{}{i}>{own}</i>", r(same)),
+            });
+        }
+        before = if matches!(l.kind, LineKind::Subtotal | LineKind::Grand) { &[] } else { &l.key };
+    }
+    out
+}
+
+/// What Excel wants to know about the labels of a cache field: their types, and the least and
+/// greatest number or date. It does not open a file where these are missing.
+fn item_kinds(labels: &[Value]) -> String {
+    let has = |f: &dyn Fn(&Value) -> bool| labels.iter().any(f);
+    let date = |v: &Value| matches!(v, Value::Date(_));
+    let number = |v: &Value| v.is_numeric() && !matches!(v, Value::Date(_));
+    let (blank, dates, numbers) = (has(&Value::is_empty), has(&date), has(&number));
+    let text = has(&|v| !v.is_empty() && !date(v) && !number(v));
+    let mut x = String::new();
+    let mut flag = |name: &str, on: bool| x.push_str(&format!(r#" {name}="{}""#, u8::from(on)));
+    if !text && !blank {
+        flag("containsSemiMixedTypes", false);
+    }
+    if dates && !numbers && !text {
+        flag("containsNonDate", false);
+    }
+    if dates {
+        flag("containsDate", true);
+    }
+    if !text && (dates || numbers) {
+        flag("containsString", false);
+    }
+    if blank {
+        flag("containsBlank", true);
+    }
+    if usize::from(text) + usize::from(numbers) + usize::from(dates) > 1 {
+        flag("containsMixedTypes", true);
+    }
+    if numbers {
+        flag("containsNumber", true);
+        let of = || labels.iter().filter(|v| number(v)).filter_map(Value::as_f64);
+        if of().all(|v| v.fract() == 0.0) {
+            flag("containsInteger", true);
+        }
+        let (lo, hi) = of().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        x.push_str(&format!(r#" minValue="{}" maxValue="{}""#, format_roundtrip(lo), format_roundtrip(hi)));
+    }
+    if dates && !text {
+        let mut days: Vec<String> = labels.iter().filter_map(|v| if let Value::Date(d) = v { Some(d.date_only().to_string()) } else { None }).collect();
+        days.sort();
+        if let (Some(lo), Some(hi)) = (days.first(), days.last()) {
+            x.push_str(&format!(r#" minDate="{lo}T00:00:00" maxDate="{hi}T00:00:00""#));
+        }
+    }
+    x
+}
+
+/// Tells Excel that nothing stands above the names of several values.
+const HIDE_VALUES_ROW: &str = concat!(
+    r#"<extLst><ext uri="{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">"#,
+    r#"<x14:pivotTableDefinition hideValuesRow="1"/></ext></extLst>"#
+);
+
 /// Pivot cache and table parts of an export.
 #[derive(Default)]
 pub(crate) struct PivotParts {
@@ -967,6 +1208,12 @@ impl PivotParts {
         }
         let n = self.count + 1;
         let width = (b.col - a.col + 1) as usize;
+        let more = &p.more;
+        // the fields whose labels the parts list by number
+        let sides: Vec<u32> = p.row_fields().into_iter().chain(more.cols.iter().copied()).chain(more.pages.iter().map(|x| x.0)).collect();
+        let listed = |c: u32| sides.contains(&c) || more.hidden.iter().any(|h| h.0 == c);
+        let mut labels: Vec<Vec<Value>> = vec![Vec::new(); width];
+        let measures = p.measures();
         let mut lookup: Vec<HashMap<String, usize>> = vec![HashMap::new(); width];
         let mut items: Vec<Vec<String>> = vec![Vec::new(); width];
         let mut records = String::new();
@@ -974,16 +1221,18 @@ impl PivotParts {
             records.push_str("<r>");
             for c in a.col..=b.col {
                 let i = (c - a.col) as usize;
-                let item = pivot_item(&src.value(CellCoord::new(r, c)));
+                let v = src.value(CellCoord::new(r, c));
+                let item = pivot_item(&v);
                 let k = match lookup[i].get(&item) {
                     Some(k) => *k,
                     None => {
                         lookup[i].insert(item.clone(), items[i].len());
                         items[i].push(item);
+                        labels[i].push(v);
                         items[i].len() - 1
                     }
                 };
-                if c == p.group_col {
+                if listed(c) {
                     records.push_str(&format!(r#"<x v="{k}"/>"#));
                 } else {
                     records.push_str(&items[i][k]);
@@ -991,7 +1240,20 @@ impl PivotParts {
             }
             records.push_str("</r>");
         }
-        let (mut fields, mut cache_fields, mut row_items) = (String::new(), String::new(), String::new());
+        // the items of a field in the order shown: as the records come for a plain table
+        let order: Vec<Vec<usize>> = labels
+            .iter()
+            .map(|l| {
+                let mut o: Vec<usize> = (0..l.len()).collect();
+                if !p.is_plain() {
+                    o.sort_by(|x, y| aegis_core::pivot::label_order(&l[*x], &l[*y]));
+                }
+                o
+            })
+            .collect();
+        let hidden = |c: u32, v: &Value| more.hidden.iter().any(|h| h.0 == c && h.1.eq_ignore_ascii_case(&label_text(v)));
+        let tabular = if more.tabular { r#" compact="0" outline="0""# } else { "" };
+        let (mut fields, mut cache_fields) = (String::new(), String::new());
         let mut used: HashSet<String> = HashSet::new();
         for c in a.col..=b.col {
             let base = src.value(CellCoord::new(a.row, c)).display();
@@ -1003,21 +1265,12 @@ impl PivotParts {
                 k += 1;
             }
             let values = &items[(c - a.col) as usize];
-            let kinds: HashSet<u8> = values.iter().filter_map(|v| v.as_bytes().get(1).copied()).collect();
-            let has = |k: u8| kinds.contains(&k);
-            let flag = |key: &str, on: bool| format!(r#" {key}="{}""#, on as u8);
-            let group = c == p.group_col;
+            let group = listed(c);
             cache_fields.push_str(&format!(
-                r#"<cacheField numFmtId="0" name="{}"><sharedItems count="{}"{}{}{}{}{}{}{}>"#,
+                r#"<cacheField numFmtId="0" name="{}"><sharedItems{}{}>"#,
                 escape(&name, true),
-                if group { values.len() } else { 0 },
-                flag("containsBlank", has(b'm')),
-                flag("containsString", has(b's')),
-                flag("containsNumber", has(b'n')),
-                flag("containsDate", has(b'd')),
-                flag("containsNonDate", kinds.len() != 1 || !has(b'd')),
-                flag("containsSemiMixedTypes", has(b's') || has(b'b') || has(b'e') || has(b'm')),
-                flag("containsMixedTypes", kinds.len() > 1),
+                item_kinds(&labels[(c - a.col) as usize]),
+                if group { format!(r#" count="{}""#, values.len()) } else { String::new() }
             ));
             if group {
                 for v in values {
@@ -1026,27 +1279,115 @@ impl PivotParts {
             }
             cache_fields.push_str("</sharedItems></cacheField>");
             if group {
-                fields.push_str(&format!(r#"<pivotField axis="axisRow" showAll="0"><items count="{}">"#, values.len() + 1));
-                for i in 0..values.len() {
-                    fields.push_str(&format!(r#"<item x="{i}"/>"#));
-                    row_items.push_str(&format!(r#"<i><x v="{i}"/></i>"#));
+                let i = (c - a.col) as usize;
+                let axis = match () {
+                    _ if more.cols.contains(&c) => r#" axis="axisCol""#,
+                    _ if more.pages.iter().any(|x| x.0 == c) => r#" axis="axisPage""#,
+                    _ if sides.contains(&c) => r#" axis="axisRow""#,
+                    _ => "",
+                };
+                let no_total = if more.no_subtotals { r#" defaultSubtotal="0""# } else { "" };
+                let value = if measures.iter().any(|m| m.col == c) { r#" dataField="1""# } else { "" };
+                let total = usize::from(!more.no_subtotals);
+                fields.push_str(&format!(r#"<pivotField{axis}{value}{tabular} showAll="0"{no_total}><items count="{}">"#, values.len() + total));
+                for x in &order[i] {
+                    fields.push_str(&format!(r#"<item{} x="{x}"/>"#, if hidden(c, &labels[i][*x]) { r#" h="1""# } else { "" }));
                 }
-                fields.push_str(r#"<item t="default"/></items></pivotField>"#);
-            } else if c == p.value_col {
-                fields.push_str(r#"<pivotField dataField="1" showAll="0"/>"#);
+                fields.push_str(if total == 1 { r#"<item t="default"/></items></pivotField>"# } else { "</items></pivotField>" });
+            } else if measures.iter().any(|m| m.col == c) {
+                fields.push_str(&format!(r#"<pivotField dataField="1"{tabular} showAll="0"/>"#));
             } else {
-                fields.push_str(r#"<pivotField showAll="0"/>"#);
+                fields.push_str(&format!(r#"<pivotField{tabular} showAll="0"/>"#));
             }
         }
         let rows = b.row - a.row;
-        let groups = items[(p.group_col - a.col) as usize].len();
-        let start = p.output.start();
-        let loc = format!("{}:{}", start.to_a1(), CellCoord::new(start.row + groups as u64 + 1, start.col + 1).to_a1());
-        let op = match p.op {
-            PivotOp::Average => "average",
-            PivotOp::Count => "count",
-            PivotOp::Sum => "sum",
+        // where each label of the table is among the items of its field
+        let place = |c: u32, v: &Value| {
+            let i = (c - a.col) as usize;
+            let k = labels[i].iter().position(|l| l == v);
+            k.and_then(|k| order[i].iter().position(|o| *o == k)).unwrap_or(0)
         };
+        let (shown, axes) = if p.is_plain() {
+            let c = p.group_col;
+            let lines = order[(c - a.col) as usize].iter().map(|k| Line { key: vec![*k], kind: LineKind::Leaf });
+            let lines: Vec<Line> = lines.chain([Line { key: Vec::new(), kind: LineKind::Grand }]).collect();
+            let size = (lines.len() as u64, 1);
+            let axes = Axes { rows: items_xml(&lines, 1, &|_, k| k), row_count: lines.len(), cols: "<i/>".into(), col_count: 1, titles: 1, beside: 1 };
+            (size, axes)
+        } else {
+            let cube = wb.pivot_cube(p)?;
+            let (row, col) = (cube.row_lines(p), cube.col_lines(p));
+            let at = |side: &Side, level: usize, k: usize| place(side.fields[level], &side.labels[level][k]);
+            let values = measures.len();
+            let plain_cols = cube.cols.fields.is_empty();
+            let cols = match (plain_cols, values) {
+                (true, 1) => "<i/>".to_string(),
+                (true, _) => (0..values).map(|k| if k == 0 { "<i><x/></i>".to_string() } else { format!(r#"<i i="{k}"><x v="{k}"/></i>"#) }).collect(),
+                _ => items_xml(&col, values, &|level, k| at(&cube.cols, level, k)),
+            };
+            let axes = Axes {
+                rows: items_xml(&row, 1, &|level, k| at(&cube.rows, level, k)),
+                row_count: row.len(),
+                cols,
+                col_count: col.len() * values,
+                // Excel puts another title above the names of several values
+                titles: match (plain_cols, p.output.r1 - p.output.r0 + 1 == row.len() as u64 + 2) {
+                    (true, above) => 1 + usize::from(above && values > 1),
+                    _ => 1 + cube.cols.fields.len() + usize::from(values > 1),
+                },
+                beside: if more.tabular { cube.rows.fields.len() } else { 1 },
+            };
+            ((row.len() as u64, (col.len() * values) as u32), axes)
+        };
+        let start = p.output.start();
+        let end = CellCoord::new(start.row + axes.titles as u64 + shown.0 - 1, start.col + axes.beside as u32 + shown.1 - 1);
+        // tables of Excel 2007 have another title above the names of several values
+        let version = if more.cols.is_empty() && measures.len() > 1 && axes.titles == 1 { 6 } else { 3 };
+        let field = |c: u32| c - a.col;
+        let pages = if more.pages.is_empty() { String::new() } else { format!(r#" rowPageCount="{}" colPageCount="1""#, more.pages.len()) };
+        let loc = format!(
+            r#"<location ref="{}:{}" firstHeaderRow="{}" firstDataRow="{}" firstDataCol="{}"{pages}/>"#,
+            start.to_a1(),
+            end.to_a1(),
+            u8::from(version == 3),
+            axes.titles,
+            axes.beside
+        );
+        let list = |tag: &str, inside: Vec<String>| match inside.len() {
+            0 => String::new(),
+            n => format!(r#"<{tag} count="{n}">{}</{tag}>"#, inside.concat()),
+        };
+        let x = |v: i64| format!(r#"<field x="{v}"/>"#);
+        let mut across: Vec<String> = more.cols.iter().map(|c| x(field(*c) as i64)).collect();
+        if measures.len() > 1 {
+            across.push(x(-2));
+        }
+        let page = |(c, only): &(u32, Option<String>)| {
+            let i = field(*c) as usize;
+            let k = only.as_ref().and_then(|only| order[i].iter().position(|o| label_text(&labels[i][*o]).eq_ignore_ascii_case(only)));
+            format!(r#"<pageField fld="{i}"{} hier="-1"/>"#, k.map_or(String::new(), |k| format!(r#" item="{k}""#)))
+        };
+        let measure = |m: &PivotValue| {
+            let op = if m.op == PivotOp::Sum { String::new() } else { format!(r#" subtotal="{}""#, m.op.excel_name()) };
+            format!(r#"<dataField name="{}" fld="{}"{op} baseField="0" baseItem="0"/>"#, escape(&m.caption, true), field(m.col))
+        };
+        let body = [
+            loc,
+            format!(r#"<pivotFields count="{width}">{fields}</pivotFields>"#),
+            list("rowFields", p.row_fields().into_iter().map(|c| x(field(c) as i64)).collect()),
+            format!(r#"<rowItems count="{}">{}</rowItems>"#, axes.row_count, axes.rows),
+            list("colFields", across),
+            format!(r#"<colItems count="{}">{}</colItems>"#, axes.col_count, axes.cols),
+            list("pageFields", more.pages.iter().map(page).collect()),
+            list("dataFields", measures.iter().map(measure).collect()),
+        ]
+        .concat();
+        let mut layout = if more.tabular { r#" compact="0" compactData="0""# } else { r#" outline="1" outlineData="1""# }.to_string();
+        for (off, name) in [(more.no_total_row, "rowGrandTotals"), (more.no_total_col, "colGrandTotals")] {
+            if off {
+                layout.push_str(&format!(r#" {name}="0""#));
+            }
+        }
         let ns = format!(r#" xmlns="{MAIN_NS}""#);
         let mut part = |dir: &str, kind: &str, content: String| -> String {
             let file = format!("{kind}{n}.xml");
@@ -1062,12 +1403,13 @@ impl PivotParts {
             "pivotCacheDefinition",
             format!(
                 concat!(
-                    r#"{}<pivotCacheDefinition{} xmlns:r="{}" r:id="records" minRefreshableVersion="3" createdVersion="3" refreshedVersion="6" recordCount="{}">"#,
+                    r#"{}<pivotCacheDefinition{} xmlns:r="{}" r:id="records" minRefreshableVersion="3" createdVersion="{}" refreshedVersion="6" recordCount="{}">"#,
                     r#"<cacheSource type="worksheet"><worksheetSource ref="{}:{}" sheet="{}"/></cacheSource><cacheFields count="{}">{}</cacheFields></pivotCacheDefinition>"#
                 ),
                 XML_HEAD,
                 ns,
                 RELS_NS,
+                version,
                 rows,
                 a.to_a1(),
                 b.to_a1(),
@@ -1081,25 +1423,18 @@ impl PivotParts {
             "pivotTable",
             format!(
                 concat!(
-                    r#"{}<pivotTableDefinition{} name="{}" cacheId="{}" dataCaption="Values" createdVersion="3" updatedVersion="3">"#,
-                    r#"<location ref="{}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="{}">{}</pivotFields>"#,
-                    r#"<rowFields count="1"><field x="{}"/></rowFields><rowItems count="{}">{}<i t="grand"><x/></i></rowItems>"#,
-                    r#"<colItems count="1"><i/></colItems><dataFields count="1"><dataField name="{}" fld="{}" subtotal="{}"/></dataFields>"#,
-                    r#"<pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/></pivotTableDefinition>"#
+                    r#"{}<pivotTableDefinition{} name="{}" cacheId="{}" dataCaption="값" createdVersion="{}" updatedVersion="{}"{}>{}"#,
+                    r#"<pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1"/>{}</pivotTableDefinition>"#
                 ),
                 XML_HEAD,
                 ns,
                 escape(&p.name, true),
                 n,
-                loc,
-                width,
-                fields,
-                p.group_col - a.col,
-                groups + 1,
-                row_items,
-                escape(&p.caption, true),
-                p.value_col - a.col,
-                op
+                version,
+                version,
+                layout,
+                body,
+                if version == 6 { HIDE_VALUES_ROW } else { "" }
             ),
         );
         self.files
@@ -1112,68 +1447,175 @@ impl PivotParts {
     }
 }
 
-/// A pivot table part as this app's live pivot (source sheet as named in the file); None when its
-/// layout has no equivalent here (more than one row or data field, column or page fields ...).
-pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<PivotTable>, String> {
+/// A pivot table as read from its part.
+pub(crate) struct RawPivot {
+    /// its source sheet as named in the file; the fields are counted from the source's first column
+    pub table: PivotTable,
+    /// the name of the table or area it reads, when the file gives that instead of cells
+    pub source_name: Option<String>,
+}
+
+impl RawPivot {
+    /// Puts the fields on the columns of the source; false when it has too few.
+    pub(crate) fn place(&mut self, sheet: String, source: Area) -> bool {
+        let width = source.c1 - source.c0 + 1;
+        self.table.source_sheet = sheet;
+        self.table.source = source;
+        let fits = source.r1 > source.r0 && self.table.fields().iter().all(|c| *c < width);
+        self.table.fields_mut().into_iter().for_each(|c| *c += source.c0);
+        fits
+    }
+}
+
+/// A field of a pivot table: which of the cache's labels its items are, and those left out.
+#[derive(Default)]
+struct RawField {
+    items: Vec<Option<usize>>,
+    hidden: Vec<usize>,
+    tabular: bool,
+    no_total: bool,
+}
+
+/// A pivot table part as this app's live pivot; None when its layout has no equivalent here
+/// (values on rows, label filters, grouped dates, calculated fields, values shown as a share ...).
+pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<RawPivot>, String> {
     let Some(text) = x.text(table)? else { return Ok(None) };
-    let (mut name, mut caption) = (String::new(), String::new());
+    let mut name = String::new();
     let mut output: Option<Area> = None;
-    let (mut rows, mut measures) = (Vec::new(), Vec::new());
-    let mut op = PivotOp::Sum;
-    let (mut in_rows, mut supported) = (false, true);
+    let mut fields: Vec<RawField> = Vec::new();
+    let (mut rows, mut cols, mut pages, mut values) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut more = PivotMore::default();
+    let mut supported = true;
+    let mut section = "";
     let mut r = Reader::new(&text);
     while let Some(ev) = r.next() {
         match ev? {
-            Event::Start("pivotTableDefinition", a, _) => name = attr(&a, "name").unwrap_or("").to_string(),
+            Event::Start("pivotTableDefinition", a, _) => {
+                name = attr(&a, "name").unwrap_or("").to_string();
+                more.no_total_row = off(&a, "rowGrandTotals");
+                more.no_total_col = off(&a, "colGrandTotals");
+            }
             Event::Start("location", a, _) => output = attr(&a, "ref").and_then(xlsx_style::area_ref),
-            Event::Start("rowFields", _, empty) => in_rows = !empty,
-            Event::End("rowFields") => in_rows = false,
-            Event::Start("field", a, _) if in_rows => rows.push(attr(&a, "x").and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1)),
-            Event::Start("colFields" | "pageFields" | "filters" | "pivotArea", _, _) => supported = false,
+            Event::Start("pivotField", a, _) => {
+                fields.push(RawField { tabular: off(&a, "compact"), no_total: off(&a, "defaultSubtotal"), ..Default::default() });
+            }
+            Event::Start("item", a, _) => {
+                let Some(f) = fields.last_mut() else { continue };
+                let shared = attr(&a, "x").and_then(|v| v.parse::<usize>().ok());
+                f.items.push(shared);
+                if matches!(attr(&a, "h"), Some("1" | "true")) {
+                    f.hidden.extend(shared);
+                }
+            }
+            Event::Start("rowFields", _, false) => section = "rows",
+            Event::Start("colFields", _, false) => section = "cols",
+            Event::End("rowFields" | "colFields") => section = "",
+            Event::Start("field", a, _) if !section.is_empty() => {
+                let c = attr(&a, "x").and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1);
+                match (section, u32::try_from(c)) {
+                    ("rows", Ok(c)) => rows.push(c),
+                    ("cols", Ok(c)) => cols.push(c),
+                    // the values side by side are the usual place for them
+                    ("cols", _) => {}
+                    _ => supported = false,
+                }
+            }
+            Event::Start("pageField", a, _) => {
+                let num = |k: &str| attr(&a, k).and_then(|v| v.parse::<u32>().ok());
+                pages.push((num("fld").unwrap_or(u32::MAX), num("item")));
+            }
+            Event::Start("filters" | "calculatedItem" | "calculatedMember", _, _) => supported = false,
             Event::Start("dataField", a, _) => {
-                measures.push(attr(&a, "fld").and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1));
-                caption = attr(&a, "name").unwrap_or("").to_string();
-                op = match attr(&a, "subtotal").unwrap_or("sum") {
-                    "sum" | "" => PivotOp::Sum,
-                    "average" => PivotOp::Average,
-                    "count" => PivotOp::Count,
-                    _ => {
-                        supported = false;
-                        PivotOp::Sum
-                    }
-                };
+                let op = attr(&a, "subtotal").unwrap_or("sum");
+                let op = PivotOp::ALL.into_iter().find(|o| o.excel_name() == op);
+                supported &= op.is_some() && attr(&a, "showDataAs").is_none_or(|v| v == "normal");
+                values.push(PivotValue {
+                    col: attr(&a, "fld").and_then(|v| v.parse().ok()).unwrap_or(u32::MAX),
+                    op: op.unwrap_or_default(),
+                    caption: attr(&a, "name").unwrap_or("").to_string(),
+                });
             }
             _ => {}
         }
     }
-    let mut source: Option<(String, Area)> = None;
+    let mut source: Option<(Option<String>, String, Area)> = None;
+    // the labels of each field of the cache; None for a field that is not a column of the source
+    let mut shared: Vec<Option<Vec<String>>> = Vec::new();
     for cache in rels_of(x, table)?.iter().filter(|r| r.ty.ends_with("/pivotCacheDefinition")) {
         let Some(ct) = x.text(&cache.target)? else { continue };
         let mut r = Reader::new(&ct);
+        let mut in_items = false;
         while let Some(ev) = r.next() {
-            if let Event::Start("worksheetSource", a, _) = ev? {
-                if let (Some(s), Some(area)) = (attr(&a, "sheet"), attr(&a, "ref").and_then(xlsx_style::area_ref)) {
-                    source = Some((s.to_string(), area));
+            match ev? {
+                Event::Start("worksheetSource", a, _) if attr(&a, "id").is_none() => {
+                    let sheet = attr(&a, "sheet").unwrap_or("").to_string();
+                    source = match (attr(&a, "ref").and_then(xlsx_style::area_ref), attr(&a, "name")) {
+                        (Some(area), _) if !sheet.is_empty() => Some((None, sheet, area)),
+                        (_, Some(n)) => Some((Some(n.to_string()), sheet, Area::default())),
+                        _ => None,
+                    };
                 }
+                Event::Start("cacheField", a, _) => {
+                    let own = attr(&a, "formula").is_none() && !off(&a, "databaseField");
+                    shared.push(own.then(Vec::new));
+                }
+                Event::Start("fieldGroup", _, _) => {
+                    if let Some(f) = shared.last_mut() {
+                        *f = None;
+                    }
+                }
+                Event::Start("sharedItems", _, empty) => in_items = !empty,
+                Event::End("sharedItems") => in_items = false,
+                Event::Start(tag @ ("s" | "n" | "d" | "b" | "e" | "m"), a, _) if in_items => {
+                    if let Some(Some(f)) = shared.last_mut() {
+                        f.push(cache_label(tag, attr(&a, "v").unwrap_or("")));
+                    }
+                }
+                _ => {}
             }
         }
     }
-    let (Some(out), Some((sheet, src)), [g], [v]) = (output, source, rows.as_slice(), measures.as_slice()) else { return Ok(None) };
-    let width = (src.c1 - src.c0) as i64;
-    if !supported || out.c1 != out.c0 + 1 || src.r1 <= src.r0 || !(0..=width).contains(g) || !(0..=width).contains(v) {
+    let (Some(output), Some((source_name, source_sheet, source))) = (output, source) else { return Ok(None) };
+    let label = |c: u32, k: usize| shared.get(c as usize)?.as_ref()?.get(k).cloned();
+    for c in rows.iter().chain(&cols).copied().chain(pages.iter().map(|p| p.0)).chain(values.iter().map(|v| v.col)) {
+        // a grouped, calculated or missing field
+        supported &= matches!(shared.get(c as usize), Some(Some(_)));
+    }
+    for (c, f) in fields.iter().enumerate() {
+        more.hidden.extend(f.hidden.iter().filter_map(|k| Some((c as u32, label(c as u32, *k)?))));
+    }
+    for (c, item) in pages {
+        let only = item.and_then(|i| fields.get(c as usize)?.items.get(i as usize).copied().flatten()).and_then(|k| label(c, k));
+        more.pages.push((c, only));
+    }
+    let (Some(&group_col), Some(first)) = (rows.first(), values.first().cloned()) else { return Ok(None) };
+    if !supported {
         return Ok(None);
     }
-    Ok(Some(PivotTable {
-        name,
-        source_sheet: sheet,
-        source: src,
-        names_as_titles: false,
-        output: out,
-        group_col: src.c0 + *g as u32,
-        value_col: src.c0 + *v as u32,
-        op,
-        caption,
-    }))
+    let outer = fields.get(group_col as usize);
+    more.rows = rows[1..].to_vec();
+    more.tabular = !more.rows.is_empty() && outer.is_some_and(|f| f.tabular);
+    more.no_subtotals = (!more.rows.is_empty() || cols.len() > 1) && outer.is_some_and(|f| f.no_total);
+    more.cols = cols;
+    more.values = values[1..].to_vec();
+    let table =
+        PivotTable { name, source_sheet, source, names_as_titles: false, output, group_col, value_col: first.col, op: first.op, caption: first.caption, more };
+    Ok(Some(RawPivot { table, source_name }))
+}
+
+fn off(a: &[(&str, String)], key: &str) -> bool {
+    matches!(attr(a, key), Some("0" | "false"))
+}
+
+/// A label of the cache as the table shows it.
+fn cache_label(tag: &str, v: &str) -> String {
+    label_text(&match tag {
+        "m" => Value::Empty,
+        "n" => parse_input(v),
+        "d" => parse_input(v.trim_end_matches("T00:00:00")),
+        "b" => Value::Bool(v == "1" || v == "true"),
+        _ => Value::text(v),
+    })
 }
 
 #[cfg(test)]
@@ -1263,6 +1705,13 @@ mod tests {
             assert!(x.contains("$B$4:$C$4") && !x.contains("$B$3:$C$3"), "{x}");
             assert_eq!(back, rows);
         }
+        // points and lines side by side, and titles on the axes
+        for marks in [vec![Mark::Points, Mark::Line], vec![Mark::Both, Mark::Points], vec![Mark::Line, Mark::Both]] {
+            let mixed = Chart { kind: ChartKind::ScatterLine, marks, x_title: "시간 <s>".into(), y_title: "값 & 단위".into(), ..ch.clone() };
+            let (_, back) = trip(&mixed, "Sales's");
+            assert_eq!((back.x_title.as_str(), back.y_title.as_str(), back.title.as_str()), ("시간 <s>", "값 & 단위", "매출"));
+            assert_eq!((0..2).map(|i| back.drawn(i)).collect::<Vec<_>>(), (0..2).map(|i| mixed.drawn(i)).collect::<Vec<_>>());
+        }
         let ring = Chart {
             kind: ChartKind::Doughnut,
             data: Area::new(CellCoord::new(0, 0), CellCoord::new(3, 1)),
@@ -1309,6 +1758,21 @@ mod tests {
                 if let Event::Start("cfRule", a, empty) = r.next().unwrap().unwrap() {
                     let c = read_cf_rule(&mut r, &a, empty).unwrap();
                     break cond_rules_from(&c, &[area], &[]).unwrap();
+                }
+            };
+            assert_eq!(back, vec![rule], "{x}");
+        }
+        let arrows = IconRule { reverse: true, ..IconRule::new(icon_set("3Arrows").unwrap()) };
+        let numbers = vec![(ScalePoint::Number(-2.5), false), (ScalePoint::Percentile(80.0), true)];
+        for icons in [arrows.clone(), IconRule { from: numbers, only_icon: true, reverse: false, set: "3Stars".into() }] {
+            let rule = CondRule::icons(area, icons);
+            let newer = is_newer(&rule);
+            let x = cond_xml(std::slice::from_ref(&rule), &mut styles) + &cond_ext_xml(std::slice::from_ref(&rule));
+            assert_eq!(newer, x.contains("x14:") && !x.contains("<cfRule"), "{x}");
+            let mut r = Reader::new(&x);
+            let back = loop {
+                if let Event::Start("cfRule", a, empty) = r.next().unwrap().unwrap() {
+                    break cond_rules_from(&read_cf_rule(&mut r, &a, empty).unwrap(), &[area], &[]).unwrap();
                 }
             };
             assert_eq!(back, vec![rule], "{x}");

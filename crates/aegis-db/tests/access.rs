@@ -382,6 +382,22 @@ fn access_files_are_imported() {
     assert_eq!(grid(&above), [["2", "240000"], ["1", "150000.25"]]);
 }
 
+/// Required fields, default values and the old bracketed subquery of a file made with Access.
+#[test]
+fn rules_of_an_access_file_are_kept() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rules.mdb");
+    let mut wb = Workbook::empty();
+    let imported = import_database(&wb, &path, None).unwrap();
+    imported.apply(&mut wb).unwrap();
+    let schema = load_schema(&wb);
+    let accounts = schema.table("accounts").unwrap();
+    assert!(accounts.primary_key == ["acct"], "{accounts:?}");
+    let refused = stage_sql_write(&mut wb, "UPDATE accounts SET acct_name = NULL", "test");
+    assert!(refused.as_ref().is_err_and(|e| e.contains("acct_name")), "{refused:?}");
+    let by_kind = run_query(&wb, "ByKind", &[]).unwrap();
+    assert!(!grid(&by_kind).is_empty());
+}
+
 #[test]
 fn damaged_database_files_give_errors() {
     let wb = Workbook::empty();

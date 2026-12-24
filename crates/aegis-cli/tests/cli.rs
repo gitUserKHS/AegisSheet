@@ -59,6 +59,44 @@ fn help_aliases_show_usage_without_a_value() {
 }
 
 #[test]
+fn version_and_help_of_one_command() {
+    assert_eq!(ok(&["--version"]).trim(), format!("aegis {}", env!("CARGO_PKG_VERSION")));
+    let usage = ok(&["branch", "--help"]);
+    assert!(usage.contains("aegis branch") && !usage.contains("aegis eval"), "{usage}");
+}
+
+/// A database edit waits as a draft; who approved it and what an import did is in the audit log.
+#[test]
+fn database_edits_are_approved_from_the_command_line() {
+    let d = Dir::new("draft");
+    let file = d.path("b.aegis");
+    ok(&["template", "db", "--output", &file]);
+    ok(&["db", "write", &file, "UPDATE Customers SET Name = 'bank' WHERE CustomerID = 1"]);
+    let list = ok(&["draft", &file]);
+    let name = list.split_whitespace().find(|w| w.starts_with("draft/")).unwrap_or_else(|| panic!("{list}")).to_string();
+    assert!(ok(&["draft", &file, "show", &name]).contains("bank"));
+    assert!(!ok(&["open", &file]).contains("bank"));
+    ok(&["draft", &file, "approve", &name, "--reviewer", "김검토"]);
+    assert!(ok(&["open", &file]).contains("bank"));
+    let (code, _, err) = aegis(&["draft", &file, "approve", &name]);
+    assert!(code != 0 && !err.is_empty());
+    assert!(ok(&["audit", &file]).contains("김검토"));
+    // names of branches may be Korean, and the main line can be asked for by name
+    ok(&["branch", &file, "create", "결산-검토"]);
+    ok(&["branch", &file, "checkout", "결산-검토"]);
+    ok(&["branch", &file, "checkout", "main"]);
+}
+
+#[test]
+fn a_closed_pipe_is_not_an_error() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aegis")).args(["functions", "EXCEL"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[test]
 fn stata_output_after_reverting_a_saved_edit() {
     let d = Dir::new("stata-save");
     let input = book(&d, "input", "[Data]\nA1: x\nA2: 1\n");

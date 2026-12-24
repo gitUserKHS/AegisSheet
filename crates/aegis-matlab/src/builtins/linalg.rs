@@ -2,9 +2,9 @@
 
 use super::{arg, like, matrix, one, reals, scalar, text_arg, Handled, Outputs};
 use crate::index::{self, Index};
-use crate::interp::{join, Interp};
+use crate::interp::{join, transpose, Interp};
 use crate::ops::{self, from_stem, stem_matrix};
-use crate::value::{check_size, MValue, Matrix};
+use crate::value::{check_size, MValue, Matrix, StructValue};
 use num_complex::Complex64;
 use rustfft::FftPlanner;
 
@@ -59,44 +59,49 @@ fn lu(a: &Matrix) -> (Vec<f64>, Vec<f64>, Vec<usize>, f64) {
     (l, u[..k * n].to_vec(), perm, sign)
 }
 
-/// Householder QR: `Q` (m x m) and `R` (m x n), both row-major.
-fn qr(a: &Matrix) -> (Vec<f64>, Vec<f64>) {
+/// Householder QR, everything column-major: the first `keep` columns of `Q` and the first `keep`
+/// rows of `R`. `keep` is the number of rows, or for the economy form the smaller dimension.
+fn qr(a: &Matrix, keep: usize, with_q: bool) -> (Vec<f64>, Vec<f64>) {
     let (m, n) = (a.rows, a.cols);
-    let mut r = a.to_row_major();
-    let mut q = vec![0.0; m * m];
-    for i in 0..m {
-        q[i * m + i] = 1.0;
-    }
+    let mut r = a.re.clone();
+    let reflect = |column: &mut [f64], v: &[f64], vv: f64, k: usize| {
+        let d: f64 = column[k..].iter().zip(v).map(|(x, y)| x * y).sum();
+        let f = 2.0 * d / vv;
+        column[k..].iter_mut().zip(v).for_each(|(x, y)| *x -= f * y);
+    };
+    let mut reflections: Vec<(usize, Vec<f64>, f64)> = Vec::new();
     for k in 0..n.min(m.saturating_sub(1)) {
-        let norm = (k..m).map(|i| r[i * n + k] * r[i * n + k]).sum::<f64>().sqrt();
+        let mut v = r[k * m + k..(k + 1) * m].to_vec();
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm == 0.0 {
             continue;
         }
-        let alpha = if r[k * n + k] > 0.0 { -norm } else { norm };
-        let mut v: Vec<f64> = (k..m).map(|i| r[i * n + k]).collect();
+        let alpha = if v[0] > 0.0 { -norm } else { norm };
         v[0] -= alpha;
         let vv: f64 = v.iter().map(|x| x * x).sum();
         if vv == 0.0 {
             continue;
         }
         for c in k..n {
-            let d: f64 = (k..m).map(|i| v[i - k] * r[i * n + c]).sum();
-            let f = 2.0 * d / vv;
-            for i in k..m {
-                r[i * n + c] -= f * v[i - k];
-            }
+            reflect(&mut r[c * m..(c + 1) * m], &v, vv, k);
         }
-        for row in 0..m {
-            let d: f64 = (k..m).map(|i| q[row * m + i] * v[i - k]).sum();
-            let f = 2.0 * d / vv;
-            for i in k..m {
-                q[row * m + i] -= f * v[i - k];
-            }
-        }
-        for i in k + 1..m {
-            r[i * n + k] = 0.0;
+        r[k * m + k + 1..(k + 1) * m].fill(0.0);
+        if with_q {
+            reflections.push((k, v, vv));
         }
     }
+    let mut q = Vec::new();
+    if with_q {
+        // the reflections applied to the unit vectors, last one first
+        q = vec![0.0; m * keep];
+        for (c, column) in q.chunks_exact_mut(m.max(1)).enumerate() {
+            column[c] = 1.0;
+            for (k, v, vv) in reflections.iter().rev() {
+                reflect(column, v, *vv, *k);
+            }
+        }
+    }
+    let r = (0..n).flat_map(|c| r[c * m..c * m + keep].iter().copied()).collect();
     (q, r)
 }
 
@@ -534,22 +539,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         // ---- array manipulation ----
         "horzcat" => join(args.to_vec(), false).map(|v| vec![v]),
         "vertcat" => join(args.to_vec(), true).map(|v| vec![v]),
-        "cat" => scalar(args, 0).and_then(|d| join(args[1..].to_vec(), d == 1.0).map(|v| vec![v])),
-        "transpose" | "ctranspose" => matrix(args, 0).and_then(|m| one(m.transpose(name == "ctranspose"))),
-        "fliplr" | "flipud" | "flip" => (|| {
-            let v = arg(args, 0)?;
-            let (r, c) = v.dims();
-            let left_right = match name {
-                "fliplr" => true,
-                "flipud" => false,
-                _ => match args.get(1) {
-                    Some(d) => d.to_scalar()? == 2.0,
-                    None => r == 1,
-                },
-            };
-            let idx = if left_right { [Index::All, positions((0..c).rev().collect())] } else { [positions((0..r).rev().collect()), Index::All] };
-            index::index_value(v, &idx).map(|v| vec![v])
-        })(),
+        "transpose" | "ctranspose" => arg(args, 0).map(|v| vec![transpose(v.clone(), name == "ctranspose")]),
         "rot90" => (|| {
             let mut m = matrix(args, 0)?.clone();
             let times = if args.len() > 1 { (scalar(args, 1)? as i64).rem_euclid(4) } else { 1 };
@@ -559,24 +549,6 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 m = index::index_value(&t.into(), &[positions((0..rows).rev().collect()), Index::All])?.into_num()?;
             }
             one(m)
-        })(),
-        "circshift" => (|| {
-            let v = arg(args, 0)?;
-            let k = scalar(args, 1)? as i64;
-            let (r, c) = v.dims();
-            let dim = match args.get(2) {
-                Some(d) => d.to_scalar()? as usize,
-                None => {
-                    if r == 1 {
-                        2
-                    } else {
-                        1
-                    }
-                }
-            };
-            let rotate = |n: usize| (0..n).map(|i| (i as i64 - k).rem_euclid(n.max(1) as i64) as usize).collect::<Vec<_>>();
-            let idx = if dim == 2 { [Index::All, positions(rotate(c))] } else { [positions(rotate(r)), Index::All] };
-            index::index_value(v, &idx).map(|v| vec![v])
         })(),
         "diag" => (|| {
             let m = matrix(args, 0)?;
@@ -734,15 +706,32 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         })(),
         "qr" => (|| {
             let a = matrix(args, 0)?;
-            if a.is_complex() || a.rows > 1000 || a.cols > 1000 {
-                return Err("qr needs a real matrix up to 1000x1000".into());
+            if a.is_complex() {
+                return Err("qr needs a real matrix".into());
             }
-            let (q, r) = qr(a);
-            let r = Matrix::from_row_major(a.rows, a.cols, &r);
+            let economy = match args.get(1) {
+                None => false,
+                Some(v) if v.is_char() => match v.to_text()?.as_str() {
+                    "econ" | "0" => true,
+                    other => return Err(format!("qr: the option '{other}' is not supported")),
+                },
+                Some(v) if v.to_scalar() == Ok(0.0) => true,
+                Some(_) => return Err("qr(A) and qr(A, 0) are supported".into()),
+            };
+            let keep = if economy { a.rows.min(a.cols) } else { a.rows };
+            // the work and the size of Q; a tall matrix is no problem in the economy form
+            if (a.rows * a.cols) as f64 * a.rows.min(a.cols) as f64 > 4e9 {
+                return Err("the matrix is too large for qr".into());
+            }
+            if nargout > 1 && a.rows * keep > crate::value::MAX_ELEMENTS {
+                return Err(format!("Q would be {}x{keep}; use [Q, R] = qr(A, 0)", a.rows));
+            }
+            let (q, r) = qr(a, keep, nargout > 1);
+            let r = Matrix::new(keep, a.cols, r);
             if nargout <= 1 {
                 return one(r);
             }
-            Ok(vec![Matrix::from_row_major(a.rows, a.rows, &q).into(), r.into()])
+            Ok(vec![Matrix::new(a.rows, keep, q).into(), r.into()])
         })(),
         "eig" => matrix(args, 0).and_then(|a| eigen(a, nargout)),
         "svd" => svd(args, nargout),
@@ -784,19 +773,71 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 return Err("polyfit: the degree must be below the number of points (and at most 20)".into());
             }
             let columns = degree + 1;
+            // with three outputs the fit is made in (x - mean) / std
+            let (mut centre, mut scale) = (0.0, 1.0);
+            let mut x = x;
+            if nargout > 2 {
+                centre = x.iter().sum::<f64>() / x.len() as f64;
+                scale = super::data::variance(&x, false).sqrt();
+                x.iter_mut().for_each(|v| *v = (*v - centre) / scale);
+            }
             let mut v = Vec::with_capacity(x.len() * columns);
             for p in (0..columns).rev() {
                 v.extend(x.iter().map(|xi| xi.powi(p as i32)));
             }
             let a = Matrix::new(x.len(), columns, v);
-            let c = ops::left_divide(&a, &Matrix::column(y))?;
-            one(Matrix::row(c.re))
+            let c = ops::left_divide(&a, &Matrix::column(y.clone()))?;
+            if nargout < 2 {
+                return one(Matrix::row(c.re));
+            }
+            // what polyval needs to give the uncertainty of a prediction
+            let (_, r) = qr(&a, columns, false);
+            let residual: Vec<f64> = (0..x.len()).map(|i| y[i] - (0..columns).map(|k| a.re[k * x.len() + i] * c.re[k]).sum::<f64>()).collect();
+            let sse: f64 = residual.iter().map(|e| e * e).sum();
+            let mean_y = y.iter().sum::<f64>() / y.len() as f64;
+            let sst: f64 = y.iter().map(|v| (v - mean_y) * (v - mean_y)).sum();
+            let mut s = StructValue::default();
+            s.set("R", Matrix::new(columns, columns, r).into());
+            s.set("df", MValue::scalar((x.len() - columns) as f64));
+            s.set("normr", MValue::scalar(sse.sqrt()));
+            s.set("rsquared", MValue::scalar(1.0 - sse / sst));
+            let mut out = vec![Matrix::row(c.re).into(), MValue::Struct(Box::new(s))];
+            if nargout > 2 {
+                out.push(Matrix::column(vec![centre, scale]).into());
+            }
+            Ok(out)
         })(),
         "polyval" => (|| {
             let p = reals(args, 0)?;
-            let x = matrix(args, 1)?;
+            let mut x = matrix(args, 1)?.clone();
+            if let Some(mu) = args.get(3) {
+                let mu = mu.num()?;
+                if mu.len() != 2 {
+                    return Err("polyval: mu must be the third output of polyfit".into());
+                }
+                x.re.iter_mut().for_each(|v| *v = (*v - mu.re[0]) / mu.re[1]);
+            }
             let v = (0..x.len()).map(|i| polyval(&p, x.z(i))).collect();
-            one(Matrix::from_complex(x.rows, x.cols, v))
+            let y = Matrix::from_complex(x.rows, x.cols, v);
+            if nargout < 2 {
+                return one(y);
+            }
+            // the standard error of a prediction, from the second output of polyfit
+            let Some(MValue::Struct(s)) = args.get(2) else { return Err("polyval: the second output of polyfit is needed for the error".into()) };
+            let get = |n: &str| s.get(n).ok_or_else(|| format!("polyval: the structure has no field '{n}'"));
+            let r = get("R")?.num()?;
+            let (df, normr) = (get("df")?.to_scalar()?, get("normr")?.to_scalar()?);
+            if r.rows != p.len() || r.cols != p.len() {
+                return Err("polyval: the structure belongs to another polynomial".into());
+            }
+            let mut delta = Vec::with_capacity(x.len());
+            for &v in &x.re {
+                // E = V / R, row by row
+                let row = Matrix::row((0..p.len()).rev().map(|k| v.powi(k as i32)).collect());
+                let e = ops::right_divide(&row, r)?;
+                delta.push(normr / df.sqrt() * (1.0 + e.re.iter().map(|x| x * x).sum::<f64>()).sqrt());
+            }
+            Ok(vec![y.into(), like(&x, delta).into()])
         })(),
         "roots" => reals(args, 0).and_then(|c| roots(&c)).and_then(one),
         "poly" => (|| {

@@ -3,6 +3,8 @@
 use super::{arg, matrix, one, scalar, text_arg, Handled, Outputs};
 use crate::format::{self, fmt_g};
 use crate::interp::Interp;
+use crate::strings::{self, StrArray};
+use crate::time;
 use crate::value::{CellArray, Class, MValue, Matrix, StructValue};
 use regex::{Regex, RegexBuilder};
 
@@ -18,6 +20,8 @@ fn flatten(args: &[MValue]) -> Result<Vec<Item>, String> {
     for a in args {
         match a {
             MValue::Num(m) if m.class == Class::Char => out.push(Item::Text(m.text())),
+            MValue::Num(m) if time::is_time(m.class) => out.extend(m.re.iter().map(|&x| Item::Text(time::text(m.class, x)))),
+            MValue::Str(s) => out.extend(s.data.iter().map(|t| Item::Text(t.clone()))),
             MValue::Num(m) => out.extend(m.re.iter().map(|&x| Item::Num(x))),
             MValue::Func(f) => out.push(Item::Text(f.describe())),
             other => return Err(format!("a {} cannot be formatted", other.class_name())),
@@ -273,7 +277,7 @@ fn compare(args: &[MValue], ignore_case: bool, prefix: Option<usize>) -> Outputs
         }
     };
     let equal = |a: &MValue, b: &MValue| -> bool {
-        if !a.is_char() || !b.is_char() {
+        if !a.is_text() || !b.is_text() {
             return false;
         }
         let (x, y) = (fold(a.to_text().unwrap_or_default()), fold(b.to_text().unwrap_or_default()));
@@ -297,7 +301,7 @@ fn compare(args: &[MValue], ignore_case: bool, prefix: Option<usize>) -> Outputs
     }
 }
 
-fn parse_number(s: &str) -> f64 {
+pub fn parse_number(s: &str) -> f64 {
     let t = s.trim().replace(',', "");
     match t.to_ascii_lowercase().as_str() {
         "inf" | "+inf" => f64::INFINITY,
@@ -439,10 +443,9 @@ fn regexp(args: &[MValue], nargout: usize, ignore_case: bool) -> Outputs {
         out.push(match what {
             "match" => pick(captures.iter().map(|c| MValue::string(&c[0])).collect(), MValue::string("")),
             "tokens" => pick(captures.iter().map(tokens).collect(), MValue::Cell(CellArray::row(Vec::new()))),
-            "names" => match captures.first() {
-                Some(c) => names(c),
-                None => MValue::Struct(Box::default()),
-            },
+            // one struct for each match
+            "names" if captures.is_empty() => MValue::Struct(Box::default()),
+            "names" => crate::interp::join(captures.iter().map(names).collect(), false)?,
             "start" => numbers(captures.iter().filter_map(|c| c.get(0)).map(|m| (position(m.start()) + 1) as f64).collect()),
             "end" => numbers(captures.iter().filter_map(|c| c.get(0)).map(|m| position(m.end()) as f64).collect()),
             "split" => {
@@ -543,7 +546,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         "fprintf" => (|| {
             let mut rest = args;
             if let Some(first) = args.first() {
-                if !first.is_char() && first.numel() == 1 && args.len() > 1 {
+                if !first.is_text() && first.numel() == 1 && args.len() > 1 {
                     let fid = first.to_scalar()?;
                     if fid != 1.0 && fid != 2.0 {
                         return Err("fprintf can only print to the command window; use writematrix to write files".into());
@@ -552,7 +555,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 }
             }
             let text = match rest.first() {
-                Some(f) if f.is_char() => sprintf(&f.to_text()?, &rest[1..])?,
+                Some(f) if f.is_text() => sprintf(&f.to_text()?, &rest[1..])?,
                 Some(v) => sprintf("%g", std::slice::from_ref(v))?,
                 None => String::new(),
             };
@@ -577,7 +580,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         }),
         "warning" => (|| {
             if let Some(a) = args.first() {
-                if a.is_char() && matches!(a.to_text()?.as_str(), "off" | "on") {
+                if a.is_text() && matches!(a.to_text()?.as_str(), "off" | "on") {
                     return Ok(Vec::new());
                 }
             }
@@ -624,20 +627,36 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 None => vec![MValue::empty(), MValue::boolean(false)],
             }
         }),
-        "string" => arg(args, 0).and_then(|v| match v {
-            MValue::Cell(c) => Ok(vec![MValue::Cell(c.clone())]),
-            other if other.is_char() => Ok(vec![other.clone()]),
-            other => num2str(std::slice::from_ref(other)),
+        "string" => (|| {
+            let v = arg(args, 0)?;
+            if let (MValue::Num(m), Some(pattern)) = (v, args.get(1)) {
+                if m.class == Class::Datetime {
+                    let data = time::formatted(m, &pattern.to_text()?)?;
+                    return one(MValue::Str(StrArray { rows: m.rows, cols: m.cols, data }));
+                }
+            }
+            one(MValue::Str(strings::to_strings(v)?))
+        })(),
+        "strings" => super::size_args(args).and_then(|(rows, cols)| {
+            let n = crate::value::check_size(rows, cols)?;
+            one(MValue::Str(StrArray { rows, cols, data: vec![String::new(); n] }))
         }),
+        "newline" => one(Matrix::string("\n")),
         "char" => (|| {
-            if args.len() == 1 {
-                if let MValue::Num(m) = &args[0] {
+            let mut lines = Vec::new();
+            if let Some(MValue::Num(m)) = args.first() {
+                if time::is_time(m.class) {
+                    lines = match args.get(1) {
+                        Some(pattern) => time::formatted(m, &pattern.to_text()?)?,
+                        None => strings::to_strings(&args[0])?.data,
+                    };
+                } else if args.len() == 1 {
                     return one(Matrix { class: Class::Char, im: None, ..m.clone() });
                 }
             }
-            let mut lines = Vec::new();
-            for a in args {
+            for a in if lines.is_empty() { args } else { &[] } {
                 match a {
+                    MValue::Str(s) => lines.extend(s.data.iter().cloned()),
                     MValue::Cell(c) => {
                         for x in &c.data {
                             lines.push(x.to_text()?);
@@ -655,6 +674,8 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         })(),
         "cellstr" => arg(args, 0).and_then(|v| match v {
             MValue::Cell(c) => Ok(vec![MValue::Cell(c.clone())]),
+            MValue::Str(_) => Ok(vec![strings::to_list(v)]),
+            MValue::Num(m) if time::is_time(m.class) => Ok(vec![strings::to_list(&MValue::Str(strings::to_strings(v)?))]),
             MValue::Num(m) => {
                 let rows: Vec<MValue> = (0..m.rows)
                     .map(|r| {
@@ -689,7 +710,11 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         "deblank" => arg(args, 0).and_then(|v| map_text(v, &|s| MValue::string(s.trim_end())).map(|v| vec![v])),
         "blanks" => arg(args, 0).and_then(MValue::to_count).and_then(|n| one(Matrix::string(&" ".repeat(n.min(MAX_TEXT))))),
         "strlength" => arg(args, 0).and_then(|v| match v {
-            MValue::Cell(c) => one(Matrix::new(c.rows, c.cols, c.data.iter().map(|x| x.numel() as f64).collect())),
+            MValue::Str(s) => one(Matrix::new(s.rows, s.cols, s.data.iter().map(|t| t.chars().count() as f64).collect())),
+            MValue::Cell(c) => {
+                let lengths = c.data.iter().map(|x| x.to_text().map(|t| t.chars().count() as f64)).collect::<Result<_, _>>()?;
+                one(Matrix::new(c.rows, c.cols, lengths))
+            }
             other => one(Matrix::scalar(other.numel() as f64)),
         }),
         "strrep" => (|| {
@@ -697,6 +722,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             let new = text_arg(args, 2)?;
             map_text(arg(args, 0)?, &|s| MValue::string(&if old.is_empty() { s.to_string() } else { s.replace(&old, &new) })).map(|v| vec![v])
         })(),
+        "strcat" if args.iter().any(|a| matches!(a, MValue::Str(_))) => strings::strcat(args).map(|v| vec![v]),
         "strcat" => (|| {
             if args.iter().any(|a| matches!(a, MValue::Cell(_))) {
                 let n = args.iter().map(|a| if matches!(a, MValue::Cell(_)) { a.numel() } else { 1 }).max().unwrap_or(1);
@@ -748,7 +774,9 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 }
             }
             parts.push(current);
-            Ok(vec![cell_of_text(parts)])
+            // split gives a column, strsplit a row
+            let list = cell_of_text(parts);
+            Ok(vec![if name == "split" { crate::interp::transpose(list, false) } else { list }])
         })(),
         "strjoin" | "join" => (|| {
             let MValue::Cell(c) = arg(args, 0)? else { return Err("strjoin needs a cell array of text".into()) };
@@ -790,7 +818,142 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 })
             })
         })(),
-        "fliplr_text" => text_arg(args, 0).and_then(|s| one(Matrix::string(&s.chars().rev().collect::<String>()))),
+        "replace" | "erase" => (|| {
+            let list = |v: &MValue| -> Result<Vec<String>, String> {
+                match v {
+                    MValue::Cell(c) => c.data.iter().map(MValue::to_text).collect(),
+                    other => Ok(vec![other.to_text()?]),
+                }
+            };
+            let old = list(arg(args, 1)?)?;
+            let new = if name == "erase" { vec![String::new()] } else { list(arg(args, 2)?)? };
+            if new.len() != 1 && new.len() != old.len() {
+                return Err("replace: one new text, or one for each old text, is needed".into());
+            }
+            // the text is read once from left to right, so a replacement is not replaced again
+            let swap = |s: &str| {
+                let mut out = String::with_capacity(s.len());
+                let mut rest = s;
+                while let Some(c) = rest.chars().next() {
+                    match old.iter().enumerate().filter(|(_, o)| !o.is_empty() && rest.starts_with(o.as_str())).max_by_key(|(_, o)| o.len()) {
+                        Some((i, o)) => {
+                            out.push_str(&new[if new.len() == 1 { 0 } else { i }]);
+                            rest = &rest[o.len()..];
+                        }
+                        None => {
+                            out.push(c);
+                            rest = &rest[c.len_utf8()..];
+                        }
+                    }
+                }
+                out
+            };
+            map_text(arg(args, 0)?, &|s| MValue::string(&swap(s))).map(|v| vec![v])
+        })(),
+        "strip" => (|| {
+            let side = args.get(1).map(MValue::to_text).transpose()?.unwrap_or_else(|| "both".into());
+            let (side, mark) = match side.as_str() {
+                "left" | "right" | "both" => (side, args.get(2).map(MValue::to_text).transpose()?),
+                _ => ("both".to_string(), Some(side)),
+            };
+            let drop = |c: char| mark.as_ref().map_or(c.is_whitespace(), |m| m.starts_with(c));
+            map_text(arg(args, 0)?, &|s| {
+                MValue::string(match side.as_str() {
+                    "left" => s.trim_start_matches(drop),
+                    "right" => s.trim_end_matches(drop),
+                    _ => s.trim_matches(drop),
+                })
+            })
+            .map(|v| vec![v])
+        })(),
+        "extractBefore" | "extractAfter" => (|| {
+            let before = name == "extractBefore";
+            let mark = arg(args, 1)?;
+            let by_text = if mark.is_text() { Some(mark.to_text()?) } else { None };
+            let at = if by_text.is_none() { mark.to_count()? } else { 0 };
+            let cut = |s: &str| -> Option<String> {
+                match &by_text {
+                    Some(m) => s.find(m.as_str()).map(|p| if before { s[..p].to_string() } else { s[p + m.len()..].to_string() }),
+                    None if before => Some(s.chars().take(at.saturating_sub(1)).collect()),
+                    None => Some(s.chars().skip(at).collect()),
+                }
+            };
+            // text without the mark gives an empty text here (MATLAB: a missing string)
+            map_text(arg(args, 0)?, &|s| MValue::string(&cut(s).unwrap_or_default())).map(|v| vec![v])
+        })(),
+        "extractBetween" => (|| {
+            let (from, to) = (arg(args, 1)?, arg(args, 2)?);
+            if from.is_text() != to.is_text() {
+                return Err("extractBetween needs two texts or two positions".into());
+            }
+            if !from.is_text() {
+                let (a, b) = (from.to_count()?.max(1), to.to_count()?);
+                return map_text(arg(args, 0)?, &|s| MValue::string(&s.chars().skip(a - 1).take((b + 1).saturating_sub(a)).collect::<String>()))
+                    .map(|v| vec![v]);
+            }
+            let (a, b) = (from.to_text()?, to.to_text()?);
+            let cut = |s: &str| {
+                let start = s.find(a.as_str())? + a.len();
+                let end = s[start..].find(b.as_str())? + start;
+                Some(s[start..end].to_string())
+            };
+            map_text(arg(args, 0)?, &|s| MValue::string(&cut(s).unwrap_or_default())).map(|v| vec![v])
+        })(),
+        "insertBefore" | "insertAfter" => (|| {
+            let (mark, new) = (text_arg(args, 1)?, text_arg(args, 2)?);
+            if mark.is_empty() {
+                return Err(format!("{name} needs the text to look for"));
+            }
+            let with = if name == "insertBefore" { format!("{new}{mark}") } else { format!("{mark}{new}") };
+            map_text(arg(args, 0)?, &|s| MValue::string(&s.replace(&mark, &with))).map(|v| vec![v])
+        })(),
+        "reverse" => arg(args, 0).and_then(|v| map_text(v, &|s| MValue::string(&s.chars().rev().collect::<String>())).map(|v| vec![v])),
+        "pad" => (|| {
+            let v = arg(args, 0)?;
+            let longest = match v {
+                MValue::Cell(c) => c.data.iter().map(|x| x.to_text().map(|t| t.chars().count())).collect::<Result<Vec<_>, _>>()?.into_iter().max().unwrap_or(0),
+                _ => 0,
+            };
+            let mut width = longest;
+            let (mut side, mut fill) = ("right".to_string(), ' ');
+            for a in &args[1..] {
+                if !a.is_text() {
+                    width = a.to_count()?.min(MAX_TEXT);
+                    continue;
+                }
+                let t = a.to_text()?;
+                match t.as_str() {
+                    "left" | "right" | "both" => side = t,
+                    _ => fill = t.chars().next().unwrap_or(' '),
+                }
+            }
+            let pad = |s: &str| {
+                let room = width.saturating_sub(s.chars().count());
+                let left = match side.as_str() {
+                    "left" => room,
+                    "both" => room / 2,
+                    _ => 0,
+                };
+                let run = |n: usize| std::iter::repeat_n(fill, n).collect::<String>();
+                format!("{}{s}{}", run(left), run(room - left))
+            };
+            map_text(v, &|s| MValue::string(&pad(s))).map(|v| vec![v])
+        })(),
+        "splitlines" => text_arg(args, 0).map(|s| {
+            let lines = s.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
+            vec![crate::interp::transpose(cell_of_text(lines), false)]
+        }),
+        "count" => (|| {
+            let p = text_arg(args, 1)?;
+            let n = |s: &str| if p.is_empty() { 0.0 } else { s.matches(p.as_str()).count() as f64 };
+            match arg(args, 0)? {
+                MValue::Cell(c) => {
+                    let v = c.data.iter().map(|x| x.to_text().map(|s| n(&s))).collect::<Result<_, _>>()?;
+                    one(Matrix::new(c.rows, c.cols, v))
+                }
+                other => one(Matrix::scalar(n(&other.to_text()?))),
+            }
+        })(),
         "isspace" | "isdigit" | "isletter" | "isstrprop" => (|| {
             let kind = match name {
                 "isspace" => "wspace".to_string(),

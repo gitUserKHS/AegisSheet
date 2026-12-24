@@ -82,6 +82,8 @@ pub struct OptimizeReport {
     pub whole_col_formulas_tightened: u64,
     pub vlookup_formulas_collapsed: u64,
     pub vlookup_array_anchors_created: u64,
+    /// the lookups stayed as they were, because one array formula took longer
+    pub slower_collapses_skipped: bool,
     pub verified_cells: u64,
     pub mismatched_cells: u64,
     pub volatile_cells_skipped: u64,
@@ -498,11 +500,26 @@ pub fn run(wb: &mut Workbook, opts: &OptimizeOptions) -> OptimizeReport {
         }
         out.all_values_match = out.mismatched_cells == 0;
     };
-    let mut candidate = wb.clone();
-    apply(&mut candidate, opts, &mut rep);
-    let t1 = Instant::now();
-    candidate.recalc();
-    rep.recalc_after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let blank = rep.clone();
+    let attempt = |opts: &OptimizeOptions| {
+        let mut rep = blank.clone();
+        let mut candidate = wb.clone();
+        apply(&mut candidate, opts, &mut rep);
+        let t1 = Instant::now();
+        candidate.recalc();
+        rep.recalc_after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        (candidate, rep)
+    };
+    let (mut candidate, done) = attempt(opts);
+    rep = done;
+    // an array formula that takes longer than the lookups it replaces is no improvement
+    if rep.vlookup_formulas_collapsed > 0 && rep.recalc_after_ms > rep.recalc_before_ms * 1.2 + 5.0 {
+        let (other, done) = attempt(&OptimizeOptions { min_vlookup_cluster: u64::MAX, ..opts.clone() });
+        if done.recalc_after_ms < rep.recalc_after_ms {
+            (candidate, rep) = (other, done);
+            rep.slower_collapses_skipped = true;
+        }
+    }
     rep.memory_after_bytes = estimate_memory(&candidate);
     verify(&candidate, &mut rep);
     if opts.dry_run {
@@ -543,6 +560,9 @@ pub fn report_lines(rep: &OptimizeReport) -> Vec<String> {
             rep.volatile_cells_skipped
         ),
     ];
+    if rep.slower_collapses_skipped {
+        out.push("VLOOKUPs kept          : one array formula took longer to calculate than they do".into());
+    }
     out.extend(rep.mismatch_samples.iter().map(|k| format!("would change: {k}")));
     for b in &rep.bottlenecks {
         let span = if b.start == b.end { String::new() } else { format!(":{}", b.end.to_a1()) };

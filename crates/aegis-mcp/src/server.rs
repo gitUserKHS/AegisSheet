@@ -190,7 +190,7 @@ pub fn tools_list() -> Json {
         ),
         tool(
             "run_stata",
-            "Runs Stata-syntax commands (package stata): use/generate/egen/collapse/reshape/merge, summarize, tabulate, regress (robust, cluster), ivregress, logit, probit, poisson, xtreg, arima, predict, test, margins. Data comes from the current sheet or `import excel using \"workbook\", sheet(\"Name\") firstrow`. No file access. Writes to existing sheets become a draft; new sheets and graphs are not created.",
+            "Runs Stata-syntax commands (package stata): use/generate/egen/collapse/reshape/merge, summarize, tabulate, regress (robust, cluster), ivregress, logit, probit, poisson, nbreg, glm, tobit, qreg, xtreg, mixed, arima, predict, test, margins, bootstrap, matrix, program define ... end. No Mata, weights or svy. Data comes from the current sheet or `import excel using \"workbook\", sheet(\"Name\") firstrow`. No file access. Writes to existing sheets become a draft; new sheets and graphs are not created.",
             vec![
                 ("code", prop("string", "Commands, one per line")),
                 ("sheet", prop("string", "Sheet the data is taken from (default: the first)")),
@@ -200,7 +200,7 @@ pub fn tools_list() -> Json {
         ),
         tool(
             "run_matlab",
-            "Runs MATLAB-syntax code (package matlab): matrices, A\\b, linear algebra, statistics, fitting, fft, ode45, fzero, fminsearch, tables of text, functions and loops. Read sheets with readmatrix('Sheet1!A1:C10'), write with writematrix(M, 'Sheet1!E1'). No file access. Writes to existing sheets become a draft; new sheets and plots are not created.",
+            "Runs MATLAB-syntax code (package matlab): matrices, A\\b, linear algebra, statistics, fitting, fft, ode45, fzero, fminsearch, text, tables (T(rows, vars), joins), struct arrays, containers.Map, arrays of any number of dimensions, functions and loops. No classdef or toolboxes. Read sheets with readmatrix('Sheet1!A1:C10'), write with writematrix(M, 'Sheet1!E1'). No file access. Writes to existing sheets become a draft; new sheets and plots are not created.",
             vec![
                 ("code", prop("string", "MATLAB code")),
                 ("sheet", prop("string", "Sheet that ranges without a sheet name refer to (default: the first)")),

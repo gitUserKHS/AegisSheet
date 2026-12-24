@@ -1,7 +1,8 @@
 //! MATLAB `.mat` files, level 5 (the format of `save` before v7.3): numeric, logical and char
-//! arrays, cell arrays and scalar structs, with optional zlib-compressed elements.
+//! arrays of any number of dimensions, cell arrays and structs, with optional zlib-compressed elements.
 
-use crate::value::{CellArray, Class, MValue, Matrix, StructValue, MAX_ELEMENTS};
+use crate::nd;
+use crate::value::{CellArray, Class, MValue, Matrix, StructArray, StructValue, MAX_ELEMENTS};
 
 const MI_INT8: u32 = 1;
 const MI_UINT8: u32 = 2;
@@ -127,12 +128,11 @@ fn read_matrix(data: &[u8], little: bool, depth: usize) -> Result<(String, MValu
     let class = (flags & 0xFF) as u8;
     let (kind, dim_bytes) = c.element()?;
     let dims: Vec<usize> = c.numbers(kind, dim_bytes)?.iter().map(|&d| d.max(0.0) as usize).collect();
-    if dims.len() > 2 && dims[2..].iter().any(|&d| d != 1) {
-        return Err("arrays with more than two dimensions are not supported".into());
+    if dims.len() < 2 {
+        return Err(bad());
     }
-    let rows = dims.first().copied().unwrap_or(0);
-    let cols = dims.get(1).copied().unwrap_or(0);
-    let n = crate::value::check_size(rows, cols)?;
+    let n = nd::count(&dims)?;
+    let (rows, cols) = (1, n);
     let (_, name_bytes) = c.element()?;
     let name = String::from_utf8_lossy(name_bytes).into_owned();
     let value = match class {
@@ -148,21 +148,32 @@ fn read_matrix(data: &[u8], little: bool, depth: usize) -> Result<(String, MValu
             let (kind, len_bytes) = c.element()?;
             let width = c.numbers(kind, len_bytes)?.first().copied().unwrap_or(0.0) as usize;
             let (_, names) = c.element()?;
-            if width == 0 {
-                return Ok((name, MValue::Struct(Box::default())));
+            let fields: Vec<String> = if width == 0 {
+                Vec::new()
+            } else {
+                names.chunks_exact(width).map(|f| String::from_utf8_lossy(f.split(|&b| b == 0).next().unwrap_or(f)).into_owned()).collect()
+            };
+            // a damaged count of structs without fields must not take up all the memory
+            if fields.is_empty() && n > 1_000_000 {
+                return Err(bad());
             }
-            let fields: Vec<String> =
-                names.chunks_exact(width).map(|f| String::from_utf8_lossy(f.split(|&b| b == 0).next().unwrap_or(f)).into_owned()).collect();
-            if n != 1 {
-                return Err(format!("'{name}' is a struct array, which is not supported"));
+            let mut data = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                let mut row = Vec::with_capacity(fields.len());
+                for _ in &fields {
+                    let (_, payload) = c.element()?;
+                    row.push(read_matrix(payload, little, depth + 1)?.1);
+                }
+                data.push(row);
             }
-            let mut s = StructValue::default();
-            for field in fields {
-                let (_, payload) = c.element()?;
-                let v = read_matrix(payload, little, depth + 1)?.1;
-                s.set(&field, v);
+            let mut keys: Vec<String> = Vec::with_capacity(fields.len());
+            for f in fields {
+                if keys.contains(&f) {
+                    return Err(bad());
+                }
+                keys.push(f);
             }
-            MValue::Struct(Box::new(s))
+            StructArray { rows, cols, keys, data }.into_value()
         }
         MX_SPARSE => return Err(format!("'{name}' is a sparse matrix, which is not supported (use full() before saving)")),
         MX_CHAR | MX_DOUBLE..=15 => {
@@ -196,6 +207,7 @@ fn read_matrix(data: &[u8], little: bool, depth: usize) -> Result<(String, MValu
         }
         other => return Err(format!("'{name}' has an unsupported array class ({other})")),
     };
+    let value = nd::shaped(value, dims)?;
     Ok((name, value))
 }
 
@@ -251,23 +263,32 @@ fn element(out: &mut Vec<u8>, kind: u32, payload: &[u8]) {
 }
 
 fn matrix_element(name: &str, value: &MValue) -> Result<Vec<u8>, String> {
-    let (rows, cols) = value.dims();
+    if matches!(value, MValue::Str(_)) {
+        // strings are kept as character arrays, which every version reads
+        return matrix_element(name, &crate::strings::to_plain(value));
+    }
+    // a table is kept as a struct with a field for each column, which every version reads
+    let size: Vec<usize> = if matches!(value, MValue::Struct(_)) { vec![1, 1] } else { value.size() };
+    let value = nd::flat(value);
     let (class, flags) = match value {
         MValue::Num(m) => match m.class {
             Class::Char => (MX_CHAR, 0),
             Class::Logical => (MX_UINT8, FLAG_LOGICAL),
             Class::Double => (MX_DOUBLE, if m.is_complex() { FLAG_COMPLEX } else { 0 }),
+            Class::Datetime | Class::Duration | Class::Months => {
+                return Err(format!("'{name}' is a {} and cannot be saved in a .mat file; save string({name}) or its numbers instead", value.class_name()))
+            }
         },
         MValue::Cell(_) => (MX_CELL, 0),
-        MValue::Struct(_) => (MX_STRUCT, 0),
-        MValue::Func(_) => return Err(format!("'{name}' is a function handle and cannot be saved")),
+        MValue::Struct(_) | MValue::Structs(_) => (MX_STRUCT, 0),
+        MValue::Func(_) | MValue::Str(_) | MValue::Map(_) | MValue::Nd(_) => return Err(format!("'{name}' is a {} and cannot be saved", value.class_name())),
     };
     let mut body = Vec::new();
     let mut head = Vec::new();
     head.extend_from_slice(&(flags | u32::from(class)).to_le_bytes());
     head.extend_from_slice(&0u32.to_le_bytes());
     element(&mut body, MI_UINT32, &head);
-    let dims: Vec<u8> = [rows as i32, cols as i32].iter().flat_map(|d| d.to_le_bytes()).collect();
+    let dims: Vec<u8> = size.iter().flat_map(|&d| (d as i32).to_le_bytes()).collect();
     element(&mut body, MI_INT32, &dims);
     element(&mut body, MI_INT8, name.as_bytes());
     let doubles = |v: &[f64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -278,7 +299,7 @@ fn matrix_element(name: &str, value: &MValue) -> Result<Vec<u8>, String> {
                 element(&mut body, MI_UINT16, &units);
             }
             Class::Logical => element(&mut body, MI_UINT8, &m.re.iter().map(|&x| u8::from(x != 0.0)).collect::<Vec<u8>>()),
-            Class::Double => {
+            _ => {
                 element(&mut body, MI_DOUBLE, &doubles(&m.re));
                 if let Some(im) = &m.im {
                     element(&mut body, MI_DOUBLE, &doubles(im));
@@ -291,21 +312,25 @@ fn matrix_element(name: &str, value: &MValue) -> Result<Vec<u8>, String> {
                 element(&mut body, MI_MATRIX, &inner);
             }
         }
-        MValue::Struct(s) => {
+        MValue::Struct(_) | MValue::Structs(_) => {
             const WIDTH: usize = 64;
+            let a = match value {
+                MValue::Struct(s) => StructArray::single(StructValue { table: false, ..(**s).clone() }),
+                other => StructArray::of(other).unwrap_or_default(),
+            };
             element(&mut body, MI_INT32, &(WIDTH as i32).to_le_bytes());
-            let mut names = vec![0u8; WIDTH * s.fields.len()];
-            for (i, (field, _)) in s.fields.iter().enumerate() {
+            let mut names = vec![0u8; WIDTH * a.keys.len()];
+            for (i, field) in a.keys.iter().enumerate() {
                 let n = field.len().min(WIDTH - 1);
                 names[i * WIDTH..i * WIDTH + n].copy_from_slice(&field.as_bytes()[..n]);
             }
             element(&mut body, MI_INT8, &names);
-            for (_, item) in &s.fields {
+            for item in a.data.iter().flatten() {
                 let inner = matrix_element("", item)?;
                 element(&mut body, MI_MATRIX, &inner);
             }
         }
-        MValue::Func(_) => {}
+        MValue::Func(_) | MValue::Str(_) | MValue::Map(_) | MValue::Nd(_) => {}
     }
     if body.len() > MAX_BYTES {
         return Err(format!("'{name}' is too large to save"));

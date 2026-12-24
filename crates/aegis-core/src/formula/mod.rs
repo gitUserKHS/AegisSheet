@@ -3,6 +3,8 @@
 
 pub mod eval;
 pub mod functions;
+pub(crate) mod functions_db;
+mod functions_finance;
 mod functions_more;
 pub mod guide;
 pub mod math;

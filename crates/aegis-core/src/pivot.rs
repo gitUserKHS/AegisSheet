@@ -1,8 +1,10 @@
 //! Live pivot tables and input macros, stored in a sheet's JSON like the C++ app (`pivots`,
 //! `cell_macros`).
 //!
-//! A pivot table groups one column of a source block and sums, counts or averages another; its
-//! result block is rewritten by `refresh_pivot`. An input macro records the raw inputs of a block
+//! A pivot table groups columns of a source block and sums, counts or averages others; its
+//! result block is rewritten by `refresh_pivot`. Tables with more than one field or another way of
+//! summing up (`fields`) are saved under a key of their own (`pivot_tables`), which versions that
+//! do not know them leave alone. An input macro records the raw inputs of a block
 //! and replays them elsewhere with relative references moved.
 
 use crate::formula::rewrite::translate;
@@ -12,6 +14,9 @@ use crate::value::{input_text, CellCoord, ErrorCode, Value};
 use crate::workbook::{Sheet, Workbook};
 use crate::Decimal128;
 use std::collections::{BTreeMap, HashMap};
+
+mod fields;
+pub use fields::{label_order, label_text, Cube, Line, LineKind, PivotMore, PivotPlan, PivotValue, Side};
 
 /// Most source cells a pivot reads.
 pub const PIVOT_MAX_CELLS: u64 = 2_000_000;
@@ -26,14 +31,77 @@ pub enum PivotOp {
     Sum = 0,
     Count = 1,
     Average = 2,
+    Max = 3,
+    Min = 4,
+    Product = 5,
+    CountNumbers = 6,
+    StdDev = 7,
+    StdDevP = 8,
+    Var = 9,
+    VarP = 10,
 }
 
 impl PivotOp {
+    pub const ALL: [PivotOp; 11] = [
+        PivotOp::Sum,
+        PivotOp::Count,
+        PivotOp::Average,
+        PivotOp::Max,
+        PivotOp::Min,
+        PivotOp::Product,
+        PivotOp::CountNumbers,
+        PivotOp::StdDev,
+        PivotOp::StdDevP,
+        PivotOp::Var,
+        PivotOp::VarP,
+    ];
+
+    pub fn from_i64(v: i64) -> Option<PivotOp> {
+        PivotOp::ALL.get(usize::try_from(v).ok()?).copied()
+    }
+
+    /// Its name in Excel files.
+    pub fn excel_name(self) -> &'static str {
+        match self {
+            PivotOp::Sum => "sum",
+            PivotOp::Count => "count",
+            PivotOp::Average => "average",
+            PivotOp::Max => "max",
+            PivotOp::Min => "min",
+            PivotOp::Product => "product",
+            PivotOp::CountNumbers => "countNums",
+            PivotOp::StdDev => "stdDev",
+            PivotOp::StdDevP => "stdDevp",
+            PivotOp::Var => "var",
+            PivotOp::VarP => "varp",
+        }
+    }
+
+    /// The operation a person names: `합계`, `sum`, `평균`, `avg` ...
+    pub fn parse(name: &str) -> Option<PivotOp> {
+        let n = name.trim().to_lowercase();
+        let other = match n.as_str() {
+            "avg" | "mean" => Some(PivotOp::Average),
+            "최대값" => Some(PivotOp::Max),
+            "최소값" => Some(PivotOp::Min),
+            _ => None,
+        };
+        other.or_else(|| PivotOp::ALL.into_iter().find(|o| o.label() == n || o.excel_name().eq_ignore_ascii_case(&n)))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PivotOp::Sum => "합계",
             PivotOp::Count => "개수",
             PivotOp::Average => "평균",
+            PivotOp::Max => "최대",
+            PivotOp::Min => "최소",
+            PivotOp::Product => "곱",
+            PivotOp::CountNumbers => "숫자 개수",
+            PivotOp::StdDev => "표본 표준 편차",
+            PivotOp::StdDevP => "표준 편차",
+            PivotOp::Var => "표본 분산",
+            PivotOp::VarP => "분산",
         }
     }
 }
@@ -54,6 +122,7 @@ pub struct PivotTable {
     pub op: PivotOp,
     /// title of the value column ("합계: 매출")
     pub caption: String,
+    pub more: PivotMore,
 }
 
 impl PivotTable {
@@ -97,7 +166,10 @@ fn set_extra(sh: &mut Sheet, key: &str, v: Option<Json>) {
 
 /// The pivot tables whose results are on `sh`.
 pub fn pivots(sh: &Sheet) -> Vec<PivotTable> {
-    let Some(j) = extra(sh, "pivots") else { return Vec::new() };
+    [("pivots", false), ("pivot_tables", true)].into_iter().filter_map(|(k, more)| Some(read_list(&extra(sh, k)?, more))).flatten().collect()
+}
+
+fn read_list(j: &Json, further: bool) -> Vec<PivotTable> {
     let mut out = Vec::new();
     for t in j.as_arr().unwrap_or(&[]) {
         let (Some(a), Some(b), Some(x), Some(y)) = (coord(t.get("from")), coord(t.get("to")), coord(t.get("out_from")), coord(t.get("out_to"))) else {
@@ -108,17 +180,18 @@ pub fn pivots(sh: &Sheet) -> Vec<PivotTable> {
         let names_as_titles = t.get("names_as_titles").and_then(Json::as_bool).unwrap_or(false);
         if a.row + u64::from(!names_as_titles) > b.row
             || b.col > LAST_COL
-            || y.col != x.col + 1
+            || (!further && y.col != x.col + 1)
             || y.row < x.row
             || g < a.col as i64
             || g > b.col as i64
             || v < a.col as i64
             || v > b.col as i64
-            || !(0..=2).contains(&op)
+            || !(0..if further { 11 } else { 3 }).contains(&op)
         {
             continue;
         }
-        out.push(PivotTable {
+        let more = if further { fields::from_json(t) } else { PivotMore::default() };
+        let mut p = PivotTable {
             name: t.str_of("name").unwrap_or_default().to_string(),
             source_sheet: t.str_of("sheet").unwrap_or_default().to_string(),
             source: Area::new(a, b),
@@ -126,35 +199,41 @@ pub fn pivots(sh: &Sheet) -> Vec<PivotTable> {
             output: Area::new(x, y),
             group_col: g as u32,
             value_col: v as u32,
-            op: [PivotOp::Sum, PivotOp::Count, PivotOp::Average][op as usize],
+            op: PivotOp::from_i64(op).unwrap_or_default(),
             caption: t.str_of("caption").unwrap_or_default().to_string(),
-        });
+            more,
+        };
+        if p.fields_mut().iter().all(|c| (a.col..=b.col).contains(*c)) {
+            out.push(p);
+        }
     }
     out
 }
 
 pub fn set_pivots(sh: &mut Sheet, list: &[PivotTable]) {
-    let arr = list
-        .iter()
-        .map(|p| {
-            let mut t = Json::obj();
-            t.set("name", Json::str(&p.name));
-            t.set("sheet", Json::str(&p.source_sheet));
-            t.set("caption", Json::str(&p.caption));
-            t.set("from", a1(p.source.start()));
-            t.set("to", a1(p.source.end()));
-            t.set("out_from", a1(p.output.start()));
-            t.set("out_to", a1(p.output.end()));
-            t.set("group", Json::Int(p.group_col as i64));
-            t.set("value", Json::Int(p.value_col as i64));
-            t.set("op", Json::Int(p.op as i64));
-            if p.names_as_titles {
-                t.set("names_as_titles", Json::Bool(true));
-            }
-            t
-        })
-        .collect();
-    set_extra(sh, "pivots", Some(Json::Arr(arr)));
+    let one = |p: &PivotTable| {
+        let mut t = Json::obj();
+        t.set("name", Json::str(&p.name));
+        t.set("sheet", Json::str(&p.source_sheet));
+        t.set("caption", Json::str(&p.caption));
+        t.set("from", a1(p.source.start()));
+        t.set("to", a1(p.source.end()));
+        t.set("out_from", a1(p.output.start()));
+        t.set("out_to", a1(p.output.end()));
+        t.set("group", Json::Int(p.group_col as i64));
+        t.set("value", Json::Int(p.value_col as i64));
+        t.set("op", Json::Int(p.op as i64));
+        if p.names_as_titles {
+            t.set("names_as_titles", Json::Bool(true));
+        }
+        if !p.is_plain() {
+            fields::to_json(&p.more, &mut t);
+        }
+        t
+    };
+    let (plain, other): (Vec<_>, Vec<_>) = list.iter().partition(|p| p.is_plain());
+    set_extra(sh, "pivots", Some(Json::Arr(plain.into_iter().map(one).collect())));
+    set_extra(sh, "pivot_tables", (!other.is_empty()).then(|| Json::Arr(other.into_iter().map(one).collect())));
 }
 
 /// The input macros of `sh` by name.
@@ -194,11 +273,28 @@ struct Group {
     numbers: u64,
     present: u64,
     float: f64,
+    product: f64,
+    least: f64,
+    most: f64,
+    /// mean and sum of squared differences from it
+    mean: f64,
+    spread: f64,
 }
 
 impl Group {
     fn new(label: Value) -> Group {
-        Group { label, total: Decimal128::default(), numbers: 0, present: 0, float: 0.0 }
+        Group {
+            label,
+            total: Decimal128::default(),
+            numbers: 0,
+            present: 0,
+            float: 0.0,
+            product: 1.0,
+            least: f64::INFINITY,
+            most: f64::NEG_INFINITY,
+            mean: 0.0,
+            spread: 0.0,
+        }
     }
 
     fn add(&mut self, v: &Value) {
@@ -211,11 +307,22 @@ impl Group {
                 Some(t) => self.total = t,
                 None => self.float += v.as_f64().unwrap_or(0.0),
             }
+            let x = v.as_f64().unwrap_or(0.0);
+            self.product *= x;
+            self.least = self.least.min(x);
+            self.most = self.most.max(x);
+            let d = x - self.mean;
+            self.mean += d / self.numbers as f64;
+            self.spread += d * (x - self.mean);
         }
     }
 
     fn result(&self, op: PivotOp) -> Value {
         let sum = || if self.float == 0.0 { Value::dec(self.total) } else { Value::num(self.total.to_f64() + self.float) };
+        // records without a value in the field leave the cell empty, as in Excel
+        if self.present == 0 {
+            return Value::Empty;
+        }
         match op {
             PivotOp::Count => Value::int(self.present as i64),
             PivotOp::Sum => sum(),
@@ -224,17 +331,33 @@ impl Group {
                 Some(d) => Value::dec(d),
                 None => Value::num((self.total.to_f64() + self.float) / self.numbers as f64),
             },
+            PivotOp::CountNumbers => Value::int(self.numbers as i64),
+            PivotOp::Max | PivotOp::Min | PivotOp::Product if self.numbers == 0 => Value::int(0),
+            PivotOp::Max => Value::num(self.most),
+            PivotOp::Min => Value::num(self.least),
+            PivotOp::Product => Value::num(self.product),
+            PivotOp::StdDev | PivotOp::StdDevP | PivotOp::Var | PivotOp::VarP => {
+                let sample = matches!(op, PivotOp::StdDev | PivotOp::Var);
+                let n = self.numbers as f64 - f64::from(u8::from(sample));
+                if n <= 0.0 {
+                    return Value::err(ErrorCode::DivZero);
+                }
+                let var = self.spread / n;
+                Value::num(if matches!(op, PivotOp::StdDev | PivotOp::StdDevP) { var.sqrt() } else { var })
+            }
         }
     }
 }
 
 impl Workbook {
-    /// The rows of a pivot's result: (label, value) per group in first-seen order, then the
-    /// grand total.
-    pub fn pivot_rows(&self, p: &PivotTable) -> Result<(Vec<(Value, Value)>, Value), String> {
+    /// Whether the source of a pivot can be read into ordinary cells.
+    fn check_pivot(&self, p: &PivotTable) -> Result<(), String> {
         let src = self.sheet(&p.source_sheet).ok_or_else(|| format!("pivot source sheet '{}' is missing", p.source_sheet))?;
         let (s, first) = (p.source, p.first_row());
-        if first > s.r1 || p.group_col == p.value_col || !(s.c0..=s.c1).contains(&p.group_col) || !(s.c0..=s.c1).contains(&p.value_col) {
+        let mut sides: Vec<u32> = p.row_fields().into_iter().chain(p.more.cols.iter().copied()).chain(p.more.pages.iter().map(|x| x.0)).collect();
+        sides.sort_unstable();
+        let twice = sides.windows(2).any(|w| w[0] == w[1]) || (p.is_plain() && p.group_col == p.value_col);
+        if first > s.r1 || twice || p.fields().iter().any(|c| !(s.c0..=s.c1).contains(c)) {
             return Err("Invalid pivot source or fields".into());
         }
         if (s.c0..=s.c1).any(|c| src.is_encrypted(c)) {
@@ -243,20 +366,29 @@ impl Workbook {
         // the result, with the title in its caption, is written into ordinary cells
         let secret = self.secret_results();
         let shows = |c: u32| secret.any_in(src, CellCoord::new(s.r0, c), CellCoord::new(s.r1, c));
-        if shows(p.group_col) || shows(p.value_col) {
+        if p.fields().into_iter().any(shows) {
             return Err("Pivot fields must not hold results of formulas that read encrypted columns".into());
         }
-        if (s.r1 - first + 1) * (s.c1 - s.c0 + 1) as u64 > PIVOT_MAX_CELLS {
+        if (s.r1.min(src.used_size().0).max(first) - first + 1) * (s.c1 - s.c0 + 1) as u64 > PIVOT_MAX_CELLS {
             return Err("Pivot cache exceeds 2,000,000 source cells".into());
         }
+        Ok(())
+    }
+
+    /// The rows of a plain pivot's result: (label, value) per group in first-seen order, then the
+    /// grand total.
+    pub fn pivot_rows(&self, p: &PivotTable) -> Result<(Vec<(Value, Value)>, Value), String> {
+        self.check_pivot(p)?;
+        let src = self.sheet(&p.source_sheet).ok_or("pivot source sheet is missing")?;
+        let p = &p.clone().within(src.used_size().0);
+        let (s, first) = (p.source, p.first_row());
         let mut groups: Vec<Group> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut grand = Group::new(Value::Empty);
         for r in first..=s.r1 {
             let label = src.value(CellCoord::new(r, p.group_col));
             let v = src.value(CellCoord::new(r, p.value_col));
-            let key = if label.is_numeric() { format!("n{}", label.display()) } else { format!("{}{}", label.type_name(), label.storage_string()) };
-            let i = *index.entry(key).or_insert_with(|| {
+            let i = *index.entry(fields::label_key(&label)).or_insert_with(|| {
                 groups.push(Group::new(label.clone()));
                 groups.len() - 1
             });
@@ -269,12 +401,24 @@ impl Workbook {
 
     /// Writes a pivot's result at its output corner; `p.output` becomes the new block.
     fn write_pivot(&mut self, sheet: &str, p: &mut PivotTable) -> Result<(), String> {
-        let (rows, grand) = self.pivot_rows(p)?;
+        let plain = p.is_plain();
+        self.read_pages(sheet, p);
+        let g = if plain {
+            let (rows, grand) = self.pivot_rows(p)?;
+            let mut cells = vec![vec![Value::text(fields::ROW_LABELS), Value::text(p.caption.clone())]];
+            cells.extend(rows.into_iter().map(|(label, v)| vec![if label.is_empty() { Value::text(fields::BLANK) } else { label }, v]));
+            cells.push(vec![Value::text(fields::GRAND_TOTAL), grand]);
+            fields::Grid { cells, titles: 1, rows: Vec::new() }
+        } else {
+            let cube = self.pivot_cube(p)?;
+            fields::grid(p, &cube, &|c| self.pivot_title(p, c))
+        };
         let start = p.output.start();
-        if start.col >= LAST_COL || rows.len() as u64 + 2 > LAST_ROW + 1 - start.row {
+        let (h, w) = (g.cells.len() as u64, g.cells.first().map_or(0, Vec::len) as u64);
+        if start.col as u64 + w > LAST_COL as u64 + 1 || h > LAST_ROW + 1 - start.row || h * w > PIVOT_MAX_CELLS {
             return Err("Pivot result exceeds worksheet limits".into());
         }
-        let next = Area::new(start, CellCoord::new(start.row + rows.len() as u64 + 1, start.col + 1));
+        let next = Area::new(start, CellCoord::new(start.row + h - 1, start.col + w as u32 - 1));
         let sh = self.sheet(sheet).ok_or("pivot sheet is missing")?;
         if sh.look.merges.iter().any(|m| m.overlaps(&next)) {
             return Err("Pivot result overlaps merged cells".into());
@@ -297,43 +441,39 @@ impl Workbook {
                 sh.remove(CellCoord::new(r, c));
             }
         }
-        let mut put = |at: CellCoord, v: Value| {
-            if !v.is_empty() {
-                sh.put_value(at, input_text(&v), v);
+        for (r, line) in g.cells.into_iter().enumerate() {
+            for (c, v) in line.into_iter().enumerate().filter(|x| !x.1.is_empty()) {
+                sh.put_value(CellCoord::new(start.row + r as u64, start.col + c as u32), input_text(&v), v);
             }
-        };
-        put(start, Value::text("행 레이블"));
-        put(CellCoord::new(start.row, start.col + 1), Value::text(p.caption.clone()));
-        let mut r = start.row + 1;
-        for (label, v) in rows {
-            put(CellCoord::new(r, start.col), if label.is_empty() { Value::text("(빈 값)") } else { label });
-            put(CellCoord::new(r, start.col + 1), v);
-            r += 1;
         }
-        put(CellCoord::new(r, start.col), Value::text("총합계"));
-        put(CellCoord::new(r, start.col + 1), grand);
+        if !plain {
+            self.dress_pivot(sheet, &old, &next, g.titles, &g.rows, p.more.tabular);
+        }
         p.output = next;
         Ok(())
     }
 
     /// Creates a new sheet `output_sheet` holding a live pivot of `p` (its `output` is ignored).
     pub fn create_pivot(&mut self, output_sheet: &str, mut p: PivotTable) -> Result<(), String> {
-        self.pivot_rows(&p)?;
+        self.check_pivot(&p)?;
         if self.sheet(output_sheet).is_some() {
             return Err("Choose a new pivot sheet name".into());
         }
         if p.caption.is_empty() {
-            let title = match self.sheet(&p.source_sheet) {
-                Some(s) if p.names_as_titles => s.column_title(p.value_col),
-                _ => self.value(&p.source_sheet, CellCoord::new(p.source.r0, p.value_col)).display(),
-            };
-            p.caption = p.default_caption(&title);
+            p.caption = p.default_caption(&self.pivot_title(&p, p.value_col));
+        }
+        for i in 0..p.more.values.len() {
+            let v = &p.more.values[i];
+            if v.caption.is_empty() {
+                p.more.values[i].caption = format!("{}: {}", v.op.label(), self.pivot_title(&p, v.col));
+            }
         }
         if p.name.is_empty() {
             p.name = format!("피벗 테이블{}", self.sheets().iter().map(|s| pivots(s).len()).sum::<usize>() + 1);
         }
         self.add_sheet(output_sheet)?;
-        p.output = Area::cell(CellCoord::new(0, 0));
+        p.output = Area::cell(CellCoord::new(p.page_rows(), 0));
+        self.write_pages(output_sheet, &p);
         if let Err(e) = self.write_pivot(output_sheet, &mut p) {
             let _ = self.delete_sheet(output_sheet);
             return Err(e);
@@ -486,12 +626,13 @@ mod tests {
             value_col: 1,
             op: PivotOp::Sum,
             caption: String::new(),
+            more: PivotMore::default(),
         };
         wb.create_pivot("Pivot", p).unwrap();
         let v = |wb: &Workbook, a: &str| wb.value("Pivot", at(a)).display();
         assert_eq!((v(&wb, "A1"), v(&wb, "B1")), ("행 레이블".into(), "합계: 매출".into()));
         assert_eq!((v(&wb, "A2"), v(&wb, "B2")), ("서울".into(), "12.5".into()));
-        assert_eq!((v(&wb, "A4"), v(&wb, "B4")), ("(빈 값)".into(), "1".into()));
+        assert_eq!((v(&wb, "A4"), v(&wb, "B4")), ("(비어 있음)".into(), "1".into()));
         assert_eq!((v(&wb, "A5"), v(&wb, "B5")), ("총합계".into(), "18.5".into()));
         // the source changes; refresh picks it up and the table survives a JSON round trip
         wb.sheet_mut("Sheet1").unwrap().put_value(at("B3"), "7".into(), Value::int(7));
@@ -502,6 +643,144 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].output, Area::new(at("A1"), at("B5")));
         assert!(wb.create_pivot("Pivot", list[0].clone()).is_err());
+    }
+
+    /// The book Excel 2016 was asked about; the expected cells and results are its own.
+    fn sales() -> Workbook {
+        let mut wb = Workbook::new();
+        let rows = "지역,제품,분기,매출,수량;서울,사과,1,100,3;서울,배,1,50,2;부산,사과,1,70,1;서울,사과,2,120,4;부산,배,2,30,5;부산,사과,2,75,2;대구,감,1,11,1;서울,감,2,13,7";
+        for (r, row) in rows.split(';').enumerate() {
+            for (c, t) in row.split(',').enumerate() {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        wb
+    }
+
+    fn pivot(rows: &[u32], cols: &[u32], values: &[(u32, PivotOp)], more: PivotMore) -> PivotTable {
+        let value = |v: &(u32, PivotOp)| PivotValue { col: v.0, op: v.1, caption: String::new() };
+        PivotTable {
+            name: "P".into(),
+            source_sheet: "Sheet1".into(),
+            source: Area::new(at("A1"), at("E9")),
+            names_as_titles: false,
+            output: Area::cell(at("A1")),
+            group_col: rows[0],
+            value_col: values[0].0,
+            op: values[0].1,
+            caption: String::new(),
+            more: PivotMore { rows: rows[1..].to_vec(), cols: cols.to_vec(), values: values[1..].iter().map(value).collect(), ..more },
+        }
+    }
+
+    fn text_of(wb: &Workbook, sheet: &str) -> Vec<String> {
+        let sh = wb.sheet(sheet).unwrap();
+        let (rows, cols) = sh.used_size();
+        (0..rows).map(|r| (0..cols).map(|c| sh.value(CellCoord::new(r, c)).display()).collect::<Vec<_>>().join("|")).collect()
+    }
+
+    #[test]
+    fn several_fields_are_laid_out_as_in_excel() {
+        let mut wb = sales();
+        let sum = (3, PivotOp::Sum);
+        wb.create_pivot("압축", pivot(&[0, 1], &[2], &[sum], PivotMore::default())).unwrap();
+        let expected = "합계: 매출|열 레이블||;행 레이블|1|2|총합계;대구|11||11;감|11||11;부산|70|105|175;배||30|30;사과|70|75|145;서울|150|133|283;감||13|13;배|50||50;사과|100|120|220;총합계|231|238|469";
+        assert_eq!(text_of(&wb, "압축").join(";"), expected);
+        assert_eq!(wb.sheet("압축").unwrap().look.style(at("A4")).unwrap().indent, 1);
+
+        let tab = PivotMore { tabular: true, ..Default::default() };
+        wb.create_pivot("표", pivot(&[0, 1], &[], &[sum, (4, PivotOp::Max)], tab.clone())).unwrap();
+        let expected = "지역|제품|합계: 매출|최대: 수량;대구|감|11|1;대구 요약||11|1;부산|배|30|5;|사과|145|2;부산 요약||175|5;서울|감|13|7;|배|50|2;|사과|220|4;서울 요약||283|7;총합계||469|7";
+        assert_eq!(text_of(&wb, "표").join(";"), expected);
+
+        let more = PivotMore { pages: vec![(1, Some("사과".into()))], ..Default::default() };
+        wb.create_pivot("필터", pivot(&[0], &[2], &[sum, (4, PivotOp::Count)], more)).unwrap();
+        let expected = "제품|사과|||||;||||||;|열 레이블|||||;|1||2||전체 합계: 매출|전체 개수: 수량;행 레이블|합계: 매출|개수: 수량|합계: 매출|개수: 수량||;부산|70|1|75|1|145|2;서울|100|1|120|1|220|2;총합계|170|2|195|2|365|4";
+        assert_eq!(text_of(&wb, "필터").join(";"), expected);
+
+        let more = PivotMore { hidden: vec![(0, "대구".into())], no_subtotals: true, no_total_col: true, ..tab };
+        wb.create_pivot("숨김", pivot(&[0, 1], &[2], &[sum], more)).unwrap();
+        let expected = "합계: 매출||분기|;지역|제품|1|2;부산|배||30;|사과|70|75;서울|감||13;|배|50|;|사과|100|120;총합계||220|238";
+        assert_eq!(text_of(&wb, "숨김").join(";"), expected);
+
+        for (f, expected) in [
+            (r#"=GETPIVOTDATA("매출",압축!$A$1)"#, "469"),
+            (r#"=GETPIVOTDATA("합계: 매출",압축!$A$1)"#, "469"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"지역","서울")"#, "283"),
+            (r#"=GETPIVOTDATA("매출",압축!$B$6,"지역","서울","제품","사과")"#, "220"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"제품","사과")"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"제품","사과","지역","서울","분기",2)"#, "120"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"분기",1)"#, "231"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"분기","1")"#, "231"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"지역","대구","분기",2)"#, "0"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"지역","대구","제품","사과")"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"지역","광주")"#, "#REF!"),
+            (r#"=GETPIVOTDATA("수량",압축!$A$1)"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",Sheet1!$A$3)"#, "#REF!"),
+            (r#"=GETPIVOTDATA("수량",표!$A$1,"지역","서울")"#, "7"),
+            (r#"=GETPIVOTDATA("매출",표!$A$1,"지역","부산","제품","배")"#, "30"),
+            (r#"=GETPIVOTDATA("매출",필터!$A$3)"#, "365"),
+            (r#"=GETPIVOTDATA("수량",필터!$A$3,"분기",2)"#, "2"),
+            (r#"=GETPIVOTDATA("매출",필터!$A$3,"제품","사과")"#, "365"),
+            (r#"=GETPIVOTDATA("매출",필터!$A$3,"제품","배")"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",숨김!$A$1)"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",숨김!$A$1,"분기",2)"#, "238"),
+            (r#"=GETPIVOTDATA("매출",숨김!$A$1,"지역","서울")"#, "#REF!"),
+            (r#"=GETPIVOTDATA("매출",숨김!$A$1,"지역","서울","제품","배","분기",1)"#, "50"),
+            (r#"=GETPIVOTDATA("매출",숨김!$A$1,"지역","서울","제품","배","분기",2)"#, "0"),
+            (r#"=GETPIVOTDATA("매출",압축!$A$1,"지역"," 서울")"#, "#REF!"),
+            (r#"=SUM(GETPIVOTDATA("매출",압축!$A$1,"지역",{"서울","부산"}))"#, "458"),
+        ] {
+            assert_eq!(wb.evaluate("Sheet1", f).unwrap().display(), expected, "{f}");
+        }
+        // whoever checks what a formula reads sees the source, not only the cell it names
+        let reads = |wb: &Workbook, f: &str| wb.formula_footprint("압축", f).unwrap();
+        assert!(reads(&wb, r#"=GETPIVOTDATA("매출",$A$1)"#).0.iter().any(|(s, c0, c1)| s == "Sheet1" && *c0 == 0 && *c1 >= 3));
+        assert!(reads(&wb, r#"=GETPIVOTDATA("매출",OFFSET(A1,0,0))"#).1.iter().any(|c| c == "INDIRECT"));
+        // nor does it tell what a column holds that was encrypted later
+        let mut locked = wb.clone();
+        locked.sheet_mut("Sheet1").unwrap().column_mut(3).encrypted = true;
+        assert_eq!(locked.evaluate("Sheet1", r#"=GETPIVOTDATA("매출",압축!$A$1)"#).unwrap().display(), "#REF!");
+        // the filter typed above the table counts at the next refresh, and formulas follow the source
+        wb.set("필터", at("B1"), "(모두)").unwrap();
+        wb.refresh_pivot("필터", 0).unwrap();
+        wb.set("Sheet1", at("H1"), r#"=GETPIVOTDATA("매출",필터!$A$3)"#).unwrap();
+        wb.recalc();
+        assert_eq!((text_of(&wb, "필터").last().unwrap().clone(), wb.value_a1("Sheet1", "H1").display()), ("총합계|231|4|238|4|469|8".into(), "469".into()));
+        wb.set("Sheet1", at("D2"), "101").unwrap();
+        wb.recalc();
+        assert_eq!(wb.value_a1("Sheet1", "H1").display(), "470");
+        wb.set("필터", at("B1"), "포도").unwrap();
+        assert!(wb.refresh_pivot("필터", 0).unwrap_err().contains("포도"));
+        // moving the source moves every field
+        wb.set("필터", at("B1"), "배").unwrap();
+        wb.insert_cols("Sheet1", 1, 2).unwrap();
+        wb.refresh_all_pivots();
+        assert_eq!(text_of(&wb, "필터").last().unwrap(), "총합계|50|1|30|1|80|2");
+        assert!(wb.delete_cols("Sheet1", 4, 1).is_err(), "a column field");
+        // columns of the plain pivot are kept where older versions look
+        let sh = wb.sheet("표").unwrap();
+        assert_eq!(
+            sh.extras.iter().filter(|(k, _)| k.starts_with("pivot")).map(|(k, v)| (k.as_str(), v == "[]")).collect::<Vec<_>>(),
+            [("pivots", true), ("pivot_tables", false)]
+        );
+    }
+
+    #[test]
+    fn ways_of_summing_up() {
+        let mut wb = sales();
+        let ops = PivotOp::ALL.map(|o| (4, o));
+        wb.create_pivot("P", pivot(&[0], &[], &ops, PivotMore::default())).unwrap();
+        let shown = text_of(&wb, "P");
+        let near: Vec<f64> = shown[3].split('|').skip(1).map(|x| x.parse().unwrap()).collect();
+        // 3, 2, 4, 7 (서울)
+        for (a, b) in near.iter().zip([16.0, 4.0, 4.0, 7.0, 2.0, 168.0, 4.0, 14f64.sqrt() / 3f64.sqrt(), 14f64.sqrt() / 2.0, 14.0 / 3.0, 3.5]) {
+            assert!((a - b).abs() < 1e-9, "{near:?}");
+        }
+        assert!(shown[1].contains("#DIV/0!"), "one number has no sample deviation: {}", shown[1]);
+        for o in PivotOp::ALL {
+            assert_eq!((PivotOp::parse(o.label()), PivotOp::parse(o.excel_name())), (Some(o), Some(o)));
+        }
     }
 
     #[test]
@@ -543,6 +822,7 @@ mod tests {
             value_col: 1,
             op,
             caption: String::new(),
+            more: PivotMore::default(),
         }
     }
 

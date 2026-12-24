@@ -1,12 +1,27 @@
 //! A do-file: comments and line continuations removed, `{ }` blocks nested, and each command
 //! line split into prefix, name, body, `if`, `in`, `using` and options.
 
+use std::sync::Arc;
+
 const MAX_DEPTH: usize = 50;
 
 #[derive(Debug)]
 pub enum Node {
-    Line { text: String, line: u32 },
-    Block { header: String, body: Vec<Node>, line: u32 },
+    Line {
+        text: String,
+        line: u32,
+    },
+    Block {
+        header: String,
+        body: Vec<Node>,
+        line: u32,
+    },
+    /// `program define ...` up to its `end`
+    Program {
+        header: String,
+        body: Arc<Vec<Node>>,
+        line: u32,
+    },
 }
 
 /// Joins continuations and strips comments: (statement, line number).
@@ -109,14 +124,36 @@ fn statements(code: &str) -> Result<Vec<(String, u32)>, String> {
 }
 
 pub fn parse(code: &str) -> Result<Vec<Node>, String> {
+    build(&statements(code)?)
+}
+
+/// The rest of `program [define] name` when the line opens a program.
+fn program_header(text: &str) -> Option<&str> {
+    let (word, rest) = text.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    let next = rest.split_whitespace().next()?;
+    (matches_abbrev(word, "program", 2) && !matches!(next, "drop" | "dir" | "list")).then_some(rest)
+}
+
+fn build(statements: &[(String, u32)]) -> Result<Vec<Node>, String> {
     let mut stack: Vec<(String, Vec<Node>, u32)> = Vec::new();
     let mut top = Vec::new();
-    for (text, line) in statements(code)? {
+    let mut at = 0;
+    while let Some((text, line)) = statements.get(at) {
+        let line = *line;
+        at += 1;
+        if let Some(header) = program_header(text) {
+            let end = statements[at..].iter().position(|s| s.0 == "end").ok_or_else(|| format!("line {line}: the program is not closed with end"))?;
+            let body = Arc::new(build(&statements[at..at + end])?);
+            stack.last_mut().map_or(&mut top, |s| &mut s.1).push(Node::Program { header: header.to_string(), body, line });
+            at += end + 1;
+            continue;
+        }
         // `} else {` on one line
         let mut text = text.as_str();
         if let Some(rest) = text.strip_prefix('}') {
-            let Some((header, body, at)) = stack.pop() else { return Err(format!("line {line}: unexpected }}")) };
-            let node = Node::Block { header, body, line: at };
+            let Some((header, body, opened)) = stack.pop() else { return Err(format!("line {line}: unexpected }}")) };
+            let node = Node::Block { header, body, line: opened };
             stack.last_mut().map_or(&mut top, |s| &mut s.1).push(node);
             text = rest.trim_start();
             if text.is_empty() {
@@ -200,6 +237,12 @@ pub fn unquote(s: &str) -> String {
     }
 }
 
+/// The text between quotes with its blanks, for lists of separators.
+pub fn unquote_keep(s: &str) -> String {
+    let t = s.trim();
+    t.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(t).to_string()
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Command {
     pub name: String,
@@ -216,6 +259,26 @@ impl Command {
     /// The argument of an option whose name starts with at least `min` letters of `full`.
     pub fn option(&self, full: &str, min: usize) -> Option<&str> {
         self.options.iter().find(|o| matches_abbrev(&o.0, full, min)).map(|o| o.1.as_deref().unwrap_or(""))
+    }
+
+    /// The command as a line again.
+    pub fn text(&self) -> String {
+        let mut out = format!("{} {}", self.name, self.body);
+        for (word, clause) in [("if", &self.condition), ("in", &self.range)] {
+            if let Some(c) = clause {
+                out.push_str(&format!(" {word} {c}"));
+            }
+        }
+        if let Some(u) = &self.using {
+            out.push_str(&format!(" using \"{u}\""));
+        }
+        if !self.options.is_empty() {
+            out.push(',');
+        }
+        for (name, argument) in &self.options {
+            out.push_str(&argument.as_ref().map_or_else(|| format!(" {name}"), |a| format!(" {name}({a})")));
+        }
+        out
     }
 
     pub fn has(&self, full: &str, min: usize) -> bool {

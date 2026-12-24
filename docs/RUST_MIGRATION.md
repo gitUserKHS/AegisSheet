@@ -150,6 +150,18 @@ R4b까지 C++에만 있던 기능을 옮기고 C++ 코드를 지웠습니다.
 - **큰 표**: 셀 하나만 고르고 정렬·필터·피벗을 하면 1만 행까지만 표로 보던 문제를 고쳤습니다. 화면을 그릴 때 시트 전체를 훑지 않아 100만 셀 시트도 한 번 그리는 데 약 4ms입니다.
 - `--snapshot`에 `--tab=N`, `--fold`, `--select=A1:C5`, `--show=palette|functions|names|sheets|fonts|sizes|fill|font-color|filter|find|replace|start|edit|bar|tip`, `--type=글자`를 더해 창 없이도 각 부분을 그림으로 확인합니다.
 
+### 2.4: 회계 실무 시험에서 나온 문제와 빠져 있던 기능
+
+- **Access**: 필수·기본값 속성, `[SELECT …].` 하위 쿼리, 초안을 승인하는 `aegis draft` 명령, 명령줄에서 한 가져오기·쓰기·스크립트의 감사 기록.
+- **Stata**: `import delimited` 옵션, 날짜 함수와 서식, `hausman` `newey` `levelsof` `esttab` `margins 변수` 등. **CSV의 날짜는 이제 글자로 읽습니다**(Stata와 같음).
+- **MATLAB**: 문자열 배열, `datetime`, 표, `regress` `linprog` `quadprog` 등. **큰따옴표 글자는 이제 문자열 배열**이라 `length("abc")`는 1입니다.
+- **Excel**: 채권·감가상각·데이터베이스·바이트 함수, `[DBNum]` 서식, 숨긴 시트·보호·인쇄 설정 보존. Excel에 없는 함수가 든 파일을 Excel에서 열면 바로 `#NAME?`이 되던 문제를 고쳤습니다. **`NOW()`·`TODAY()`는 현지 시각**입니다(전에는 UTC).
+- **Excel(피벗·아이콘)**: `GETPIVOTDATA`, 필드가 여러 개인 피벗(만들기·새로 고침·Excel과 주고받기, 명령줄 `aegis pivot`), 아이콘 집합 20종, 차트의 축 제목과 계열별 선·표식.
+- **Stata(언어)**: `matrix`, `program define`과 `syntax`, `bootstrap`·`simulate`·`permute`·`jackknife`·`statsby`, `qreg` `tobit` `nbreg` `glm` `mixed` `sureg` `prais` `rreg` `pca` `stepwise` `outreg2`, 겹쳐 그리는 그래프. 결과는 scipy로 따로 계산한 값과 맞춰 봤습니다.
+- **MATLAB(자료형)**: `containers.Map`, 구조체 배열, 3차원 이상 배열, 표 색인과 결합. 3차원 연산 966건을 numpy 계산값과 맞춰 봤습니다. **셀 안의 셀은 이제 한 칸**이라 `{1, {2,3}}`의 크기는 2입니다(전에는 3). 표의 `class`는 `table`입니다(전에는 `struct`). `plot`은 표식 없는 선을 그립니다.
+- **CSV**: 소수 10자리 이상이거나 지수가 있는 숫자 열이 글자로 들어오던 문제를 고쳤습니다.
+- **최적화**: 느려지는 XLOOKUP 묶기는 하지 않고, 키 목록 XLOOKUP은 색인을 만들어 찾습니다.
+
 ## 빌드와 테스트
 
 ```powershell

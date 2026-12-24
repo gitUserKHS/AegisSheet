@@ -475,7 +475,15 @@ fn palette_rows(a: &App) -> Vec<Row> {
 }
 
 fn sheet_rows(a: &App) -> Vec<Row> {
-    a.view.wb.sheets().iter().enumerate().map(|(i, s)| Row::new(0xE80A, s.name.clone(), Act::Sheet(i))).collect()
+    let row = |(i, s): (usize, &aegis_core::Sheet)| {
+        let row = Row::new(0xE80A, s.name.clone(), Act::Sheet(i));
+        if s.look.page.hidden() {
+            row.note("숨김")
+        } else {
+            row
+        }
+    };
+    a.view.wb.sheets().iter().enumerate().map(row).collect()
 }
 
 fn name_rows(a: &App) -> Vec<Row> {

@@ -2,7 +2,7 @@
 //! labels; conversion from and to sheet tables and `.dta` files.
 
 use aegis_core::date::IsoDate;
-use aegis_core::value::{parse_input, Value};
+use aegis_core::value::{parse_field, parse_input, Value};
 use std::collections::BTreeMap;
 
 pub const MAX_OBS: usize = 1_000_000;
@@ -93,7 +93,8 @@ impl Dataset {
         self.vars.is_empty() && self.n == 0
     }
 
-    /// A variable by name; a unique prefix is accepted, as in Stata.
+    /// A variable by name; a unique prefix is accepted, as in Stata. Stata turns the titles of a
+    /// text file into lower case, which is not done here, so `name` finds `Name` as well.
     pub fn index_of(&self, name: &str) -> Result<usize, String> {
         if let Some(i) = self.vars.iter().position(|v| v.name == name) {
             return Ok(i);
@@ -102,7 +103,14 @@ impl Dataset {
         match (hits.next(), hits.next()) {
             (Some((i, _)), None) if !name.is_empty() => Ok(i),
             (Some(_), Some(_)) => Err(format!("{name} is ambiguous: several variables start with it")),
-            _ => Err(format!("variable {name} not found")),
+            _ => {
+                let lower = name.to_lowercase();
+                let mut hits = self.vars.iter().enumerate().filter(|(_, v)| v.name.to_lowercase() == lower);
+                match (hits.next(), hits.next()) {
+                    (Some((i, _)), None) => Ok(i),
+                    _ => Err(format!("variable {name} not found")),
+                }
+            }
         }
     }
 
@@ -129,6 +137,17 @@ impl Dataset {
         }
         self.vars.push(v);
         Ok(self.vars.len() - 1)
+    }
+
+    /// More observations, all missing.
+    pub fn extend(&mut self, n: usize) {
+        for v in &mut self.vars {
+            match &mut v.data {
+                Column::Num(x) => x.resize(n, f64::NAN),
+                Column::Str(x) => x.resize(n, String::new()),
+            }
+        }
+        self.n = n;
     }
 
     /// Keeps (or reorders to) the given observations.
@@ -158,7 +177,8 @@ impl Dataset {
                 let x = x[row];
                 if let Some(l) = self.label_of(v, x) {
                     l.to_string()
-                } else if v.is_date() && x.is_finite() {
+                } else if matches!(v.format.as_str(), "%td" | "%d") && x.is_finite() {
+                    // sheets show dates this way as well; a mask such as %tdDDmonCCYY is followed
                     date_of(x).map_or_else(|| ".".into(), |d| d.to_string())
                 } else {
                     crate::table::format_number(x, &v.format)
@@ -265,21 +285,60 @@ impl Dataset {
         out
     }
 
-    /// A CSV file: first line names, values typed like cells.
-    pub fn from_records(records: &[Vec<String>]) -> Result<Dataset, String> {
+    /// A CSV file: the first record holds the names. A column is numeric when every value is a
+    /// number. Dates stay text, as in Stata, where a do-file turns them into dates with `date()`.
+    pub fn from_records(records: &[Vec<String>], options: &TextOptions) -> Result<Dataset, String> {
         let rows = records.len();
         let cols = records.iter().map(Vec::len).max().unwrap_or(0);
         if rows.saturating_mul(cols) > 5_000_000 {
             return Err("the file is too large".into());
         }
-        let mut values = Vec::with_capacity(rows * cols);
-        for record in records {
-            for c in 0..cols {
-                values.push(record.get(c).map_or(Value::Empty, |f| parse_input(f)));
+        let mut values = vec![Value::Empty; rows * cols];
+        for c in 0..cols {
+            let field = |r: usize| records[r].get(c).map_or("", String::as_str);
+            // text as written, without the apostrophe that keeps `=1+1` from being a formula
+            let text = |f: &str| match parse_input(f) {
+                Value::Empty => Value::Empty,
+                Value::Text(t) => Value::Text(t),
+                _ => Value::text(f),
+            };
+            if rows > 0 {
+                values[c] = text(field(0));
+            }
+            let mut cells: Vec<Value> = (1..rows).map(|r| parse_field(field(r))).collect();
+            if options.numbers.has(c + 1) {
+                for v in cells.iter_mut().filter(|v| matches!(v, Value::Text(_) | Value::Date(_))) {
+                    *v = Value::Empty;
+                }
+            } else if options.strings.has(c + 1) || cells.iter().any(|v| matches!(v, Value::Text(_) | Value::Date(_))) {
+                cells = (1..rows).map(|r| text(field(r))).collect();
+            }
+            for (r, v) in cells.into_iter().enumerate() {
+                values[(r + 1) * cols + c] = v;
             }
         }
         Dataset::from_table(rows, cols, &values, &[])
     }
+}
+
+/// Columns named by `stringcols()` and `numericcols()`, counted from 1.
+#[derive(Debug, Default, Clone)]
+pub struct Columns {
+    pub all: bool,
+    pub list: Vec<usize>,
+}
+
+impl Columns {
+    fn has(&self, column: usize) -> bool {
+        self.all || self.list.contains(&column)
+    }
+}
+
+/// How `import delimited` reads the columns of a text file.
+#[derive(Debug, Default, Clone)]
+pub struct TextOptions {
+    pub strings: Columns,
+    pub numbers: Columns,
 }
 
 pub fn number_value(x: f64) -> Value {

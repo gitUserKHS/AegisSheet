@@ -7,9 +7,10 @@ use super::gfx::{Dash, Font, Gfx, Palette, TextSpec};
 use super::inspect::Hit;
 use super::{App, Lay, Mode, COL_HDR_H, SB};
 use crate::model::Align;
-use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
+use aegis_core::icons::{Icon, Shape};
+use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, HAlign, Mark, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
 use aegis_core::{CellCoord, LOCKED_TEXT};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Width of the filter and list buttons drawn in cells
 pub const CELL_BUTTON_W: f32 = 16.0;
@@ -40,6 +41,9 @@ fn pen_look(pattern: u8) -> (f32, Dash) {
     }
 }
 
+/// Width of one step of an indent.
+pub(super) const INDENT: f32 = 9.0;
+
 /// How the text of a cell with this style is written.
 fn cell_spec(st: &CellStyle, align: Align, link: bool, zoom: f32) -> TextSpec<'_> {
     TextSpec {
@@ -59,6 +63,92 @@ fn cell_spec(st: &CellStyle, align: Align, link: bool, zoom: f32) -> TextSpec<'_
 
 fn is_plain(st: &CellStyle) -> bool {
     st.font_name.is_empty() && st.font_tenths == 0 && !st.bold && !st.italic && !st.underline && !st.wrap
+}
+
+/// An icon of a conditional format in a square of `size` around (`cx`, `cy`).
+fn draw_icon(g: &Gfx, icon: Icon, cx: f32, cy: f32, size: f32) {
+    let r = size / 2.0;
+    let c = icon.color;
+    let at = |pts: &[(f32, f32)]| pts.iter().map(|(x, y)| (cx + x * r, cy + y * r)).collect::<Vec<_>>();
+    let poly = |pts: &[(f32, f32)], c: u32| g.polygon(&at(pts), c, 1.0);
+    let line = |a: (f32, f32), b: (f32, f32), c: u32, w: f32| g.line(cx + a.0 * r, cy + a.1 * r, cx + b.0 * r, cy + b.1 * r, c, (w * r).max(1.0));
+    let mark = |shape: Shape, c: u32, k: f32| match shape {
+        Shape::Check | Shape::RoundCheck => {
+            line((-0.6 * k, 0.05 * k), (-0.15 * k, 0.5 * k), c, 0.3 * k);
+            line((-0.15 * k, 0.5 * k), (0.65 * k, -0.5 * k), c, 0.3 * k);
+        }
+        Shape::Cross | Shape::RoundCross => {
+            line((-0.5 * k, -0.5 * k), (0.5 * k, 0.5 * k), c, 0.3 * k);
+            line((-0.5 * k, 0.5 * k), (0.5 * k, -0.5 * k), c, 0.3 * k);
+        }
+        _ => {
+            line((0.0, -0.7 * k), (0.0, 0.25 * k), c, 0.32 * k);
+            line((0.0, 0.45 * k), (0.0, 0.75 * k), c, 0.32 * k);
+        }
+    };
+    match icon.shape {
+        Shape::Arrow(turn) => {
+            let (s, k) = (turn as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            let pts = [(0.0, -0.95), (0.85, -0.05), (0.35, -0.05), (0.35, 0.9), (-0.35, 0.9), (-0.35, -0.05), (-0.85, -0.05)];
+            poly(&pts.map(|(x, y): (f32, f32)| (x * k - y * s, x * s + y * k)), c);
+        }
+        Shape::Circle => g.circle(cx, cy, r * 0.9, c),
+        Shape::Light => {
+            g.rounded([cx - r, cy - r, cx + r, cy + r], r * 0.3, 0x404040);
+            g.circle(cx, cy, r * 0.72, c);
+        }
+        Shape::Flag => {
+            line((-0.6, -0.9), (-0.6, 0.95), 0x606060, 0.2);
+            poly(&[(-0.5, -0.9), (0.85, -0.4), (-0.5, 0.15)], c);
+        }
+        Shape::Diamond => poly(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)], c),
+        Shape::Warning => {
+            poly(&[(0.0, -0.95), (1.0, 0.85), (-1.0, 0.85)], c);
+            line((0.0, -0.3), (0.0, 0.3), 0xFFFFFF, 0.2);
+            line((0.0, 0.45), (0.0, 0.65), 0xFFFFFF, 0.2);
+        }
+        Shape::Check | Shape::Cross | Shape::Bang => mark(icon.shape, c, 1.1),
+        Shape::RoundCheck | Shape::RoundCross | Shape::RoundBang => {
+            g.circle(cx, cy, r * 0.95, c);
+            mark(icon.shape, 0xFFFFFF, 0.72);
+        }
+        Shape::Bars(n) => {
+            for i in 0..4u8 {
+                let x = cx - r + i as f32 * r * 0.52;
+                let top = cy + r * (0.35 - 0.42 * i as f32);
+                g.fill(x, top, x + r * 0.4, cy + r * 0.9, if i < n { c } else { 0xC8CDD3 }, 1.0);
+            }
+        }
+        Shape::Quarters(n) => {
+            g.circle(cx, cy, r * 0.95, c);
+            g.circle(cx, cy, r * 0.8, 0xFFFFFF);
+            g.slice(cx, cy, r * 0.82, 0.0, 0.0, n as f32 * std::f32::consts::FRAC_PI_2, c);
+        }
+        Shape::Star(n) => {
+            let star: Vec<(f32, f32)> = (0..10)
+                .map(|i| {
+                    let (s, k) = (i as f32 * std::f32::consts::PI / 5.0).sin_cos();
+                    let rad = if i % 2 == 0 { 1.0 } else { 0.42 };
+                    (s * rad, -k * rad)
+                })
+                .collect();
+            poly(&star, if n == 2 { c } else { 0xD4D8DD });
+            if n == 1 {
+                // the left half
+                poly(&[&[star[0]], &star[5..]].concat(), c);
+            }
+        }
+        Shape::Boxes(n) => {
+            // filled from the lower left
+            for (i, (bx, by)) in [(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)].into_iter().enumerate() {
+                let (x, y) = (cx - r + bx * r * 1.05, cy - r + by * r * 1.05);
+                g.fill(x, y, x + r * 0.9, y + r * 0.9, if (i as u8) < n { c } else { 0xC8CDD3 }, 1.0);
+            }
+        }
+        Shape::TriangleUp => poly(&[(0.0, -0.8), (0.95, 0.75), (-0.95, 0.75)], c),
+        Shape::TriangleDown => poly(&[(0.0, 0.8), (0.95, -0.75), (-0.95, -0.75)], c),
+        Shape::Dash => g.fill(cx - r * 0.9, cy - r * 0.25, cx + r * 0.9, cy + r * 0.25, c, 1.0),
+    }
 }
 
 /// Axis labels: whole numbers with thousands separators, others with at most four decimals.
@@ -92,8 +182,8 @@ fn nice_step(range: f64) -> f64 {
 /// What `draw_cell` keeps for the whole sheet.
 #[derive(Default)]
 struct Pass {
-    /// colour scale ranges
-    extents: HashMap<usize, (f64, f64, f64)>,
+    /// points of the scales and icon sets
+    extents: aegis_core::present::Extents,
     /// long texts that run over empty cells beside them; drawn after all cells
     long: Vec<Long>,
 }
@@ -201,42 +291,67 @@ impl App {
         let v = &self.view;
         let p = &self.pal;
         let look = v.look();
-        let (st, bar) = v.paint_style(at, &mut pass.extents);
+        let (st, extra) = v.paint_style(at, &mut pass.extents);
         if let Some(f) = st.fill_color {
             g.fill(x0, y0, x0 + w, y0 + h, f, 1.0);
         } else if merged {
             g.fill(x0, y0, x0 + w, y0 + h, p.bg, 1.0);
         }
-        if let Some(b) = bar {
+        if let Some(b) = extra.bar {
             let bw = ((w - 4.0) * b.fraction.clamp(0.0, 1.0) as f32).max(0.0);
             g.fill(x0 + 2.0, y0 + 3.0, x0 + 2.0 + bw, y0 + h - 3.0, b.color, 0.55);
         }
-        if !(self.mode != Mode::Ready && at == v.cursor) {
+        let editing = self.mode != Mode::Ready && at == v.cursor;
+        let mut left = x0 + 4.0;
+        if let Some(icon) = extra.icon.filter(|_| !editing) {
+            let size = (14.0 * v.zoom).min(h - 4.0).min(w - 4.0);
+            if size > 3.0 {
+                let cx = match (extra.no_text, st.align) {
+                    (true, HAlign::Center) => x0 + w / 2.0,
+                    (true, HAlign::Right) => x0 + w - 3.0 - size / 2.0,
+                    _ => x0 + 3.0 + size / 2.0,
+                };
+                draw_icon(g, icon, cx, y0 + h / 2.0, size);
+                left += size + 3.0;
+            }
+        }
+        if !editing && !extra.no_text {
             let (mut text, align) = v.shown(at);
             if !text.is_empty() {
                 let link = look.links.contains_key(&at);
                 let color = if text == LOCKED_TEXT { p.muted } else { self.text_color(&st, at, link) };
                 // room for the filter button in a title cell
                 let filter = self.filter_button(at);
-                let right = if filter { x0 + w - CELL_BUTTON_W - 2.0 } else { x0 + w - 4.0 };
+                let mut right = if filter { x0 + w - CELL_BUTTON_W - 2.0 } else { x0 + w - 4.0 };
+                let step = INDENT * v.zoom * st.indent as f32;
+                match align {
+                    Align::Left => left = (left + step).min(right),
+                    Align::Right => right = (right - step).max(left),
+                    Align::Center => {}
+                }
                 let plain = is_plain(&st) && !link;
                 let spec = cell_spec(&st, align, link, v.zoom);
                 let measure = |g: &Gfx, t: &str| if plain { g.measure(t, Font::CellLeft) } else { g.measure_styled(t, &spec) };
                 let value = v.sheet().value(at);
                 if (value.is_numeric() || matches!(value, aegis_core::Value::Date(_))) && !st.wrap {
-                    if too_wide(g, &text, spec.size, right - x0 - 4.0, |g| measure(g, &text)) {
-                        let n = ((right - x0 - 4.0) / (spec.size * 0.6)).floor().max(1.0) as usize;
+                    if too_wide(g, &text, spec.size, right - left, |g| measure(g, &text)) {
+                        let n = ((right - left) / (spec.size * 0.6)).floor().max(1.0) as usize;
                         text = "#".repeat(n.min(200));
                     }
-                } else if align == Align::Left && !st.wrap && !merged && !filter && !text.contains('\n') && text.chars().count() as f32 * spec.size > right - x0
+                } else if align == Align::Left
+                    && !st.wrap
+                    && !merged
+                    && !filter
+                    && !text.contains('\n')
+                    && text.chars().count() as f32 * spec.size > right - left
                 {
-                    let need = measure(g, &text) + 8.0;
+                    let need = measure(g, &text) + 4.0 + left - x0;
                     let room = self.empty_room(at, w, need);
                     if need > w && room > w {
                         pass.long.push(Long {
                             text: std::mem::take(&mut text),
                             style: st.clone(),
-                            bounds: [x0 + 4.0, y0, x0 + room - 3.0, y0 + h],
+                            bounds: [left, y0, x0 + room - 3.0, y0 + h],
                             own: x0 + w,
                             rgb: color,
                         });
@@ -248,9 +363,9 @@ impl App {
                         Align::Center => Font::CellCenter,
                         Align::Right => Font::CellRight,
                     };
-                    g.text(&text, font, x0 + 4.0, y0, right, y0 + h, color);
+                    g.text(&text, font, left, y0, right, y0 + h, color);
                 } else {
-                    g.styled_text(&text, &spec, x0 + 4.0, y0 + 1.0, right, y0 + h - 1.0, color);
+                    g.styled_text(&text, &spec, left, y0 + 1.0, right, y0 + h - 1.0, color);
                 }
             }
         }
@@ -664,9 +779,18 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
             g.text(n, Font::Ui, lx + 14.0, ly, x + w - 6.0, ly + 18.0, p.text);
         }
     }
-    let (mut px0, px1) = (x + if pie { 12.0 } else { 52.0 }, x + w - 12.0 - legend_w);
+    // titles of the axes: left of and below everything else (the bars of a bar chart lie down)
+    let (below, beside) = if ch.kind == ChartKind::Bar { (&ch.y_title, &ch.x_title) } else { (&ch.x_title, &ch.y_title) };
+    let (below, beside) = if pie { ("", "") } else { (below.as_str(), beside.as_str()) };
+    let bottom_edge = y + h - if below.is_empty() { 0.0 } else { 18.0 };
+    let left_edge = x + if beside.is_empty() { 0.0 } else { 18.0 };
+    g.text(below, Font::UiCenter, x + 8.0, bottom_edge - 6.0, x + w - 8.0 - legend_w, bottom_edge + 14.0, p.text);
+    if !beside.is_empty() {
+        g.text_up(beside, [x + 2.0, top, x + 22.0, bottom_edge - 8.0], p.text);
+    }
+    let (mut px0, px1) = (left_edge + if pie { 12.0 } else { 52.0 }, x + w - 12.0 - legend_w);
     let headroom = if ch.labels && !pie && ch.kind != ChartKind::Bar { 16.0 } else { 4.0 };
-    let (py0, py1) = (top + headroom, y + h - if pie { 12.0 } else { 26.0 });
+    let (py0, py1) = (top + headroom, bottom_edge - if pie { 12.0 } else { 26.0 });
     if px1 - px0 < 30.0 || py1 - py0 < 30.0 {
         return;
     }
@@ -699,7 +823,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         return;
     }
     if ch.kind.is_xy() {
-        draw_xy(g, p, ch, d, [x, px0, py0, px1, py1]);
+        draw_xy(g, p, ch, d, [left_edge, px0, py0, px1, py1]);
         return;
     }
     let stacked = ch.kind == ChartKind::StackedColumn;
@@ -738,7 +862,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
     } else {
         g.measure(&tick_label(lo), Font::Ui).max(g.measure(&tick_label(hi), Font::Ui))
     };
-    px0 = (x + (widest + 16.0).clamp(36.0, w * 0.35)).min(px1 - 20.0);
+    px0 = (left_edge + (widest + 16.0).clamp(36.0, w * 0.35)).min(px1 - 20.0);
     // value -> pixel along the value axis
     let vpos = |v: f64| -> f32 {
         let t = ((v - lo) / (hi - lo)) as f32;
@@ -761,7 +885,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
             if ch.grid {
                 g.line(px0, pos, px1, pos, p.grid, 1.0);
             }
-            g.text(&tick_label(t), Font::UiRight, x + 2.0, pos - 9.0, px0 - 6.0, pos + 9.0, p.muted);
+            g.text(&tick_label(t), Font::UiRight, left_edge + 2.0, pos - 9.0, px0 - 6.0, pos + 9.0, p.muted);
         }
         t += step;
         guard += 1;
@@ -781,7 +905,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
     for (i, c) in d.categories.iter().take(n).enumerate().step_by(every) {
         let mid = if horizontal { py0 + (i as f32 + 0.5) * gw } else { px0 + (i as f32 + 0.5) * gw };
         if horizontal {
-            g.text(c, Font::UiRight, x + 2.0, mid - 9.0, px0 - 6.0, mid + 9.0, p.muted);
+            g.text(c, Font::UiRight, left_edge + 2.0, mid - 9.0, px0 - 6.0, mid + 9.0, p.muted);
         } else {
             g.text(c, Font::UiCenter, mid - gw * every as f32 / 2.0, py1 + 2.0, mid + gw * every as f32 / 2.0, py1 + 20.0, p.muted);
         }
@@ -939,12 +1063,24 @@ fn draw_xy(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, area: [f32; 5]) {
     for (j, s) in d.series.iter().enumerate() {
         let color = series_color(ch, j);
         let pts: Vec<(f32, f32, f64)> = d.x.iter().zip(&s.1).take(n).filter_map(|(a, b)| Some((xpos((*a)?), ypos((*b)?), (*b)?))).collect();
-        if ch.kind == ChartKind::ScatterLine {
-            for w2 in pts.windows(2) {
-                g.line(w2[0].0, w2[0].1, w2[1].0, w2[1].1, color, 2.0);
+        let (points, line) = ch.drawn(j);
+        if line {
+            let mut last: Option<(f32, f32)> = None;
+            for (a, b) in d.x.iter().zip(&s.1).take(n) {
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let now = (xpos(*a), ypos(*b));
+                        if let Some(from) = last.replace(now) {
+                            g.line(from.0, from.1, now.0, now.1, color, 2.0);
+                        }
+                    }
+                    // a row without an x value ends the line; one without a y value does not
+                    (None, _) => last = None,
+                    _ => {}
+                }
             }
         }
-        if ch.kind == ChartKind::Scatter || pts.len() <= 30 {
+        if points && (!line || pts.len() <= 30 || ch.marks.get(j) == Some(&Mark::Both)) {
             for pt in &pts {
                 g.circle(pt.0, pt.1, 3.0, color);
                 if ch.labels && pts.len() <= 30 {

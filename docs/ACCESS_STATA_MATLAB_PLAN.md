@@ -75,7 +75,7 @@
 | 그림 | `histogram` `scatter` `line` `graph bar` → 시트 차트 |
 | 함수 | `STATA.RUN(범위, "명령")` |
 
-**하지 않을 것:** Mata, ado 패키지 설치, 설문 가중치(`svy`), 그래프 세부 옵션.
+**하지 않을 것:** Mata, ado 패키지 설치, 설문 가중치(`svy`), 그래프 세부 옵션. (지금 되는 명령은 [PACKAGES.md](PACKAGES.md) 3.5에 있습니다.)
 
 ### 4.3 `matlab` — MATLAB 문법
 
@@ -89,7 +89,7 @@
 | 파일 | `.mat`(v5) 읽기·쓰기 |
 | 함수 | `MATLAB.EVAL(코드, 인수…)` |
 
-**하지 않을 것:** 툴박스, Simulink, 클래스 정의(`classdef`), MEX, 3차원 이상 배열, 정수형 연산 규칙.
+**하지 않을 것:** 툴박스, Simulink, 클래스 정의(`classdef`), MEX, 정수형 연산 규칙. (3차원 이상 배열은 나중에 넣었습니다. 지금 되는 것은 [PACKAGES.md](PACKAGES.md) 3.6에 있습니다.)
 
 ### 4.4 코어에 필요한 변경
 

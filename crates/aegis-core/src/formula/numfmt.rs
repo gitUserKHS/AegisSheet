@@ -33,6 +33,109 @@ struct Section {
     parts: Vec<Part>,
     cond: Option<(String, f64)>,
     korean: bool,
+    /// `[DBNum1]` to `[DBNum4]`: digits in Chinese or Korean characters; 0 = plain digits
+    words: u8,
+    /// only a colour, a condition or `[DBNum1]`, which stands for General
+    bare: bool,
+}
+
+/// How `[DBNum1]` to `[DBNum4]` write the digits 0 to 9 and the units 10, 100, 1000, 10^4, 10^8, 10^12,
+/// as Korean Excel does.
+const WORDS: [(&str, &str); 4] = [
+    ("０一二三四五六七八九", "十百千万億兆"),
+    ("零壹貳參四伍六七八九", "拾百阡萬億兆"),
+    ("０１２３４５６７８９", "十百千万億兆"),
+    ("영일이삼사오육칠팔구", "십백천만억조"),
+];
+
+/// One digit in the characters of `[DBNum<words>]`.
+fn digit(c: char, words: u8) -> char {
+    match (c.to_digit(10), WORDS.get(usize::from(words).wrapping_sub(1))) {
+        (Some(d), Some((digits, _))) => digits.chars().nth(d as usize).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn digits_in_words(s: &str, words: u8) -> String {
+    s.chars().map(|c| digit(c, words)).collect()
+}
+
+/// A whole number read out: `12345` is 일만이천삼백사십오. Four digits make a group; what lies above
+/// 조 is written digit by digit in front of it, as Excel does.
+fn read_out(s: &str, words: u8) -> String {
+    let s = s.trim_start_matches('0');
+    let Some((_, units)) = WORDS.get(usize::from(words).wrapping_sub(1)) else { return s.to_string() };
+    if s.is_empty() {
+        return digit('0', words).to_string();
+    }
+    let units: Vec<char> = units.chars().collect();
+    let d: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let (top, rest) = d.split_at(d.len().saturating_sub(12));
+    if !top.is_empty() {
+        if top.len() > 4 {
+            out.extend(top.iter().map(|c| digit(*c, words)));
+        } else {
+            read_group(top, words, &units, &mut out);
+        }
+        out.push(units[5]);
+    }
+    let mut left = rest.len();
+    while left > 0 {
+        let n = (left - 1) % 4 + 1;
+        let group = &rest[rest.len() - left..rest.len() - left + n];
+        left -= n;
+        if group.iter().any(|c| *c != '0') {
+            read_group(group, words, &units, &mut out);
+            if left > 0 {
+                out.push(units[2 + left / 4]);
+            }
+        }
+    }
+    out
+}
+
+fn read_group(group: &[char], words: u8, units: &[char], out: &mut String) {
+    for (i, c) in group.iter().enumerate() {
+        let place = group.len() - 1 - i;
+        if *c == '0' {
+            continue;
+        }
+        // `[DBNum3]` alone leaves out the one of ten, hundred and thousand
+        if !(words == 3 && *c == '1' && place > 0) {
+            out.push(digit(*c, words));
+        }
+        if place > 0 {
+            out.push(units[place - 1]);
+        }
+    }
+}
+
+/// NUMBERSTRING: 1 = 일만이천, 2 = 壹萬貳阡, 3 = 일이영영영.
+pub fn number_words(v: &Value, x: f64, kind: u8) -> String {
+    let n = Digits::of(v, x).round(0).int_digits();
+    match kind {
+        1 => read_out(&n, 4),
+        2 => read_out(&n, 2),
+        _ if n.is_empty() => digit('0', 4).to_string(),
+        _ => digits_in_words(&n, 4),
+    }
+}
+
+/// A part of a date or time: `width` digits at least. Years of four digits and numbers with a
+/// leading zero are written digit by digit, others are read out (십이월, 이십사일).
+fn date_number(n: i64, width: usize, words: u8) -> String {
+    let s = format!("{n:0width$}");
+    if words == 0 || width >= 4 || s.starts_with('0') || (words == 3 && s.len() < 3) {
+        return digits_in_words(&s, words);
+    }
+    let read = read_out(&s, words);
+    // 십이, not 일십이, except in the formal characters of `[DBNum2]`
+    if words != 2 && s.len() == 2 && s.starts_with('1') {
+        read.chars().skip(1).collect()
+    } else {
+        read
+    }
 }
 
 impl Section {
@@ -107,10 +210,15 @@ fn bracket(inner: &str, sec: &mut Section) {
             if let Ok(v) = low[n..].trim().parse() {
                 sec.cond = Some((low[..n].to_string(), v));
             }
+            sec.bare = true;
             return;
         }
     }
-    // `[$₩-412]`: currency text and locale; colours and `[DBNum1]` change no text
+    if let Some(n) = low.strip_prefix("dbnum").and_then(|n| n.parse().ok()) {
+        sec.words = if n <= 4 { n } else { 0 };
+    }
+    sec.bare |= !low.starts_with('$');
+    // `[$₩-412]`: currency text and locale; colours change no text
     if let Some(rest) = inner.strip_prefix('$') {
         let (symbol, locale) = rest.rsplit_once('-').unwrap_or((rest, ""));
         for c in symbol.chars() {
@@ -183,6 +291,11 @@ fn parse_section(c: &[char]) -> Section {
                 sec.parts.push(Part::AmPm("오전/오후".into()));
                 n = 5;
             }
+            // the year of the local calendar: the same as yyyy in Korea
+            'e' | 'E' if !c.iter().any(|x| matches!(x, '0' | '#' | '?')) => {
+                n = c[i..].iter().take_while(|x| x.eq_ignore_ascii_case(&'e')).count();
+                sec.parts.push(Part::Date('y', 4));
+            }
             'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'a' | 'A' => {
                 let low = ch.to_ascii_lowercase();
                 n = c[i..].iter().take_while(|x| x.to_ascii_lowercase() == low).count();
@@ -197,6 +310,9 @@ fn parse_section(c: &[char]) -> Section {
             other => push_lit(&mut sec.parts, other),
         }
         i += n;
+    }
+    if sec.parts.is_empty() && sec.bare {
+        sec.parts.push(Part::General);
     }
     sec
 }
@@ -289,7 +405,7 @@ impl Digits {
 
 /// Lays integer digits over the placeholders of `parts` (right to left; the first placeholder takes
 /// every remaining digit), keeping the literals between them.
-fn lay_integer(parts: &[Part], digits: &str, thousands: bool) -> String {
+fn lay_integer(parts: &[Part], digits: &str, thousands: bool, words: u8) -> String {
     let d: Vec<char> = digits.chars().collect();
     let mut left = d.len();
     let mut pieces: Vec<String> = Vec::new();
@@ -300,7 +416,7 @@ fn lay_integer(parts: &[Part], digits: &str, thousands: bool) -> String {
             pieces.push(if c == ' ' { " ".into() } else { ",".into() });
         }
         placed += 1;
-        pieces.push(c.to_string());
+        pieces.push(digit(c, words).to_string());
     };
     for (i, p) in parts.iter().enumerate().rev() {
         match p {
@@ -330,7 +446,7 @@ fn lay_integer(parts: &[Part], digits: &str, thousands: bool) -> String {
     pieces.concat()
 }
 
-fn lay_fraction(parts: &[Part], digits: &str) -> String {
+fn lay_fraction(parts: &[Part], digits: &str, words: u8) -> String {
     let d: Vec<char> = digits.chars().collect();
     let last = d.iter().rposition(|c| *c != '0').map_or(0, |p| p + 1);
     let mut out = String::new();
@@ -341,7 +457,7 @@ fn lay_fraction(parts: &[Part], digits: &str) -> String {
                 let c = d.get(k).copied().unwrap_or('0');
                 k += 1;
                 if k <= last || *kind == '0' {
-                    out.push(c);
+                    out.push(digit(c, words));
                 } else if *kind == '?' {
                     out.push(' ');
                 }
@@ -406,7 +522,7 @@ fn fraction(sec: &Section, x: f64) -> Option<String> {
     let mut out = String::new();
     if whole {
         let shown = if ip == 0.0 && num != 0 { "" } else { int_text.as_str() };
-        out.push_str(&lay_integer(head, shown, false));
+        out.push_str(&lay_integer(head, shown, false, sec.words));
     } else {
         for p in head {
             if let Part::Lit(s) = p {
@@ -441,7 +557,14 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
     let percent = parts.iter().filter(|p| **p == Part::Percent).count() as i32;
     let last_digit = parts.iter().rposition(|p| matches!(p, Part::Digit(_)));
     let Some(last_digit) = last_digit else {
-        let shown = Value::num(x.abs()).text_value();
+        let shown = if sec.words > 0 && (1e-9..1e30).contains(&x.abs()) {
+            let d = Digits::of(v, x);
+            let places = (d.d.len() as i32 - d.point).max(0) as usize;
+            let point = if places > 0 { "." } else { "" };
+            format!("{}{point}{}", read_out(&d.int_digits(), sec.words), digits_in_words(&d.frac_digits(places), sec.words))
+        } else {
+            digits_in_words(&Value::num(x.abs()).text_value(), sec.words)
+        };
         let text = parts
             .iter()
             .map(|p| match p {
@@ -500,19 +623,20 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
     let shown = !digits.is_zero();
     let int_text = digits.int_digits();
     if first.is_some() {
-        out.push_str(&lay_integer(int_parts, &int_text, thousands));
+        out.push_str(&lay_integer(int_parts, &int_text, thousands, sec.words));
     } else {
         for p in int_parts {
             if let Part::Lit(s) = p {
                 out.push_str(s);
             }
         }
-        out.push_str(&int_text);
+        out.push_str(&digits_in_words(&int_text, sec.words));
     }
     if point_at.is_some() {
-        let f = lay_fraction(frac_parts, &digits.frac_digits(places));
+        let f = lay_fraction(frac_parts, &digits.frac_digits(places), sec.words);
         // an optional fraction that is empty takes its point with it
-        if places == 0 || f.starts_with(|c: char| c.is_ascii_digit() || c == ' ') {
+        let is_digit = |c: char| c.is_ascii_digit() || c == ' ' || WORDS.iter().any(|(d, _)| sec.words > 0 && d.contains(c));
+        if places == 0 || f.starts_with(is_digit) {
             out.push('.');
         }
         out.push_str(&f);
@@ -525,7 +649,7 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
         } else if signed {
             out.push('+');
         }
-        out.push_str(&lay_integer(&parts[e + 1..=last_digit.max(e)], &exponent.unsigned_abs().to_string(), false));
+        out.push_str(&lay_integer(&parts[e + 1..=last_digit.max(e)], &exponent.unsigned_abs().to_string(), false, sec.words));
         for p in parts.iter().skip(last_digit.max(e) + 1) {
             if let Part::Lit(s) = p {
                 out.push_str(s);
@@ -572,6 +696,7 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
     };
     let total = days.saturating_mul(86_400) + secs;
     let ampm = parts.iter().any(|p| matches!(p, Part::AmPm(_)));
+    let part = |n: i64, width: usize| date_number(n, width, sec.words);
     let weekday = if day.day == 0 { 6 } else { (day.iso_weekday() - 1) as usize };
     let mut out = String::new();
     let mut last = ' ';
@@ -581,23 +706,21 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
             _ => None,
         });
         match p {
-            Part::Date('y', n) => out.push_str(&if *n <= 2 { format!("{:02}", day.year % 100) } else { format!("{:04}", day.year) }),
-            Part::Date('m', n) if *n <= 2 && (last == 'h' || next == Some('s')) => out.push_str(&format!("{:0w$}", secs / 60 % 60, w = *n)),
+            Part::Date('y', n) => out.push_str(&if *n <= 2 { part(i64::from(day.year % 100), 2) } else { part(i64::from(day.year), 4) }),
+            Part::Date('m', n) if *n <= 2 && (last == 'h' || next == Some('s')) => out.push_str(&part(secs / 60 % 60, *n)),
             Part::Date('m', n) => {
                 let name = MONTHS[(day.month as usize).clamp(1, 12) - 1];
                 out.push_str(&match n {
-                    1 => day.month.to_string(),
-                    2 => format!("{:02}", day.month),
-                    3 if sec.korean => day.month.to_string(),
+                    1 | 2 => part(i64::from(day.month), *n),
+                    3 if sec.korean => part(i64::from(day.month), 1),
                     3 => name[..3].to_string(),
-                    4 if sec.korean => format!("{}월", day.month),
+                    4 if sec.korean => format!("{}월", part(i64::from(day.month), 1)),
                     5 => name[..1].to_string(),
                     _ => name.to_string(),
                 });
             }
             Part::Date('d', n) => out.push_str(&match n {
-                1 => day.day.to_string(),
-                2 => format!("{:02}", day.day),
+                1 | 2 => part(i64::from(day.day), *n),
                 3 if sec.korean => DAYS_KO[weekday].to_string(),
                 3 => DAYS[weekday][..3].to_string(),
                 _ if sec.korean => format!("{}요일", DAYS_KO[weekday]),
@@ -618,16 +741,16 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
                 } else {
                     h
                 };
-                out.push_str(&format!("{h:0w$}", w = (*n).min(2)));
+                out.push_str(&part(h, (*n).min(2)));
             }
-            Part::Date(_, n) => out.push_str(&format!("{:0w$}", secs % 60, w = (*n).min(2))),
+            Part::Date(_, n) => out.push_str(&part(secs % 60, (*n).min(2))),
             Part::Elapsed(c, n) => {
                 let t = match c {
                     'h' => total / 3600,
                     'm' => total / 60,
                     _ => total,
                 };
-                out.push_str(&format!("{t:0w$}", w = (*n).min(20)));
+                out.push_str(&part(t, (*n).min(20)));
             }
             Part::AmPm(kind) => {
                 let pm = secs >= 43_200;

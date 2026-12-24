@@ -107,6 +107,14 @@ run_matlab {"sheet":"Data", "code":"A = readmatrix('Data!A2:B20'); p = polyfit(A
 - `run_stata` and `run_matlab` are refused when the token is limited to some sheets. Encrypted
   columns are not loaded.
 - Each `run_stata` / `run_matlab` call starts a fresh session: send the whole script at once.
+- `run_stata` knows data management, tests, estimation (`regress`, `logit`, `xtreg`, `ivregress`, `glm`,
+  `nbreg`, `tobit`, `qreg`, `mixed`, `sureg`, `pca`...), post-estimation (`hausman`, `estat`, `predict`,
+  `margins`, `esttab`), `bootstrap`/`simulate`/`permute`, `matrix` and `program define ... end` with
+  `syntax`, but not Mata, ado packages, weights (`[aw=x]`) or `svy`. `run_matlab` knows
+  `"string arrays"`, `datetime`, `table` with `T(rows, vars)` and joins, struct arrays,
+  `containers.Map`, arrays with three and more dimensions, `regress`, `fitlm`, `linprog` and
+  `quadprog`, but not `classdef` or toolboxes.
+- Drafts can also be reviewed on the command line: `aegis draft <file> [show|approve|reject <name>]`.
 
 ## 5. STEM functions
 
@@ -168,8 +176,9 @@ layout.
 
 ## 6. Spreadsheet functions
 
-About 385 Excel-compatible functions (`SUM`, `XLOOKUP`, `FILTER`, `LET`, `LAMBDA`, `SUMIFS`,
-`TEXT`, dates, financial...) behave as in Excel. `describe_function` gives their argument list.
+About 440 Excel-compatible functions (`SUM`, `XLOOKUP`, `FILTER`, `LET`, `LAMBDA`, `SUMIFS`,
+`TEXT`, dates, bonds, `DSUM`-style database functions...) behave as in Excel. `TODAY()` and
+`NOW()` are in the local time of the computer. `describe_function` gives their argument list.
 AegisSheet additions: `CONVERT_FX(amount, "USD", "KRW", [date])` uses the workbook's
 exchange-rate table, and `=WASM("module", "function", args...)` calls a registered WebAssembly
 function.

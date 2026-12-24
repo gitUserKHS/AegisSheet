@@ -1,7 +1,8 @@
 //! Loading, saving and reshaping data.
 
-use crate::dataset::{clean_name, valid_name, Column, Dataset, Variable, MAX_OBS};
+use crate::dataset::{clean_name, valid_name, Column, Columns, Dataset, TextOptions, Variable, MAX_OBS};
 use crate::expr::{Env, Ex, Val};
+use crate::more_cmds;
 use crate::run::{groups, key_of, varlist, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, pad_left, pad_right};
@@ -95,6 +96,9 @@ pub fn load_sheet(ctx: &mut Ctx, name: &str, range: Option<&str>) -> Result<(), 
 /// A dataset named by `use`, `merge` or `append`: a sheet, `Sheet!A1:C9`, a `.dta` or `.csv` file.
 fn read_source(ctx: &mut Ctx, name: &str) -> Result<(Dataset, Option<Source>), String> {
     let name = script::unquote(name);
+    if let Some(data) = ctx.s.files.get(&name) {
+        return Ok((data.clone(), None));
+    }
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".dta") {
         let path = ctx.files.resolve(&name)?;
@@ -103,8 +107,7 @@ fn read_source(ctx: &mut Ctx, name: &str) -> Result<(Dataset, Option<Source>), S
     if lower.ends_with(".csv") || lower.ends_with(".tsv") || lower.ends_with(".txt") {
         let path = ctx.files.resolve(&name)?;
         let text = decode_text(&read_file(&path, &name)?)?;
-        let delimiter = if lower.ends_with(".tsv") { '\t' } else { ',' };
-        return Ok((Dataset::from_records(&delimited(&text, delimiter)?)?, None));
+        return Ok((Dataset::from_records(&delimited(&text, &Delimiter::guess(&name, &text))?, &Default::default())?, None));
     }
     let (sheet, range) = match name.split_once('!') {
         Some((s, r)) => (s.trim_matches('\''), Some(r)),
@@ -140,7 +143,68 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
     Ok(text.strip_prefix('\u{feff}').map(String::from).unwrap_or(text))
 }
 
-fn delimited(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, String> {
+/// What separates the values of a text file: any of `chars` (repeats count once with `collapse`),
+/// or one whole `text`.
+struct Delimiter {
+    chars: Vec<char>,
+    text: Option<Vec<char>>,
+    collapse: bool,
+}
+
+impl Delimiter {
+    fn one(c: char) -> Delimiter {
+        Delimiter { chars: vec![c], text: None, collapse: false }
+    }
+
+    /// `delimiters("chars"[, collapse | asstring])`; a comma may stand between the quotes.
+    fn parse(option: &str) -> Result<Delimiter, String> {
+        let t = option.trim();
+        let (chars, rest) = if let Some(inner) = t.strip_prefix('"') {
+            inner.split_once('"').ok_or("delimiters() has an unfinished quote")?
+        } else {
+            // unquoted: `;`, `tab`, or a lone comma
+            match t.char_indices().skip(1).find(|c| c.1 == ',') {
+                Some((at, _)) => (t[..at].trim_end(), &t[at..]),
+                None => (t, ""),
+            }
+        };
+        let mut out = match chars.to_ascii_lowercase().as_str() {
+            "" => return Err("delimiters() is empty".into()),
+            "tab" | "\\t" => Delimiter::one('\t'),
+            "comma" => Delimiter::one(','),
+            "space" => Delimiter::one(' '),
+            "whitespace" => Delimiter { chars: vec![' ', '\t'], text: None, collapse: true },
+            _ => Delimiter { chars: chars.replace("\\t", "\t").chars().collect(), text: None, collapse: false },
+        };
+        for word in rest.split([',', ' ']).filter(|w| !w.is_empty()) {
+            match word {
+                "collapse" => out.collapse = true,
+                "asstring" => out.text = Some(std::mem::take(&mut out.chars)),
+                other => return Err(format!("delimiters(): {other} is not supported (use collapse or asstring)")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Without the option, a tab counts when the first line has one and no comma, as in Stata.
+    fn guess(file: &str, text: &str) -> Delimiter {
+        let first = text.lines().next().unwrap_or("");
+        let tab = file.to_ascii_lowercase().ends_with(".tsv") || (first.contains('\t') && !first.contains(','));
+        Delimiter::one(if tab { '\t' } else { ',' })
+    }
+}
+
+fn delimited(text: &str, delimiter: &Delimiter) -> Result<Vec<Vec<String>>, String> {
+    // a delimiter of several characters is read as one that no text file holds
+    const WHOLE: char = '\u{10fffe}';
+    let replaced;
+    let (text, set) = match &delimiter.text {
+        Some(whole) => {
+            replaced = text.replace(&whole.iter().collect::<String>(), WHOLE.encode_utf8(&mut [0; 4]));
+            (replaced.as_str(), vec![WHOLE])
+        }
+        None => (text, delimiter.chars.clone()),
+    };
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -161,7 +225,10 @@ fn delimited(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, String> {
             }
         } else if c == '"' && field.is_empty() {
             quoted = true;
-        } else if c == delimiter {
+        } else if set.contains(&c) {
+            while delimiter.collapse && chars.peek().is_some_and(|n| set.contains(n)) {
+                chars.next();
+            }
             row.push(std::mem::take(&mut field));
             cells += 1;
         } else if c == '\n' {
@@ -213,7 +280,19 @@ pub fn use_data(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 }
 
 pub fn import(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("clear", 5), ("delimiters", 5), ("varnames", 4), ("sheet", 5), ("firstrow", 8), ("encoding", 3)])?;
+    c.allow(&[
+        ("clear", 5),
+        ("delimiters", 5),
+        ("varnames", 4),
+        ("sheet", 5),
+        ("firstrow", 8),
+        ("encoding", 3),
+        ("stringcols", 7),
+        ("numericcols", 7),
+        ("rowrange", 8),
+        ("colrange", 8),
+        ("case", 4),
+    ])?;
     let mut words = script::words(&c.body).into_iter();
     let kind = words.next().unwrap_or_default();
     let file = c.using.clone().or_else(|| words.next().map(|w| script::unquote(&w))).ok_or("import needs a file name")?;
@@ -221,13 +300,29 @@ pub fn import(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let bytes = read_file(&path, &file)?;
     let data = match kind.as_str() {
         "delimited" | "delim" | "delimit" => {
-            let delimiter = match c.option("delimiters", 5).map(|d| script::unquote(d.split(',').next().unwrap_or(d))) {
-                Some(d) if d == "tab" || d == "\\t" => '\t',
-                Some(d) => d.chars().next().ok_or("empty delimiter")?,
-                None if file.to_ascii_lowercase().ends_with(".tsv") => '\t',
-                None => ',',
+            let text = decode_text(&bytes)?;
+            let delimiter = match c.option("delimiters", 5) {
+                Some(d) => Delimiter::parse(d)?,
+                None => Delimiter::guess(&file, &text),
             };
-            Dataset::from_records(&delimited(&decode_text(&bytes)?, delimiter)?)?
+            let mut records = delimited(&text, &delimiter)?;
+            let columns = |name: &str, min: usize| -> Result<Columns, String> {
+                Ok(match c.option(name, min).map(str::trim) {
+                    None => Columns::default(),
+                    Some("_all") => Columns { all: true, list: Vec::new() },
+                    Some(list) => Columns { all: false, list: super::run::numlist(list)?.into_iter().map(|x| x as usize).collect() },
+                })
+            };
+            let options = TextOptions { strings: columns("stringcols", 7)?, numbers: columns("numericcols", 7)? };
+            cut_records(&mut records, c)?;
+            let mut data = Dataset::from_records(&records, &options)?;
+            match c.option("case", 4).map(str::trim) {
+                Some("lower") => rename_all(&mut data, str::to_lowercase),
+                Some("upper") => rename_all(&mut data, str::to_uppercase),
+                Some("preserve") | None => {}
+                Some(other) => return Err(format!("case({other}) is not supported (use lower, upper or preserve)")),
+            }
+            data
         }
         "excel" => {
             let (book, _) = aegis_io::xlsx::import(&bytes, &Default::default())?;
@@ -249,9 +344,54 @@ pub fn import(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     Ok(())
 }
 
+/// `[from]:[to]`, 1-based; a lone number is where to start.
+fn span(option: Option<&str>) -> Result<(usize, usize), String> {
+    let Some(text) = option.map(str::trim) else { return Ok((1, usize::MAX)) };
+    let (a, b) = text.split_once(':').unwrap_or((text, ""));
+    let number = |s: &str, empty: usize| match s.trim() {
+        "" => Ok(empty),
+        s => s.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("'{text}' is not a range (use first:last)")),
+    };
+    Ok((number(a, 1)?, number(b, usize::MAX)?))
+}
+
+/// Applies `varnames()`, `rowrange()` and `colrange()`: afterwards the first record holds the names.
+fn cut_records(records: &mut Vec<Vec<String>>, c: &Command) -> Result<(), String> {
+    let (top, bottom) = span(c.option("rowrange", 8))?;
+    let (left, right) = span(c.option("colrange", 8))?;
+    let names = match c.option("varnames", 4).map(str::trim) {
+        Some("nonames") => None,
+        Some(n) => Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or("varnames() takes a row number or nonames")?),
+        None => Some(1),
+    };
+    let width = records.iter().map(Vec::len).max().unwrap_or(0);
+    let head = names.map_or_else(|| vec![String::new(); width], |n| records.get(n - 1).cloned().unwrap_or_default());
+    let first = names.map_or(top, |n| top.max(n + 1));
+    records.truncate(bottom.min(records.len()));
+    records.drain(..(first - 1).min(records.len()));
+    records.insert(0, head);
+    if (left, right) != (1, usize::MAX) {
+        for r in records.iter_mut() {
+            r.truncate(right.min(r.len()));
+            r.drain(..(left - 1).min(r.len()));
+        }
+    }
+    Ok(())
+}
+
+/// Changes every variable name; one that would clash keeps its own.
+fn rename_all(data: &mut Dataset, change: impl Fn(&str) -> String) {
+    for i in 0..data.vars.len() {
+        let name = change(&data.vars[i].name);
+        if data.find(&name).is_none() {
+            data.vars[i].name = name;
+        }
+    }
+}
+
 // ---- saving -------------------------------------------------------------------------------------
 
-fn write_file(ctx: &mut Ctx, name: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
+pub fn write_file(ctx: &mut Ctx, name: &str, bytes: &[u8], replace: bool) -> Result<(), String> {
     let path = ctx.files.resolve(name)?;
     if path.exists() && !replace {
         return Err(format!("file {name} already exists (add , replace)"));
@@ -274,6 +414,13 @@ fn csv_text(data: &Dataset, delimiter: char, labels: bool) -> String {
 
 /// Writes the data to a new sheet (or one this run owns when `replace`).
 fn write_sheet(ctx: &mut Ctx, name: &str, replace: bool) -> Result<(), String> {
+    let table = ctx.s.data.to_table(true);
+    write_table_sheet(ctx, name, &table, replace)?;
+    ctx.print(&format!("{} observations written to sheet {name}", ctx.s.data.n));
+    Ok(())
+}
+
+pub fn write_table_sheet(ctx: &mut Ctx, name: &str, table: &[Vec<Value>], replace: bool) -> Result<(), String> {
     let wb = ctx.wb.ok_or("no workbook is open")?;
     let exists = ctx.changes.has_sheet(wb, name);
     if exists && !replace {
@@ -291,9 +438,7 @@ fn write_sheet(ctx: &mut Ctx, name: &str, replace: bool) -> Result<(), String> {
             ctx.changes.new_sheets.push(name.to_string());
         }
     }
-    let table = ctx.s.data.to_table(true);
-    ctx.changes.write_rows(name, CellCoord::new(0, 0), &table);
-    ctx.print(&format!("{} observations written to sheet {name}", ctx.s.data.n));
+    ctx.changes.write_rows(name, CellCoord::new(0, 0), table);
     Ok(())
 }
 
@@ -395,6 +540,21 @@ fn write_back(ctx: &mut Ctx) -> Result<(), String> {
     Ok(())
 }
 
+/// Saves the data in memory under a name from `tempfile`.
+fn keep_file(ctx: &mut Ctx, name: &str, replace: bool) -> Result<(), String> {
+    if ctx.s.files.contains_key(name) && !replace {
+        return Err("the temporary file already exists (add , replace)".into());
+    }
+    let cells: usize = ctx.s.files.values().map(|d| d.n * d.vars.len()).sum();
+    if cells + ctx.s.data.n * ctx.s.data.vars.len() > 20_000_000 {
+        return Err("the temporary files are too large".into());
+    }
+    let mut data = ctx.s.data.clone();
+    data.sample.clear();
+    ctx.s.files.insert(name.to_string(), data);
+    Ok(())
+}
+
 pub fn save(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("replace", 7)])?;
     let name = script::unquote(&c.body);
@@ -404,6 +564,9 @@ pub fn save(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             return Err("save without a name overwrites the source sheet: use save, replace".into());
         }
         return write_back(ctx);
+    }
+    if more_cmds::is_temporary_file(&name) {
+        return keep_file(ctx, &name, replace);
     }
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".dta") {
@@ -451,8 +614,13 @@ pub fn clear(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         ctx.s.scalars.clear();
         ctx.s.stored.clear();
         ctx.s.estimate = None;
-        ctx.s.r.clear();
+        ctx.clear_results();
         ctx.s.e.clear();
+        ctx.s.e_mat.clear();
+        ctx.s.matrices.clear();
+        ctx.s.programs.clear();
+        ctx.s.files.clear();
+        ctx.s.posts.clear();
         ctx.s.preserved = None;
     }
     Ok(())
@@ -470,13 +638,7 @@ pub fn set(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
                 return Err("too many observations".into());
             }
             let before = ctx.s.data.n;
-            for v in &mut ctx.s.data.vars {
-                match &mut v.data {
-                    Column::Num(x) => x.resize(n, f64::NAN),
-                    Column::Str(x) => x.resize(n, String::new()),
-                }
-            }
-            ctx.s.data.n = n;
+            ctx.s.data.extend(n);
             // an empty dataset with observations must not be replaced by the sheet
             if ctx.s.data.vars.is_empty() {
                 ctx.s.source = None;
@@ -511,7 +673,7 @@ pub fn restore(ctx: &mut Ctx) -> Result<(), String> {
 
 // ---- looking ------------------------------------------------------------------------------------
 
-fn storage_type(c: &Column) -> String {
+pub fn storage_type(c: &Column) -> String {
     match c {
         Column::Str(s) => format!("str{}", s.iter().map(String::len).max().unwrap_or(1).max(1)),
         Column::Num(x) => {
@@ -623,7 +785,7 @@ pub fn list(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 pub fn count(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[])?;
     let n = ctx.selection(c)?.len();
-    ctx.s.r.clear();
+    ctx.clear_results();
     ctx.s.r.insert("N".into(), Val::Num(n as f64));
     ctx.print(&format!("  {n}"));
     ctx.table = Some(vec![vec![Value::int(n as i64)]]);
@@ -1215,7 +1377,11 @@ pub fn format(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let format = words.iter().find(|w| w.starts_with('%')).ok_or("format varlist %fmt")?.clone();
     let names: Vec<&str> = words.iter().filter(|w| !w.starts_with('%')).map(String::as_str).collect();
     for i in ctx.varlist(&names.join(" "))? {
-        ctx.s.data.vars[i].format = format.clone();
+        let v = &mut ctx.s.data.vars[i];
+        if format.starts_with("%t") && matches!(v.data, Column::Str(_)) {
+            return Err(format!("{0} holds text, not dates; make a date first: generate d = date({0}, \"YMD\")", v.name));
+        }
+        v.format = format.clone();
     }
     Ok(())
 }

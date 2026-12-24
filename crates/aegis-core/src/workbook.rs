@@ -1374,6 +1374,10 @@ impl Host for Workbook {
         matches!(formula, Some(Expr::Call(name, _)) if matches!(name.as_str(), "SUBTOTAL" | "AGGREGATE"))
     }
 
+    fn pivot_table(&self, sheet: &str, at: CellCoord) -> Option<crate::pivot::PivotTable> {
+        crate::pivot::pivots(self.sheet(sheet)?).into_iter().find(|p| p.output.contains(at))
+    }
+
     fn row_hidden(&self, sheet: &str, row: u64, include_manual: bool) -> bool {
         self.sheet(sheet).is_some_and(|s| {
             (include_manual && s.look.hidden_rows.contains(&row)) || s.look.filter.as_ref().is_some_and(|f| f.hides_row(row, &|at| s.value(at)))
@@ -1394,6 +1398,13 @@ impl Host for Workbook {
 
     fn column_index(&self, sheet: &str, name: &str) -> Option<u32> {
         self.sheet(sheet)?.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|i| i as u32)
+    }
+
+    fn cell_look(&self, sheet: &str, at: CellCoord, what: &str) -> Option<Value> {
+        let s = self.sheet(sheet)?;
+        let st = s.look.style(at).cloned().unwrap_or_default();
+        let width = s.column(at.col).map_or(110, |c| c.width_px);
+        crate::formula::functions_db::look_info(what, &st, width, &s.value(at))
     }
 
     fn titled_by_names(&self, sheet: &str, row: u64, c0: u32, c1: u32) -> bool {

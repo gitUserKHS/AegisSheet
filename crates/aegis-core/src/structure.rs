@@ -209,7 +209,7 @@ impl Workbook {
                     let needed = match axis {
                         // the title row, or every record
                         Axis::Rows => (!p.names_as_titles && gone(p.source.r0)) || (at <= p.first_row() && at + n > p.source.r1),
-                        Axis::Cols => gone(p.group_col as u64) || gone(p.value_col as u64),
+                        Axis::Cols => p.fields().iter().any(|c| gone(*c as u64)),
                     };
                     if needed {
                         return Err("This row or field is required by a pivot table".into());
@@ -237,7 +237,7 @@ impl Workbook {
                         p.source.r0 = 0;
                     }
                     if axis == Axis::Cols {
-                        for c in [&mut p.group_col, &mut p.value_col] {
+                        for c in p.fields_mut() {
                             if let Some(v) = rewrite::shift_line(*c as u64, at, count, last) {
                                 *c = v as u32;
                             }

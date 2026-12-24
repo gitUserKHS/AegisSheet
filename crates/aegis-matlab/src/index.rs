@@ -1,6 +1,9 @@
 //! Indexing, indexed assignment and deletion on column-major storage.
 
-use crate::value::{check_size, CellArray, Class, MValue, Matrix};
+use crate::nd;
+use crate::strings::{to_strings, StrArray};
+use crate::time::is_time;
+use crate::value::{check_size, CellArray, Class, MValue, Matrix, StructArray};
 
 /// One subscript.
 #[derive(Clone, Debug)]
@@ -13,7 +16,13 @@ pub enum Index {
 
 impl Index {
     pub fn from_value(v: &MValue) -> Result<Index, String> {
-        let m = v.num().map_err(|_| "subscripts must be numbers or logical values".to_string())?;
+        let m = match v {
+            MValue::Nd(a) if matches!(&a.flat, MValue::Num(m) if m.class == Class::Logical) => a.flat.num()?,
+            _ => v.num().map_err(|_| "subscripts must be numbers or logical values".to_string())?,
+        };
+        if is_time(m.class) {
+            return Err(format!("subscripts must be numbers or logical values, not a {}", v.class_name()));
+        }
         if m.class == Class::Logical {
             let pos: Vec<usize> = (0..m.len()).filter(|&i| m.re[i] != 0.0).collect();
             let n = pos.len();
@@ -30,7 +39,7 @@ impl Index {
         Ok(Index::List { pos, rows: m.rows, cols: m.cols, mask: false })
     }
 
-    fn positions(&self, extent: usize) -> Vec<usize> {
+    pub(crate) fn positions(&self, extent: usize) -> Vec<usize> {
         match self {
             Index::All => (0..extent).collect(),
             Index::List { pos, .. } => pos.clone(),
@@ -38,20 +47,8 @@ impl Index {
     }
 }
 
-fn out_of_bounds(i: usize, n: usize) -> String {
+pub(crate) fn out_of_bounds(i: usize, n: usize) -> String {
     format!("index {} is out of bounds (the array has {n})", i + 1)
-}
-
-/// Extra trailing subscripts are allowed only when they select the single page.
-fn two(idx: &[Index]) -> Result<(), String> {
-    for extra in idx.iter().skip(2) {
-        if let Index::List { pos, .. } = extra {
-            if pos.iter().any(|&p| p != 0) {
-                return Err("arrays have at most two dimensions".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 pub fn get<T: Clone>(data: &[T], rows: usize, cols: usize, idx: &[Index]) -> Result<(Vec<T>, usize, usize), String> {
@@ -83,7 +80,6 @@ pub fn get<T: Clone>(data: &[T], rows: usize, cols: usize, idx: &[Index]) -> Res
             }
         }
         _ => {
-            two(idx)?;
             let rs = idx[0].positions(rows);
             let cs = idx[1].positions(cols);
             let n = check_size(rs.len(), cs.len())?;
@@ -109,6 +105,13 @@ fn resize<T: Clone>(data: &mut Vec<T>, rows: &mut usize, cols: &mut usize, new_r
         return Ok(());
     }
     let n = check_size(new_rows, new_cols)?;
+    // new columns, or a longer column, only add elements at the end
+    if (new_rows == *rows && new_cols > *cols) || (new_cols == *cols && *cols == 1 && new_rows > *rows) {
+        data.resize(n, fill.clone());
+        *rows = new_rows;
+        *cols = new_cols;
+        return Ok(());
+    }
     let mut out = vec![fill.clone(); n];
     for c in 0..(*cols).min(new_cols) {
         for r in 0..(*rows).min(new_rows) {
@@ -147,7 +150,6 @@ pub fn set<T: Clone>(data: &mut Vec<T>, rows: &mut usize, cols: &mut usize, idx:
             Ok(())
         }
         _ => {
-            two(idx)?;
             // `:` on an empty array takes its length from the values being assigned
             let rs = match &idx[0] {
                 Index::All if *rows == 0 => (0..match &idx[1] {
@@ -239,6 +241,9 @@ pub fn delete<T: Clone>(data: &mut Vec<T>, rows: &mut usize, cols: &mut usize, i
 // ---- on values ---------------------------------------------------------------------------------
 
 pub fn index_value(v: &MValue, idx: &[Index]) -> Result<MValue, String> {
+    if idx.len() > 2 || matches!(v, MValue::Nd(_)) {
+        return if idx.is_empty() { Ok(v.clone()) } else { nd::get(v, idx) };
+    }
     match v {
         MValue::Num(m) => {
             let (re, r, c) = get(&m.re, m.rows, m.cols, idx)?;
@@ -252,6 +257,15 @@ pub fn index_value(v: &MValue, idx: &[Index]) -> Result<MValue, String> {
             let (data, rows, cols) = get(&a.data, a.rows, a.cols, idx)?;
             Ok(MValue::Cell(CellArray { rows, cols, data }))
         }
+        MValue::Str(s) => {
+            let (data, rows, cols) = get(&s.data, s.rows, s.cols, idx)?;
+            Ok(MValue::Str(StrArray { rows, cols, data }))
+        }
+        MValue::Structs(a) => {
+            let (data, rows, cols) = get(&a.data, a.rows, a.cols, idx)?;
+            Ok(StructArray { rows, cols, keys: a.keys.clone(), data }.into_value())
+        }
+        MValue::Struct(s) if !s.table && !idx.is_empty() => nd::get(v, idx),
         other => {
             let all_first =
                 idx.iter().all(|i| matches!(i, Index::List { pos, .. } if pos.iter().all(|&p| p == 0) && pos.len() == 1) || matches!(i, Index::All));
@@ -264,25 +278,68 @@ pub fn index_value(v: &MValue, idx: &[Index]) -> Result<MValue, String> {
     }
 }
 
-/// `target(idx) = value` for numeric and cell arrays.
-pub fn assign_value(target: &mut MValue, idx: &[Index], value: &MValue) -> Result<(), String> {
-    // an empty [] target takes the type of what is stored in it
+/// An empty `[]` target takes the type of what is stored in it.
+pub fn adopt(target: &mut MValue, value: &MValue) {
+    let value = nd::flat(value);
     if matches!(target, MValue::Num(m) if m.is_empty() && m.class == Class::Double) {
         match value {
             MValue::Cell(_) => *target = MValue::Cell(CellArray { rows: 0, cols: 0, data: Vec::new() }),
+            MValue::Str(_) => *target = MValue::Str(StrArray::default()),
             MValue::Num(v) => {
                 if let MValue::Num(m) = target {
                     m.class = v.class;
                 }
             }
+            MValue::Structs(_) | MValue::Struct(_) => {
+                let keys = StructArray::of(value).map(|a| a.keys).unwrap_or_default();
+                *target = MValue::Structs(Box::new(StructArray { keys, ..StructArray::default() }));
+            }
             _ => {}
         }
     }
+}
+
+/// Gives every struct of `target` the fields of `value` too.
+pub fn widen(target: &mut MValue, value: &MValue) {
+    let MValue::Struct(new) = value else { return };
+    let names = new.fields.iter().map(|f| &f.0);
+    match target {
+        MValue::Structs(a) => a.widen(names),
+        MValue::Nd(a) => widen(&mut a.flat, value),
+        MValue::Struct(s) if !s.table => {
+            for n in names {
+                if s.get(n).is_none() {
+                    s.set(n, MValue::empty());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `target(idx) = value` for arrays of numbers, dates, strings and structs and for cell arrays.
+pub fn assign_value(target: &mut MValue, idx: &[Index], value: &MValue) -> Result<(), String> {
+    if idx.len() > 2
+        || matches!(target, MValue::Nd(_))
+        || matches!(value, MValue::Nd(n) if !matches!(target, MValue::Cell(_)) || matches!(n.flat, MValue::Cell(_)))
+    {
+        return if idx.is_empty() { Err("missing subscript".into()) } else { nd::set(target, idx, value) };
+    }
+    adopt(target, value);
     match (target, value) {
         (MValue::Num(m), MValue::Num(v)) => {
             if m.class != v.class {
+                if is_time(m.class) || is_time(v.class) {
+                    return Err(format!(
+                        "cannot store a {} in a {}",
+                        value.class_name(),
+                        MValue::Num(Matrix { class: m.class, ..Matrix::empty() }).class_name()
+                    ));
+                }
                 m.class = Class::Double;
             }
+            // elements between the old end and a new one are 0, or no date at all
+            let fill = if m.class == Class::Datetime { f64::NAN } else { 0.0 };
             if v.im.is_some() && m.im.is_none() {
                 m.im = Some(vec![0.0; m.len()]);
             }
@@ -291,16 +348,64 @@ pub fn assign_value(target: &mut MValue, idx: &[Index], value: &MValue) -> Resul
                 let src = v.im.clone().unwrap_or_else(|| vec![0.0; v.len()]);
                 set(im, &mut r, &mut c, idx, &src, 0.0)?;
             }
-            set(&mut m.re, &mut m.rows, &mut m.cols, idx, &v.re, 0.0)
+            set(&mut m.re, &mut m.rows, &mut m.cols, idx, &v.re, fill)
+        }
+        (MValue::Str(s), v @ (MValue::Str(_) | MValue::Num(_))) => {
+            let new = to_strings(v)?;
+            set(&mut s.data, &mut s.rows, &mut s.cols, idx, &new.data, String::new())
         }
         (MValue::Cell(a), MValue::Cell(v)) => set(&mut a.data, &mut a.rows, &mut a.cols, idx, &v.data, MValue::empty()),
         (MValue::Cell(a), v) => set(&mut a.data, &mut a.rows, &mut a.cols, idx, std::slice::from_ref(v), MValue::empty()),
+        (t @ (MValue::Struct(_) | MValue::Structs(_)), v @ (MValue::Struct(_) | MValue::Structs(_)))
+            if t.class_name() == "struct" && v.class_name() == "struct" =>
+        {
+            let known = match &*t {
+                MValue::Structs(a) => a.keys.clone(),
+                MValue::Struct(s) => s.names(),
+                _ => Vec::new(),
+            };
+            let src = StructArray::of(v).unwrap_or_default();
+            // `struct([])` has no fields yet
+            let keys = if known.is_empty() && t.is_empty() { src.keys.clone() } else { known };
+            let src = src.aligned(&keys)?;
+            let mut array = match std::mem::take(t) {
+                MValue::Structs(a) => *a,
+                other => StructArray::of(&other).unwrap_or_default(),
+            };
+            array.keys = keys;
+            let fill = vec![MValue::empty(); array.keys.len()];
+            let result = set(&mut array.data, &mut array.rows, &mut array.cols, idx, &src.data, fill);
+            *t = array.into_value();
+            result
+        }
         (t, v) => Err(format!("cannot store a {} in a {}", v.class_name(), t.class_name())),
     }
 }
 
 pub fn delete_value(target: &mut MValue, idx: &[Index]) -> Result<(), String> {
+    if idx.len() > 2 {
+        return nd::delete(target, idx);
+    }
     match target {
+        MValue::Nd(_) if idx.len() > 1 => nd::delete(target, idx),
+        MValue::Nd(a) => {
+            // the elements that are left are one row
+            let mut flat = a.flat.clone();
+            delete_value(&mut flat, idx)?;
+            *target = flat;
+            Ok(())
+        }
+        MValue::Structs(a) => {
+            let result = delete(&mut a.data, &mut a.rows, &mut a.cols, idx);
+            *target = std::mem::take(&mut **a).into_value();
+            result
+        }
+        MValue::Struct(s) if !s.table => {
+            let mut a = StructArray::single(std::mem::take(&mut **s));
+            let result = delete(&mut a.data, &mut a.rows, &mut a.cols, idx);
+            *target = a.into_value();
+            result
+        }
         MValue::Num(m) => {
             if let Some(im) = &mut m.im {
                 let (mut r, mut c) = (m.rows, m.cols);
@@ -309,6 +414,7 @@ pub fn delete_value(target: &mut MValue, idx: &[Index]) -> Result<(), String> {
             delete(&mut m.re, &mut m.rows, &mut m.cols, idx)
         }
         MValue::Cell(a) => delete(&mut a.data, &mut a.rows, &mut a.cols, idx),
+        MValue::Str(s) => delete(&mut s.data, &mut s.rows, &mut s.cols, idx),
         other => Err(format!("cannot delete elements of a {}", other.class_name())),
     }
 }

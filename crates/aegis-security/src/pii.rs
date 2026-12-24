@@ -1,5 +1,5 @@
 //! Linear-time PII detector (Korean resident registration numbers, payment cards, e-mail
-//! addresses, phone numbers, API keys) for import and bulk-paste protection. A port of the C++
+//! addresses, phone numbers, bank accounts, API keys) for import and bulk-paste protection. A port of the C++
 //! scanner with the same rules and checksums.
 //!
 //! Fail-closed: encrypted columns are never decrypted or scanned; formula columns are skipped.
@@ -14,6 +14,7 @@ pub enum PiiKind {
     Email,
     PhoneNumber,
     ApiKey,
+    BankAccount,
 }
 
 impl PiiKind {
@@ -24,6 +25,7 @@ impl PiiKind {
             PiiKind::Email => "Email",
             PiiKind::PhoneNumber => "PhoneNumber",
             PiiKind::ApiKey => "ApiKey",
+            PiiKind::BankAccount => "BankAccount",
         }
     }
 
@@ -34,6 +36,7 @@ impl PiiKind {
             PiiKind::Email => "이메일",
             PiiKind::PhoneNumber => "전화번호",
             PiiKind::ApiKey => "API 키",
+            PiiKind::BankAccount => "계좌번호",
         }
     }
 
@@ -502,6 +505,77 @@ pub fn has_api_key(text: &str) -> bool {
     text.as_bytes().split(|c| !token_char(*c)).any(api_token)
 }
 
+/// Words that make a number next to them a bank account.
+const ACCOUNT_WORDS: [&str; 10] = ["계좌", "은행", "예금주", "입금", "농협", "수협", "신협", "뱅크", "새마을금고", "account"];
+
+/// Digit groups of Korean bank account numbers as banks print them. Dates, business numbers
+/// (3-2-5), resident numbers (6-7) and phone numbers have other shapes.
+const ACCOUNT_SHAPES: [&[usize]; 26] = [
+    &[3, 3, 6],
+    &[3, 2, 6],
+    &[3, 2, 7],
+    &[3, 6, 5],
+    &[3, 6, 2, 3],
+    &[6, 2, 6],
+    &[6, 2, 5],
+    &[4, 3, 6],
+    &[4, 4, 3],
+    &[4, 2, 7],
+    &[4, 2, 6],
+    &[3, 4, 4, 2],
+    &[3, 4, 6],
+    &[3, 6, 3],
+    &[3, 7, 1, 3],
+    &[4, 4, 4, 1],
+    &[4, 4, 4, 2],
+    &[3, 2, 5, 1],
+    &[3, 3, 5, 1],
+    &[3, 2, 6, 1],
+    &[3, 3, 6, 1],
+    &[3, 5, 3],
+    &[3, 6, 2, 1],
+    &[3, 2, 4, 3],
+    &[3, 6, 6],
+    &[2, 2, 6],
+];
+
+/// A bank account number: digits in groups a Korean bank uses, or 10 to 14 digits next to a word
+/// such as 계좌 or 은행.
+pub fn has_bank_account(text: &str) -> bool {
+    let t = text.as_bytes();
+    let named = || ACCOUNT_WORDS.iter().any(|w| if w.is_ascii() { text.to_ascii_lowercase().contains(w) } else { text.contains(w) });
+    let mut i = 0;
+    while i < t.len() {
+        if !digit(t[i]) || !left_boundary(t, i) || (i >= 2 && t[i - 1] == b'-' && alnum(t[i - 2])) {
+            i += 1;
+            continue;
+        }
+        let mut groups: Vec<usize> = Vec::new();
+        let mut p = i;
+        loop {
+            let from = p;
+            while p < t.len() && digit(t[p]) {
+                p += 1;
+            }
+            groups.push(p - from);
+            if p + 1 < t.len() && t[p] == b'-' && digit(t[p + 1]) {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        if right_boundary(t, p) && t.get(p) != Some(&b'-') {
+            let total: usize = groups.iter().sum();
+            // a phone number has three groups too: 010-1234-5678, 02-123-4567
+            if (ACCOUNT_SHAPES.contains(&groups.as_slice()) && !has_phone_number(&text[i..p])) || ((10..=14).contains(&total) && named()) {
+                return true;
+            }
+        }
+        i = p.max(i + 1);
+    }
+    false
+}
+
 /// The kind of PII in one cell text, if any (API keys and RRNs are checked first).
 pub fn detect(text: &str) -> Option<PiiKind> {
     if text.is_empty() {
@@ -516,6 +590,8 @@ pub fn detect(text: &str) -> Option<PiiKind> {
         Some(PiiKind::Email)
     } else if has_phone_number(text) {
         Some(PiiKind::PhoneNumber)
+    } else if has_bank_account(text) {
+        Some(PiiKind::BankAccount)
     } else {
         None
     }
@@ -539,6 +615,12 @@ pub fn scan_sheet(wb: &Workbook, sheet: &str, opts: &ScanOptions) -> Vec<ColumnF
         let (mut scanned, mut matched) = (0u64, 0u64);
         let (mut row0, mut row0_hit) = (false, false);
         let mut counts: BTreeMap<PiiKind, u64> = BTreeMap::new();
+        // a column titled 계좌번호 holds accounts even when they are written without hyphens
+        let title = match cells.first() {
+            Some((0, c)) if header_row => c.value.raw_string(),
+            _ => sh.column(col).map(|c| c.name.clone()).unwrap_or_default(),
+        };
+        let accounts = title.contains("계좌") && !title.bytes().any(digit);
         for (row, c) in cells {
             if scanned >= opts.max_rows_to_scan {
                 break;
@@ -551,7 +633,8 @@ pub fn scan_sheet(wb: &Workbook, sheet: &str, opts: &ScanOptions) -> Vec<ColumnF
                 continue;
             }
             scanned += 1;
-            let hit = detect(&text);
+            let bare = || accounts && (10..=14).contains(&text.trim().len()) && text.trim().bytes().all(digit);
+            let hit = detect(&text).or_else(|| bare().then_some(PiiKind::BankAccount));
             if row == 0 {
                 row0 = true;
                 row0_hit = hit.is_some();
@@ -607,6 +690,14 @@ mod tests {
         assert_eq!(detect("key ghp_aB3dE5gH7jK9mN1pQ3sT5"), Some(PiiKind::ApiKey));
         assert_eq!(detect("AKIAIOSFODNN7EXAMPLE"), Some(PiiKind::ApiKey));
         assert_eq!(detect("just some text 12345"), None);
+        for account in ["110-123-456789", "국민 123456-04-123456", "3333-01-1234567", "1002-123-456789", "신한은행 110123456789", "입금계좌: 301-1234-5678-91"]
+        {
+            assert_eq!(detect(account), Some(PiiKind::BankAccount), "{account}");
+        }
+        // a business number, dates, an order number, an item code and a plain amount
+        for other in ["123-45-67890", "2026-12-24", "20261224-000123", "ORD-110-123-456789", "110-123-456789-A", "1234567890123", "1-2-3", "12-34-56"] {
+            assert_eq!(detect(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -625,6 +716,20 @@ mod tests {
         assert_eq!(f[0].dominant, PiiKind::Email);
         assert!((f[0].ratio - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(f[1].dominant, PiiKind::CreditCard, "one card number is enough");
+    }
+
+    #[test]
+    fn a_title_says_that_plain_digits_are_accounts() {
+        let mut wb = Workbook::new();
+        for (i, t) in ["계좌번호", "110123456789", "110123456790", "3333011234567"].iter().enumerate() {
+            wb.set("Sheet1", aegis_core::CellCoord::new(i as u64, 0), t).unwrap();
+        }
+        for (i, t) in ["금액", "110123456789", "110123456790"].iter().enumerate() {
+            wb.set("Sheet1", aegis_core::CellCoord::new(i as u64, 1), t).unwrap();
+        }
+        let f = scan_sheet(&wb, "Sheet1", &ScanOptions::default());
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].col, f[0].dominant, f[0].matched), (0, PiiKind::BankAccount, 3));
     }
 
     #[test]

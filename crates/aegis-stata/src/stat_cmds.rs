@@ -3,13 +3,15 @@
 
 use crate::data_cmds::{percentile, sorted_present, statistic};
 use crate::dataset::{number_value, Column};
-use crate::expr::Val;
+use crate::expr::{chi2_tail, t_tail, Val};
+use crate::matrix::{self, Mat};
 use crate::run::{groups, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, fixed, num, pad_left, render};
 use aegis_core::value::Value;
 use aegis_econ::engine::{adf_test, TrendSpec};
 use aegis_stem::special;
+use std::sync::Arc;
 
 fn texts(row: &[&str]) -> Vec<Value> {
     row.iter().map(|s| Value::text(s.to_string())).collect()
@@ -50,7 +52,7 @@ pub fn summarize(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             Column::Str(_) => Vec::new(),
         };
         let m = moments(&sorted);
-        ctx.s.r.clear();
+        ctx.clear_results();
         let mut put = |k: &str, v: f64| ctx.s.r.insert(k.to_string(), Val::Num(v));
         put("N", m.n as f64);
         put("sum_w", m.n as f64);
@@ -118,6 +120,7 @@ pub fn tabulate(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[
         ("missing", 1),
         ("chi2", 3),
+        ("exact", 2),
         ("row", 3),
         ("column", 3),
         ("cell", 4),
@@ -126,6 +129,9 @@ pub fn tabulate(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         ("summarize", 3),
         ("generate", 3),
         ("nolabel", 5),
+        ("matcell", 7),
+        ("matrow", 6),
+        ("matcol", 6),
     ])?;
     let vars = ctx.varlist(&c.body)?;
     let mut rows = ctx.selection(c)?;
@@ -165,6 +171,34 @@ pub fn tabulate(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         ctx.print(&render(&[ctx.s.data.vars[vars[0]].name.clone(), "Mean".into(), "Std. dev.".into(), "Freq.".into()], &body));
         ctx.table = Some(result);
         return Ok(());
+    }
+    // the counts and the values as matrices
+    if ["matcell", "matrow", "matcol"].iter().any(|o| c.option(o, o.len()).is_some()) {
+        let down = groups(&ctx.s.data, &vars[..1], &rows);
+        let across = if vars.len() > 1 { groups(&ctx.s.data, &vars[1..2], &rows) } else { vec![rows.clone()] };
+        let labels = |v: usize, sets: &[Vec<usize>]| sets.iter().map(|s| ctx.s.data.display_raw(v, s[0]).replace([' ', '.'], "_")).collect::<Vec<String>>();
+        let values = |v: usize, sets: &[Vec<usize>]| -> Result<Vec<f64>, String> {
+            let x = ctx.s.data.vars[v].numbers()?;
+            Ok(sets.iter().map(|s| x[s[0]]).collect())
+        };
+        let mut made = Vec::new();
+        if let Some(name) = c.option("matcell", 7) {
+            // both lists are in the order of the data
+            let counts: Vec<Vec<f64>> =
+                down.iter().map(|d| across.iter().map(|a| d.iter().filter(|i| a.binary_search(i).is_ok()).count() as f64).collect()).collect();
+            let cols = if vars.len() > 1 { labels(vars[1], &across) } else { vec!["c1".to_string()] };
+            made.push((name.to_string(), Mat::from_rows(&counts).named(labels(vars[0], &down), cols)));
+        }
+        if let Some(name) = c.option("matrow", 6) {
+            let v = values(vars[0], &down)?;
+            made.push((name.to_string(), Mat::from_rows(&v.iter().map(|x| vec![*x]).collect::<Vec<_>>()).named(labels(vars[0], &down), vec!["c1".into()])));
+        }
+        if let (Some(name), [_, second]) = (c.option("matcol", 6), vars.as_slice()) {
+            made.push((name.to_string(), Mat::from_rows(&[values(*second, &across)?]).named(vec!["r1".into()], labels(*second, &across))));
+        }
+        for (name, m) in made {
+            matrix::assign(ctx, &name, m)?;
+        }
     }
     match vars.len() {
         1 => one_way(ctx, c, vars[0], &rows, &name_of),
@@ -210,7 +244,7 @@ fn one_way(ctx: &mut Ctx, c: &Command, var: usize, rows: &[usize], name_of: &dyn
     body.push(vec!["Total".into(), total.to_string(), "100.00".into()]);
     result.push(stats_row("Total", &[total as f64, 100.0]));
     ctx.print(&render(&[ctx.s.data.vars[var].name.clone(), "Freq.".into(), "Percent".into(), "Cum.".into()], &body));
-    ctx.s.r.clear();
+    ctx.clear_results();
     ctx.s.r.insert("N".into(), Val::Num(total as f64));
     ctx.s.r.insert("r".into(), Val::Num(sets.len() as f64));
     ctx.table = Some(result);
@@ -278,7 +312,7 @@ fn two_way(ctx: &mut Ctx, c: &Command, a: usize, b: usize, rows: &[usize], name_
         }
     }
     ctx.print(&render(&header, &body));
-    ctx.s.r.clear();
+    ctx.clear_results();
     ctx.s.r.insert("N".into(), Val::Num(total as f64));
     ctx.s.r.insert("r".into(), Val::Num(down.len() as f64));
     ctx.s.r.insert("c".into(), Val::Num(across.len() as f64));
@@ -291,19 +325,30 @@ fn two_way(ctx: &mut Ctx, c: &Command, a: usize, b: usize, rows: &[usize], name_
             }
         }
         let df = (down.len().saturating_sub(1)) * (across.len().saturating_sub(1));
-        let p = if df == 0 { f64::NAN } else { 1.0 - special::chi2_cdf(chi, df as f64) };
+        let p = if df == 0 { f64::NAN } else { chi2_tail(chi, df as f64) };
         ctx.print(&format!("          Pearson chi2({df}) = {}   Pr = {}", fixed(chi, 4), fixed(p, 3)));
         ctx.s.r.insert("chi2".into(), Val::Num(chi));
         ctx.s.r.insert("p".into(), Val::Num(p));
         result.push(stats_row("Pearson chi2", &[chi]));
         result.push(stats_row("Pr", &[p]));
     }
+    if c.has("exact", 2) {
+        let (two, one) = crate::more_cmds::fisher(&counts)?;
+        ctx.print(&format!("          Fisher's exact = {}", fixed(two, 3)));
+        ctx.s.r.insert("p_exact".into(), Val::Num(two));
+        result.push(stats_row("Fisher's exact", &[two]));
+        if let Some(one) = one {
+            ctx.print(&format!("  1-sided Fisher's exact = {}", fixed(one, 3)));
+            ctx.s.r.insert("p1_exact".into(), Val::Num(one));
+            result.push(stats_row("1-sided Fisher's exact", &[one]));
+        }
+    }
     ctx.table = Some(result);
     Ok(())
 }
 
 pub fn tabstat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("statistics", 4), ("stats", 5), ("by", 2), ("columns", 3), ("format", 3), ("nototal", 7)])?;
+    c.allow(&[("statistics", 4), ("stats", 5), ("by", 2), ("columns", 3), ("format", 3), ("nototal", 7), ("save", 4)])?;
     let vars = ctx.numeric_list(&c.body)?;
     let rows = ctx.selection(c)?;
     let stats: Vec<String> = c.option("statistics", 4).or_else(|| c.option("stats", 5)).unwrap_or("mean").split_whitespace().map(String::from).collect();
@@ -326,7 +371,9 @@ pub fn tabstat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     header.extend(vars.iter().map(|&v| ctx.s.data.vars[v].name.clone()));
     let mut body = Vec::new();
     let mut result = vec![header.iter().map(|s| Value::text(s.clone())).collect::<Vec<_>>()];
+    let mut saved: Vec<(String, Mat)> = Vec::new();
     for (k, (group, members)) in sections.iter().enumerate() {
+        let mut block = Vec::new();
         if k > 0 {
             body.push(Vec::new());
         }
@@ -341,9 +388,21 @@ pub fn tabstat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             line.extend(values.iter().map(|&x| format.as_deref().map_or_else(|| num(x), |f| table::format_number(x, f))));
             body.push(line);
             result.push(stats_row(&label, &values));
+            block.push(values);
         }
+        let name = if by.is_none() || group == "Total" && k + 1 == sections.len() { "StatTotal".to_string() } else { format!("Stat{}", k + 1) };
+        saved.push((name, Mat::from_rows(&block).named(stats.clone(), header[1..].to_vec())));
     }
     ctx.print(&render(&header, &body));
+    if c.has("save", 4) {
+        ctx.clear_results();
+        for ((key, m), (group, _)) in saved.into_iter().zip(&sections) {
+            if let Some(number) = key.strip_prefix("Stat").filter(|n| *n != "Total") {
+                ctx.s.r.insert(format!("name{number}"), Val::Str(group.clone()));
+            }
+            ctx.s.r_mat.insert(key, Arc::new(m));
+        }
+    }
     ctx.table = Some(result);
     Ok(())
 }
@@ -378,7 +437,9 @@ pub fn correlate(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let names: Vec<String> = vars.iter().map(|&v| ctx.s.data.vars[v].name.clone()).collect();
     let mut result = vec![std::iter::once(Value::text("")).chain(names.iter().map(|n| Value::text(n.clone()))).collect::<Vec<_>>()];
     let mut body = Vec::new();
+    let mut lower: Vec<Vec<f64>> = Vec::new();
     for (i, &a) in vars.iter().enumerate() {
+        lower.push(Vec::new());
         let x = ctx.s.data.vars[a].numbers()?;
         let mut line = vec![names[i].clone()];
         let mut values = vec![Value::text(names[i].clone())];
@@ -391,16 +452,25 @@ pub fn correlate(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             }
             line.push(if covariance { num(r) } else { fixed(r, 4) });
             values.push(number_value(r));
+            lower[i].push(r);
         }
         body.push(line);
         result.push(values);
     }
-    ctx.s.r.clear();
+    ctx.clear_results();
     ctx.s.r.insert("N".into(), Val::Num(rows.len() as f64));
     if vars.len() >= 2 {
         let r = correlation(ctx.s.data.vars[vars[0]].numbers()?, ctx.s.data.vars[vars[1]].numbers()?, &rows).0;
         ctx.s.r.insert("rho".into(), Val::Num(r));
+        if covariance {
+            for (key, v) in [("Var_1", lower[0][0]), ("cov_12", lower[1][0]), ("Var_2", lower[1][1])] {
+                ctx.s.r.insert(key.into(), Val::Num(v));
+            }
+        }
     }
+    let k = lower.len();
+    let whole: Vec<Vec<f64>> = (0..k).map(|i| (0..k).map(|j| lower[i.max(j)][i.min(j)]).collect()).collect();
+    ctx.s.r_mat.insert("C".into(), Arc::new(Mat::from_rows(&whole).named(names.clone(), names.clone())));
     ctx.print(&format!("(obs={})\n", rows.len()));
     let mut header = vec![String::new()];
     header.extend(names);
@@ -434,7 +504,7 @@ pub fn pwcorr(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
                 f64::NAN
             } else {
                 let t = r * ((n - 2) as f64 / (1.0 - r * r).max(1e-300)).sqrt();
-                2.0 * (1.0 - special::t_cdf(t.abs(), (n - 2) as f64))
+                2.0 * t_tail(t.abs(), (n - 2) as f64)
             };
             if c.has("bonferroni", 1) {
                 p = (p * tests).min(1.0);
@@ -498,6 +568,21 @@ fn level_of(c: &Command) -> Result<f64, String> {
     }
 }
 
+/// Standard error, degrees of freedom and title for the difference of two independent samples.
+fn two_samples(a: &Sample, b: &Sample, c: &Command) -> (f64, f64, &'static str) {
+    if c.has("unequal", 3) || c.has("welch", 1) {
+        let (va, vb) = (a.sd * a.sd / a.n, b.sd * b.sd / b.n);
+        let df = if c.has("welch", 1) {
+            -2.0 + (va + vb).powi(2) / (va * va / (a.n + 1.0) + vb * vb / (b.n + 1.0))
+        } else {
+            (va + vb).powi(2) / (va * va / (a.n - 1.0) + vb * vb / (b.n - 1.0))
+        };
+        return ((va + vb).sqrt(), df, "Two-sample t test with unequal variances");
+    }
+    let pooled = ((a.n - 1.0) * a.sd * a.sd + (b.n - 1.0) * b.sd * b.sd) / (a.n + b.n - 2.0);
+    ((pooled * (1.0 / a.n + 1.0 / b.n)).sqrt(), a.n + b.n - 2.0, "Two-sample t test with equal variances")
+}
+
 pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("by", 2), ("unequal", 3), ("welch", 1), ("unpaired", 3), ("level", 1)])?;
     let level = level_of(c)?;
@@ -521,21 +606,7 @@ pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             return Err("each group needs at least 2 observations".into());
         }
         diff = a.mean - b.mean;
-        if c.has("unequal", 3) || c.has("welch", 1) {
-            let (va, vb) = (a.sd * a.sd / a.n, b.sd * b.sd / b.n);
-            se = (va + vb).sqrt();
-            df = if c.has("welch", 1) {
-                -2.0 + (va + vb).powi(2) / (va * va / (a.n + 1.0) + vb * vb / (b.n + 1.0))
-            } else {
-                (va + vb).powi(2) / (va * va / (a.n - 1.0) + vb * vb / (b.n - 1.0))
-            };
-            title = "Two-sample t test with unequal variances";
-        } else {
-            let pooled = ((a.n - 1.0) * a.sd * a.sd + (b.n - 1.0) * b.sd * b.sd) / (a.n + b.n - 2.0);
-            se = (pooled * (1.0 / a.n + 1.0 / b.n)).sqrt();
-            df = a.n + b.n - 2.0;
-            title = "Two-sample t test with equal variances";
-        }
+        (se, df, title) = two_samples(&a, &b, c);
         let both = sample("Combined", usable.iter().map(|&i| x[i]));
         sample_lines(&[&a, &b, &both], level, &mut body, &mut result);
         extra = (a.n, a.mean, a.sd, Some((b.n, b.mean, b.sd)));
@@ -554,18 +625,26 @@ pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         } else {
             let other = ctx.s.data.index_of(right.trim())?;
             let y = ctx.s.data.vars[other].numbers()?;
-            if c.has("unpaired", 3) {
-                return Err("ttest, unpaired is not supported: reshape to one variable and use by()".into());
-            }
-            let pairs: Vec<usize> = rows.iter().copied().filter(|&i| !x[i].is_nan() && !y[i].is_nan()).collect();
+            let unpaired = c.has("unpaired", 3);
+            let pairs: Vec<usize> = rows.iter().copied().filter(|&i| unpaired || !x[i].is_nan() && !y[i].is_nan()).collect();
             let a = sample(left.trim(), pairs.iter().map(|&i| x[i]));
             let b = sample(right.trim(), pairs.iter().map(|&i| y[i]));
-            let d = sample("diff", pairs.iter().map(|&i| x[i] - y[i]));
-            diff = d.mean;
-            se = d.sd / d.n.sqrt();
-            df = d.n - 1.0;
-            title = "Paired t test";
-            sample_lines(&[&a, &b, &d], level, &mut body, &mut result);
+            if unpaired {
+                if a.n < 2.0 || b.n < 2.0 {
+                    return Err("each variable needs at least 2 observations".into());
+                }
+                diff = a.mean - b.mean;
+                (se, df, title) = two_samples(&a, &b, c);
+                let both = sample("Combined", pairs.iter().flat_map(|&i| [x[i], y[i]]));
+                sample_lines(&[&a, &b, &both], level, &mut body, &mut result);
+            } else {
+                let d = sample("diff", pairs.iter().map(|&i| x[i] - y[i]));
+                diff = d.mean;
+                se = d.sd / d.n.sqrt();
+                df = d.n - 1.0;
+                title = "Paired t test";
+                sample_lines(&[&a, &b, &d], level, &mut body, &mut result);
+            }
             extra = (a.n, a.mean, a.sd, Some((b.n, b.mean, b.sd)));
         }
     } else {
@@ -575,9 +654,8 @@ pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         return Err("not enough observations".into());
     }
     let t = diff / se;
-    let lower = special::t_cdf(t, df);
-    let upper = 1.0 - lower;
-    let two = 2.0 * (1.0 - special::t_cdf(t.abs(), df));
+    let (lower, upper) = (t_tail(-t, df), t_tail(t, df));
+    let two = 2.0 * t_tail(t.abs(), df);
     ctx.print(&format!("\n{title}"));
     ctx.print(&render(&header, &body));
     ctx.print(&format!(
@@ -593,7 +671,7 @@ pub fn ttest(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     for (name, value) in [("diff", diff), ("se", se), ("t", t), ("df_t", df), ("p_two_sided", two), ("p_lower", lower), ("p_upper", upper)] {
         result.push(stats_row(name, &[value]));
     }
-    ctx.s.r.clear();
+    ctx.clear_results();
     let mut put = |k: &str, v: f64| ctx.s.r.insert(k.to_string(), Val::Num(v));
     put("t", t);
     put("df_t", df);
@@ -644,14 +722,6 @@ fn ranks(x: &[f64]) -> (Vec<f64>, f64) {
     (out, ties)
 }
 
-fn chi2_tail(x: f64, df: f64) -> f64 {
-    if x <= 0.0 {
-        1.0
-    } else {
-        special::gamma_q(df / 2.0, x / 2.0)
-    }
-}
-
 /// `oneway y group [, tabulate]`: one-way analysis of variance.
 pub fn oneway(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     c.allow(&[("tabulate", 1)])?;
@@ -695,11 +765,11 @@ pub fn oneway(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         let q = dfw * pooled.ln() - vars.iter().map(|(d, v)| d * v.ln()).sum::<f64>();
         let k = 1.0 + (vars.iter().map(|(d, _)| 1.0 / d).sum::<f64>() - 1.0 / dfw) / (3.0 * dfb);
         ctx.print(&format!("Bartlett's equal-variances test: chi2({}) = {}   Prob>chi2 = {}", num(dfb), fixed(q / k, 4), fixed(chi2_tail(q / k, dfb), 4)));
-        ctx.s.r.clear();
+        ctx.clear_results();
         ctx.s.r.insert("chi2bart".into(), Val::Num(q / k));
         ctx.s.r.insert("df_bart".into(), Val::Num(dfb));
     } else {
-        ctx.s.r.clear();
+        ctx.clear_results();
     }
     for (k, v) in [("N", n as f64), ("F", f), ("df_m", dfb), ("df_r", dfw), ("mss", ssb), ("rss", ssw), ("p", p)] {
         ctx.s.r.insert(k.into(), Val::Num(v));
@@ -734,7 +804,7 @@ pub fn ranksum(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print("\nTwo-sample Wilcoxon rank-sum (Mann-Whitney) test");
     ctx.print(&render(&["Group", "Obs", "Rank sum", "Expected"].map(String::from), &body));
     ctx.print(&format!("    Adjusted variance = {}\n    z = {}\n    Prob > |z| = {}", num(var), fixed(z, 3), fixed(p, 4)));
-    ctx.s.r.clear();
+    ctx.clear_results();
     for (k, v) in [("z", z), ("p", p), ("N_1", n1), ("N_2", n2), ("sum_obs", sum1), ("sum_exp", expected), ("Var_a", var)] {
         ctx.s.r.insert(k.into(), Val::Num(v));
     }
@@ -777,7 +847,7 @@ pub fn kwallis(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print(&render(&["Group", "Obs", "Rank sum"].map(String::from), &body));
     ctx.print(&format!("    chi2({}) = {}   Prob = {}", num(df), fixed(h, 3), fixed(chi2_tail(h, df), 4)));
     ctx.print(&format!("    chi2({}) with ties = {}   Prob = {}", num(df), fixed(adjusted, 3), fixed(chi2_tail(adjusted, df), 4)));
-    ctx.s.r.clear();
+    ctx.clear_results();
     for (k, v) in [("chi2", h), ("chi2_adj", adjusted), ("df", df), ("p", chi2_tail(h, df)), ("p_adj", chi2_tail(adjusted, df))] {
         ctx.s.r.insert(k.into(), Val::Num(v));
         result.push(stats_row(k, &[v]));
@@ -815,7 +885,7 @@ pub fn signrank(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print("\nWilcoxon signed-rank test");
     ctx.print(&render(&["Sign", "Obs", "Sum ranks", "Expected"].map(String::from), &body));
     ctx.print(&format!("    Adjusted variance = {}\n    z = {}\n    Prob > |z| = {}", num(var), fixed(z, 3), fixed(p, 4)));
-    ctx.s.r.clear();
+    ctx.clear_results();
     for (k, v) in [("z", z), ("p", p), ("N", n), ("sum_pos", positive), ("sum_neg", negative), ("Var_a", var)] {
         ctx.s.r.insert(k.into(), Val::Num(v));
     }
@@ -853,7 +923,7 @@ pub fn ci(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         line.extend(values[1..].iter().map(|&v| num(v)));
         body.push(line);
         result.push(stats_row(&s.label, &values));
-        ctx.s.r.clear();
+        ctx.clear_results();
         for (k, value) in [("N", values[0]), ("mean", values[1]), ("se", values[2]), ("lb", values[3]), ("ub", values[4])] {
             ctx.s.r.insert(k.into(), Val::Num(value));
         }
@@ -906,7 +976,7 @@ pub fn dfuller(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         pad_left(&fixed(r.crit_10, 3), 9),
         fixed(r.p_value, 4),
     ));
-    ctx.s.r.clear();
+    ctx.clear_results();
     for (k, v) in [("Zt", r.stat), ("p", r.p_value), ("N", r.n_obs as f64), ("lags", lags as f64), ("cv_1", r.crit_1), ("cv_5", r.crit_5), ("cv_10", r.crit_10)]
     {
         ctx.s.r.insert(k.into(), Val::Num(v));

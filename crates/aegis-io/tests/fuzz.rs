@@ -254,6 +254,7 @@ fn containers() {
             value_col: 1,
             op: aegis_core::pivot::PivotOp::Sum,
             caption: String::new(),
+            more: Default::default(),
         },
     );
     let rich = xlsx::export(&book, &xlsx::ExportOptions::default()).unwrap().0;

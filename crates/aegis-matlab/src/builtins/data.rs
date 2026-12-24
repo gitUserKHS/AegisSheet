@@ -3,6 +3,7 @@
 use super::{arg, like, matrix, one, reals, scalar, Handled, Outputs};
 use crate::interp::Interp;
 use crate::value::{CellArray, Class, MValue, Matrix};
+use crate::{strings, time};
 use aegis_stem::stats;
 use num_complex::Complex64;
 
@@ -71,14 +72,14 @@ fn sorted(v: &[f64]) -> Vec<f64> {
     s
 }
 
-fn median(v: &[f64]) -> f64 {
+pub fn median(v: &[f64]) -> f64 {
     if v.is_empty() || v.iter().any(|x| x.is_nan()) {
         return f64::NAN;
     }
     stats::percentile_sorted(&sorted(v), 0.5)
 }
 
-fn variance(v: &[f64], population: bool) -> f64 {
+pub fn variance(v: &[f64], population: bool) -> f64 {
     let n = v.len();
     if n == 0 {
         return f64::NAN;
@@ -193,7 +194,7 @@ fn extreme(it: &mut Interp, args: &[MValue], largest: bool, nargout: usize) -> O
 }
 
 /// Sorted distinct values of a numeric array or a cell array of text.
-fn keys_of(v: &MValue) -> Result<Vec<Key>, String> {
+pub fn keys_of(v: &MValue) -> Result<Vec<Key>, String> {
     match v {
         MValue::Num(m) if m.class == Class::Char => Ok(vec![Key::Text(m.text())]),
         MValue::Num(m) => Ok(m.re.iter().map(|&x| Key::Num(x)).collect()),
@@ -203,12 +204,12 @@ fn keys_of(v: &MValue) -> Result<Vec<Key>, String> {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum Key {
+pub enum Key {
     Num(f64),
     Text(String),
 }
 
-fn order(a: &Key, b: &Key) -> std::cmp::Ordering {
+pub fn order(a: &Key, b: &Key) -> std::cmp::Ordering {
     match (a, b) {
         (Key::Num(x), Key::Num(y)) => x.partial_cmp(y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan())),
         (Key::Text(x), Key::Text(y)) => x.cmp(y),
@@ -218,7 +219,7 @@ fn order(a: &Key, b: &Key) -> std::cmp::Ordering {
 }
 
 /// Values back as the same kind of array as `like`, as a column if `column`.
-fn from_keys(keys: Vec<Key>, like: &MValue, column: bool) -> MValue {
+pub fn from_keys(keys: Vec<Key>, like: &MValue, column: bool) -> MValue {
     let n = keys.len();
     let (r, c) = if column { (n, usize::from(n > 0)) } else { (usize::from(n > 0), n) };
     match like {
@@ -474,19 +475,48 @@ fn correlation_matrix(args: &[MValue], correlation: bool) -> Outputs {
     one(Matrix::new(k, k, out))
 }
 
-/// Same shape and contents (numeric classes are not compared, as in MATLAB).
-fn equal(a: &MValue, b: &MValue, nan_equal: bool) -> bool {
-    if a.dims() != b.dims() {
+/// Same shape and contents (numeric classes are not compared, as in MATLAB). `budget` ends the
+/// comparison of maps that hold each other.
+fn equal(a: &MValue, b: &MValue, nan_equal: bool, budget: &mut (usize, usize)) -> bool {
+    if budget.0 == 0 || budget.1 == 0 {
+        return false;
+    }
+    budget.0 -= 1;
+    budget.1 -= 1;
+    let result = equal_inside(a, b, nan_equal, budget);
+    budget.1 += 1;
+    result
+}
+
+fn equal_inside(a: &MValue, b: &MValue, nan_equal: bool, budget: &mut (usize, usize)) -> bool {
+    if matches!(a, MValue::Str(_)) || matches!(b, MValue::Str(_)) {
+        // a string equals the same text in single quotes, and an array of them a cell array of text
+        return match (strings::to_list(a), strings::to_list(b)) {
+            (MValue::Cell(x), MValue::Cell(y)) => {
+                (x.rows, x.cols) == (y.rows, y.cols) && x.data.iter().zip(&y.data).all(|(p, q)| p.is_text() && q.is_text() && p.to_text() == q.to_text())
+            }
+            (MValue::Cell(x), y) | (y, MValue::Cell(x)) => x.data.len() == 1 && y.is_text() && x.data[0].to_text() == y.to_text(),
+            _ => false,
+        };
+    }
+    if a.size() != b.size() {
         return false;
     }
     match (a, b) {
+        (MValue::Num(x), MValue::Num(y)) if x.class != y.class && (time::is_time(x.class) || time::is_time(y.class)) => false,
         (MValue::Num(x), MValue::Num(y)) => (0..x.len()).all(|i| {
             let (p, q) = (x.z(i), y.z(i));
             p == q || (nan_equal && p.re.is_nan() && q.re.is_nan())
         }),
-        (MValue::Cell(x), MValue::Cell(y)) => x.data.iter().zip(&y.data).all(|(p, q)| equal(p, q, nan_equal)),
+        (MValue::Cell(x), MValue::Cell(y)) => x.data.iter().zip(&y.data).all(|(p, q)| equal(p, q, nan_equal, budget)),
+        (MValue::Nd(x), MValue::Nd(y)) => equal(&x.flat, &y.flat, nan_equal, budget),
+        (MValue::Map(x), MValue::Map(y)) => crate::map::equal(x, y, &mut |p, q| equal(p, q, nan_equal, budget)),
+        (MValue::Structs(x), MValue::Structs(y)) => match (**y).clone().aligned(&x.keys) {
+            Ok(y) => x.data.iter().flatten().zip(y.data.iter().flatten()).all(|(p, q)| equal(p, q, nan_equal, budget)),
+            Err(_) => false,
+        },
         (MValue::Struct(x), MValue::Struct(y)) => {
-            x.fields.len() == y.fields.len() && x.fields.iter().all(|f| y.get(&f.0).is_some_and(|v| equal(&f.1, v, nan_equal)))
+            x.fields.len() == y.fields.len() && x.fields.iter().all(|f| y.get(&f.0).is_some_and(|v| equal(&f.1, v, nan_equal, budget)))
         }
         (MValue::Func(x), MValue::Func(y)) => x.describe() == y.describe(),
         _ => false,
@@ -498,7 +528,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         "isequal" | "isequaln" => (|| {
             let first = arg(args, 0)?;
             arg(args, 1)?;
-            one(Matrix::boolean(args[1..].iter().all(|other| equal(first, other, name == "isequaln"))))
+            one(Matrix::boolean(args[1..].iter().all(|other| equal(first, other, name == "isequaln", &mut (20_000_000, 200)))))
         })(),
         "sum" | "prod" | "mean" | "average" => (|| {
             let m = matrix(args, 0)?;
@@ -617,7 +647,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                     1
                 }
             } else {
-                dimension(m, args, 1)?
+                reduction_dimension(m, args, 1)?
             };
             let want_all = name == "all";
             let r = reduce(m, dim, |v| {
@@ -647,13 +677,32 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             if vals.len() != subs.len() && vals.len() != 1 {
                 return Err("accumarray: values and subscripts differ in length".into());
             }
-            let n = subs.iter().fold(0.0f64, |a, &b| a.max(b));
+            let mut n = subs.iter().fold(0.0f64, |a, &b| a.max(b));
+            // accumarray(subs, vals, [rows 1])
+            if let Some(size) = args.get(2).filter(|a| !a.is_empty()) {
+                let wanted = size.num()?.re[0];
+                if wanted < n || size.num()?.re.iter().skip(1).any(|c| *c != 1.0) {
+                    return Err("accumarray: the size must be [n 1] and hold every group".into());
+                }
+                n = wanted;
+            }
             if subs.iter().any(|s| *s < 1.0 || s.fract() != 0.0) || n > 1e6 {
                 return Err("accumarray subscripts must be positive whole numbers".into());
             }
-            let mut out = vec![0.0; n as usize];
+            let value = |i: usize| vals[if vals.len() == 1 { 0 } else { i }];
+            let fill = args.get(4).filter(|a| !a.is_empty()).map(MValue::to_scalar).transpose()?.unwrap_or(0.0);
+            let mut groups: Vec<Vec<f64>> = vec![Vec::new(); n as usize];
             for (i, &s) in subs.iter().enumerate() {
-                out[s as usize - 1] += vals[if vals.len() == 1 { 0 } else { i }];
+                groups[s as usize - 1].push(value(i));
+            }
+            let f = args.get(3).filter(|a| !a.is_empty()).cloned();
+            let mut out = Vec::with_capacity(groups.len());
+            for g in groups {
+                out.push(match &f {
+                    _ if g.is_empty() => fill,
+                    None => g.iter().sum(),
+                    Some(f) => it.apply(f, vec![Matrix::column(g).into()])?.to_scalar().map_err(|e| format!("accumarray: {e}"))?,
+                });
             }
             one(Matrix::column(out))
         })(),
