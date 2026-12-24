@@ -613,6 +613,7 @@ pub fn clear(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         ctx.s.globals.clear();
         ctx.s.scalars.clear();
         ctx.s.stored.clear();
+        ctx.s.eststo.clear();
         ctx.s.estimate = None;
         ctx.clear_results();
         ctx.s.e.clear();

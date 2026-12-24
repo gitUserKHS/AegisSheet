@@ -12,7 +12,7 @@ use crate::run::{key_of, numlist, Ctx};
 use crate::script::{self, Command};
 use crate::table::{self, fixed, num, pad_left, pad_right, render};
 use aegis_core::value::Value;
-use aegis_econ::engine::arima_fit;
+use aegis_econ::engine::arima_ml;
 use aegis_stem::linalg::Matrix;
 use aegis_stem::special;
 use std::collections::{HashMap, HashSet};
@@ -167,7 +167,13 @@ impl Estimate {
     }
 
     pub fn se(&self, i: usize) -> f64 {
-        self.v[i][i].max(0.0).sqrt()
+        // a missing variance stays missing
+        let v = self.v[i][i];
+        if v < 0.0 {
+            0.0
+        } else {
+            v.sqrt()
+        }
     }
 
     fn p_value(&self, t: f64) -> f64 {
@@ -1784,7 +1790,12 @@ fn random_effects(ctx: &mut Ctx, c: &Command, group: usize, panel: &str) -> Resu
 // ---- ARIMA --------------------------------------------------------------------------------------
 
 pub fn arima(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("arima", 5), ("ar", 2), ("ma", 2), ("noconstant", 4), ("level", 3)])?;
+    c.allow(&[("arima", 5), ("ar", 2), ("ma", 2), ("noconstant", 4), ("level", 3), ("vce", 3)])?;
+    let information = match c.option("vce", 3).map(str::trim) {
+        None | Some("opg") => false,
+        Some("oim") => true,
+        Some(other) => return Err(format!("arima supports vce(opg) and vce(oim), not vce({other})")),
+    };
     let (depvar, words) = split_words(&c.body)?;
     if !words.is_empty() {
         return Err("arima with regressors is not supported".into());
@@ -1828,50 +1839,61 @@ pub fn arima(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             used.push(row);
         }
     }
-    let fit = arima_fit(&y, p, d, q, 0, !c.has("noconstant", 4))?;
+    let constant = !c.has("noconstant", 4);
+    let fit = arima_ml(&y, p, d, q, constant)?;
+    let named = |name: String| Term { name, factors: vec![Factor::Outside] };
     let mut terms = Vec::new();
-    let mut b = Vec::new();
-    let mut se = Vec::new();
-    let named = |name: String| Term { name, factors: Vec::new() };
-    if let (Some(m), Some(s)) = (fit.mean_coef, fit.mean_se) {
-        terms.push(named("_cons".into()));
-        b.push(m);
-        se.push(s);
+    if constant {
+        terms.push(Term { name: "_cons".into(), factors: Vec::new() });
     }
-    for (i, (&v, &s)) in fit.ar.iter().zip(&fit.ar_se).enumerate() {
-        terms.push(named(format!("ar.L{}", i + 1)));
-        b.push(v);
-        se.push(s);
+    terms.extend((1..=p).map(|i| named(format!("ar.L{i}"))));
+    terms.extend((1..=q).map(|i| named(format!("ma.L{i}"))));
+    terms.push(named("/sigma".into()));
+    let k = fit.b.len();
+    let sigma = fit.b[k - 1];
+    let v = if information { fit.oim } else { fit.opg };
+    let (aic, bic) = (2.0 * k as f64 - 2.0 * fit.loglik, k as f64 * (fit.n as f64).ln() - 2.0 * fit.loglik);
+    // all AR and MA terms together
+    let first = usize::from(constant);
+    let arma: Vec<usize> = (first..first + p + q).collect();
+    let chi2 = Matrix::from_rows(&arma.iter().map(|&i| arma.iter().map(|&j| v[i][j]).collect()).collect::<Vec<Vec<f64>>>())
+        .and_then(|m| m.inverse())
+        .ok()
+        .filter(|_| !arma.is_empty())
+        .map(|m| arma.iter().enumerate().map(|(a, &i)| arma.iter().enumerate().map(|(b, &j)| fit.b[i] * m[(a, b)] * fit.b[j]).sum::<f64>()).sum::<f64>())
+        .unwrap_or(f64::NAN);
+    let mut lines = vec![("Number of obs".to_string(), fit.n.to_string())];
+    if !arma.is_empty() {
+        lines.push((format!("Wald chi2({})", arma.len()), fixed(chi2, 2)));
+        lines.push(("Prob > chi2".into(), fixed(chi2_tail(chi2, arma.len() as f64), 4)));
     }
-    for (i, (&v, &s)) in fit.ma.iter().zip(&fit.ma_se).enumerate() {
-        terms.push(named(format!("ma.L{}", i + 1)));
-        b.push(v);
-        se.push(s);
-    }
-    let k = b.len();
-    let v = (0..k).map(|i| (0..k).map(|j| if i == j { se[i] * se[i] } else { 0.0 }).collect()).collect();
-    summary_lines(
-        ctx,
-        &format!("ARIMA({p},{d},{q}) regression"),
-        &[
-            ("Number of obs".into(), fit.n_used.to_string()),
-            ("Log likelihood".into(), table::general(fit.loglik, 12)),
-            ("sigma^2".into(), num(fit.sigma2)),
-            ("AIC".into(), table::general(fit.aic, 12)),
-            ("BIC".into(), table::general(fit.bic, 12)),
-        ],
-    );
+    lines.extend([
+        ("Log likelihood".into(), table::general(fit.loglik, 12)),
+        ("AIC".into(), table::general(aic, 12)),
+        ("BIC".into(), table::general(bic, 12)),
+        ("Std. err.".into(), if information { "OIM" } else { "OPG" }.into()),
+    ]);
+    summary_lines(ctx, &format!("ARIMA({p},{d},{q}) regression, full maximum likelihood"), &lines);
     let est = Estimate {
         cmd: "arima".into(),
         depvar,
         terms,
-        b,
+        b: fit.b,
         v,
         df_r: None,
         link: Link::None,
-        stats: [("N", fit.n_used as f64), ("ll", fit.loglik), ("sigma", fit.sigma2.sqrt()), ("aic", fit.aic), ("bic", fit.bic), ("rank", (k + 1) as f64)]
-            .map(|(a, b)| (a.to_string(), b))
-            .to_vec(),
+        stats: [
+            ("N", fit.n as f64),
+            ("ll", fit.loglik),
+            ("sigma", sigma),
+            ("aic", aic),
+            ("bic", bic),
+            ("rank", k as f64),
+            ("chi2", chi2),
+            ("df_m", arma.len() as f64),
+        ]
+        .map(|(a, b)| (a.to_string(), b))
+        .to_vec(),
         vce: "Classical".into(),
         xtx_inv: None,
         group: None,
@@ -2491,6 +2513,7 @@ pub fn estimates(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         }
         Some("clear") => {
             ctx.s.stored.clear();
+            ctx.s.eststo.clear();
             Ok(())
         }
         Some("dir") => {
