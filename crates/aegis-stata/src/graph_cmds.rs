@@ -416,7 +416,7 @@ fn bins_of(ctx: &Ctx, c: &Command, var: usize, rows: &[usize]) -> Result<Bins, S
         if !(1.0..=1000.0).contains(&k) {
             return Err("the number of bins must be between 1 and 1000".into());
         }
-        let width = width.unwrap_or_else(|| if max > start { (max - start) / k } else { 1.0 });
+        let width = width.unwrap_or(if max > start { (max - start) / k } else { 1.0 });
         (0..k as usize)
             .map(|i| {
                 let lo = start + width * i as f64;
