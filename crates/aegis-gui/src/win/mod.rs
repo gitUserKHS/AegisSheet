@@ -1766,7 +1766,15 @@ impl App {
                     res.tidy_rows_written,
                     res.digest_sheet,
                     res.tidy_grand_total,
-                    if res.totals_match_exact { " (보고서 합계와 일치)" } else { "" }
+                    if !res.left_out_columns.is_empty() {
+                        format!(" (빠진 열: {})", res.left_out_columns.join(", "))
+                    } else if res.raw_subtotal_grand_total.is_none() {
+                        " (비교할 합계 행 없음)".into()
+                    } else if res.totals_match_exact {
+                        " (보고서 합계와 일치)".to_string()
+                    } else {
+                        " (보고서 합계와 다름: 요약 시트를 확인하세요)".into()
+                    }
                 )
             }),
             ID_OPEN_LINK => {
@@ -2836,7 +2844,8 @@ fn run_command(hwnd: HWND, id: usize) {
             match sys::message(hwnd, &q, "AI 초안 검토", MB_YESNOCANCEL | MB_ICONQUESTION) {
                 IDYES => screen::approve_draft(hwnd, &name),
                 IDNO => act(|a| {
-                    a.view.wb.history.reject_branch(&name, "데스크톱 앱에서 거절")?;
+                    let reviewer = a.view.author.clone();
+                    a.view.wb.history.reject_branch(&name, &reviewer, "데스크톱 앱에서 거절")?;
                     a.view.touch();
                     Ok(format!("{name}을(를) 거절했습니다"))
                 }),
@@ -3471,6 +3480,7 @@ fn smoke_scripts(a: &mut App) -> Result<(), String> {
                 not_null: false,
                 unique: false,
                 default_value: String::new(),
+                auto_number: false,
             })
             .collect(),
         primary_key: vec!["x".into()],

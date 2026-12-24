@@ -331,7 +331,7 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         })(),
         "DB.CROSSTAB" => (|| {
             let table = rows_of(&*ev.table(arg(a, 0)?)?);
-            let name = |s: String| format!("\"{}\"", s.trim().replace('"', "\"\""));
+            let name = |s: String| format!("`{}`", s.trim().replace('`', "``"));
             let row = name(ev.text(arg(a, 1)?)?);
             let column = name(ev.text(arg(a, 2)?)?);
             let value = name(ev.text(arg(a, 3)?)?);
@@ -342,7 +342,6 @@ fn call_db(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             if !["SUM", "COUNT", "AVG", "MIN", "MAX", "FIRST", "LAST", "STDEV", "VAR"].contains(&aggregate.as_str()) {
                 return Err(val_err("the aggregate is SUM, COUNT, AVG, MIN, MAX, FIRST, LAST, STDEV or VAR"));
             }
-            // a misspelled name in double quotes would silently become a string in SQL
             let header = table.first().ok_or_else(|| val_err("the table is empty"))?;
             for field in [&row, &column, &value] {
                 if !header.iter().any(|h| name(h.display()).eq_ignore_ascii_case(field)) {
@@ -609,8 +608,14 @@ mod tests {
         create_report(&mut wb, "Sheet1", 0, 2, "R", ChartKind::Column).unwrap();
         assert_eq!((wb.value_a1("R", "B1").display(), wb.value_a1("R", "B4").display()), ("합계: 매출".into(), "13".into()));
         // made a database table, the names become its title row and the report follows
-        let column =
-            |n: &&str| DbColumnDef { name: n.to_string(), ty: aegis_core::StrongType::Any, not_null: false, unique: false, default_value: String::new() };
+        let column = |n: &&str| DbColumnDef {
+            name: n.to_string(),
+            ty: aegis_core::StrongType::Any,
+            not_null: false,
+            unique: false,
+            default_value: String::new(),
+            auto_number: false,
+        };
         let columns = ["지역", "담당", "매출"].iter().map(column).collect();
         define_table(&mut wb, TableDef { sheet: "Sheet1".into(), columns, primary_key: Vec::new(), foreign_keys: Vec::new() }).unwrap();
         wb.refresh_pivot("R", 0).unwrap();

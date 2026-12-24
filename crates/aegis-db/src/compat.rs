@@ -1,6 +1,7 @@
 //! Access SQL written for SQLite: `TOP n`, `#date#` literals, `&`, `LIKE 'a*'`, Access function
 //! names that clash with SQL keywords, `PARAMETERS` clauses and `TRANSFORM ... PIVOT`.
 
+use aegis_core::IsoDate;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,10 +197,40 @@ fn matching(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-/// `#1/31/2024#` or `#2024-01-31 13:00#` as an ISO string literal.
+/// Seconds of a time of day: `13:45`, `13:45:10`, `1:45 PM`.
+pub(crate) fn clock(text: &str) -> Option<i64> {
+    let up = text.trim().to_ascii_uppercase();
+    let (t, half) = match (up.strip_suffix("AM"), up.strip_suffix("PM")) {
+        (Some(t), _) => (t.trim_end(), Some(0)),
+        (_, Some(t)) => (t.trim_end(), Some(12)),
+        _ => (up.as_str(), None),
+    };
+    let parts: Vec<i64> = t.split(':').map(|p| p.trim().parse().ok().filter(|n| (0..60).contains(n))).collect::<Option<_>>()?;
+    let (h, m, s) = match parts.as_slice() {
+        [h, m] => (*h, *m, 0),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    let h = match half {
+        Some(add) if (1..=12).contains(&h) => h % 12 + add,
+        None if h < 24 => h,
+        _ => return None,
+    };
+    Some(h * 3600 + m * 60 + s)
+}
+
+/// Access keeps a time without a date on the day its dates are counted from.
+pub(crate) fn time_only(secs: i64) -> IsoDate {
+    IsoDate::from_days_secs(IsoDate::ymd(1899, 12, 30).to_days(), secs)
+}
+
+/// `#1/31/2024#`, `#2024-01-31 13:00#` or `#13:45:10#` as an ISO string literal.
 fn date_literal(text: &str) -> Result<String, String> {
     let inner = text.trim_matches('#').trim();
-    let bad = || format!("{text} is not a date (use #yyyy-mm-dd# or #mm/dd/yyyy#)");
+    let bad = || format!("{text} is not a date (use #yyyy-mm-dd#, #mm/dd/yyyy# or #hh:mm:ss#)");
+    if inner.contains(':') && !inner.contains(['/', '-']) {
+        return clock(inner).map(|secs| format!("'{}'", time_only(secs))).ok_or_else(bad);
+    }
     let (date, time) = inner.split_once(' ').unwrap_or((inner, ""));
     let parts: Vec<u32> = date.split(['/', '-']).map(|p| p.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
     let [a, b, c] = parts.as_slice() else { return Err(bad()) };
@@ -207,9 +238,259 @@ fn date_literal(text: &str) -> Result<String, String> {
     if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return Err(bad());
     }
-    let time = time.trim();
-    let time = if time.is_empty() { String::new() } else { format!(" {}", time.replace('\'', "")) };
-    Ok(format!("'{y:04}-{m:02}-{d:02}{time}'"))
+    let secs = if time.trim().is_empty() { 0 } else { clock(time).ok_or_else(bad)? };
+    // written as the cells of a table are, so that equal times are equal texts
+    let day = IsoDate::ymd(y as i32, m as u8, d as u8);
+    Ok(if secs == 0 { format!("'{y:04}-{m:02}-{d:02}'") } else { format!("'{}'", IsoDate::from_days_secs(day.to_days(), secs)) })
+}
+
+/// In Access double quotes hold text. They hold a name only where nothing but a name can stand:
+/// tables, aliases, `t."c"`, the list of `INSERT INTO t (...)`, `SET "c" =`, and whole items of
+/// `ORDER BY` and `GROUP BY`.
+fn double_quoted_text(tokens: &mut [Token]) {
+    const NAMES: &str = "names";
+    let mut clause = String::new();
+    let mut outer: Vec<String> = Vec::new();
+    for i in 0..tokens.len() {
+        let t = &tokens[i];
+        if t.is("(") {
+            let inside = if clause == "into" { NAMES.to_string() } else { String::new() };
+            outer.push(std::mem::replace(&mut clause, inside));
+        } else if t.is(")") {
+            clause = outer.pop().unwrap_or_default();
+        } else if t.kind == Kind::Word {
+            let word = t.text.to_ascii_lowercase();
+            match word.as_str() {
+                "from" | "join" | "update" => clause = NAMES.into(),
+                "select" | "where" | "on" | "by" | "having" | "set" | "into" | "values" | "limit" | "union" => clause = word,
+                _ => {}
+            }
+        } else if t.kind == Kind::Quoted && t.text.starts_with('"') {
+            let previous = previous_solid(tokens, i).map(|p| &tokens[p]);
+            let next = next_solid(tokens, i + 1).map(|n| &tokens[n]);
+            let first = previous.is_none_or(|p| p.is(",") || p.is_word(&clause));
+            let last = next.is_none_or(|n| n.is(",") || n.is(")") || n.is(";") || is_keyword(n) || n.text.starts_with(" LIMIT "));
+            let name = previous.is_some_and(|p| p.is(".") || p.is_word("as") || p.is_word("into") || ends_operand(p))
+                || next.is_some_and(|n| n.is("."))
+                || clause == NAMES
+                || (clause == "by" && first && last)
+                || (clause == "set" && first && next.is_some_and(|n| n.is("=")));
+            if !name {
+                let text = t.name().unwrap_or_default().replace('\'', "''");
+                tokens[i] = Token::new(Kind::Str, format!("'{text}'"));
+            }
+        }
+    }
+}
+
+fn is_comparison(t: &Token) -> bool {
+    t.kind == Kind::Punct && matches!(t.text.as_str(), "=" | "==" | "<" | ">" | "<=" | ">=" | "<>" | "!=")
+}
+
+/// `x > ALL (SELECT ...)` and `x = ANY (SELECT ...)`, which SQLite does not have.
+fn rewrite_quantified(tokens: &mut Vec<Token>) -> Result<(), String> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let all = tokens[i].is_word("all");
+        let found = (all || tokens[i].is_word("any") || tokens[i].is_word("some"))
+            .then(|| {
+                let op = previous_solid(tokens, i).filter(|&p| is_comparison(&tokens[p]))?;
+                let open = next_solid(tokens, i + 1).filter(|&k| tokens[k].is("("))?;
+                next_solid(tokens, open + 1).filter(|&k| tokens[k].is_word("select"))?;
+                let mut start = operand_start(tokens, op)?;
+                while let Some(p) = previous_solid(tokens, start).filter(|&p| strength(&tokens[p]).is_some() || tokens[p].is("&")) {
+                    match operand_start(tokens, p) {
+                        Some(s) => start = s,
+                        None => {
+                            // a sign
+                            start = p;
+                            break;
+                        }
+                    }
+                }
+                Some((start, op, open, matching(tokens, open)?))
+            })
+            .flatten();
+        let Some((start, op, open, close)) = found else {
+            i += 1;
+            continue;
+        };
+        if tokens.len() > 50_000 {
+            return Err("the query is too long".into());
+        }
+        let (left, sign, query) = (join(&tokens[start..op]), &tokens[op].text, join(&tokens[open + 1..close]));
+        let (how, wanted) = if all { ("NOT EXISTS", "IS NOT 1") } else { ("EXISTS", "IS 1") };
+        let new = format!("({how} (WITH aegis_q(aegis_c) AS ({query}) SELECT 1 FROM aegis_q WHERE (({left}) {sign} aegis_c) {wanted}))");
+        tokens.splice(start..=close, tokenize(&new)?);
+        i = start;
+    }
+    Ok(())
+}
+
+/// Does the expression give Yes or No: a comparison or a logical operator outside parentheses?
+fn is_condition(tokens: &[Token]) -> bool {
+    let first = next_solid(tokens, 0).map(|i| &tokens[i]);
+    if first.is_none_or(|t| ["select", "with", "values"].iter().any(|w| t.is_word(w))) {
+        return false;
+    }
+    let mut depth = 0i32;
+    tokens.iter().any(|t| {
+        if t.is("(") || t.is_word("case") {
+            depth += 1;
+        } else if t.is(")") || t.is_word("end") {
+            depth -= 1;
+        }
+        depth == 0 && (is_comparison(t) || ["and", "or", "not", "like", "is", "in", "between"].iter().any(|w| t.is_word(w)))
+    })
+}
+
+/// Yes is -1 in Access and 1 in SQLite: conditions used as values (selected, sorted, added up or
+/// compared) are turned round. Conditions that only filter stay as they are.
+fn yes_is_minus_one(tokens: &mut Vec<Token>) {
+    let mut wraps: Vec<(usize, usize)> = Vec::new();
+    let value_operator = |t: &Token| is_comparison(t) || strength(t).is_some() || t.is("&");
+    for i in 0..tokens.len() {
+        let t = &tokens[i];
+        if t.is("(") {
+            let Some(close) = matching(tokens, i) else { continue };
+            let previous = previous_solid(tokens, i);
+            let aggregate = previous.is_some_and(|p| ["sum", "avg", "min", "max", "first", "last"].iter().any(|w| tokens[p].is_word(w)));
+            if aggregate && is_condition(&tokens[i + 1..close]) {
+                wraps.push((i + 1, close - 1));
+            } else if (previous.is_some_and(|p| value_operator(&tokens[p])) || next_solid(tokens, close + 1).is_some_and(|n| value_operator(&tokens[n])))
+                && previous.is_none_or(|p| tokens[p].kind == Kind::Punct || is_keyword(&tokens[p]))
+                && is_condition(&tokens[i + 1..close])
+            {
+                wraps.push((i, close));
+            }
+            continue;
+        }
+        // the items of SELECT and BY
+        let by = t.is_word("by");
+        if !(by || t.is_word("select")) {
+            continue;
+        }
+        // first token of the item, or none between its end and the next comma
+        let mut item = Some(i + 1);
+        let mut depth = 0i32;
+        for k in i + 1..=tokens.len() {
+            let t = tokens.get(k);
+            let ends = t.is_none_or(|t| {
+                let inner = depth;
+                if t.is("(") {
+                    depth += 1;
+                } else if t.is(")") {
+                    depth -= 1;
+                }
+                let word = ["from", "where", "group", "having", "order", "limit", "union", "into", "pivot", "as", "asc", "desc"].iter().any(|w| t.is_word(w));
+                depth < 0 || (inner == 0 && (word || t.is(",") || t.is(";") || t.text.starts_with(" LIMIT ")))
+            });
+            if !ends {
+                if t.is_some_and(|t| t.is_word("distinct") || t.is_word("all")) && depth == 0 {
+                    item = Some(k + 1);
+                }
+                continue;
+            }
+            if let (Some(first), Some(mut last)) = (item.and_then(|s| next_solid(tokens, s)), previous_solid(tokens, k)) {
+                // an alias without AS
+                let named = !by && matches!(tokens[last].kind, Kind::Word | Kind::Quoted) && !is_keyword(&tokens[last]);
+                if let Some(p) = previous_solid(tokens, last).filter(|&p| named && !tokens[p].is(".") && ends_operand(&tokens[p])) {
+                    last = p;
+                }
+                let grouped = tokens[first].is("(") && matching(tokens, first) == Some(last);
+                if first < last && is_condition(if grouped { &tokens[first + 1..last] } else { &tokens[first..=last] }) {
+                    wraps.push((first, last));
+                }
+            }
+            item = t.is_some_and(|t| t.is(",")).then_some(k + 1);
+            if item.is_none() && !t.is_some_and(|t| ["as", "asc", "desc"].iter().any(|w| t.is_word(w))) {
+                break;
+            }
+        }
+    }
+    wraps.sort_unstable();
+    wraps.dedup();
+    let mut opens = vec![0usize; tokens.len() + 1];
+    let mut closes = vec![0usize; tokens.len() + 1];
+    for (a, b) in wraps {
+        opens[a] += 1;
+        closes[b] += 1;
+    }
+    if opens.iter().all(|n| *n == 0) {
+        return;
+    }
+    let punct = |s: &str| Token::new(Kind::Punct, s);
+    let old = std::mem::take(tokens);
+    for (i, t) in old.into_iter().enumerate() {
+        for _ in 0..opens[i] {
+            tokens.extend([punct("("), punct("-"), punct("(")]);
+        }
+        tokens.push(t);
+        for _ in 0..closes[i] {
+            tokens.extend([punct(")"), punct(")")]);
+        }
+    }
+}
+
+/// `True` as a value.
+fn rewrite_true(tokens: &mut [Token]) {
+    for i in 0..tokens.len() {
+        if tokens[i].is_word("true") {
+            let previous = previous_solid(tokens, i).map(|p| &tokens[p]);
+            let next = next_solid(tokens, i + 1).map(|n| &tokens[n]);
+            if !previous.is_some_and(|p| p.is(".") || p.is_word("is") || p.is_word("not") || p.is_word("as")) && !next.is_some_and(|n| n.is(".") || n.is("(")) {
+                tokens[i] = Token::new(Kind::Punct, "(-1)");
+            }
+        }
+    }
+}
+
+/// The functions that look something up in a table or query named by a text.
+pub(crate) const DOMAIN_FUNCTIONS: &[(&str, &str)] = &[
+    ("dlookup", ""),
+    ("dcount", "count"),
+    ("dsum", "sum"),
+    ("davg", "avg"),
+    ("dmin", "min"),
+    ("dmax", "max"),
+    ("dfirst", "first"),
+    ("dlast", "last"),
+    ("dstdev", "stdev"),
+    ("dstdevp", "stdevp"),
+    ("dvar", "var"),
+    ("dvarp", "varp"),
+];
+
+/// The texts inside the calls of `DLookup`, `DCount`...: they name tables and columns.
+fn domain_texts(tokens: &[Token]) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if DOMAIN_FUNCTIONS.iter().any(|(n, _)| tokens[i].is_word(n)) {
+            let Some(open) = next_solid(tokens, i + 1).filter(|&k| tokens[k].is("(")) else { continue };
+            let close = matching(tokens, open).unwrap_or(tokens.len());
+            out.extend(tokens[open..close].iter().filter_map(|t| match t.kind {
+                Kind::Str => Some(t.text[1..t.text.len() - 1].replace("''", "'")),
+                Kind::Quoted if t.text.starts_with('"') => t.name(),
+                _ => None,
+            }));
+        }
+    }
+    out
+}
+
+/// True when the statement calls `DLookup`, `DCount`...
+pub fn uses_domains(sql: &str) -> Result<bool, String> {
+    let tokens = tokenize(sql)?;
+    Ok((0..tokens.len()).any(|i| DOMAIN_FUNCTIONS.iter().any(|(n, _)| tokens[i].is_word(n)) && next_solid(&tokens, i + 1).is_some_and(|k| tokens[k].is("("))))
+}
+
+/// Double-quoted names written with backticks, for SQL that comes from SQLite.
+pub(crate) fn from_sqlite(sql: &str) -> String {
+    let Ok(mut tokens) = tokenize(sql) else { return sql.to_string() };
+    for t in tokens.iter_mut().filter(|t| t.kind == Kind::Quoted && t.text.starts_with('"')) {
+        t.text = format!("`{}`", t.name().unwrap_or_default().replace('`', "``"));
+    }
+    join(&tokens)
 }
 
 /// Access functions whose names SQLite reserves or defines differently.
@@ -567,8 +848,9 @@ const DIVIDE: &str = " * 1.0 / ";
 /// A column heading without the names used inside the engine.
 pub fn heading(text: &str) -> String {
     let text = text.replace(DIVIDE, "/");
+    let text = text.strip_prefix("(-(").and_then(|t| t.strip_suffix("))")).map(str::to_string).unwrap_or(text);
     if text.contains('(') {
-        text.replace("access_", "")
+        text.replace("access_", "").replace("(-1)", "True")
     } else {
         text
     }
@@ -696,6 +978,15 @@ pub fn translate(sql: &str) -> Result<Translated, String> {
 
 /// `dates` holds the lower-case names of the date columns.
 pub fn translate_with(sql: &str, dates: &HashSet<String>) -> Result<Translated, String> {
+    rewrite(sql, dates, true)
+}
+
+/// For a database in which Yes is 1, as SQLite writes it.
+pub fn translate_for_sqlite(sql: &str) -> Result<Translated, String> {
+    rewrite(sql, &HashSet::new(), false)
+}
+
+fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Translated, String> {
     let mut tokens = tokenize(sql)?;
     let declared = parameters(&mut tokens)?;
     // Access allows `DELETE * FROM t` and `DELETE t.* FROM t`
@@ -771,11 +1062,29 @@ pub fn translate_with(sql: &str, dates: &HashSet<String>) -> Result<Translated, 
         }
         i += 1;
     }
+    double_quoted_text(&mut tokens);
+    rewrite_quantified(&mut tokens)?;
+    if access_yes {
+        yes_is_minus_one(&mut tokens);
+    }
     rewrite_operators(&mut tokens, dates);
+    if access_yes {
+        rewrite_true(&mut tokens);
+    }
     let mut i = 0;
     while i < tokens.len() {
         let call = tokens[i].kind == Kind::Word && next_solid(&tokens, i + 1).is_some_and(|k| tokens[k].is("("));
         if tokens[i].kind == Kind::Date {
+            // a difference of dates is a number of days, and so is the time it is compared with
+            let difference = previous_solid(&tokens, i)
+                .filter(|&p| is_comparison(&tokens[p]))
+                .and_then(|p| operand_start(&tokens, p))
+                .is_some_and(|s| tokens[s].is_word("access_sub"));
+            if let Some(secs) = clock(tokens[i].text.trim_matches('#')).filter(|_| difference) {
+                tokens[i] = Token::new(Kind::Number, (secs as f64 / 86_400.0).to_string());
+                i += 1;
+                continue;
+            }
             tokens[i] = Token::new(Kind::Str, date_literal(&tokens[i].text)?);
         } else if tokens[i].is_word("like") {
             if let Some(k) = next_solid(&tokens, i + 1).filter(|&k| tokens[k].kind != Kind::Word) {
@@ -895,7 +1204,13 @@ pub fn crosstab(sql: &str) -> Result<Option<Crosstab>, String> {
 
 /// Names a statement mentions: the sheets to load.
 pub fn mentioned_names(sql: &str) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = tokenize(sql)?.iter().filter_map(Token::name).collect();
+    let tokens = tokenize(sql)?;
+    let mut out: Vec<String> = tokens.iter().filter_map(Token::name).collect();
+    for text in domain_texts(&tokens) {
+        // `Order Details` needs no brackets there
+        out.push(text.trim().trim_start_matches('[').trim_end_matches(']').to_string());
+        out.extend(tokenize(&text).unwrap_or_default().iter().filter_map(Token::name));
+    }
     // a double-quoted token may be a table name written as a string
     out.dedup();
     Ok(out)
@@ -974,7 +1289,7 @@ mod tests {
         );
         assert_eq!(t("SELECT x.a FROM [SELECT a FROM t WHERE b = '].'].  AS x"), "SELECT x.a FROM (SELECT a FROM t WHERE b = '].') AS x");
         assert_eq!(t("SELECT [Order Date] FROM [Select one]"), "SELECT [Order Date] FROM [Select one]");
-        assert_eq!(t("SELECT '&' , \"a&b\", [x&y]"), "SELECT '&' , \"a&b\", [x&y]");
+        assert_eq!(t("SELECT '&' , \"a&b\", [x&y]"), "SELECT '&' , 'a&b', [x&y]");
         let p = translate("PARAMETERS [Min amount] Long; SELECT * FROM t WHERE a > [Min amount]").unwrap();
         assert_eq!(p.parameters, ["Min_amount"]);
         assert!(p.sql.contains("a > :Min_amount"), "{}", p.sql);
@@ -983,5 +1298,38 @@ mod tests {
         let c = crosstab("TRANSFORM Sum(o.amt) SELECT o.who FROM o WHERE o.amt > 0 GROUP BY o.who PIVOT o.yr IN (2023, 2024);").unwrap().unwrap();
         assert_eq!((c.aggregate.as_str(), c.argument.as_str(), c.group_by.as_str(), c.pivot.as_str()), ("Sum", "o.amt", "o.who", "o.yr"));
         assert_eq!(c.headings, ["2023", "2024"]);
+    }
+
+    #[test]
+    fn double_quotes_hold_text() {
+        assert_eq!(t(r#"SELECT IIf([a],"a","it's ""b""") AS "s" FROM "t" AS "x""#), r#"SELECT IIf([a],'a','it''s "b"') AS "s" FROM "t" AS "x""#);
+        assert_eq!(
+            t(r#"SELECT a "n", x."b" FROM "t", "u" WHERE "a" = b ORDER BY "a" DESC, "b""#),
+            r#"SELECT a "n", x."b" FROM "t", "u" WHERE 'a' = b ORDER BY "a" DESC, "b""#
+        );
+        assert_eq!(t(r#"INSERT INTO "t" ("a", "b") VALUES ("a", "b")"#), r#"INSERT INTO "t" ("a", "b") VALUES ('a', 'b')"#);
+        assert_eq!(t(r#"UPDATE "t" SET "a" = "b", "c" = 1 WHERE d = "e""#), r#"UPDATE "t" SET "a" = 'b', "c" = 1 WHERE d = 'e'"#);
+        assert_eq!(from_sqlite(r#"SELECT "a" FROM "t" WHERE b = 'c'"#), "SELECT `a` FROM `t` WHERE b = 'c'");
+    }
+
+    #[test]
+    fn yes_is_minus_one_where_it_is_a_value() {
+        assert_eq!(t("SELECT a>b AS x, c FROM t WHERE (a=1) AND (b=2)"), "SELECT (-(a>b)) AS x, c FROM t WHERE (a=1) AND (b=2)");
+        assert_eq!(t("SELECT a AS n, b = c d FROM t"), "SELECT a AS n, (-(b = c)) d FROM t");
+        assert_eq!(t("SELECT SUM(a>b), IIf(a>b,1,0) FROM t"), "SELECT SUM((-(a>b))), IIf(a>b,1,0) FROM t");
+        assert_eq!(t("SELECT a FROM t WHERE (a>b) = True AND c IS TRUE"), "SELECT a FROM t WHERE (-((a>b))) = (-1) AND c IS TRUE");
+        assert_eq!(t("SELECT a FROM t WHERE a IN (1,2) AND NOT b ORDER BY a"), "SELECT a FROM t WHERE a IN (1,2) AND NOT b ORDER BY a");
+        assert_eq!(translate_for_sqlite("SELECT a>b FROM t WHERE c = TRUE").unwrap().sql, "SELECT a>b FROM t WHERE c = TRUE");
+    }
+
+    #[test]
+    fn times_and_names_in_domain_functions() {
+        assert_eq!(t("SELECT #13:45:10#, #1:05 PM#, #3/1/2026 1:45:10 PM#"), "SELECT '1899-12-30 13:45:10', '1899-12-30 13:05', '2026-03-01 13:45:10'");
+        assert!(translate("SELECT #25:00#").is_err());
+        let names = mentioned_names(r#"SELECT DSum("amt * 2", "Order Details", "who IN (SELECT id FROM people)") FROM t"#).unwrap();
+        for n in ["t", "Order Details", "people", "amt"] {
+            assert!(names.iter().any(|x| x == n), "{n}: {names:?}");
+        }
+        assert!(uses_domains("SELECT DCount('*', 't')").unwrap() && !uses_domains("SELECT dcount FROM t").unwrap());
     }
 }

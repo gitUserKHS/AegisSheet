@@ -602,3 +602,44 @@ fn group_comparisons() {
     close(v[0], 1.2684394141960558);
     close(v[1], 0.204641073807586);
 }
+
+/// The exact likelihood of an AR(1), worked out from its covariance matrix with scipy.
+#[test]
+fn arima_is_full_maximum_likelihood() {
+    let (wb, s) = book(&[
+        "t,y",
+        "1,86.823",
+        "2,94.063",
+        "3,120.971",
+        "4,108.729",
+        "5,92.307",
+        "6,88.166",
+        "7,138.827",
+        "8,105.548",
+        "9,116.695",
+        "10,140.755",
+        "11,100.125",
+        "12,132.818",
+    ]);
+    let v = values(&wb, &s, "tsset t\narima y, arima(1,0,0) vce(oim)", &["_b[_cons]", "_b[ar.L1]", "e(N)", "e(ll)", "e(sigma)"]);
+    for (a, b) in v.iter().zip([110.50055, -0.15212, 12.0, -52.000768, 18.42085]) {
+        assert!((a - b).abs() < 6e-6, "{a} != {b}");
+    }
+    let out = run(&wb, &s, "tsset t\narima y, arima(0,1,1)");
+    assert!(out.contains("-47.61926") && !out.contains("inf"), "{out}");
+}
+
+/// `esttab` alone shows what `eststo` kept, not what `estimates store` did.
+#[test]
+fn esttab_takes_the_models_of_eststo() {
+    let (wb, s) = simple();
+    let models = |code: &str| {
+        let out = run(&wb, &s, code);
+        let line = out.lines().rev().find(|l| l.contains("(1)")).unwrap_or_default().to_string();
+        line.matches('(').count()
+    };
+    assert_eq!(models("quietly reg y x\nestimates store a\nquietly reg x y\nestimates store b\nesttab"), 1);
+    assert_eq!(models("quietly reg y x\nestimates store a\neststo: quietly reg x y\neststo: quietly reg y x\nesttab"), 2);
+    assert_eq!(models("quietly reg y x\nestimates store a\neststo: quietly reg x y\nesttab _all"), 2);
+    assert_eq!(models("quietly reg y x\nestimates store a\neststo: quietly reg x y\neststo clear\nesttab a"), 1);
+}

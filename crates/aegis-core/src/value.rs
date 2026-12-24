@@ -268,8 +268,19 @@ impl Value {
         }
     }
 
+    /// True for a number shown as a percentage (its value is the fraction: 5% is 0.05).
+    pub fn is_percent(&self) -> bool {
+        self.unit().is_some_and(Unit::is_percent)
+    }
+
     /// Display text including the unit ("12.5 km/h").
     pub fn display(&self) -> String {
+        if self.is_percent() {
+            return match self {
+                Value::Double(v, _) => format!("{}%", format_general(*v * 100.0, 10)),
+                other => format!("{}%", shift_point(&other.raw_string(), 2)),
+            };
+        }
         let base = self.raw_string();
         match self.unit() {
             Some(u) if !base.is_empty() && self.is_numeric() => {
@@ -294,6 +305,13 @@ impl Value {
 
     /// Lossless text used for persistence (doubles round-trip exactly, unit included).
     pub fn storage_string(&self) -> String {
+        if self.is_percent() {
+            // `{}` writes the digits of a double that read back as the same number, no exponent
+            return match self {
+                Value::Double(v, _) => format!("{}%", shift_point(&format!("{v}"), 2)),
+                other => format!("{}%", shift_point(&other.raw_string(), 2)),
+            };
+        }
         let base = match self {
             Value::Double(v, _) => format_roundtrip(*v),
             other => other.raw_string(),
@@ -505,6 +523,40 @@ impl StrongType {
     }
 }
 
+/// Moves the point of plain digits (`-1.5`) to the right, or to the left when `places` < 0.
+fn shift_point(num: &str, places: i32) -> String {
+    let (sign, digits) = num.strip_prefix('-').map_or(("", num.trim_start_matches('+')), |d| ("-", d));
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let all = format!("{int}{frac}");
+    let at = int.len() as i64 + i64::from(places);
+    let (int, frac) = if at <= 0 {
+        (String::new(), format!("{}{all}", "0".repeat(at.unsigned_abs() as usize)))
+    } else if at as usize >= all.len() {
+        (format!("{all}{}", "0".repeat(at as usize - all.len())), String::new())
+    } else {
+        (all[..at as usize].to_string(), all[at as usize..].to_string())
+    };
+    let (int, frac) = (int.trim_start_matches('0'), frac.trim_end_matches('0'));
+    let int = if int.is_empty() { "0" } else { int };
+    match (int, frac) {
+        ("0", "") => "0".into(),
+        (_, "") => format!("{sign}{int}"),
+        _ => format!("{sign}{int}.{frac}"),
+    }
+}
+
+/// The value of `num`% (exact when nine decimal places are enough), marked as a percentage.
+pub fn percent_value(num: &str) -> Option<Value> {
+    let unit = Some(Arc::new(Unit::parse("%")?));
+    let shifted = shift_point(num, -2);
+    if !excess_fraction(&shifted) {
+        if let Some(d) = Decimal128::parse(&shifted) {
+            return Some(Value::Decimal(d, unit));
+        }
+    }
+    shifted.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| Value::Double(v, unit))
+}
+
 fn split_number_unit(s: &str) -> Option<(&str, Option<Unit>)> {
     let s = s.trim();
     let b = s.as_bytes();
@@ -601,6 +653,13 @@ pub fn parse_typed(raw: &str, ty: StrongType, col_unit: Option<&Unit>) -> Result
                     return Err(format!("Unit mismatch: expected '{cu}', got '{iu}'"));
                 }
             }
+            if unit.as_ref().or(col_unit).is_some_and(Unit::is_percent) {
+                let v = percent_value(num).ok_or_else(|| format!("Invalid numeric literal: '{t}'"))?;
+                return Ok(match (ty, &v) {
+                    (StrongType::Double, _) => Value::Double(v.as_f64().unwrap_or(0.0), v.unit_ref()),
+                    _ => v,
+                });
+            }
             let factor = match (col_unit, unit.as_ref()) {
                 (Some(cu), Some(iu)) if !cu.is_empty() && iu != cu => Some(iu.factor_to(cu)),
                 _ => None,
@@ -650,7 +709,11 @@ pub fn parse_typed(raw: &str, ty: StrongType, col_unit: Option<&Unit>) -> Result
                 _ => {}
             }
             if let Some((num, unit)) = split_number_unit(t) {
-                if !leading_zero_code(num) {
+                if unit.as_ref().is_some_and(Unit::is_percent) {
+                    if let Some(v) = percent_value(num).filter(|_| !leading_zero_code(num)) {
+                        return Ok(v);
+                    }
+                } else if !leading_zero_code(num) {
                     let u = unit_arc(unit);
                     if !num.contains('.') {
                         if let Ok(v) = num.trim_start_matches('+').parse::<i64>() {
@@ -717,6 +780,27 @@ mod tests {
         assert_eq!(v.unit().unwrap().symbol, "km/h");
         assert_eq!(v.display(), "12.5 km/h");
         assert_eq!(parse_input("10 USD").unit().unwrap().symbol, "USD");
+    }
+
+    #[test]
+    fn a_percentage_is_its_fraction() {
+        for (text, value, shown) in
+            [("5%", 0.05, "5%"), ("5 %", 0.05, "5%"), ("-12.5%", -0.125, "-12.5%"), ("+300%", 3.0, "300%"), ("0%", 0.0, "0%"), (".5%", 0.005, "0.5%")]
+        {
+            let v = parse_input(text);
+            assert_eq!((v.as_f64(), v.is_percent(), v.display().as_str(), v.storage_string().as_str()), (Some(value), true, shown, shown), "{text}");
+        }
+        for text in ["0.07%", "7.0000000001%", "0.123456789123%", "33.333333333333337%"] {
+            let v = parse_input(text);
+            assert_eq!((v.storage_string().as_str(), parse_input(&v.storage_string())), (text, v), "{text}");
+        }
+        let x = Value::Double(0.07 * 1.1, parse_input("1%").unit_ref());
+        assert_eq!(parse_input(&x.storage_string()), x);
+        assert_eq!(parse_input("05%"), Value::text("05%"));
+        let pct = Unit::parse("%").unwrap();
+        assert_eq!(parse_typed("5", StrongType::Decimal128, Some(&pct)).unwrap(), parse_input("5%"));
+        assert_eq!(parse_typed("5%", StrongType::Double, None).unwrap().as_f64(), Some(0.05));
+        assert!(!parse_input("5 %/h").is_percent());
     }
 
     #[test]

@@ -340,6 +340,7 @@ impl Unit {
         self.is_dimensionless() && self.symbol.is_empty() && self.scale_or_one() == 1.0
     }
 
+    /// A percentage is a way of showing a plain number: the value of `5%` is 0.05.
     pub fn is_percent(&self) -> bool {
         self.is_dimensionless() && self.symbol == "%"
     }
@@ -442,7 +443,7 @@ impl Unit {
             return Some(Unit::none());
         }
         if s == "%" {
-            return Some(Unit { scale: 0.01, symbol: "%".into(), ..Default::default() });
+            return Some(Unit { scale: 1.0, symbol: "%".into(), ..Default::default() });
         }
         let mut acc = Unit::none();
         let mut in_denom = false;

@@ -353,7 +353,8 @@ pub fn eststo(ctx: &mut Ctx, rest: &str) -> Result<(), String> {
         None => (rest.trim(), None),
     };
     if command.is_none() && name == "clear" {
-        ctx.s.stored.clear();
+        let mine = std::mem::take(&mut ctx.s.eststo);
+        ctx.s.stored.retain(|s| !mine.contains(&s.0));
         return Ok(());
     }
     let name =
@@ -364,6 +365,8 @@ pub fn eststo(ctx: &mut Ctx, rest: &str) -> Result<(), String> {
     let table = ctx.table.take();
     estimates(ctx, &script::command("estimates", &format!("store {name}"))?)?;
     ctx.table = table;
+    ctx.s.eststo.retain(|n| *n != name);
+    ctx.s.eststo.push(name.clone());
     ctx.print(&format!("({name} stored)"));
     Ok(())
 }
@@ -383,14 +386,18 @@ pub fn esttab(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let option = |name: &str| c.options.iter().find(|o| o.0 == name).map(|o| o.1.as_deref().unwrap_or(""));
     let mut models: Vec<(String, Estimate)> = Vec::new();
     for name in script::words(&c.body) {
-        let found: Vec<_> = ctx.s.stored.iter().filter(|s| s.0 == name || name == "*").cloned().collect();
+        let found: Vec<_> = ctx.s.stored.iter().filter(|s| s.0 == name || name == "*" || name == "_all").cloned().collect();
         if found.is_empty() {
             return Err(format!("estimation result {name} not found"));
         }
         models.extend(found);
     }
     if models.is_empty() {
-        models = if ctx.s.stored.is_empty() { vec![(String::new(), current(ctx)?)] } else { ctx.s.stored.clone() };
+        // those of eststo, or else the model fitted last; estimates store alone does not count
+        models = ctx.s.stored.iter().filter(|s| ctx.s.eststo.contains(&s.0)).cloned().collect();
+        if models.is_empty() {
+            models.push((String::new(), current(ctx)?));
+        }
     }
     // a number of decimals or a display format
     let decimals = |text: Option<&str>, otherwise: usize| -> Box<dyn Fn(f64) -> String> {

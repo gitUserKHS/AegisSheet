@@ -540,7 +540,7 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
             ser.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", escape(name, false)));
         }
         let color = ch.colors.get(i).copied().flatten().filter(|_| !pie);
-        let (points, line_on) = if ch.kind.is_xy() { ch.drawn(i) } else { (true, true) };
+        let (points, line_on) = if lined { ch.drawn(i) } else { (true, true) };
         match (color, ch.kind) {
             (_, _) if !line_on => ser.push_str(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
             (Some(c), _) if lined => ser.push_str(&format!(r#"<c:spPr><a:ln w="28575">{}</a:ln></c:spPr>"#, fill(c))),
@@ -787,11 +787,15 @@ struct RawSeries {
     /// an XY series without a line, without points
     unlined: bool,
     unmarked: bool,
+    /// says itself which points it has
+    symbol: bool,
 }
 
 /// A chart as it is in the file. `resolve` makes a `Chart` of it once every sheet is read.
 pub(crate) struct RawChart {
     kind: ChartKind,
+    /// a line chart whose series have points unless they say otherwise
+    markers: bool,
     title: String,
     pub anchor: CellCoord,
     pub width: u32,
@@ -817,6 +821,7 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
     let mut kind: Option<ChartKind> = None;
     let mut ch = RawChart {
         kind: ChartKind::Column,
+        markers: false,
         title: String::new(),
         anchor: CellCoord::new(0, 0),
         width: 480,
@@ -857,6 +862,7 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
                     "grouping" if matches!(attr(&a, "val"), Some("stacked" | "percentStacked")) && kind == Some(ChartKind::Column) => {
                         kind = Some(ChartKind::StackedColumn)
                     }
+                    "marker" if path.last().is_some_and(|p| p == "lineChart") => ch.markers = attr(&a, "val") != Some("0"),
                     "showVal" if inside("dLbls") && attr(&a, "val") != Some("0") => ch.labels = true,
                     "legend" => ch.legend = true,
                     "legendPos" => ch.legend_pos = attr(&a, "val").filter(|v| LEGEND_PLACES.contains(v)).unwrap_or("").to_string(),
@@ -883,7 +889,7 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
                     let note = ["dLbls", "trendline", "errBars"].iter().any(|t| inside(t));
                     match tag {
                         "noFill" if inside("ln") && !note && !inside("marker") && !inside("dPt") => s.unlined = true,
-                        "symbol" if inside("marker") && !note && !inside("dPt") => s.unmarked = attr(&a, "val") == Some("none"),
+                        "symbol" if inside("marker") && !note && !inside("dPt") => (s.unmarked, s.symbol) = (attr(&a, "val") == Some("none"), true),
                         "idx" if path.last().is_some_and(|p| p == "dPt") => {
                             if let Some(i) = attr(&a, "val").and_then(|v| v.parse().ok()).filter(|i| *i < 10_000) {
                                 s.points.push((i, None));
@@ -1036,8 +1042,9 @@ impl RawChart {
         if names.iter().any(|s| !s.is_empty()) {
             ch.series_names = names;
         }
-        if self.kind == ChartKind::ScatterLine {
-            let marks = list.iter().map(|(.., s)| match (s.unlined, s.unmarked) {
+        if matches!(self.kind, ChartKind::ScatterLine | ChartKind::Line) {
+            let bare = self.kind == ChartKind::Line && !self.markers;
+            let marks = list.iter().map(|(.., s)| match (s.unlined, s.unmarked || (bare && !s.symbol)) {
                 (true, _) => Mark::Points,
                 (_, true) => Mark::Line,
                 _ => Mark::Usual,
@@ -1712,6 +1719,10 @@ mod tests {
             assert_eq!((back.x_title.as_str(), back.y_title.as_str(), back.title.as_str()), ("시간 <s>", "값 & 단위", "매출"));
             assert_eq!((0..2).map(|i| back.drawn(i)).collect::<Vec<_>>(), (0..2).map(|i| mixed.drawn(i)).collect::<Vec<_>>());
         }
+        // a line chart without points keeps to it, also when only the chart says so
+        let plain = Chart { kind: ChartKind::Line, marks: vec![Mark::Line, Mark::Usual], ..ch.clone() };
+        let (x, back) = trip(&plain, "Sales's");
+        assert_eq!((x.matches(r#"<c:symbol val="none"/>"#).count(), &back), (1, &plain));
         let ring = Chart {
             kind: ChartKind::Doughnut,
             data: Area::new(CellCoord::new(0, 0), CellCoord::new(3, 1)),

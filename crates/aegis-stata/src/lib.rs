@@ -60,6 +60,8 @@ pub struct Session {
     pub(crate) outreg: Vec<(String, Vec<model::OutregColumn>)>,
     pub(crate) estimate: Option<model::Estimate>,
     pub(crate) stored: Vec<(String, model::Estimate)>,
+    /// names of the stored models that came from `eststo`: what `esttab` shows by itself
+    pub(crate) eststo: Vec<String>,
     pub(crate) panel: Option<String>,
     pub(crate) time: Option<String>,
     pub(crate) preserved: Option<(Dataset, Option<data_cmds::Source>)>,
@@ -87,6 +89,7 @@ impl Default for Session {
             outreg: Vec::new(),
             estimate: None,
             stored: Vec::new(),
+            eststo: Vec::new(),
             panel: None,
             time: None,
             preserved: None,

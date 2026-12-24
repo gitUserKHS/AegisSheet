@@ -13,6 +13,7 @@
 //!   ciphertext into a differently encrypted column.
 
 use crate::formula::parser::parse_formula;
+use crate::present::Look;
 use crate::sha256::sha256_hex;
 use crate::value::{input_text, parse_typed, CellCoord, ErrorCode, StrongType, Value};
 use crate::workbook::{ColumnSchema, EncryptedBlob, Sheet, Workbook, LOCKED_TEXT};
@@ -372,7 +373,8 @@ pub struct ScenarioSheet {
     pub name: String,
     pub columns: Vec<ColumnSchema>,
     pub cells: BTreeMap<CellCoord, ScenarioCell>,
-    /// merged ranges as raw JSON (None: a snapshot from an older file, which leaves merges alone)
+    /// merged ranges as raw JSON, from C++ files only: branches made here share the sheet's
+    /// formatting (None and `[]`, which 2.0 to 2.4 always wrote, leave the merges alone)
     pub merges: Option<String>,
 }
 
@@ -896,19 +898,32 @@ impl History {
         self.staging.values().filter(|b| !pending_only || !(b.merged || b.rejected)).collect()
     }
 
-    pub fn reject_branch(&mut self, name: &str, reason: &str) -> Result<(), String> {
+    /// Closes a draft without applying it. The refusal and its reason become a commit without changes.
+    pub fn reject_branch(&mut self, name: &str, reviewer: &str, reason: &str) -> Result<(), String> {
         let b = self.staging.get_mut(name).ok_or_else(|| format!("Branch not found: {name}"))?;
         if b.merged {
             return Err("Cannot reject already merged branch".into());
+        }
+        if b.rejected {
+            return Err("Branch was rejected before".into());
         }
         b.rejected = true;
         if !reason.is_empty() {
             b.description.push_str(&format!(" [Rejected: {reason}]"));
         }
+        let cells = b.overlay.len();
+        self.record_refusal(name, reviewer, cells, reason);
         Ok(())
     }
 
-    pub fn reject_partial(&mut self, name: &str, keys: &[CellKey], reason: &str) -> Result<usize, String> {
+    /// The description of a draft may quote what it writes, so only its name is repeated here.
+    fn record_refusal(&mut self, name: &str, reviewer: &str, cells: usize, reason: &str) {
+        let message = format!("Rejected '{name}' ({cells} cell(s)){}{reason}", if reason.is_empty() { "" } else { ": " });
+        let meta = AuditMeta { rationale: reason.to_string(), ..AuditMeta::default() };
+        self.record_commit("main", reviewer, "human_rejected", message, Vec::new(), meta);
+    }
+
+    pub fn reject_partial(&mut self, name: &str, keys: &[CellKey], reviewer: &str, reason: &str) -> Result<usize, String> {
         let b = self.staging.get_mut(name).ok_or_else(|| format!("Branch not found: {name}"))?;
         if b.merged || b.rejected {
             return Err("Branch is already closed".into());
@@ -926,6 +941,7 @@ impl History {
         if !reason.is_empty() {
             b.description.push_str(&format!(" [Rejected {removed} cell(s): {reason}]"));
         }
+        self.record_refusal(name, reviewer, removed, reason);
         Ok(removed)
     }
 
@@ -1427,7 +1443,10 @@ impl Workbook {
             "main",
             reviewer,
             "human_partial_approved_agent",
-            format!("Partially approved & merged '{name}' ({approved}/{total} cells)"),
+            format!(
+                "Partially approved & merged '{name}' ({approved}/{total} cells){}",
+                if reject_remaining && remaining > 0 { ", the rest rejected" } else { "" }
+            ),
             changes,
             meta,
         ))
@@ -1489,7 +1508,6 @@ impl Workbook {
                     ss.cells.entry(at).or_default().style = Some(style);
                 }
             }
-            ss.merges = Some(s.extras.iter().find(|(k, _)| k == "merges").map_or("[]".to_string(), |(_, v)| v.clone()));
             snap.sheets.push(ss);
         }
         snap
@@ -1511,17 +1529,19 @@ impl Workbook {
             sh.ghosts.clear();
             sh.blobs.clear();
             sh.columns = ss.columns.clone();
-            let had_styles = sh.extras.iter().any(|(k, _)| k == "styles" || k == "style_table");
-            sh.extras.retain(|(k, _)| k != "styles" && k != "style_table" && k != "style_runs");
+            // formatting belongs to `look`: left in `extras` it would replace the real one on saving
+            let mut keys: Vec<(String, String)> = Vec::new();
             let styles: Vec<String> = ss.cells.iter().filter_map(|(at, cd)| cd.style.as_ref().map(|st| format!("[{},{},{st}]", at.row, at.col))).collect();
-            if had_styles || !styles.is_empty() {
-                sh.extras.push(("styles".into(), format!("[{}]", styles.join(","))));
+            if !styles.is_empty() {
+                keys.push(("styles".into(), format!("[{}]", styles.join(","))));
             }
-            if let Some(m) = &ss.merges {
-                match sh.extras.iter_mut().find(|(k, _)| k == "merges") {
-                    Some(e) => e.1 = m.clone(),
-                    None => sh.extras.push(("merges".into(), m.clone())),
-                }
+            keys.extend(ss.merges.as_ref().map(|m| ("merges".to_string(), m.clone())));
+            let from_file = Look::take_from(&mut keys);
+            if !from_file.styles.is_empty() {
+                sh.look.styles = from_file.styles;
+            }
+            if !from_file.merges.is_empty() {
+                sh.look.merges = from_file.merges;
             }
             for (at, cd) in &ss.cells {
                 let Some(cs) = sh.columns.get(at.col as usize).cloned() else { continue };
@@ -1951,11 +1971,34 @@ mod tests {
         wb.approve_branch("draft/x", "boss", false).unwrap();
         assert_eq!(wb.value_a1("Sheet1", "D1").display(), "note");
         assert!(wb.approve_branch("draft/x", "boss", false).is_err());
-        assert!(wb.history.verify_chain());
+        // a refusal and its reason stay in the history, without what the draft would have written
+        let overlay = BTreeMap::from([(("Sheet1".to_string(), CellCoord::new(0, 0)), wb.validate_patch("Sheet1", CellCoord::new(0, 0), "9").unwrap())]);
+        wb.history.create_staging(StagingBranch { name: "draft/y".into(), description: "A1 = 9".into(), overlay, ..Default::default() }).unwrap();
+        wb.history.reject_branch("draft/y", "boss", "금액 확인 필요").unwrap();
+        assert!(wb.history.reject_branch("draft/y", "boss", "again").is_err());
+        let last = wb.history.commits().last().unwrap();
+        assert_eq!((last.message.as_str(), last.author.as_str(), last.actor_kind), ("Rejected 'draft/y' (1 cell(s)): 금액 확인 필요", "boss", ActorKind::User));
+        assert!(last.changes.is_empty() && wb.history.verify_chain());
         // a cycle is reported, not applied
         let mut cyc = BTreeMap::new();
         cyc.insert(("Sheet1".to_string(), CellCoord::new(0, 0)), wb.validate_patch("Sheet1", CellCoord::new(0, 0), "=C1").unwrap());
         assert!(wb.simulate_overlay(&cyc, "c").has_cycle);
+    }
+
+    #[test]
+    fn switching_scenarios_keeps_the_formatting() {
+        let mut wb = Workbook::new();
+        wb.set_a1("Sheet1", "A1", "1").unwrap();
+        let block = crate::present::Area::new(CellCoord::new(0, 0), CellCoord::new(0, 2));
+        wb.sheet_mut("Sheet1").unwrap().look.merge(block).unwrap();
+        wb.create_scenario("alt", "").unwrap();
+        // what 2.0 to 2.4 wrote into every snapshot
+        wb.history.scenarios.get_mut("alt").unwrap().head.sheets[0].merges = Some("[]".into());
+        wb.checkout_scenario("alt").unwrap();
+        wb.checkout_scenario("main").unwrap();
+        let sh = wb.sheet("Sheet1").unwrap();
+        assert_eq!(sh.look.merges, vec![block]);
+        assert!(sh.extras.is_empty(), "a key of the look in extras would replace it on saving: {:?}", sh.extras);
     }
 
     #[test]

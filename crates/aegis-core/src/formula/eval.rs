@@ -823,11 +823,7 @@ impl<'h> Evaluator<'h> {
                         Value::Bool(b) if !is_ref => out.push(Value::int(i64::from(b))),
                         Value::Text(s) if !is_ref => {
                             let p = ops::coerce_numeric_text(&Value::Text(s));
-                            if p.is_numeric() {
-                                out.push(p);
-                            } else {
-                                return Err(ErrorCode::Value);
-                            }
+                            out.push(if p.is_numeric() { p } else { Value::num(to_number(&p)?) });
                         }
                         _ => {}
                     }
@@ -890,7 +886,10 @@ pub fn to_number(v: &Value) -> Result<f64, ErrorCode> {
         Value::Empty => Ok(0.0),
         Value::Bool(b) => Ok(f64::from(u8::from(*b))),
         Value::Date(d) => Ok(d.to_excel_serial()),
-        Value::Text(_) => ops::coerce_numeric_text(v).as_f64().ok_or(ErrorCode::Value),
+        Value::Text(s) => match ops::coerce_numeric_text(v).as_f64() {
+            Some(x) => Ok(x),
+            None => functions::text_date(s).map_or(Err(ErrorCode::Value), |d| to_number(&d)),
+        },
         Value::Array(a) => a.data.first().map_or(Ok(0.0), to_number),
         v => v.as_f64().ok_or(ErrorCode::Value),
     }
@@ -901,7 +900,7 @@ pub fn to_date(v: &Value) -> Result<IsoDate, ErrorCode> {
     match v {
         Value::Date(d) => Ok(*d),
         Value::Error(e) => Err(*e),
-        Value::Text(s) => IsoDate::parse(s).ok_or(ErrorCode::Value),
+        Value::Text(s) => IsoDate::parse_loose(s).ok_or(ErrorCode::Value),
         v => {
             let n = to_number(v)?;
             IsoDate::from_excel_serial(n).ok_or(ErrorCode::Num)

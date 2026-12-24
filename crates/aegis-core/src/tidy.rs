@@ -149,6 +149,8 @@ pub struct TidyResult {
     /// every reconciled column equals its subtotal total
     pub totals_match_exact: bool,
     pub mismatched_columns: Vec<u32>,
+    /// columns with numbers that are neither in the table nor totals across (their names)
+    pub left_out_columns: Vec<String>,
     pub recipe: TidyRecipe,
 }
 
@@ -276,6 +278,11 @@ pub fn is_period_header(header: &str) -> bool {
     b.len() == 7 && (b'1'..=b'4').contains(&b[0]) && &sv[1..] == "분기"
 }
 
+/// A total column of a wide table: `합계`, `Total`, and flattened `매출_합계`.
+fn is_total_header(name: &str) -> bool {
+    contains_subtotal_keyword(name) || name.rsplit('_').next().is_some_and(contains_subtotal_keyword)
+}
+
 fn contains_subtotal_keyword(text: &str) -> bool {
     let low = text.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -312,24 +319,7 @@ struct Report<'a> {
 
 impl<'a> Report<'a> {
     fn new(sh: &'a Sheet) -> Report<'a> {
-        let merges = sh
-            .extras
-            .iter()
-            .find(|(k, _)| k == "merges")
-            .and_then(|(_, v)| Json::parse(v).ok())
-            .and_then(|j| {
-                j.as_arr().map(|a| {
-                    a.iter()
-                        .filter_map(|p| {
-                            let p = p.as_arr()?;
-                            let a = CellCoord::from_a1(p.first()?.as_str()?)?;
-                            let b = CellCoord::from_a1(p.get(1)?.as_str()?)?;
-                            (a.row <= b.row && a.col <= b.col).then_some((a, b))
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        let merges = sh.look.merges.iter().map(|m| (m.start(), m.end())).collect();
         let (rows, cols) = sh.used_size();
         let blob_rows = sh.blobs.keys().map(|a| a.row + 1).max().unwrap_or(0);
         let blob_cols = sh.blobs.keys().map(|a| a.col + 1).max().unwrap_or(0);
@@ -387,6 +377,23 @@ impl<'a> Report<'a> {
 
     fn horizontal_merge(&self, r: u64) -> bool {
         self.merges.iter().any(|(a, b)| a.row <= r && r <= b.row && b.col > a.col)
+    }
+
+    /// Row `upper` names groups of the columns that row `lower` names, without merged cells:
+    /// `부서 | 매출 |  | 비용 | ` over ` | 국내 | 수출 | 국내 | 수출`.
+    fn groups_over(&self, upper: u64, lower: u64) -> bool {
+        let (mut open, mut single, mut group) = (0, 0, false);
+        for c in 0..self.ncols {
+            let (up, low) = (self.text(upper, c), self.text(lower, c));
+            match (up.trim().is_empty(), low.trim().is_empty()) {
+                (true, true) => return false,
+                (false, true) => (single, group) = (single + 1, false),
+                (false, false) => group = true,
+                (true, false) if !group => return false,
+                (true, false) => open += 1,
+            }
+        }
+        open > 0 && single > 0 && lower + 1 < self.nrows && self.looks_like_data(lower + 1)
     }
 
     fn sum_formula(&self, r: u64, cols: &[u32]) -> bool {
@@ -451,7 +458,7 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
             break;
         }
         let periods = (0..ncols).filter(|&c| is_period_header(&rep.text(next, c))).count();
-        if rep.horizontal_merge(next - 1) || periods >= 3 || rep.horizontal_merge(next) {
+        if rep.horizontal_merge(next - 1) || periods >= 3 || rep.horizontal_merge(next) || rep.groups_over(next - 1, next) {
             hdr_count += 1;
         } else {
             break;
@@ -462,10 +469,23 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
     let mut recipe =
         TidyRecipe { header_start_row: hdr_start, header_row_count: hdr_count, data_start_row: hdr_start + hdr_count as u64, ..Default::default() };
     let mut freq: HashMap<String, u32> = HashMap::new();
+    let mut is_period = Vec::with_capacity(ncols as usize);
+    // the group each header row is in: a group's name stands over its first column only when the
+    // cells are not merged
+    let mut groups: Vec<String> = vec![String::new(); hdr_count as usize];
     for c in 0..ncols {
         let mut parts: Vec<String> = Vec::new();
         for h in 0..hdr_count as u64 {
-            let t = rep.text(hdr_start + h, c).trim().to_string();
+            let mut t = rep.text(hdr_start + h, c).trim().to_string();
+            let named_below = (h + 1..hdr_count as u64).any(|k| !rep.text(hdr_start + k, c).trim().is_empty());
+            let group = &mut groups[h as usize];
+            if !t.is_empty() {
+                *group = if named_below { t.clone() } else { String::new() };
+            } else if named_below {
+                t = group.clone();
+            } else {
+                group.clear();
+            }
             if !t.is_empty() && parts.last() != Some(&t) {
                 parts.push(t);
             }
@@ -474,6 +494,7 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
         if name.is_empty() {
             name = sh.column(c).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Col{}", c + 1));
         }
+        is_period.push(is_period_header(&name));
         let cnt = freq.entry(name.clone()).or_insert(0);
         if *cnt > 0 {
             name = format!("{name}_{}", *cnt + 1);
@@ -482,38 +503,20 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
         recipe.column_names.push(name);
     }
 
-    // 4. longest run of >= 3 period columns -> unpivot
-    let (mut best_start, mut best_len, mut cur_start, mut cur_len) = (0u32, 0u32, 0u32, 0u32);
-    for c in 0..ncols {
-        if is_period_header(&recipe.column_names[c as usize]) {
-            if cur_len == 0 {
-                cur_start = c;
-            }
-            cur_len += 1;
-            if cur_len > best_len {
-                best_start = cur_start;
-                best_len = cur_len;
-            }
-        } else {
-            cur_len = 0;
-        }
-    }
-    if best_len >= 3 {
+    // 4. three or more period columns side by side -> unpivot every period column (each group of a
+    // two-row header has its own run of them)
+    let runs = is_period.split(|p| !p).map(<[bool]>::len).max().unwrap_or(0);
+    let first_period = is_period.iter().position(|p| *p).unwrap_or(0) as u32;
+    if runs >= 3 {
         out.wide_periods = true;
         recipe.unpivot = true;
-        for c in best_start..best_start + best_len {
-            out.period_cols.push(c);
-            recipe.value_cols.push(c);
-        }
         for c in 0..ncols {
-            if (best_start..best_start + best_len).contains(&c) {
-                continue;
-            }
-            if c >= best_start + best_len && contains_subtotal_keyword(&recipe.column_names[c as usize]) {
+            if is_period[c as usize] {
+                out.period_cols.push(c);
+                recipe.value_cols.push(c);
+            } else if c > first_period && is_total_header(&recipe.column_names[c as usize]) {
                 out.excluded_total_cols.push(c);
-                continue;
-            }
-            if c < best_start {
+            } else {
                 recipe.id_cols.push(c);
             }
         }
@@ -523,7 +526,8 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
 
     // 5. subtotal / total rows with exact totals for reconciliation
     let sum_cols = if recipe.unpivot { recipe.value_cols.clone() } else { recipe.id_cols.clone() };
-    let label_limit = ncols.min((recipe.id_cols.len() as u32).max(2));
+    let labels = if recipe.unpivot { first_period } else { ncols };
+    let label_limit = ncols.min(labels.max(2));
     let mut clean = 0u64;
     for r in recipe.data_start_row..nrows {
         if rep.blank(r) {
@@ -686,6 +690,9 @@ impl Workbook {
             ids: Vec<Value>,
             periods: Vec<(String, Value)>,
         }
+        // the number of a merged block is written once: an amount must not count twice
+        let anchor = |r: u64, c: u32| rep.merge_at(CellCoord::new(r, c)).is_none_or(|m| m.0 == CellCoord::new(r, c));
+        let totalled: BTreeSet<u32> = ana.subtotal_rows.iter().flat_map(|s| s.col_totals.keys().copied()).collect();
         let mut extracted = Vec::new();
         let mut last = vec![Value::Empty; recipe.id_cols.len()];
         for r in recipe.data_start_row..nrows {
@@ -707,8 +714,11 @@ impl Workbook {
                 if !enc && !recipe.unpivot {
                     add_measure(r, c, &v, &mut overflow);
                 }
+                let amount = !recipe.unpivot && if totalled.is_empty() { i > 0 } else { totalled.contains(&c) };
                 if enc {
                     v = Value::text("****");
+                } else if amount && v.is_numeric() && !anchor(r, c) {
+                    v = Value::Empty;
                 } else if v.is_empty() && recipe.unmerge_and_fill_down && fill_ok[i] && !last[i].is_empty() {
                     v = last[i].clone();
                 } else if !v.is_empty() {
@@ -719,7 +729,7 @@ impl Workbook {
             if recipe.unpivot {
                 for &vc in recipe.value_cols.iter().filter(|&&c| c < ncols) {
                     let (mut v, enc) = rep.cell(r, vc);
-                    if v.is_empty() {
+                    if v.is_empty() || (v.is_numeric() && !anchor(r, vc)) {
                         continue;
                     }
                     if !enc {
@@ -779,10 +789,22 @@ impl Workbook {
             res.totals_match_exact = all;
         }
         res.tidy_grand_total = total;
-        if overflow {
+        // nothing may go missing unsaid: columns with numbers that the table does not have
+        for c in
+            (0..ncols).filter(|c| !recipe.id_cols.contains(c) && !(recipe.unpivot && recipe.value_cols.contains(c)) && !ana.excluded_total_cols.contains(c))
+        {
+            let numbers = (recipe.data_start_row..nrows).any(|r| {
+                let (v, enc) = rep.cell(r, c);
+                enc || v.is_numeric()
+            });
+            if numbers {
+                res.left_out_columns.push(title(c));
+            }
+        }
+        if overflow || !res.left_out_columns.is_empty() {
             res.totals_match_exact = false;
         }
-        let mismatch_note = res.mismatched_columns.iter().map(|&c| title(c)).collect::<Vec<_>>().join(", ");
+        let mismatch_note = res.mismatched_columns.iter().map(|&c| title(c)).chain(res.left_out_columns.iter().cloned()).collect::<Vec<_>>().join(", ");
 
         // _Tidy_: row 0 repeats the header names, then one record per row (or row x period)
         let ti = self.reset_sheet(&tname, tidy_cols)?;
@@ -841,6 +863,9 @@ impl Workbook {
             lines.push(("Original Subtotal Total", dec(raw_total), if ok { "EXACT MATCH (error = 0)" } else { "DIFF DETECTED" }.into()));
             let delta = res.tidy_grand_total.checked_sub(&raw_total).unwrap_or_default();
             lines.push(("Reconciliation Error", dec(delta), if ok { "PASS".into() } else { format!("CHECK: {mismatch_note}") }));
+        }
+        if !res.left_out_columns.is_empty() {
+            lines.push(("Columns Left Out", Value::text(res.left_out_columns.join(", ")), "Not in the tidy table: check the recipe".into()));
         }
         lines.push(("Tidy Recipe JSON", Value::text(recipe.to_json()), "Reusable for next month's report".into()));
         for (r, (k, v, note)) in lines.into_iter().enumerate() {
@@ -934,6 +959,90 @@ mod tests {
         assert_eq!(wb.value_a1("_Tidy_Sheet1", "E2").display(), "10.5");
         assert_eq!(wb.value_a1("_Digest_Sheet1", "C9").display(), "EXACT MATCH (error = 0)");
         assert!(wb.sheet("Sheet1").unwrap().extras.iter().any(|(k, v)| k == "layer_link" && v.contains("\"read_only\":true")));
+    }
+
+    /// `부서 | 매출 1~3월 | 비용 1~3월` with a total row; the groups' cells merged or not.
+    fn grouped(merged: bool) -> Workbook {
+        let mut wb = Workbook::new();
+        let rows: [&[&str]; 7] = [
+            &["보고서"],
+            &[],
+            &["부서", "매출", "", "", "", "비용", "", "", "비고"],
+            &["", "1월", "2월", "3월", "합계", "1월", "2월", "3월", ""],
+            &["1팀", "10", "20", "30", "60", "1", "2", "3", "신규"],
+            &["2팀", "40", "50", "60", "150", "4", "5", "6", ""],
+            &["합계", "50", "70", "90", "210", "5", "7", "9", ""],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        if merged {
+            let look = &mut wb.sheet_mut("Sheet1").unwrap().look;
+            for (a, b) in [("A3", "A4"), ("B3", "E3"), ("F3", "H3"), ("A1", "I1")] {
+                look.merge(crate::present::Area::new(CellCoord::from_a1(a).unwrap(), CellCoord::from_a1(b).unwrap())).unwrap();
+            }
+        }
+        wb.recalc();
+        wb
+    }
+
+    #[test]
+    fn every_group_of_a_two_row_header_is_kept() {
+        for merged in [true, false] {
+            let mut wb = grouped(merged);
+            let ana = analyze(&wb, "Sheet1").unwrap();
+            assert_eq!((ana.recipe.header_start_row, ana.recipe.header_row_count), (2, 2));
+            assert_eq!(
+                (ana.recipe.value_cols.clone(), ana.recipe.id_cols.clone(), ana.excluded_total_cols.clone()),
+                (vec![1, 2, 3, 5, 6, 7], vec![0, 8], vec![4])
+            );
+            let res = wb.tidy_auto("Sheet1").unwrap();
+            assert_eq!((res.tidy_rows_written, res.tidy_grand_total.to_string(), res.totals_match_exact), (12, "231".into(), true));
+            let labels: Vec<String> = (2..=7).map(|r| wb.value_a1("_Tidy_Sheet1", &format!("D{r}")).display()).collect();
+            assert_eq!(labels, ["매출_1월", "매출_2월", "매출_3월", "비용_1월", "비용_2월", "비용_3월"]);
+            assert_eq!(wb.value_a1("_Tidy_Sheet1", "C2").display(), "신규", "a column after the periods stays");
+
+            // a recipe that misses columns never passes as complete
+            let short = TidyRecipe { value_cols: vec![1, 2, 3], ..ana.recipe.clone() };
+            let res = wb.tidy_apply("Sheet1", &short).unwrap();
+            assert!(!res.totals_match_exact);
+            assert_eq!(res.left_out_columns, ["비용_1월", "비용_2월", "비용_3월"]);
+        }
+    }
+
+    #[test]
+    fn groups_without_periods_get_their_names_too() {
+        let mut wb = Workbook::new();
+        let rows: [&[&str]; 4] =
+            [&["부서", "국내", "", "수출", ""], &["", "예산", "실적", "예산", "실적"], &["1팀", "1", "2", "3", "4"], &["2팀", "5", "6", "7", "8"]];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        let recipe = analyze(&wb, "Sheet1").unwrap().recipe;
+        assert_eq!(recipe.column_names, ["부서", "국내_예산", "국내_실적", "수출_예산", "수출_실적"]);
+        assert_eq!((recipe.data_start_row, recipe.unpivot), (2, false));
+    }
+
+    #[test]
+    fn a_merged_amount_is_written_once() {
+        let mut wb = Workbook::new();
+        let rows: [&[&str]; 4] = [&["부서", "이름", "금액"], &["영업", "가", "100"], &["", "나", ""], &["합계", "", "100"]];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+            }
+        }
+        for a in ["A2", "C2"] {
+            let at = CellCoord::from_a1(a).unwrap();
+            wb.sheet_mut("Sheet1").unwrap().look.merge(crate::present::Area::new(at, CellCoord::new(2, at.col))).unwrap();
+        }
+        let res = wb.tidy_auto("Sheet1").unwrap();
+        assert!(res.totals_match_exact);
+        assert_eq!((wb.value_a1("_Tidy_Sheet1", "B3").display(), wb.value_a1("_Tidy_Sheet1", "D3").display()), ("영업".into(), String::new()));
     }
 
     #[test]

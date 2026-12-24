@@ -1076,7 +1076,10 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             if let Value::Error(e) = v[0] {
                 return Err(e);
             }
-            Ok(Value::text(format_pattern(&v[0], &text1(&v[1])?)))
+            let pattern = text1(&v[1])?;
+            // text that reads as a number or a date is formatted as one
+            let number = if matches!(v[0], Value::Text(_)) { to_number(&v[0]).ok().map(Value::num) } else { None };
+            Ok(Value::text(format_pattern(number.as_ref().unwrap_or(&v[0]), &pattern)))
         }),
         "TEXTBEFORE" | "TEXTAFTER" => {
             let before = name == "TEXTBEFORE";
@@ -1537,7 +1540,8 @@ pub(super) fn round_fn(v: &Value, digits: i32, mode: &str) -> R {
         return Ok(Value::Double(if p == 0.0 { 0.0 } else { x }, v.unit_ref()));
     }
     // Correct binary representation drift (2.675 -> 2.68 like Excel)
-    let scaled = if (scaled - scaled.round()).abs() < 1e-9 * scaled.abs().max(1.0) { scaled.round() } else { scaled };
+    let tiny = scaled != 0.0 && scaled.abs() < 0.5;
+    let scaled = if !tiny && (scaled - scaled.round()).abs() < 1e-9 * scaled.abs().max(1.0) { scaled.round() } else { scaled };
     let r = match mode {
         "ROUND" => {
             let t = scaled.trunc();
@@ -1861,7 +1865,7 @@ fn sum(ev: &mut Evaluator, a: &[Expr]) -> R {
 fn sum_values(vals: &[Value]) -> R {
     // start from the first value so a column of "kg" sums to kg (a unitless 0 would not add)
     let Some((first, rest)) = vals.split_first() else { return Ok(Value::int(0)) };
-    let mut acc = ops::add_sub(&Value::int(0), first, false);
+    let mut acc = if first.is_percent() { first.clone() } else { ops::add_sub(&Value::int(0), first, false) };
     if acc.is_error() && first.is_numeric() {
         acc = first.clone();
     }
@@ -1882,6 +1886,7 @@ fn average(ev: &mut Evaluator, a: &[Expr]) -> R {
     let s = sum_values(&vals)?;
     match ops::mul_div(&s, &Value::int(vals.len() as i64), true) {
         Value::Error(e) => Err(e),
+        v if s.is_percent() => Ok(v.with_unit(s.unit_ref())),
         v => Ok(v),
     }
 }
@@ -2692,6 +2697,28 @@ fn textjoin(ev: &mut Evaluator, a: &[Expr]) -> R {
     Ok(Value::text(parts.join(&delim)))
 }
 
+/// A date, or a time of day as its share of a day, written as text.
+pub(super) fn text_date(s: &str) -> Option<Value> {
+    let clock = || {
+        let up = s.trim().to_ascii_uppercase();
+        let (t, half) = match (up.strip_suffix("AM"), up.strip_suffix("PM")) {
+            (Some(t), _) => (t.trim_end(), Some(0)),
+            (_, Some(t)) => (t.trim_end(), Some(12)),
+            _ => (up.as_str(), None),
+        };
+        let (h, rest) = t.split_once(':')?;
+        // hours count on past a day: "25:30" is a day and an hour and a half
+        let h: i64 = h.parse().ok().filter(|h| (0..=9999).contains(h))?;
+        let h = match half {
+            Some(_) if !(1..=12).contains(&h) => return None,
+            Some(add) => h % 12 + add,
+            None => h,
+        };
+        parse_time(&format!("0:{rest}")).map(|t| Value::num((h * 3600 + t) as f64 / 86_400.0))
+    };
+    IsoDate::parse_loose(s).map(Value::Date).or_else(clock)
+}
+
 fn parse_time(s: &str) -> Option<i64> {
     let parts: Vec<&str> = s.trim().split(':').collect();
     if !(2..=3).contains(&parts.len()) {
@@ -2919,7 +2946,7 @@ impl<'a> ExactIndex<'a> {
     }
 
     fn number_key(v: &Value) -> Option<u64> {
-        let x = ops::order_number(v).filter(|x| v.unit().is_none() && !x.is_nan())?;
+        let x = ops::order_number(v).filter(|x| (v.unit().is_none() || v.is_percent()) && !x.is_nan())?;
         // 0 and -0 are the same number
         Some((x + 0.0).to_bits())
     }
@@ -3345,11 +3372,12 @@ fn datedif(s: IsoDate, e: IsoDate, unit: &str) -> R {
             }
         }
         "YD" => {
-            let mut anchor = IsoDate::from_ymd(e.year as i64, s.month as i64, s.day as i64).ok_or(ErrorCode::Num)?;
-            if anchor > e {
-                anchor = IsoDate::from_ymd(e.year as i64 - 1, s.month as i64, s.day as i64).ok_or(ErrorCode::Num)?;
-            }
-            e.to_days() - anchor.to_days()
+            // Excel moves the end into the year after the start, but takes the length of the month
+            // before the end from the end's own year
+            let year = s.year as i64 + i64::from((e.month, e.day) < (s.month, s.day));
+            let end = IsoDate::from_ymd(year, e.month as i64, 1).ok_or(ErrorCode::Num)?.to_days() + e.day as i64 - 1;
+            let february = if e.month == 3 && e.day < s.day { days_in_month(e.year as i64, 2) as i64 - days_in_month(year, 2) as i64 } else { 0 };
+            end - s.to_days() + february
         }
         _ => return Err(ErrorCode::Num),
     }))

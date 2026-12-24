@@ -164,14 +164,14 @@ pub fn tools_list() -> Json {
                 "sql",
                 prop(
                     "string",
-                    "SQL SELECT/JOIN/WHERE/GROUP BY/ORDER BY/LIMIT query over sheets (supports ISNUMERIC(col), TRY_CAST(col AS NUMBER), and type-safe mixed-column comparisons)",
+                    "SQL SELECT/JOIN/WHERE/GROUP BY/ORDER BY/LIMIT query over sheets (supports ISNUMERIC(col), TRY_CAST(col AS NUMBER), type-safe mixed-column comparisons, and + - * / on columns and aggregates). Columns go by title or letter; a title row is not counted as a record.",
                 ),
             )],
             &["sql"],
         ),
         tool(
             "db_query",
-            "Access-style query over sheets as tables (package db): SELECT with joins, subqueries, window functions, TOP n, #date#, &, LIKE '*', Nz/Format/Left/Mid, parameters, saved query names, and crosstabs (TRANSFORM Sum(x) SELECT ... GROUP BY ... PIVOT col). get_schema lists the DB tables and saved queries. Encrypted values read as ****.",
+            "Access-style query over sheets as tables (package db): SELECT with joins, subqueries, window functions, TOP n, #date#, &, LIKE '*', Nz/Format/Left/Mid, parameters, saved query names, and crosstabs (TRANSFORM Sum(x) SELECT ... GROUP BY ... PIVOT col). get_schema lists the DB tables and saved queries. Text goes in quotes ('..' or \"..\"), names with spaces in [..]; Yes is -1 (WHERE active = True). DLookup/DCount/DSum and > ALL (SELECT ..) work. Encrypted values read as ****.",
             vec![
                 ("sql", prop("string", "One query, or the name of a saved query")),
                 ("params", prop("object", "Optional parameter values, e.g. {\"MinAmount\": 100000} for :MinAmount or a PARAMETERS clause")),

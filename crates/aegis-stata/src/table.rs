@@ -2,7 +2,7 @@
 
 /// `%9.0g`-like general format: no leading zero before the decimal point, as Stata prints.
 pub fn general(x: f64, width: usize) -> String {
-    if x.is_nan() {
+    if !x.is_finite() {
         return ".".into();
     }
     if x == 0.0 {

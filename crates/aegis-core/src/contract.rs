@@ -202,7 +202,7 @@ impl Validator {
         match v {
             Value::Text(s) => format!("s:{s}"),
             v if v.is_numeric() => match v.as_decimal() {
-                Some(d) => format!("n:{d}|{}", v.unit().map(|u| u.to_string()).unwrap_or_default()),
+                Some(d) => format!("n:{d}|{}", v.unit().filter(|u| !u.is_percent()).map(|u| u.to_string()).unwrap_or_default()),
                 None => format!("v:{}", v.storage_string()),
             },
             v => format!("v:{}", v.storage_string()),

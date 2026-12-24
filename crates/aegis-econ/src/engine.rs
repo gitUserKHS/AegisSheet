@@ -1148,6 +1148,272 @@ pub fn arima_fit(y: &[f64], p: usize, d: usize, q: usize, horizon: usize, includ
     Ok(ArimaResult { p, d, q, include_mean, mean_coef, mean_se, ar, ar_se, ma, ma_se, sigma2, loglik, aic, bic, n_used: n_eff, forecasts })
 }
 
+/// ARIMA by exact maximum likelihood.
+#[derive(Clone, Debug)]
+pub struct ArimaMl {
+    /// mean (when included), AR and MA coefficients, then sigma
+    pub b: Vec<f64>,
+    /// covariance from the outer product of the gradients
+    pub opg: Vec<Vec<f64>>,
+    /// covariance from the observed information
+    pub oim: Vec<Vec<f64>>,
+    pub loglik: f64,
+    pub n: usize,
+}
+
+/// True when `1 - c1 z - c2 z^2 - ...` has its roots outside the unit circle.
+fn roots_outside(c: &[f64]) -> bool {
+    let mut a = c.to_vec();
+    while let Some(&last) = a.last() {
+        if last.abs() >= 1.0 || !last.is_finite() {
+            return false;
+        }
+        let k = a.len() - 1;
+        a = (0..k).map(|i| (a[i] + last * a[k - 1 - i]) / (1.0 - last * last)).collect();
+    }
+    true
+}
+
+/// One-step prediction errors of an ARMA process and their variances in units of sigma^2, from the
+/// Kalman filter started at the stationary distribution.
+fn arma_innovations(z: &[f64], ar: &[f64], ma: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let negative: Vec<f64> = ma.iter().map(|m| -m).collect();
+    if !roots_outside(ar) || !roots_outside(&negative) {
+        return None;
+    }
+    let r = ar.len().max(ma.len() + 1);
+    let phi = |i: usize| ar.get(i).copied().unwrap_or(0.0);
+    let load = |i: usize| if i == 0 { 1.0 } else { ma.get(i - 1).copied().unwrap_or(0.0) };
+    let product = |a: &[f64], b: &[f64], flip: bool| -> Vec<f64> {
+        let mut out = vec![0.0; r * r];
+        for i in 0..r {
+            for k in 0..r {
+                let x = a[i * r + k];
+                if x != 0.0 {
+                    for j in 0..r {
+                        out[i * r + j] += x * if flip { b[j * r + k] } else { b[k * r + j] };
+                    }
+                }
+            }
+        }
+        out
+    };
+    // the stationary variance is the sum of T^k R R' T'^k, doubled at each step
+    let mut power = vec![0.0; r * r];
+    let mut p = vec![0.0; r * r];
+    for i in 0..r {
+        power[i * r] = phi(i);
+        if i + 1 < r {
+            power[i * r + i + 1] = 1.0;
+        }
+        for j in 0..r {
+            p[i * r + j] = load(i) * load(j);
+        }
+    }
+    for _ in 0..60 {
+        let more = product(&product(&power, &p, false), &power, true);
+        p.iter_mut().zip(&more).for_each(|(a, b)| *a += b);
+        power = product(&power, &power, false);
+        if power.iter().all(|x| x.abs() < 1e-18) {
+            break;
+        }
+    }
+    if p.iter().any(|x| !x.is_finite()) || power.iter().any(|x| x.abs() > 1e-6) {
+        return None;
+    }
+    let mut a = vec![0.0; r];
+    let mut gain = vec![0.0; r];
+    let (mut errors, mut variances) = (Vec::with_capacity(z.len()), Vec::with_capacity(z.len()));
+    let mut steady = 0;
+    for &x in z {
+        let f = p[0];
+        let v = x - a[0];
+        errors.push(v);
+        variances.push(f);
+        let next = |m: &[f64], i: usize, step: usize, at: usize| phi(i) * m[at] + if i + 1 < r { m[(i + 1) * step + at] } else { 0.0 };
+        if steady < 3 {
+            for i in 0..r {
+                gain[i] = (phi(i) * p[0] + if i + 1 < r { p[(i + 1) * r] } else { 0.0 }) / f;
+            }
+            // T P T' + R R' - K K' F
+            let tp: Vec<f64> = (0..r * r).map(|ij| next(&p, ij / r, r, ij % r)).collect();
+            for i in 0..r {
+                for j in 0..r {
+                    let tpt = tp[i * r] * phi(j) + if j + 1 < r { tp[i * r + j + 1] } else { 0.0 };
+                    p[i * r + j] = tpt + load(i) * load(j) - gain[i] * gain[j] * f;
+                }
+            }
+            steady = if (p[0] - f).abs() < 1e-14 && (f - 1.0).abs() < 1e-12 { steady + 1 } else { 0 };
+        }
+        let first = a[0];
+        for i in 0..r {
+            a[i] = phi(i) * first + if i + 1 < r { a[i + 1] } else { 0.0 } + gain[i] * v;
+        }
+    }
+    (variances.iter().all(|f| *f > 0.0) && errors.iter().all(|v| v.is_finite())).then_some((errors, variances))
+}
+
+/// Fits ARIMA(p, d, q) by exact (unconditional) maximum likelihood, the default of Stata's `arima`.
+pub fn arima_ml(y: &[f64], p: usize, d: usize, q: usize, include_mean: bool) -> Result<ArimaMl, String> {
+    if p > 6 || d > 2 || q > 6 {
+        return Err("ARIMA orders must satisfy p <= 6, d <= 2, q <= 6".into());
+    }
+    let w = diff(y, d, 1)?;
+    let n = w.len();
+    let m = usize::from(include_mean);
+    let k = m + p + q;
+    if n <= k + 1 {
+        return Err(format!("series too short for ARIMA({p},{d},{q}): need more observations"));
+    }
+    let mean = w.iter().sum::<f64>() / n as f64;
+    let center = if include_mean { mean } else { 0.0 };
+    let scale = (w.iter().map(|x| (x - center) * (x - center)).sum::<f64>() / n as f64).sqrt();
+    if !(scale.is_finite() && scale > 1e-12 * mean.abs()) || scale == 0.0 {
+        return Err("the series does not vary".into());
+    }
+    // in units of the spread around the mean every parameter is of the order of one
+    let z: Vec<f64> = w.iter().map(|x| (x - center) / scale).collect();
+    let nf = n as f64;
+    let filter = |x: &[f64]| {
+        let mu = if include_mean { x[0] } else { 0.0 };
+        arma_innovations(&z.iter().map(|v| v - mu).collect::<Vec<_>>(), &x[m..m + p], &x[m + p..m + p + q])
+    };
+    let spread = |v: &[f64], f: &[f64]| v.iter().zip(f).map(|(v, f)| v * v / f).sum::<f64>() / nf;
+    // minus the log likelihood per observation, without its constants
+    let objective = |x: &[f64]| filter(x).map_or(f64::INFINITY, |(v, f)| 0.5 * spread(&v, &f).ln() + 0.5 * f.iter().map(|f| f.ln()).sum::<f64>() / nf);
+    let gradient = |x: &[f64]| -> Vec<f64> {
+        (0..k)
+            .map(|i| {
+                let h = 1e-5;
+                let at = |s: f64| {
+                    let mut t = x.to_vec();
+                    t[i] += s;
+                    objective(&t)
+                };
+                match (at(h), at(-h)) {
+                    (a, b) if a.is_finite() && b.is_finite() => (a - b) / (2.0 * h),
+                    (a, _) if a.is_finite() => (a - objective(x)) / h,
+                    (_, b) if b.is_finite() => (objective(x) - b) / h,
+                    _ => 0.0,
+                }
+            })
+            .collect()
+    };
+    // from the conditional estimates (drawn in until stationary) and from white noise
+    let mut starts = vec![vec![0.0; k]];
+    if let Ok(css) = arima_fit(y, p, d, q, 0, include_mean) {
+        let mut x: Vec<f64> = css.mean_coef.iter().map(|c| (c - center) / scale).chain(css.ar).chain(css.ma).collect();
+        while !objective(&x).is_finite() && x[m..].iter().any(|v| v.abs() > 1e-3) {
+            x[m..].iter_mut().for_each(|v| *v *= 0.9);
+        }
+        starts.push(x);
+    }
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    for mut x in starts {
+        let mut fx = objective(&x);
+        if !fx.is_finite() {
+            continue;
+        }
+        let mut g = gradient(&x);
+        let unit = || (0..k).map(|i| (0..k).map(|j| f64::from(u8::from(i == j))).collect::<Vec<f64>>()).collect::<Vec<_>>();
+        let mut h = unit();
+        for round in 0..500 {
+            let mut step: Vec<f64> = h.iter().map(|r| -r.iter().zip(&g).map(|(a, b)| a * b).sum::<f64>()).collect();
+            let mut slope: f64 = step.iter().zip(&g).map(|(a, b)| a * b).sum();
+            if slope >= 0.0 {
+                h = unit();
+                step = g.iter().map(|v| -v).collect();
+                slope = -g.iter().map(|v| v * v).sum::<f64>();
+            }
+            let mut t = 1.0;
+            let mut found = None;
+            for _ in 0..60 {
+                let next: Vec<f64> = x.iter().zip(&step).map(|(a, s)| a + t * s).collect();
+                let f = objective(&next);
+                if f <= fx + 1e-4 * t * slope {
+                    found = Some((next, f));
+                    break;
+                }
+                t *= 0.5;
+            }
+            let Some((next, f)) = found else {
+                if round > 0 && h != unit() {
+                    h = unit();
+                    continue;
+                }
+                break;
+            };
+            let new = gradient(&next);
+            let s: Vec<f64> = next.iter().zip(&x).map(|(a, b)| a - b).collect();
+            let u: Vec<f64> = new.iter().zip(&g).map(|(a, b)| a - b).collect();
+            let su: f64 = s.iter().zip(&u).map(|(a, b)| a * b).sum();
+            if su > 1e-18 {
+                let hu: Vec<f64> = h.iter().map(|r| r.iter().zip(&u).map(|(a, b)| a * b).sum()).collect();
+                let uhu: f64 = u.iter().zip(&hu).map(|(a, b)| a * b).sum();
+                for i in 0..k {
+                    for j in 0..k {
+                        h[i][j] += (1.0 + uhu / su) * s[i] * s[j] / su - (hu[i] * s[j] + s[i] * hu[j]) / su;
+                    }
+                }
+            }
+            let small = s.iter().all(|v| v.abs() < 1e-9) || new.iter().all(|v| v.abs() < 1e-9);
+            (x, fx, g) = (next, f, new);
+            if small {
+                break;
+            }
+        }
+        if best.as_ref().is_none_or(|b| fx < b.0) {
+            best = Some((fx, x));
+        }
+    }
+    let (_, x) = best.ok_or("the likelihood has no maximum with a stationary AR and an invertible MA part")?;
+    let (v, f) = filter(&x).ok_or("the estimates are not stationary")?;
+    let sigma = spread(&v, &f).sqrt();
+    let mut theta = x;
+    theta.push(sigma);
+
+    // log likelihood of each observation, given those before it
+    let each = |t: &[f64]| -> Option<Vec<f64>> {
+        let (v, f) = filter(&t[..k])?;
+        let s2 = t[k] * t[k];
+        Some(v.iter().zip(&f).map(|(v, f)| -0.5 * ((2.0 * PI * s2 * f).ln() + v * v / (s2 * f))).collect())
+    };
+    let shifted = |changes: &[(usize, f64)]| {
+        let mut t = theta.clone();
+        changes.iter().for_each(|&(i, h)| t[i] += h);
+        each(&t)
+    };
+    let invert = |m: &Matrix| -> Vec<Vec<f64>> {
+        // blank standard errors where the information is singular, as at the edge of the region
+        let inverse = m.inverse().ok().filter(|v| (0..=k).all(|i| v[(i, i)] > 0.0 && v[(i, i)].is_finite()));
+        let unit = |i: usize| if (include_mean && i == 0) || i == k { scale } else { 1.0 };
+        (0..=k).map(|i| (0..=k).map(|j| inverse.as_ref().map_or(f64::NAN, |v| v[(i, j)] * unit(i) * unit(j))).collect()).collect()
+    };
+    let h = 1e-5;
+    let scores: Option<Vec<Vec<f64>>> =
+        (0..=k).map(|i| Some(shifted(&[(i, h)])?.iter().zip(&shifted(&[(i, -h)])?).map(|(a, b)| (a - b) / (2.0 * h)).collect())).collect();
+    let mut outer = Matrix::zeros(k + 1, k + 1);
+    (0..=k).for_each(|i| (0..=k).for_each(|j| outer[(i, j)] = f64::NAN));
+    let mut information = outer.clone();
+    if let Some(g) = scores {
+        let h = 1e-4;
+        for i in 0..=k {
+            for j in 0..=k {
+                outer[(i, j)] = g[i].iter().zip(&g[j]).map(|(a, b)| a * b).sum();
+                let total = |a: f64, b: f64| shifted(&[(i, a), (j, b)]).map_or(f64::NAN, |l| l.iter().sum::<f64>());
+                information[(i, j)] = -(total(h, h) - total(h, -h) - total(-h, h) + total(-h, -h)) / (4.0 * h * h);
+            }
+        }
+    }
+    let loglik = each(&theta).ok_or("the estimates are not stationary")?.iter().sum::<f64>() - nf * scale.ln();
+    let mut b = theta;
+    if include_mean {
+        b[0] = b[0] * scale + center;
+    }
+    b[k] *= scale;
+    Ok(ArimaMl { b, opg: invert(&outer), oim: invert(&information), loglik, n })
+}
+
 /// Two-sided normal p-value helper (re-exported for tests/reporting).
 pub fn normal_p_two_sided(z: f64) -> f64 {
     (2.0 * (1.0 - norm_cdf(z.abs()))).clamp(0.0, 1.0)
@@ -1242,6 +1508,59 @@ mod tests {
         let y1: Vec<f64> = (0..30).map(|idx| ((idx / 5) as f64) * 10.0 + 2.5 * x[idx]).collect();
         let fe1 = panel_fe(&y1, &[x], &ent, None, true, &["x".into()]).unwrap();
         assert!((fe1.coef[0] - 2.5).abs() < 1e-9, "1-way FE slope={}", fe1.coef[0]);
+    }
+
+    /// The exact likelihood of an AR(1) and an MA(1) written out, against the Kalman filter.
+    #[test]
+    fn exact_arima_maximizes_the_full_likelihood() {
+        let mut seed = 7u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5
+        };
+        let mut y = vec![10.0];
+        for t in 1..60 {
+            y.push(10.0 + 0.6 * (y[t - 1] - 10.0) + noise());
+        }
+        let fit = arima_ml(&y, 1, 0, 0, true).unwrap();
+        let ar1 = |b: &[f64]| {
+            let (m, a, s2) = (b[0], b[1], b[2] * b[2]);
+            let rest: f64 = y.windows(2).map(|w| (w[1] - m - a * (w[0] - m)).powi(2)).sum();
+            -0.5 * (60.0 * (2.0 * PI * s2).ln() - (1.0 - a * a).ln() + ((1.0 - a * a) * (y[0] - m).powi(2) + rest) / s2)
+        };
+        assert!((ar1(&fit.b) - fit.loglik).abs() < 1e-9, "{} {}", ar1(&fit.b), fit.loglik);
+        for i in 0..3 {
+            for h in [-1e-4, 1e-4] {
+                let mut b = fit.b.clone();
+                b[i] += h;
+                assert!(ar1(&b) < fit.loglik, "parameter {i}");
+            }
+        }
+        assert!((0..3).all(|i| fit.opg[i][i] > 0.0 && (fit.opg[i][i] / fit.oim[i][i]).ln().abs() < 1.0));
+
+        // MA(1): the covariance matrix is tridiagonal, so its determinant follows a recursion
+        let e: Vec<f64> = (0..41).map(|_| noise()).collect();
+        let x: Vec<f64> = e.windows(2).map(|w| w[1] + 0.5 * w[0]).collect();
+        let fit = arima_ml(&x, 0, 0, 1, false).unwrap();
+        let ma1 = |t: f64, s: f64| {
+            let (mut f, mut v, mut l) = (1.0 + t * t, x[0], 0.0);
+            for i in 0..x.len() {
+                l -= 0.5 * ((2.0 * PI * s * s * f).ln() + v * v / (s * s * f));
+                if i + 1 < x.len() {
+                    (v, f) = (x[i + 1] - t / f * v, 1.0 + t * t - t * t / f);
+                }
+            }
+            l
+        };
+        assert!((ma1(fit.b[0], fit.b[1]) - fit.loglik).abs() < 1e-9);
+        assert!([(1e-4, 0.0), (-1e-4, 0.0), (0.0, 1e-4), (0.0, -1e-4)].iter().all(|(a, b)| ma1(fit.b[0] + a, fit.b[1] + b) < fit.loglik));
+
+        for (p, d, q) in [(2, 0, 1), (0, 1, 1), (1, 1, 1), (3, 0, 2), (0, 0, 0)] {
+            let fit = arima_ml(&y, p, d, q, d == 0).unwrap();
+            assert!(fit.loglik.is_finite() && fit.b.len() == p + q + 1 + usize::from(d == 0), "{p} {d} {q}");
+        }
+        assert!(arima_ml(&[1.0; 30], 1, 0, 0, true).is_err());
+        assert!(arima_ml(&[1.0, 2.0, 1.5], 1, 0, 0, true).is_err());
     }
 
     #[test]

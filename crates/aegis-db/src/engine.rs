@@ -16,7 +16,7 @@ use rusqlite::limits::Limit;
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Cells one session may load, and rows a query may return.
@@ -24,6 +24,8 @@ const MAX_CELLS: u64 = 3_000_000;
 const MAX_RESULT_CELLS: usize = 2_000_000;
 
 const DECIMAL_TEXT: &str = "AEGIS_DECIMAL_TEXT";
+/// Declared type of Yes/No columns, so that their values come back as TRUE and FALSE.
+const YES_NO: &str = "BOOLEAN";
 const DECIMAL_COLLATION: &str = "AEGIS_DECIMAL";
 const DECIMAL_TAG: &[u8] = b"\0AegisDecimal";
 
@@ -116,7 +118,8 @@ pub fn table_layout(sheet: &Sheet, def: Option<&TableDef>, secret: &SecretResult
 pub fn sql_value(v: &Value) -> Sql {
     match v {
         Value::Empty | Value::Error(_) => Sql::Null,
-        Value::Bool(b) => Sql::Integer(i64::from(*b)),
+        // Yes is -1, as in Access
+        Value::Bool(b) => Sql::Integer(-i64::from(*b)),
         Value::Text(s) => Sql::Text(s.to_string()),
         Value::Date(d) => Sql::Text(d.to_string()),
         Value::Array(a) => a.data.first().map_or(Sql::Null, sql_value),
@@ -156,20 +159,23 @@ fn quote(name: &str) -> String {
 
 fn affinity(ty: StrongType, values: &mut dyn Iterator<Item = Value>) -> &'static str {
     match ty {
-        StrongType::Int64 | StrongType::Bool => "INTEGER",
+        StrongType::Int64 => "INTEGER",
+        StrongType::Bool => YES_NO,
         StrongType::Double | StrongType::Decimal128 => "NUMERIC",
         StrongType::String | StrongType::IsoDate => "TEXT COLLATE NOCASE",
         _ => {
-            let (mut text, mut number) = (false, false);
+            let (mut text, mut number, mut yes_no) = (false, false, false);
             for v in values {
                 match v {
                     Value::Empty | Value::Error(_) => {}
                     Value::Text(_) | Value::Date(_) => text = true,
+                    Value::Bool(_) => yes_no = true,
                     _ => number = true,
                 }
             }
-            match (text, number) {
+            match (text, number || yes_no) {
                 (true, false) => "TEXT COLLATE NOCASE",
+                (false, true) if !number => YES_NO,
                 (false, true) => "NUMERIC",
                 // mixed columns keep each value as it is
                 _ => "COLLATE NOCASE",
@@ -221,7 +227,7 @@ fn declaration(affinity: &str) -> String {
 
 fn query_input(v: &Value, affinity: &str) -> Sql {
     if affinity == DECIMAL_TEXT && v.is_numeric() {
-        return Sql::Text(v.storage_string());
+        return Sql::Text(v.clone().with_unit(None).storage_string());
     }
     if let Value::Decimal(d, _) = v {
         if !decimal_round_trips(d) {
@@ -475,8 +481,8 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
     scalar("access_concat", -1, |a| if a.iter().all(|v| *v == Sql::Null) { Sql::Null } else { Sql::Text(a.iter().map(text_of).collect()) })?;
     scalar("nz", 1, |a| if a[0] == Sql::Null { Sql::Text(String::new()) } else { a[0].clone() })?;
     scalar("nz", 2, |a| if a[0] == Sql::Null { a[1].clone() } else { a[0].clone() })?;
-    scalar("is_null", 1, |a| Sql::Integer(i64::from(a[0] == Sql::Null)))?;
-    scalar("isnumeric", 1, |a| Sql::Integer(i64::from(number_of(&a[0]).is_some())))?;
+    scalar("is_null", 1, |a| Sql::Integer(-i64::from(a[0] == Sql::Null)))?;
+    scalar("isnumeric", 1, |a| Sql::Integer(-i64::from(number_of(&a[0]).is_some())))?;
     scalar("to_number", 1, |a| match &a[0] {
         Sql::Integer(i) => Sql::Integer(*i),
         v => number_of(v).map_or(Sql::Null, Sql::Real),
@@ -507,7 +513,11 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
         let end = (0..=t.len()).rev().filter(|&i| t.is_char_boundary(i)).find(|&i| t[..i].parse::<f64>().is_ok_and(f64::is_finite));
         Sql::Real(end.and_then(|i| t[..i].parse().ok()).unwrap_or(0.0))
     })?;
-    scalar("access_int", 1, |a| number_of(&a[0]).map_or(Sql::Null, |x| Sql::Integer(x.floor() as i64)))?;
+    // Int of a date and time is the date
+    scalar("access_int", 1, |a| match number_of(&a[0]) {
+        Some(x) => Sql::Integer(x.floor() as i64),
+        None => crate::access_fn::day_of(&a[0]).unwrap_or(Sql::Null),
+    })?;
     scalar("sqr", 1, |a| number_of(&a[0]).filter(|x| *x >= 0.0).map_or(Sql::Null, |x| Sql::Real(x.sqrt())))?;
     scalar("access_format", 2, |a| if a[0] == Sql::Null { Sql::Text(String::new()) } else { format_value(&a[0], &text_of(&a[1])) })?;
     for (name, part) in [("year", 0), ("month", 1), ("day", 2)] {
@@ -681,6 +691,53 @@ impl Engine {
         self.conn.execute_batch(&format!("CREATE VIEW {} AS {body}", quote(name))).map_err(err)
     }
 
+    /// Gives this engine `DLookup`, `DCount`, `DSum`... over the tables and queries of `source`.
+    pub fn attach_domains(&mut self, source: Engine) -> Result<(), String> {
+        source.lock(false);
+        let source = std::sync::Arc::new(std::sync::Mutex::new((source, HashMap::<String, Sql>::new())));
+        for &(name, aggregate) in compat::DOMAIN_FUNCTIONS {
+            let source = std::panic::AssertUnwindSafe(source.clone());
+            let call = move |ctx: &Context<'_>| {
+                let source = &source;
+                let fail = |e: String| rusqlite::Error::UserFunctionError(format!("{name}: {e}").into());
+                if !(2..=3).contains(&ctx.len()) {
+                    return Err(fail("needs an expression, a table and an optional condition".into()));
+                }
+                let texts = (0..ctx.len()).map(|i| ctx.get::<Sql>(i).map(|v| text_of(&v))).collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut source = source.lock().map_err(|_| fail("an earlier call failed".into()))?;
+                let key = format!("{aggregate}\x1f{}", texts.join("\x1f"));
+                if let Some(known) = source.1.get(&key) {
+                    return Ok(known.clone());
+                }
+                let found = source.0.domain(aggregate, &texts).map_err(fail)?;
+                if source.1.len() < 100_000 {
+                    source.1.insert(key, found.clone());
+                }
+                Ok(found)
+            };
+            self.conn.create_scalar_function(name, -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, call).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// One value of a table or query: `texts` are an expression, the name and perhaps a condition.
+    fn domain(&self, aggregate: &str, texts: &[String]) -> Result<Sql, String> {
+        let name = texts[1].trim();
+        let name = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name).replace('`', "``");
+        let condition = texts.get(2).map(|c| c.trim()).filter(|c| !c.is_empty());
+        if let Some(c) = condition {
+            for used in compat::tokenize(c)?.iter().filter_map(compat::Token::name) {
+                if self.tables.iter().any(|t| t.columns.iter().any(|x| x.encrypted && x.name.eq_ignore_ascii_case(&used))) {
+                    return Err(format!("Security policy forbids predicates on encrypted column: {used}"));
+                }
+            }
+        }
+        let what = if aggregate.is_empty() { format!("TOP 1 {}", texts[0]) } else { format!("{aggregate}({})", texts[0]) };
+        let filter = condition.map_or_else(String::new, |c| format!(" WHERE {c}"));
+        let found = self.query(&self.translate(&format!("SELECT {what} FROM `{name}`{filter}"))?, &[])?;
+        Ok(found.rows.first().and_then(|r| r.first()).map_or(Sql::Null, |v| query_input(v, "")))
+    }
+
     /// From here on only queries (and, for `write`, row changes) are accepted.
     pub fn lock(&self, write: bool) {
         self.conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
@@ -715,17 +772,20 @@ impl Engine {
         if !statement.readonly() {
             return Err("this query changes data: run it as an action query".into());
         }
-        let (columns, decimal_columns): (Vec<_>, Vec<_>) =
-            statement.columns().iter().map(|c| (compat::heading(c.name()), c.decl_type() == Some(DECIMAL_TEXT))).unzip();
+        let (columns, declared): (Vec<_>, Vec<_>) =
+            statement.columns().iter().map(|c| (compat::heading(c.name()), (c.decl_type() == Some(DECIMAL_TEXT), c.decl_type() == Some(YES_NO)))).unzip();
         Engine::bind(&mut statement, parameters, true)?;
         let mut rows = Vec::new();
         let mut found = statement.raw_query();
         while let Some(row) = found.next().map_err(err)? {
-            let values = decimal_columns
+            let values = declared
                 .iter()
                 .enumerate()
-                .map(|(i, &decimal)| {
+                .map(|(i, &(decimal, yes_no))| {
                     let v: Sql = row.get(i)?;
+                    if let (true, Sql::Integer(n @ -1..=0)) = (yes_no, &v) {
+                        return Ok(Value::Bool(*n != 0));
+                    }
                     if let Sql::Text(text) = &v {
                         if let Some(d) = decimal.then(|| Decimal128::parse(text)).flatten() {
                             return Ok(Value::dec(d));
@@ -769,6 +829,10 @@ impl Engine {
 
 /// An engine holding every sheet and saved query the SQL mentions.
 pub fn load_for(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool) -> Result<Engine, String> {
+    load_nested(wb, schema, sql, for_write, 0)
+}
+
+fn load_nested(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, depth: usize) -> Result<Engine, String> {
     let mut engine = Engine::new()?;
     let mut pending = compat::mentioned_names(sql)?;
     let mut seen = HashSet::new();
@@ -789,6 +853,17 @@ pub fn load_for(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool) ->
                 return Err("the saved queries are nested too deeply".into());
             }
         }
+    }
+    // DLookup and the like read the same tables through an engine of their own
+    let mut domains = depth == 0 && compat::uses_domains(sql)?;
+    for query in &views {
+        domains |= compat::uses_domains(&query.sql)?;
+    }
+    if domains {
+        if depth == 3 {
+            return Err("DLookup and the other D functions are nested too deeply".into());
+        }
+        engine.attach_domains(load_nested(wb, schema, sql, for_write, depth + 1)?)?;
     }
     // inner queries first
     for query in views.iter().rev() {

@@ -10,7 +10,7 @@ This page tells you how to work with it through MCP. The MCP tool `get_guide` re
 
 1. **Look before you write.** Start with `get_schema` (all sheets) to learn sheet names, column
    names, types, units and which cells hold formulas. Then read data with `read_range` or
-   `query_sql`.
+   `query_sql`. A cell shown as `5%` holds 0.05: write `=A1*B1`, not `=A1*B1/100`.
 2. **You propose, a human decides.** `propose_batch_patch` normally creates a *draft*
    (`status: "pending_human_approval"`) that a person approves or rejects in the desktop app.
    Only when the host started the server with `--auto-approve` is it applied at once
@@ -49,7 +49,7 @@ convergence...), `#REF!`, `#NAME?` (unknown function or name), `#DIV/0!`, `#N/A`
 | `try_formula` | evaluate any formula in an empty scratch workbook | no |
 | `get_schema` | sheets, columns, types, units, statistics, formula graph summary | no |
 | `read_range` | cell values and formulas of a block | no |
-| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only) | no |
+| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only); columns by title or letter, arithmetic such as `SUM(qty*price)` | no |
 | `get_scientific_briefing` | profile one sheet: missing %, distributions, outliers, correlations | no |
 | `inspect_dag` / `inspect_formula_lineage` | what a cell depends on and what depends on it; slow cells | no |
 | `debug_formula` | step-by-step evaluation of one formula cell | no |
@@ -99,7 +99,10 @@ run_matlab {"sheet":"Data", "code":"A = readmatrix('Data!A2:B20'); p = polyfit(A
 
 - A database table is a sheet with a header row. Access SQL forms (`TOP n`, `#date#`, `&`,
   `TRANSFORM ... PIVOT`, `TOP n PERCENT`, `Nz`, `Mid`, `Format`, `DateDiff`, `DateAdd`, `Switch`, `\`, `Mod`, `^`)
-  work in `db_query`. `/` never cuts whole numbers; a date minus a date is a number of days.
+  work in `db_query`, and so do `DLookup`/`DCount`/`DSum`..., `Partition` and `> ALL (SELECT ...)`.
+  Text goes in `'...'` or `"..."`, names with spaces in `[...]`. Yes is -1 and No is 0 in
+  calculations (`WHERE active = True`, not `= 1`). Leave AutoNumber columns out of an `INSERT`:
+  they get the next number. `/` never cuts whole numbers; a date minus a date is a number of days.
 - Scripts run without file access. They never edit the workbook directly: writes to cells of
   existing sheets become one draft; new sheets, charts and column renames a script would make are only
   reported.

@@ -641,7 +641,7 @@ impl ChartKind {
     }
 }
 
-/// How one series of an XY chart is drawn.
+/// How one series of a line or XY chart is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mark {
     /// as the type of the chart says
@@ -685,7 +685,7 @@ pub struct Chart {
     pub colors: Vec<Option<u32>>,
     /// where Excel puts the legend (`b`, `t`, `l`, `r`, `tr`; empty = the usual place)
     pub legend_pos: String,
-    /// points or lines for each series of an XY chart
+    /// points or lines for each series of a line or XY chart
     pub marks: Vec<Mark>,
     /// title of the category (x) axis
     pub x_title: String,
@@ -718,7 +718,7 @@ impl Chart {
         }
     }
 
-    /// Whether series `i` of an XY chart shows (points, lines).
+    /// Whether series `i` of a line or XY chart shows (points, lines).
     pub fn drawn(&self, i: usize) -> (bool, bool) {
         match self.marks.get(i).copied().unwrap_or_default() {
             Mark::Usual => (true, self.kind != ChartKind::Scatter),

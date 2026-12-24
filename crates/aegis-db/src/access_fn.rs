@@ -10,9 +10,20 @@ type Out = Result<Sql, String>;
 
 fn date_of(v: &Sql) -> Option<IsoDate> {
     match v {
-        Sql::Text(s) => IsoDate::parse_loose(s),
+        Sql::Text(s) => IsoDate::parse_loose(s).or_else(|| crate::compat::clock(s).map(crate::compat::time_only)),
         _ => None,
     }
+}
+
+/// The date of a date and time.
+pub(crate) fn day_of(v: &Sql) -> Option<Sql> {
+    date_of(v).map(|d| date_text(d.date_only()))
+}
+
+/// Days of a time without a date.
+fn time_share(d: &IsoDate) -> Option<f64> {
+    let base = IsoDate::ymd(1899, 12, 30).to_days();
+    (d.to_days() == base).then(|| f64::from(d.secs.max(0)) / 86_400.0)
 }
 
 /// A date argument: `None` for Null and for text that is no date.
@@ -67,6 +78,8 @@ fn add(a: &Sql, b: &Sql) -> Sql {
     let (date, days) = match (date_of(a), date_of(b)) {
         (Some(d), None) => (d, number_of(b)),
         (None, Some(d)) => (d, number_of(a)),
+        (Some(x), Some(y)) if time_share(&y).is_some() => (x, time_share(&y)),
+        (Some(x), Some(y)) if time_share(&x).is_some() => (y, time_share(&x)),
         _ => return plain(a, b, i64::checked_add, |x, y| x + y),
     };
     shift(date, days)
@@ -268,6 +281,26 @@ fn convert_case(a: &[Sql]) -> Out {
     }))
 }
 
+/// `Partition(number, start, stop, interval)`: the range a number falls in, as `" 21: 40"`.
+fn partition(a: &[Sql]) -> Out {
+    let whole = |v: &Sql| number_of(v).map(|x| x.round_ties_even()).filter(|x| x.abs() < 1e15).map(|x| x as i64);
+    let (Some(n), Some(start), Some(stop), Some(step)) = (whole(&a[0]), whole(&a[1]), whole(&a[2]), whole(&a[3])) else { return Ok(Sql::Null) };
+    if start < 0 || stop <= start || step < 1 {
+        return Err("Partition needs 0 <= start < stop and an interval of at least 1".into());
+    }
+    let width = (stop + 1).to_string().len().max((start - 1).to_string().len());
+    let side = |x: Option<i64>| format!("{:>width$}", x.map_or_else(String::new, |x| x.to_string()));
+    let (low, high) = if n < start {
+        (None, Some(start - 1))
+    } else if n > stop {
+        (Some(stop + 1), None)
+    } else {
+        let low = start + (n - start) / step * step;
+        (Some(low), Some((low + step - 1).min(stop)))
+    };
+    Ok(Sql::Text(format!("{}:{}", side(low), side(high))))
+}
+
 fn truthy(v: &Sql) -> bool {
     number_of(v).is_some_and(|x| x != 0.0)
 }
@@ -303,8 +336,15 @@ const FUNCTIONS: &[Function] = &[
         Ok(IsoDate::from_ymd(y, m, d).map_or(Sql::Null, date_text))
     }),
     ("datevalue", 1, 1, |a| Ok(need_date(&a[0])?.map_or(Sql::Null, |d| date_text(d.date_only())))),
+    ("timevalue", 1, 1, |a| Ok(need_date(&a[0])?.map_or(Sql::Null, |d| date_text(crate::compat::time_only(i64::from(d.secs.max(0))))))),
+    ("timeserial", 3, 3, |a| {
+        let part = |v: &Sql| number_of(v).filter(|x| x.abs() < 1e6).map(|x| x.round_ties_even() as i64);
+        let (Some(h), Some(m), Some(s)) = (part(&a[0]), part(&a[1]), part(&a[2])) else { return Ok(Sql::Null) };
+        let secs = h * 3600 + m * 60 + s;
+        Ok(from_seconds(IsoDate::ymd(1899, 12, 30).to_days() * 86_400 + secs, true).map_or(Sql::Null, date_text))
+    }),
     ("cdate", 1, 1, |a| Ok(need_date(&a[0])?.map_or(Sql::Null, date_text))),
-    ("isdate", 1, 1, |a| Ok(Sql::Integer(i64::from(date_of(&a[0]).is_some())))),
+    ("isdate", 1, 1, |a| Ok(Sql::Integer(-i64::from(date_of(&a[0]).is_some())))),
     ("weekday", 1, 2, |a| {
         let first = first_day(a, 1)?;
         Ok(need_date(&a[0])?.map_or(Sql::Null, |d| Sql::Integer(weekday(&d, first) + 1)))
@@ -350,10 +390,11 @@ const FUNCTIONS: &[Function] = &[
     ("cos", 1, 1, |a| math(&a[0], f64::cos)),
     ("tan", 1, 1, |a| math(&a[0], f64::tan)),
     ("atn", 1, 1, |a| math(&a[0], f64::atan)),
-    ("cbool", 1, 1, |a| Ok(number_of(&a[0]).map_or(Sql::Null, |x| Sql::Integer(i64::from(x != 0.0))))),
+    ("cbool", 1, 1, |a| Ok(number_of(&a[0]).map_or(Sql::Null, |x| Sql::Integer(-i64::from(x != 0.0))))),
     ("ccur", 1, 1, |a| Ok(number_of(&a[0]).map_or(Sql::Null, |x| real((x * 1e4).round_ties_even() / 1e4)))),
     ("csng", 1, 1, |a| Ok(number_of(&a[0]).map_or(Sql::Null, real))),
     ("cvar", 1, 1, |a| Ok(a[0].clone())),
+    ("partition", 4, 4, partition),
     ("choose", 2, 100, |a| {
         let at = number_of(&a[0]).filter(|n| *n >= 1.0).map(|n| n as usize);
         Ok(at.and_then(|i| a.get(i)).cloned().unwrap_or(Sql::Null))

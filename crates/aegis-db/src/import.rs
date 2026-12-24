@@ -128,7 +128,7 @@ pub(crate) fn assemble(wb: &Workbook, mut sources: Vec<Source>, links: Vec<Link>
 }
 
 pub(crate) fn column(name: &str, ty: StrongType) -> DbColumnDef {
-    DbColumnDef { name: name.to_string(), ty, not_null: false, unique: false, default_value: String::new() }
+    DbColumnDef { name: name.to_string(), ty, not_null: false, unique: false, default_value: String::new(), auto_number: false }
 }
 
 pub(crate) fn text_input(s: &str) -> String {
@@ -219,6 +219,13 @@ fn access_type(t: jetdb::ColumnType) -> StrongType {
 /// table, not in the flags of the column.
 fn column_rules(columns: &mut [DbColumnDef], entry: &jetdb::CatalogEntry, text: jetdb::TextEncoding, notes: &mut Vec<String>) -> Result<(), String> {
     let properties = jetdb::entry_properties(entry, text).map_err(|e| e.to_string())?;
+    for p in properties.maps.iter().filter(|m| m.map_type == jetdb::prop::PropMapType::Default).flat_map(|m| &m.properties) {
+        if let ("ValidationRule", jetdb::Value::Text(t)) = (p.name.as_str(), &p.value) {
+            if !t.trim().is_empty() {
+                notes.push(format!("{}: the validation rule of the table ({}) was not imported", entry.name, t.trim()));
+            }
+        }
+    }
     for map in properties.maps.iter().filter(|m| m.map_type == jetdb::prop::PropMapType::Column) {
         let Some(column) = columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&map.name)) else { continue };
         for p in &map.properties {
@@ -282,6 +289,9 @@ fn read_access(wb: &Workbook, path: &Path, password: Option<&str>) -> Result<Imp
         let mut columns: Vec<DbColumnDef> = keep.iter().map(|&i| column(&def.columns[i].name, access_type(def.columns[i].col_type))).collect();
         if let Err(e) = column_rules(&mut columns, entry, reader.text_encoding(), &mut out.notes) {
             out.notes.push(format!("{}: which columns are required could not be read ({e}), so they accept empty values", entry.name));
+        }
+        for (column, &i) in columns.iter_mut().zip(&keep) {
+            column.auto_number = def.columns[i].is_auto_number() && column.ty == StrongType::Int64;
         }
         let name_of = |num: u16| def.columns.iter().find(|c| c.col_num == num).map(|c| c.name.clone());
         let mut primary_key = Vec::new();

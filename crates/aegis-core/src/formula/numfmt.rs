@@ -827,7 +827,7 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
     };
     let conditional = secs[..n].iter().any(|s| s.cond.is_some());
     let (k, minus) = if conditional {
-        match secs[..n].iter().position(|s| s.cond.as_ref().is_none_or(&holds)) {
+        match secs[..n].iter().position(|s| s.cond.as_ref().is_none_or(holds)) {
             // `[<0]` sections write their own sign
             Some(k) => (k, x < 0.0 && !secs[k].cond.as_ref().is_some_and(|(op, c)| op.starts_with('<') && *c <= 0.0)),
             None => return "#".repeat(8),

@@ -56,8 +56,8 @@ fn unregister_keeps_rows_and_queries_and_protects_incoming_keys() {
 #[test]
 fn access_concat_obeys_precedence_and_null_rules() {
     let wb = book();
-    assert_eq!(query(&wb, "SELECT 1+2 & '원' AS price, 'A' & 1+2 label, '가' & NULL & '나', IsNull(NULL & NULL)"), [["3원", "A3", "가나", "1"]]);
-    assert_eq!(query(&wb, "SELECT UCase('école'), LCase('ÄBC'), IsNull(UCase(NULL))"), [["ÉCOLE", "äbc", "1"]]);
+    assert_eq!(query(&wb, "SELECT 1+2 & '원' AS price, 'A' & 1+2 label, '가' & NULL & '나', IsNull(NULL & NULL)"), [["3원", "A3", "가나", "-1"]]);
+    assert_eq!(query(&wb, "SELECT UCase('école'), LCase('ÄBC'), IsNull(UCase(NULL))"), [["ÉCOLE", "äbc", "-1"]]);
     assert_eq!(query(&wb, "SELECT TOP 1 UCase('a' & (1+2)) & '-' & (3*2) WHERE 'a' & 2 = 'a2'"), [["A3-6"]]);
     assert_eq!(query(&wb, "SELECT CASE WHEN 'a' & 2 = 'a2' THEN 'Y' & 1 ELSE 'Z' END & '!'"), [["Y1!"]]);
     let r = run_query(&wb, "SELECT 'sum=' & :x + 2", &[("x".into(), Value::int(3))]).unwrap();
@@ -73,7 +73,7 @@ fn access_syntax_and_saved_queries() {
         query(&wb, "SELECT Left(Name, 2), Len(Name), Nz(NULL, 'x'), Format(1234567.5, '#,##0.00') FROM Customers WHERE CustomerID = 2"),
         [["푸른", "4", "x", "1,234,567.50"]]
     );
-    assert_eq!(query(&wb, "SELECT StDev(Amount) > 70000, First(OrderID), Last(OrderID) FROM Orders"), [["1", "101", "103"]]);
+    assert_eq!(query(&wb, "SELECT StDev(Amount) > 70000, First(OrderID), Last(OrderID) FROM Orders"), [["-1", "101", "103"]]);
 
     // a saved query may be used inside another
     save_query(&mut wb, SavedQuery { name: "Big".into(), sql: "SELECT TOP 1 * FROM CustomerTotals".into(), description: String::new() }).unwrap();
@@ -94,7 +94,7 @@ fn sums_are_exact_and_dates_compare() {
     for (a, v) in [("A1", "ordered"), ("B1", "price"), ("A2", "2024-01-05"), ("B2", "0.1"), ("A3", "2024-03-09"), ("B3", "0.2")] {
         wb.set_a1("Sheet1", a, v).unwrap();
     }
-    assert_eq!(query(&wb, "SELECT SUM(price) = 0.3, SUM(price) FROM Sheet1"), [["1", "0.3"]]);
+    assert_eq!(query(&wb, "SELECT SUM(price) = 0.3, SUM(price) FROM Sheet1"), [["-1", "0.3"]]);
     assert_eq!(query(&wb, "SELECT price FROM Sheet1 WHERE ordered >= #2/1/2024#"), [["0.2"]]);
     assert_eq!(query(&wb, "SELECT Year(ordered), Month(ordered), Format(ordered, 'yyyy/mm') FROM Sheet1 WHERE price < 0.15"), [["2024", "1", "2024/01"]]);
 }
@@ -371,7 +371,7 @@ fn access_files_are_imported() {
     assert!(check_integrity(&wb, None).ok, "{:?}", check_integrity(&wb, None).violations);
     assert_eq!(
         query(&wb, "SELECT CustomerName, Joined, Active, Credit FROM Customers ORDER BY CustomerID"),
-        [["Hanbit", "2024-01-15", "1", "1000.5"], ["푸른물산", "2023-11-02 13:30", "0", "0.1"]]
+        [["Hanbit", "2024-01-15", "TRUE", "1000.5"], ["푸른물산", "2023-11-02 13:30", "FALSE", "0.1"]]
     );
     assert_eq!(wb.value_a1("Customers", "D2").display(), "TRUE");
 
@@ -439,8 +439,14 @@ fn defining_a_table_on_a_csv_import_keeps_the_first_record() {
     for (c, name) in ["id", "name"].iter().enumerate() {
         wb.sheet_mut(&sheet).unwrap().column_mut(c as u32).name = name.to_string();
     }
-    let column =
-        |name: &str| aegis_db::DbColumnDef { name: name.into(), ty: aegis_core::StrongType::Any, not_null: false, unique: false, default_value: String::new() };
+    let column = |name: &str| aegis_db::DbColumnDef {
+        name: name.into(),
+        ty: aegis_core::StrongType::Any,
+        not_null: false,
+        unique: false,
+        default_value: String::new(),
+        auto_number: false,
+    };
     let def =
         aegis_db::TableDef { sheet: sheet.clone(), columns: vec![column("id"), column("name")], primary_key: vec!["id".into()], foreign_keys: Vec::new() };
     aegis_db::define_table(&mut wb, def).unwrap();
@@ -455,11 +461,11 @@ fn access_operators_and_date_arithmetic() {
     let wb = Workbook::new();
     let one = |sql: &str| query(&wb, sql).remove(0);
     assert_eq!(one("SELECT 7/2, 7\\2, 7 Mod 4, -7 Mod 3, 2^3, -2^2"), ["3.5", "3", "3", "-1", "8", "-4"]);
-    assert_eq!(one("SELECT 7/2*2, 1+6/4, 2*3^2, 17 \\ 5 * 1, 10 - 7 Mod 4, 5 & 7\\2, 1/0 Is Null"), ["7", "2.5", "18", "3", "7", "53", "1"]);
+    assert_eq!(one("SELECT 7/2*2, 1+6/4, 2*3^2, 17 \\ 5 * 1, 10 - 7 Mod 4, 5 & 7\\2, 1/0 Is Null"), ["7", "2.5", "18", "3", "7", "53", "-1"]);
     assert_eq!(one("SELECT CASE WHEN 1 THEN 9 END \\ 2, Mod(9,4), 1 - 2 - 3"), ["4", "1", "-4"]);
     assert_eq!(query(&wb, "SELECT SUM(x) OVER (ORDER BY x)/2 FROM (SELECT 1 AS x UNION ALL SELECT 2)"), [["0.5"], ["1.5"]]);
     // dates: literals, functions, aliases and columns
-    assert_eq!(one("SELECT #2024-03-01# - #2024-02-01#, #2024-03-01# + 30, Date() - 1 < Date()"), ["29", "2024-03-31", "1"]);
+    assert_eq!(one("SELECT #2024-03-01# - #2024-02-01#, #2024-03-01# + 30, Date() - 1 < Date()"), ["29", "2024-03-31", "-1"]);
     assert_eq!(one("SELECT d + 1, e - d FROM (SELECT #2024-02-28# AS d, #2024-03-01# AS e)"), ["2024-02-29", "2"]);
     let mut wb = Workbook::new();
     let sheet = wb.sheets()[0].name.clone();
@@ -499,7 +505,7 @@ fn access_functions() {
         one("SELECT Format('2024-05-01 09:07','yyyy/m/d hh:nn'), Format(#2024-05-01#,'yyyy-q'), Format(0.256,'Percent'), Format(-5,'0;(0)')"),
         ["2024/5/1 09:07", "2024-2", "25.60%", "(5)"]
     );
-    assert_eq!(one("SELECT 'B12' LIKE 'b##', '가1' LIKE '가#', 'zeta' NOT LIKE '[a-c]*', 'xyz' LIKE '[!x]*'"), ["1", "1", "1", "0"]);
+    assert_eq!(one("SELECT 'B12' LIKE 'b##', '가1' LIKE '가#', 'zeta' NOT LIKE '[a-c]*', 'xyz' LIKE '[!x]*'"), ["-1", "-1", "-1", "0"]);
     let bad = run_query(&wb, "SELECT DateDiff('zz',#2024-01-01#,#2024-01-02#)", &[]).unwrap_err();
     assert!(bad.contains("interval"), "{bad}");
     // every function survives odd arguments
@@ -571,4 +577,110 @@ fn top_percent_takes_a_share_of_the_rows() {
     let made = make_table(&wb, "SELECT TOP 50 PERCENT n INTO Half FROM T ORDER BY n", &[]).unwrap();
     assert_eq!(made.new_sheets, ["Half"]);
     assert!(run_query(&wb, "SELECT TOP 101 PERCENT n FROM T", &[]).unwrap_err().contains("100"));
+}
+
+/// A table of people as an Access file gives it: AutoNumber, Yes/No, dates with times.
+fn people() -> Workbook {
+    let mut wb = Workbook::empty();
+    let column = |name: &str, ty| aegis_db::DbColumnDef {
+        name: name.into(),
+        ty,
+        not_null: name == "id",
+        unique: name == "id",
+        default_value: String::new(),
+        auto_number: name == "id",
+    };
+    let (int, text) = (aegis_core::StrongType::Int64, aegis_core::StrongType::String);
+    let columns = vec![
+        column("id", int),
+        column("dept", text),
+        column("재직", aegis_core::StrongType::Bool),
+        column("pay", int),
+        column("joined", aegis_core::StrongType::IsoDate),
+    ];
+    define_table(&mut wb, TableDef { sheet: "people".into(), columns, primary_key: vec!["id".into()], foreign_keys: Vec::new() }).unwrap();
+    for (r, row) in ["1|D1|TRUE|100|2026-03-02 13:45:10", "2|D2|TRUE|200|2026-03-03 09:00", "3|D1|FALSE|300|2026-04-01", "7|D2|TRUE|50|"].iter().enumerate() {
+        for (c, t) in row.split('|').enumerate().filter(|(_, t)| !t.is_empty()) {
+            wb.set("people", CellCoord::new(r as u64 + 1, c as u32), t).unwrap();
+        }
+    }
+    wb.recalc();
+    wb
+}
+
+/// The answers were compared with the Access engine itself.
+#[test]
+fn yes_is_minus_one_and_double_quotes_are_text() {
+    let wb = people();
+    let one = |sql: &str| query(&wb, sql).remove(0);
+    assert_eq!(one(r#"SELECT IIf([재직],"재직","퇴사"), 재직, 재직 & "", 재직+1, CBool(3)+0 FROM people WHERE id=1"#), ["재직", "TRUE", "-1", "0", "-1"]);
+    assert_eq!(one("SELECT SUM(재직), SUM(pay>100), COUNT(*) FROM people"), ["-3", "-2", "4"]);
+    for (condition, n) in
+        [("재직", "3"), ("재직=True", "3"), ("재직=-1", "3"), ("재직=1", "0"), ("NOT 재직", "1"), ("(pay>100)=재직", "1"), ("(pay>100)=True", "2")]
+    {
+        assert_eq!(one(&format!("SELECT COUNT(*) FROM people WHERE {condition}")), [n], "{condition}");
+    }
+    assert_eq!(query(&wb, "SELECT id FROM people ORDER BY 재직, id"), [["1"], ["2"], ["7"], ["3"]]);
+    assert_eq!(run_query(&wb, "TRANSFORM COUNT(id) SELECT dept FROM people GROUP BY dept PIVOT 재직", &[]).unwrap().columns, ["dept", "-1", "0"]);
+}
+
+#[test]
+fn domain_functions_quantifiers_partition_and_times() {
+    let wb = people();
+    let one = |sql: &str| query(&wb, sql).remove(0);
+    // the condition is put together for each record, from a column the other table has too
+    assert_eq!(
+        query(&wb, r#"SELECT dept, DSum("pay","people","dept='" & [dept] & "'") FROM people GROUP BY dept ORDER BY dept"#),
+        [["D1", "400"], ["D2", "250"]]
+    );
+    assert_eq!(
+        one(
+            r#"SELECT DLookup("dept","people","id=2"), DLookup("dept","people","id=99"), DCount("*","people","joined>=#2026-03-03#"), DCount("joined","people"), DMax("pay*2","[people]")"#
+        ),
+        ["D2", "", "2", "3", "600"]
+    );
+    assert_eq!(one("SELECT COUNT(*) FROM people WHERE pay > ALL (SELECT pay FROM people WHERE dept='D2')"), ["1"]);
+    assert_eq!(one("SELECT COUNT(*) FROM people WHERE pay*2 < ANY (SELECT pay FROM people)"), ["2"]);
+    assert_eq!(one("SELECT COUNT(*) FROM people WHERE pay > ALL (SELECT pay FROM people WHERE id>99)"), ["4"]);
+    assert_eq!(one("SELECT COUNT(*) FROM people a WHERE pay >= ALL (SELECT pay FROM people b WHERE b.dept=a.dept)"), ["2"]);
+    assert_eq!(
+        one("SELECT Partition(1,1,60,20), Partition(0,1,60,20), Partition(61,1,60,20), Partition(1005,100,1010,20), Partition(7,0,99,5)"),
+        [" 1:20", "  : 0", "61:  ", "1000:1010", "  5:  9"]
+    );
+    assert_eq!(
+        one("SELECT Hour(#13:45:10#), Minute(#1:45 PM#), Second('13:45:10'), joined + #1:00:00#, Int(joined) FROM people"),
+        ["13", "45", "10", "2026-03-02 14:45:10", "2026-03-02"]
+    );
+    assert_eq!(one("SELECT COUNT(*) FROM people WHERE joined - Int(joined) > #13:00:00#"), ["1"]);
+    assert!(run_query(&wb, r#"SELECT DLookup("x","nowhere")"#, &[]).unwrap_err().contains("nowhere"));
+    // the sheets a D function reads count as read by the query
+    assert_eq!(aegis_db::referenced_sheets(&wb, r#"SELECT DCount("*","people")"#).unwrap(), ["people"]);
+
+    let mut secret = people();
+    secret.sheet_mut("people").unwrap().column_mut(3).encrypted = true;
+    let e = run_query(&secret, r#"SELECT DCount("*","people","pay>100")"#, &[]).unwrap_err();
+    assert!(e.contains("encrypted column"), "{e}");
+}
+
+#[test]
+fn auto_numbers_go_on_from_the_largest() {
+    let wb = people();
+    aegis_db::save_schema(&mut wb.clone(), &load_schema(&wb));
+    assert!(load_schema(&wb).tables[0].columns[0].auto_number);
+    let plan = aegis_db::plan_write(&wb, "INSERT INTO people (dept, pay) SELECT dept, pay FROM people WHERE dept='D1'", &[]).unwrap();
+    let text = |a1: &str| plan.overlay[&("people".to_string(), CellCoord::from_a1(a1).unwrap())].raw_input.clone();
+    assert_eq!((text("A6"), text("A7"), text("D7")), ("8".into(), "9".into(), "300".into()));
+    // two drafts waiting together do not take the same row or number, nor does it matter that one is refused
+    let mut two = people();
+    let names: Vec<String> =
+        [1, 2, 3].map(|n| stage_sql_write(&mut two, &format!("INSERT INTO people (dept, pay) VALUES ('N{n}', {n})"), "t").unwrap().branch_name).to_vec();
+    two.approve_branch(&names[2], "r", false).unwrap();
+    two.history.reject_branch(&names[1], "r", "no").unwrap();
+    two.approve_branch(&names[0], "r", false).unwrap();
+    two.recalc();
+    assert_eq!(query(&two, "SELECT id, dept FROM people WHERE id > 7 ORDER BY id"), [["8", "N1"], ["10", "N3"]]);
+    assert_eq!(query(&two, "SELECT COUNT(*) FROM people"), [["6"]]);
+    assert!(check_integrity(&two, None).ok);
+    let given = aegis_db::plan_write(&wb, "INSERT INTO people (id, pay) VALUES (20, 1), (NULL, 2)", &[]).unwrap();
+    assert_eq!(given.overlay[&("people".to_string(), CellCoord::from_a1("A7").unwrap())].raw_input, "21");
 }

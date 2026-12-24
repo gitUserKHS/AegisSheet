@@ -123,7 +123,8 @@ fn an_aegis_file_saved_unlocked_holds_no_results_of_encrypted_columns() {
         let bytes = aegis::to_bytes(&wb, &ks, v).unwrap();
         let text = text_of(&bytes);
         // `777` is in the text of a formula
-        assert!(!text.contains("Kim") && !text.contains("7771") && !text.contains("7772"), "{text}");
+        // as words: the ciphertext is random hexadecimal and may hold the same digits
+        assert!(!text.split(|c: char| !c.is_alphanumeric()).any(|w| ["Kim", "7771", "7772"].contains(&w)), "{text}");
         assert!(text.contains("name-title"), "other results are saved");
         let mut keys = KeyStore::new();
         let (mut back, _) = aegis::load_bytes(&bytes, &mut keys).unwrap();
