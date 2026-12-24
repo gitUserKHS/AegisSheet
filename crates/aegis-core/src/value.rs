@@ -586,6 +586,10 @@ fn split_number_unit(s: &str) -> Option<(&str, Option<Unit>)> {
     if rest.is_empty() {
         return Some((&s[..i], None));
     }
+    // "13/1" is a day or a fraction, not 13 of some unit
+    if rest.strip_prefix('/').is_some_and(|d| d.trim().bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
     let u = Unit::parse(rest)?;
     if u.is_empty() {
         return None;

@@ -1219,7 +1219,7 @@ impl<'a> Ctx<'a> {
             Some(p) => Some(self.s.data.index_of(p)?),
             None => None,
         };
-        TimeIndex::new(&self.s.data, panel, time).map(Some)
+        TimeIndex::new(&self.s.data, panel, time, self.s.delta).map(Some)
     }
 
     /// The observations a command applies to: the current `by` group, `in` and `if`.

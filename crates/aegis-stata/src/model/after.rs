@@ -136,6 +136,9 @@ pub fn newey(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     if lags >= n {
         return Err("lag() must be smaller than the number of observations".into());
     }
+    if lags > 0 {
+        note_gaps(ctx, time.gaps(d.rows.iter().copied()));
+    }
     let refs: Vec<&[f64]> = d.x.iter().map(Vec::as_slice).collect();
     let q = qr(&refs);
     let b = q.coefficients(&d.y);

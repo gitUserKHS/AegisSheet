@@ -9,6 +9,7 @@ pub mod import;
 pub mod query;
 pub mod report;
 pub mod schema;
+mod secret;
 pub mod sqlite_file;
 pub mod write;
 

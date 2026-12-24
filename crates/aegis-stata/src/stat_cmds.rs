@@ -938,25 +938,7 @@ pub fn dfuller(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     let name = c.body.trim();
     // time-series operators are allowed: dfuller D.y
     ctx.compile(name)?;
-    let mut rows = ctx.selection(c)?;
-    if let Some(time) = &ctx.s.time {
-        let t = ctx.s.data.index_of(time)?;
-        rows.sort_by(|&a, &b| ctx.s.data.vars[t].data.compare(a, b));
-        if let Some(panel) = &ctx.s.panel {
-            let p = ctx.s.data.index_of(panel)?;
-            if rows.iter().any(|&i| ctx.s.data.vars[p].data.compare(rows[0], i).is_ne()) {
-                return Err("dfuller works on one time series: restrict with if to one panel".into());
-            }
-        }
-    }
-    let values = crate::data_cmds::evaluate_rows(ctx, name, &rows)?;
-    let mut y = Vec::with_capacity(values.len());
-    for v in values {
-        let x = v.num()?;
-        if !x.is_nan() {
-            y.push(x);
-        }
-    }
+    let series = crate::model::series_in_time(ctx, c, name, "dfuller")?;
     let lags: usize = c.option("lags", 3).map_or(Ok(0), |s| s.parse().map_err(|_| "lags() needs a number"))?;
     let trend = if c.has("trend", 5) {
         TrendSpec::ConstantTrend
@@ -965,7 +947,8 @@ pub fn dfuller(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     } else {
         TrendSpec::Constant
     };
-    let r = adf_test(&y, Some(lags), trend)?;
+    let r = adf_test(&series.y, Some(lags), trend)?;
+    crate::model::note_gaps(ctx, series.gaps);
     let title = if lags == 0 { "Dickey-Fuller test for unit root" } else { "Augmented Dickey-Fuller test for unit root" };
     ctx.print(&format!(
         "\n{title}        Number of obs = {}\nVariable: {name}                            Lags = {lags}\n\n               Test      -------- Critical value --------\n          statistic         1%         5%        10%\n  Z(t)    {}  {}  {}  {}\n\nMacKinnon approximate p-value for Z(t) = {}",

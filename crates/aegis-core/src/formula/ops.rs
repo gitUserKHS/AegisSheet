@@ -37,6 +37,7 @@ fn decimal_operand(v: &Value) -> Option<Decimal128> {
 /// Text that looks like a number takes part in arithmetic like in Excel ("3" + 1 = 4).
 pub fn coerce_numeric_text(v: &Value) -> Value {
     if let Value::Text(s) = v {
+        let s = &crate::date::half_width(s);
         let p = crate::value::parse_input(s);
         if p.is_numeric() {
             return p;
@@ -54,7 +55,7 @@ pub fn coerce_numeric_text(v: &Value) -> Value {
 fn operand(v: &Value) -> Value {
     let n = coerce_numeric_text(v);
     match &n {
-        Value::Text(s) if s.contains(|c: char| c.is_ascii_digit()) => super::functions::text_date(s).unwrap_or(n),
+        Value::Text(s) if s.contains(|c: char| c.is_ascii_digit() || matches!(c, '０'..='９')) => super::functions::text_date(s).unwrap_or(n),
         _ => n,
     }
 }

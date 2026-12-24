@@ -64,6 +64,8 @@ pub struct Session {
     pub(crate) eststo: Vec<String>,
     pub(crate) panel: Option<String>,
     pub(crate) time: Option<String>,
+    /// periods between observations, from `tsset, delta()`
+    pub(crate) delta: i64,
     pub(crate) preserved: Option<(Dataset, Option<data_cmds::Source>)>,
     pub(crate) rng: Rng,
     /// names handed out by `tempvar`
@@ -92,6 +94,7 @@ impl Default for Session {
             eststo: Vec::new(),
             panel: None,
             time: None,
+            delta: 1,
             preserved: None,
             rng: Rng::new(0),
             temporary: 0,

@@ -151,6 +151,8 @@ pub struct TidyResult {
     pub mismatched_columns: Vec<u32>,
     /// columns with numbers that are neither in the table nor totals across (their names)
     pub left_out_columns: Vec<String>,
+    /// totals and averages across the periods, left out because every period would repeat them
+    pub derived_columns: Vec<String>,
     pub recipe: TidyRecipe,
 }
 
@@ -223,7 +225,15 @@ const MONTHS: [&str; 23] = [
     "DECEMBER",
 ];
 
-/// Column headers naming a period: `2026-01`, `2026-01-31`, `Q1`, `2026-Q1`, `2026Q1`, `M1`,
+/// The year a header names: `2026`, `2026년`, `매출_2026`.
+fn year_of_header(header: &str) -> Option<i32> {
+    let last = header.rsplit('_').next()?.trim();
+    let digits = last.strip_suffix("년도").or_else(|| last.strip_suffix('년')).unwrap_or(last).trim_end();
+    let year: i32 = digits.parse().ok().filter(|_| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))?;
+    (1900..=2100).contains(&year).then_some(year)
+}
+
+/// Column headers naming a period: `2026`, `2026년`, `2026-01`, `2026-01-31`, `Q1`, `2026-Q1`, `2026Q1`, `M1`,
 /// `Jan`, `1월`, `2026년 1월`, `1분기`, and flattened `상위_하위` headers ending in one.
 pub fn is_period_header(header: &str) -> bool {
     let sv = header.trim();
@@ -234,6 +244,9 @@ pub fn is_period_header(header: &str) -> bool {
         if us + 1 < sv.len() && is_period_header(&sv[us + 1..]) {
             return true;
         }
+    }
+    if year_of_header(sv).is_some() {
+        return true;
     }
     let b = sv.as_bytes();
     let d = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -278,9 +291,16 @@ pub fn is_period_header(header: &str) -> bool {
     b.len() == 7 && (b'1'..=b'4').contains(&b[0]) && &sv[1..] == "분기"
 }
 
-/// A total column of a wide table: `합계`, `Total`, and flattened `매출_합계`.
+/// A column worked out from the periods beside it: `합계`, `Total`, `누계`, `평균`, and flattened
+/// `매출_합계`. Kept, it would be repeated for every period.
 fn is_total_header(name: &str) -> bool {
-    contains_subtotal_keyword(name) || name.rsplit('_').next().is_some_and(contains_subtotal_keyword)
+    let derived = |part: &str| {
+        let low = part.trim().to_ascii_lowercase();
+        contains_subtotal_keyword(&low)
+            || ["누계", "누적", "평균"].iter().any(|k| low.ends_with(k))
+            || matches!(low.as_str(), "계" | "average" | "avg" | "avg." | "mean" | "ytd" | "cumulative")
+    };
+    derived(name) || name.rsplit('_').next().is_some_and(derived)
 }
 
 fn contains_subtotal_keyword(text: &str) -> bool {
@@ -360,7 +380,21 @@ impl<'a> Report<'a> {
         (0..self.ncols).map(|c| self.text(r, c).trim().to_string()).filter(|t| !t.is_empty()).collect::<BTreeSet<_>>().len()
     }
 
+    /// Years under a first column without a title of its own: the lower row of a two-row header.
+    fn names_years(&self, r: u64) -> bool {
+        let years: Vec<Option<i32>> =
+            (0..self.ncols).filter(|&c| self.sh.value(CellCoord::new(r, c)).is_numeric()).map(|c| year_of_header(&self.text(r, c))).collect();
+        self.sh.value(CellCoord::new(r, 0)).is_empty()
+            && years.iter().all(Option::is_some)
+            && years.windows(2).any(|w| matches!(w, [Some(a), Some(b)] if (a - b).abs() == 1))
+            && r + 1 < self.nrows
+            && !self.sh.value(CellCoord::new(r + 1, 0)).is_empty()
+    }
+
     fn looks_like_data(&self, r: u64) -> bool {
+        if r > 0 && self.names_years(r) {
+            return false;
+        }
         let (mut num, mut non_empty, mut periods) = (0, 0, 0);
         for c in 0..self.ncols {
             let (v, _) = self.cell(r, c);
@@ -503,11 +537,13 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
         recipe.column_names.push(name);
     }
 
-    // 4. three or more period columns side by side -> unpivot every period column (each group of a
-    // two-row header has its own run of them)
+    // 4. three or more period columns side by side, or two following years -> unpivot every period
+    // column (each group of a two-row header has its own run of them)
     let runs = is_period.split(|p| !p).map(<[bool]>::len).max().unwrap_or(0);
+    let years: Vec<Option<i32>> = recipe.column_names.iter().map(|n| year_of_header(n)).collect();
+    let two_years = years.windows(2).any(|w| matches!(w, [Some(a), Some(b)] if (a - b).abs() == 1));
     let first_period = is_period.iter().position(|p| *p).unwrap_or(0) as u32;
-    if runs >= 3 {
+    if runs >= 3 || two_years {
         out.wide_periods = true;
         recipe.unpivot = true;
         for c in 0..ncols {
@@ -801,6 +837,8 @@ impl Workbook {
                 res.left_out_columns.push(title(c));
             }
         }
+        let kept = |c: &u32| recipe.id_cols.contains(c) || (recipe.unpivot && recipe.value_cols.contains(c));
+        res.derived_columns = ana.excluded_total_cols.iter().filter(|c| !kept(c)).map(|&c| title(c)).collect();
         if overflow || !res.left_out_columns.is_empty() {
             res.totals_match_exact = false;
         }
@@ -867,6 +905,9 @@ impl Workbook {
         if !res.left_out_columns.is_empty() {
             lines.push(("Columns Left Out", Value::text(res.left_out_columns.join(", ")), "Not in the tidy table: check the recipe".into()));
         }
+        if !res.derived_columns.is_empty() {
+            lines.push(("Derived Columns Skipped", Value::text(res.derived_columns.join(", ")), "Totals/averages across the periods".into()));
+        }
         lines.push(("Tidy Recipe JSON", Value::text(recipe.to_json()), "Reusable for next month's report".into()));
         for (r, (k, v, note)) in lines.into_iter().enumerate() {
             put(dsh, r as u64, 0, Value::text(k));
@@ -913,10 +954,13 @@ mod tests {
             "2026년 3월",
             "2분기",
             "매출_2026-01",
+            "2024",
+            "2024년",
+            "매출_2025년도",
         ] {
             assert!(is_period_header(h), "{h}");
         }
-        for h in ["2026-13", "Q5", "M13", "13월", "5분기", "Region", "Total", ""] {
+        for h in ["2026-13", "Q5", "M13", "13월", "5분기", "Region", "Total", "", "1234", "2024명", "02024", "20245"] {
             assert!(!is_period_header(h), "{h}");
         }
     }
@@ -1010,6 +1054,33 @@ mod tests {
             assert!(!res.totals_match_exact);
             assert_eq!(res.left_out_columns, ["비용_1월", "비용_2월", "비용_3월"]);
         }
+    }
+
+    #[test]
+    fn years_are_periods_and_averages_are_left_out() {
+        let sheet = |rows: &[&str]| {
+            let mut wb = Workbook::new();
+            for (r, row) in rows.iter().enumerate() {
+                for (c, t) in row.split('|').enumerate().filter(|(_, t)| !t.is_empty()) {
+                    wb.set("Sheet1", CellCoord::new(r as u64, c as u32), t).unwrap();
+                }
+            }
+            wb.recalc();
+            let ana = analyze(&wb, "Sheet1").unwrap();
+            let res = wb.tidy_auto("Sheet1").unwrap();
+            assert!(res.totals_match_exact, "{rows:?}");
+            assert_eq!(res.derived_columns.len(), ana.excluded_total_cols.len());
+            (ana.recipe.value_cols.clone(), ana.excluded_total_cols.clone(), res.tidy_rows_written, res.tidy_grand_total.to_string())
+        };
+        assert_eq!(sheet(&["구분|2024|2025", "매출|100|120", "원가|70|90"]), (vec![1, 2], vec![], 4, "380".into()));
+        assert_eq!(sheet(&["구분|2024년|2025년|누계|평균", "매출|100|120|220|110", "원가|70|90|160|80"]), (vec![1, 2], vec![3, 4], 4, "380".into()));
+        let two = sheet(&["구분|매출|||비용||", "|2023|2024|2025|2023|2024|2025", "1팀|1|2|3|4|5|6", "2팀|1|1|1|1|1|1"]);
+        assert_eq!(two, (vec![1, 2, 3, 4, 5, 6], vec![], 12, "27".into()));
+        // a column after the periods that is not worked out from them stays, and so does one before
+        assert_eq!(sheet(&["팀|평균|1월|2월|3월|평균단가", "가|9|1|2|3|7", "나|9|1|2|3|7"]), (vec![2, 3, 4], vec![], 6, "12".into()));
+        // figures that happen to be years are data
+        let (cols, _, rows, _) = sheet(&["팀|입사|퇴사", "가|2019|2020", "나|2021|2022"]);
+        assert_eq!((cols, rows), (vec![], 2));
     }
 
     #[test]

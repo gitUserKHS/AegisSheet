@@ -667,7 +667,7 @@ pub struct TimeIndex {
 }
 
 impl TimeIndex {
-    pub fn new(data: &Dataset, panel: Option<usize>, time: usize) -> Result<TimeIndex, String> {
+    pub fn new(data: &Dataset, panel: Option<usize>, time: usize, delta: i64) -> Result<TimeIndex, String> {
         let t = data.vars[time].numbers()?;
         let panel_key = |i: usize| -> u64 {
             match panel.map(|p| &data.vars[p].data) {
@@ -680,6 +680,7 @@ impl TimeIndex {
             }
         };
         let mut map = HashMap::new();
+        let mut first: HashMap<u64, i64> = HashMap::new();
         let mut keys = Vec::with_capacity(data.n);
         for i in 0..data.n {
             if t[i].is_nan() {
@@ -690,12 +691,28 @@ impl TimeIndex {
                 return Err("the time variable must hold whole numbers".into());
             }
             let key = (panel_key(i), t[i] as i64);
+            if key.1.wrapping_sub(*first.entry(key.0).or_insert(key.1)) % delta != 0 {
+                return Err(format!("time values with periods less than delta() found: {delta} apart is what delta() asks for"));
+            }
             if map.insert(key, i).is_some() {
                 return Err("repeated time values within panel".into());
             }
             keys.push(Some(key));
         }
-        Ok(TimeIndex { map, keys, delta: 1 })
+        Ok(TimeIndex { map, keys, delta })
+    }
+
+    /// Stretches of time without one of these observations between two of them.
+    pub fn gaps(&self, rows: impl IntoIterator<Item = usize>) -> usize {
+        let mut keys: Vec<(u64, i64)> = rows.into_iter().filter_map(|r| self.keys.get(r).copied().flatten()).collect();
+        keys.sort_unstable();
+        keys.windows(2).filter(|w| w[0].0 == w[1].0 && w[1].1 - w[0].1 > self.delta).count()
+    }
+
+    /// First and last time of the data.
+    pub fn span(&self) -> Option<(i64, i64)> {
+        let times = || self.map.keys().map(|k| k.1);
+        Some((times().min()?, times().max()?))
     }
 
     pub fn lag(&self, row: usize, k: i64) -> Option<usize> {

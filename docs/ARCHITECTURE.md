@@ -196,6 +196,7 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - **현지 시각**: `NOW()`·`TODAY()`와 스크립트의 현재 시각은 `date::local_now()`(운영체제의 시간대)를 씁니다. 감사 기록의 시각은 계속 UTC입니다.
 - **CSV 숫자 열**: 소수 9자리 이하는 Decimal, 더 길거나 지수(`-7.2e-05`)가 있으면 유효숫자 17자리까지 배정밀도로 읽습니다. `12E3`처럼 소수점도 부호도 없는 지수 모양은 품목 코드일 수 있어 글자로 둡니다.
 - **Excel 대조표**: `crates/aegis-core/tests/data/excel_answers.txt`는 Excel 2016이 계산한 수식 약 600개의 답이고 `answers_of_excel_itself`가 비교합니다.
+- **xlsx의 환율표** (`aegis-io/src/xlsx_fx.rs`): Excel에는 환율표가 없으므로 사용자 지정 XML 파트 `customXml/item1.xml`(이름공간 `urn:aegissheet:exchange-rates:1`)에 씁니다. 표가 없는 파일에 `CONVERT_FX`의 저장된 결과가 있으면 그 결과로 환율을 되살리고 가져오기 경고에 적습니다.
 - **xlsx 머리글 행**: 열 이름이 있는 시트는 첫 행에 머리글을 넣고 숨은 이름 `_AegisSchemaHeader`로 표시합니다. 다시 가져오면 머리글이 열 이름으로 돌아갑니다.
 - **피벗 테이블**: 원본 범위·그룹 열·값 열·집계(합계·개수·평균)를 시트에 저장하는 라이브 피벗입니다. **데이터 → 피벗 테이블 모두 새로 고침**으로 다시 계산하고, xlsx에는 피벗 정의와 캐시를 써서 Excel에서도 새로 고칠 수 있습니다.
 - **설정·복구 파일**: `%LOCALAPPDATA%\AegisSheet`에 `settings.txt`(테마·확대·검사기 패널과 너비·KPI 바), `recent.txt`, `recovery\`(5분마다 자동 저장, 정상 저장·종료 시 삭제)를 둡니다. 복구 사본도 `.aegis`라 암호화된 열은 암호문 그대로입니다.

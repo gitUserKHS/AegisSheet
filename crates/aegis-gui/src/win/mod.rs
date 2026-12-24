@@ -1760,8 +1760,10 @@ impl App {
                 return true;
             }
             ID_TIDY => v.tidy().map(|res| {
+                let derived =
+                    if res.derived_columns.is_empty() { String::new() } else { format!(". 옮기지 않은 계산 열: {}", res.derived_columns.join(", ")) };
                 self.status = format!(
-                    "{} ({}행)과 {}을(를) 만들었습니다. 합계 {}{}",
+                    "{} ({}행)과 {}을(를) 만들었습니다. 합계 {}{}{derived}",
                     res.tidy_sheet,
                     res.tidy_rows_written,
                     res.digest_sheet,

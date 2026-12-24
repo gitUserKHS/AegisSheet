@@ -332,6 +332,9 @@ pub fn tidy(o: &Opts) -> Result<String, Fail> {
             None => String::new(),
         }
     );
+    if !res.derived_columns.is_empty() {
+        let _ = writeln!(out, "columns worked out from the periods, not repeated in the table: {}", res.derived_columns.join(", "));
+    }
     let version = load_version(path);
     let target = save_back(&wb, &ks, path, version, o)?;
     let _ = writeln!(out, "saved {target}");

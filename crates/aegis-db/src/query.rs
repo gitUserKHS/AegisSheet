@@ -4,6 +4,7 @@
 use crate::compat::{self, Kind};
 use crate::engine::{self, Engine, QueryResult};
 use crate::schema::{load_schema, DbSchema};
+use crate::secret::Secrets;
 use aegis_core::changes::ChangeSet;
 use aegis_core::present::{Area, CellStyle};
 use aegis_core::sql::{SqlColumn, SqlResult};
@@ -33,37 +34,6 @@ pub fn referenced_sheets(wb: &Workbook, sql_or_name: &str) -> Result<Vec<String>
         }
     }
     Ok(sheets)
-}
-
-/// Encrypted values read as a fixed mask. Filtering, grouping or sorting by one is refused.
-fn refuse_encrypted_predicates(wb: &Workbook, sql: &str) -> Result<(), String> {
-    let tokens = compat::tokenize(sql)?;
-    let mut secret = Vec::new();
-    let results = wb.secret_results();
-    for sheet in wb.sheets() {
-        if tokens.iter().filter_map(compat::Token::name).any(|n| n.eq_ignore_ascii_case(&sheet.name)) {
-            for c in engine::table_layout(sheet, None, &results).columns.iter().filter(|c| c.encrypted) {
-                secret.push(c.name.clone());
-                secret.extend(sheet.column(c.col).map(|s| s.name.clone()));
-            }
-        }
-    }
-    let mut filtering = false;
-    for t in &tokens {
-        if t.kind == Kind::Word {
-            match t.text.to_ascii_uppercase().as_str() {
-                "WHERE" | "ON" | "GROUP" | "ORDER" | "HAVING" | "PIVOT" | "USING" => filtering = true,
-                "SELECT" | "FROM" => filtering = false,
-                _ => {}
-            }
-        }
-        if let Some(name) = t.name() {
-            if filtering && secret.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                return Err(format!("Security policy forbids predicates on encrypted column: {name}"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn run_select(db: &Engine, sql: &str, parameters: &[(String, Value)]) -> Result<QueryResult, String> {
@@ -155,7 +125,8 @@ pub fn run_query(wb: &Workbook, sql_or_name: &str, parameters: &[(String, Value)
         "SELECT" if compat::make_table(sql)?.is_some() => return Err("this is a make-table query (SELECT ... INTO): run it with make-table".into()),
         _ => {}
     }
-    refuse_encrypted_predicates(wb, sql)?;
+    let (secrets, texts) = Secrets::collect(wb, &schema, sql)?;
+    texts.iter().try_for_each(|text| secrets.check(text))?;
     let db = engine::load_for(wb, &schema, sql, false)?;
     db.lock(false);
     run_on(&db, sql, parameters)

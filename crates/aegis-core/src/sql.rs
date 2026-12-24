@@ -251,6 +251,8 @@ enum Scalar {
     Col(ColRef, usize),
     Neg(Box<Scalar>),
     Bin(Tk, Box<Scalar>, Box<Scalar>),
+    /// `ROUND(x, [digits])`, `ABS(x)`, `COALESCE(x, ...)`
+    Call(&'static str, Vec<Scalar>),
 }
 
 impl Scalar {
@@ -263,6 +265,7 @@ impl Scalar {
                 a.columns(out);
                 b.columns(out);
             }
+            Scalar::Call(_, args) => args.iter_mut().for_each(|a| a.columns(out)),
         }
     }
 
@@ -294,6 +297,19 @@ impl Scalar {
                     Tk::Plus | Tk::Minus => ops::add_sub(&a, &b, *op == Tk::Minus),
                     _ => ops::mul_div(&a, &b, *op == Tk::Slash),
                 }
+            }
+            Scalar::Call("COALESCE", args) => args.iter().map(|a| a.value(row)).find(|v| !v.is_empty()).unwrap_or(Value::Empty),
+            Scalar::Call(name, args) => {
+                let args: Vec<Value> = args.iter().map(|a| a.value(row)).collect();
+                if args.iter().any(Value::is_empty) {
+                    return Value::Empty;
+                }
+                let x = &args[0];
+                if *name == "ABS" {
+                    return if x.as_f64().is_some_and(|v| v < 0.0) { ops::neg(x) } else { x.clone() };
+                }
+                let digits = args.get(1).map_or(Some(0.0), Value::as_f64).unwrap_or(0.0).clamp(-400.0, 400.0) as i32;
+                crate::formula::functions::round_fn(x, digits, "ROUND").unwrap_or_else(Value::Error)
             }
         }
     }
@@ -597,8 +613,37 @@ impl Parser<'_> {
                 v.map(Scalar::Lit).ok_or_else(|| format!("Invalid number in SQL: {n}"))
             }
             Tk::Str => Ok(Scalar::Lit(Value::text(self.advance().text))),
+            Tk::Ident if self.peek(1).kind == Tk::LParen => match self.peek(0).upper.as_str() {
+                "ROUND" => self.call("ROUND", 1, 2),
+                "ABS" => self.call("ABS", 1, 1),
+                "COALESCE" | "IFNULL" => self.call("COALESCE", 1, 20),
+                _ => Ok(Scalar::Col(self.col_ref()?, 0)),
+            },
             _ => Ok(Scalar::Col(self.col_ref()?, 0)),
         }
+    }
+
+    fn call(&mut self, name: &'static str, least: usize, most: usize) -> PResult<Scalar> {
+        self.advance();
+        self.nest()?;
+        let mut args = Vec::new();
+        loop {
+            self.term()?;
+            self.advance();
+            args.push(self.sum()?);
+            if self.kind() != Tk::Comma {
+                break;
+            }
+        }
+        self.nesting -= 1;
+        if self.kind() != Tk::RParen {
+            return Err(format!("Expected ')' after the arguments of {name}, got '{}'", self.peek(0).text));
+        }
+        if !(least..=most).contains(&args.len()) {
+            return Err(format!("{name} takes {least} to {most} arguments"));
+        }
+        self.advance();
+        Ok(Scalar::Call(name, args))
     }
 
     /// True when the parenthesis here belongs to a calculation: `(a + b) * 2 > 3`, not `(a > 3 OR b < 2)`.
@@ -1273,6 +1318,11 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
 /// first row is a record (the titles of a CSV file are the names of the columns already). A column
 /// without a readable title of its own keeps its name.
 pub fn title_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>)> {
+    find_titles(sh, secret).map(|(row, names, _)| (row, names))
+}
+
+/// `title_row`, and whether the row is surely one. Rows of text over more text may be records.
+fn find_titles(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>, bool)> {
     let cols = table_columns(sh);
     let named = cols.iter().enumerate().any(|(i, c)| !c.encrypted && c.name != col_name(i as u32));
     if cols.iter().all(|c| c.encrypted) || (named && sh.names_are_titles()) {
@@ -1295,10 +1345,14 @@ pub fn title_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>
                 any = true;
             }
             Value::Text(_) | Value::Empty if sure => names.push(cs.name.clone()),
+            _ if sure && !named && sh.year_title(at).is_some() => {
+                names.extend(sh.year_title(at).map(|y| y.to_string()));
+                any = true;
+            }
             _ => return None,
         }
     }
-    any.then_some((row, names))
+    any.then_some((row, names, sure))
 }
 
 struct Table {
@@ -1312,10 +1366,10 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, secret:
     }
     let sh = wb.sheet(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
     let mut cols = table_columns(sh);
-    // names that a first row repeats (a table read from a database) are titles whatever is asked
-    let header = title_row(sh, secret).filter(|(_, names)| headers || cols.iter().zip(names).all(|(c, n)| c.name == *n));
+    // a query may name the columns by their letters; a row that is surely one of titles is no record then either
+    let header = find_titles(sh, secret).filter(|(_, _, sure)| headers || *sure);
     let results = secret.columns(sh);
-    if let Some((_, names)) = &header {
+    if let Some((_, names, _)) = header.as_ref().filter(|_| headers) {
         cols.iter_mut().zip(names).for_each(|(c, n)| c.name = n.clone());
     }
     let alias = if alias.is_empty() { sh.name.clone() } else { alias.to_string() };
@@ -1332,7 +1386,7 @@ fn load_table(wb: &Workbook, name: &str, alias: &str, opts: &SqlOptions, secret:
     row_ids.sort_unstable();
     row_ids.dedup();
     let mut rows = Vec::new();
-    let skip = header.map(|(r, _)| r);
+    let skip = header.map(|h| h.0);
     let titles: Vec<Option<u64>> = (0..cols.len()).map(|c| sh.readable_title(c as u32).map(|(row, _)| row)).collect();
     for r in row_ids.into_iter().take_while(|r| *r < opts.max_scan_rows).filter(|r| Some(*r) != skip) {
         let mut any = false;
@@ -1925,11 +1979,47 @@ mod tests {
         assert_eq!(q("SELECT 수량 AS n FROM 매출 ORDER BY n LIMIT 2"), "1;2");
         assert_eq!(q("SELECT 없는열 FROM 매출"), "Unknown SQL column reference: 없는열");
         assert_eq!(q("SELECT 지역 FROM 매출 WHERE 지역 NOT 3"), "Expected LIKE, IN or BETWEEN after NOT");
-        // letters still work and then the header is a row like any other
-        assert_eq!(q("SELECT A FROM 매출 LIMIT 1"), "지역");
+        // letters still work, and the titles are no record then either
+        assert_eq!(q("SELECT A FROM 매출 LIMIT 1"), "서울");
+        assert_eq!(q("SELECT A, COUNT(*) FROM 매출 GROUP BY A"), "서울,2;부산,1;대구,1");
         // titles are no record, whether the query names a column or not
         assert_eq!(q("SELECT COUNT(*) FROM 매출"), "4");
         assert_eq!(q("SELECT * FROM 매출 LIMIT 1"), "서울,10,3,2026-01-05");
+    }
+
+    #[test]
+    fn years_can_be_titles() {
+        let mut wb = Workbook::new();
+        let mut sheet = |name: &str, rows: &[&str]| {
+            wb.add_sheet(name).unwrap();
+            for (r, line) in rows.iter().enumerate() {
+                for (c, t) in line.split('|').enumerate().filter(|(_, t)| !t.is_empty()) {
+                    wb.set(name, CellCoord::new(r as u64, c as u32), t).unwrap();
+                }
+            }
+        };
+        sheet("손익", &["구분|2024|2025", "매출|100|120", "원가|70|90"]);
+        sheet("역순", &["|2026|2025|2024|비고", "매출|3|2|1|", "원가|2000|2001|7|가"]);
+        // records: years are what these columns hold, or numbers that happen to be in range
+        sheet("근속", &["서울|2019|2020", "부산|2021|2024", "대구|2020|2023"]);
+        sheet("수량", &["서울|2010|1950", "부산|300|400"]);
+        sheet("수량2", &["서울|2010|12", "부산|300|400"]);
+        sheet("한해", &["구분|2024", "매출|100"]);
+        wb.recalc();
+        let q = |s: &str| {
+            execute(&wb, s, &SqlOptions::default()).map(|r| cells(&r).iter().map(|r| r.join(",")).collect::<Vec<_>>().join(";")).unwrap_or_else(|e| e)
+        };
+        assert_eq!(q("SELECT 구분, [2024], `2025` FROM 손익"), "매출,100,120;원가,70,90");
+        assert_eq!(q("SELECT SUM([2025]) - SUM([2024]) FROM 손익"), "40");
+        assert_eq!(q("SELECT COUNT(*) FROM 손익"), "2");
+        assert_eq!(q("SELECT A, SUM(B) FROM 손익 GROUP BY A"), "매출,100;원가,70");
+        assert_eq!(q("SELECT A, [2026], 비고 FROM 역순"), "매출,3,;원가,2000,가");
+        for (s, n) in [("근속", "3"), ("수량", "2"), ("수량2", "2"), ("한해", "2")] {
+            assert_eq!(q(&format!("SELECT COUNT(*) FROM {s}")), n, "{s}");
+        }
+        wb.sheet_mut("한해").unwrap().look.styles.set(CellCoord::new(0, 1), crate::present::CellStyle { bold: true, ..Default::default() });
+        let r = execute(&wb, "SELECT 구분, [2024] FROM 한해", &SqlOptions::default()).unwrap();
+        assert_eq!(cells(&r), [["매출", "100"]]);
     }
 
     #[test]
@@ -1963,6 +2053,11 @@ mod tests {
         assert_eq!(q("SELECT Region, SUM(Qty) AS n FROM Sheet1 WHERE Qty > 0 GROUP BY Region HAVING n*2 > 9 ORDER BY 0-n, Region DESC"), "West,5;East,5");
         assert_eq!(q("SELECT Qty-1, (Qty+1)*2 FROM Sheet1 WHERE (Qty+1)*2 >= 8 AND (Region = 'East' OR Region = 'West')"), "2,8;4,12");
         assert_eq!(q("SELECT Qty/0 FROM Sheet1 LIMIT 1"), "", "a division by zero is NULL");
+        assert_eq!(q("SELECT ROUND(AVG(Price*10)/3, 2), round(SUM(Qty*Price)), ABS(MIN(-Price*4)) FROM Sheet1 WHERE Qty > 0"), "6.22,19,9");
+        assert_eq!(q("SELECT Region, COALESCE(Qty/0, ROUND(-2.5, 0), 1) FROM Sheet1 WHERE ROUND(Price/2, 0) >= 1 AND Region = 'West'"), "West,-3");
+        assert_eq!(q("SELECT Region FROM Sheet1 WHERE Qty > 0 GROUP BY Region HAVING ROUND(AVG(Qty), 0) > 3 ORDER BY ROUND(SUM(Qty)/3, 1)"), "West");
+        assert_eq!(q("SELECT ROUND(Qty, 1, 2) FROM Sheet1"), "ROUND takes 1 to 2 arguments");
+        assert_eq!(q("SELECT ABS(Qty FROM Sheet1"), "Expected ')' after the arguments of ABS, got 'FROM'");
         assert_eq!(q("SELECT Qty*2 AS d, COUNT(*) FROM Sheet1 WHERE Qty > 0 GROUP BY d ORDER BY Qty*2"), "4,1;6,1;10,1");
         assert_eq!(q("SELECT Qty FROM Sheet1 WHERE Qty BETWEEN -3 AND 2+1 OR Qty IN (-5, 5)"), "3;5;2");
         assert_eq!(q("SELECT Region, SUM(Qty)*Price FROM Sheet1 GROUP BY Region"), "Price must be in GROUP BY or inside an aggregate");
@@ -1977,6 +2072,8 @@ mod tests {
         for s in [
             "SELECT Price*1 FROM Sheet1",
             "SELECT SUM(Price+0) FROM Sheet1",
+            "SELECT ROUND(Price, 0) FROM Sheet1",
+            "SELECT ROUND(SUM(Price), 0) FROM Sheet1",
             "SELECT Qty FROM Sheet1 ORDER BY 0-Price",
             "SELECT Qty FROM Sheet1 WHERE -Price < 0",
         ] {
