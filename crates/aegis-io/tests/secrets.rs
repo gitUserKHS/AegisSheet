@@ -1,6 +1,6 @@
 //! What an encrypted column holds must not leave through the results of formulas that read it.
 
-use aegis_core::pivot::{PivotOp, PivotTable};
+use aegis_core::pivot::{PivotMore, PivotOp, PivotOrder, PivotTable};
 use aegis_core::present::{Area, Chart, ChartKind};
 use aegis_core::{CellCoord, Value, Workbook, LOCKED_TEXT};
 use aegis_io::{aegis, csv, xlsx};
@@ -222,6 +222,46 @@ fn exports_hide_the_results_too() {
     ks.lock(&mut wb, "k").unwrap();
     wb.recalc();
     assert_eq!(csv::export(&wb, "Sheet1", true, true).unwrap(), out);
+}
+
+#[test]
+fn a_saved_pivot_names_no_label_of_an_encrypted_column() {
+    if !aegis_security::sys::available() {
+        return;
+    }
+    let mut wb = Workbook::new();
+    for (a, t) in [("A1", "name"), ("B1", "pay"), ("A2", "Kim-1"), ("B2", "1"), ("A3", "Kim-2"), ("B3", "2"), ("A4", "Kim-3"), ("B4", "3")] {
+        wb.set_a1("Sheet1", a, t).unwrap();
+    }
+    let p = PivotTable {
+        name: "P".into(),
+        source_sheet: "Sheet1".into(),
+        source: Area::new(at("A1"), at("B4")),
+        names_as_titles: false,
+        output: Area::cell(at("A1")),
+        group_col: 0,
+        value_col: 1,
+        op: PivotOp::Sum,
+        caption: String::new(),
+        more: PivotMore {
+            hidden: vec![(0, "Kim-1".into())],
+            orders: vec![(0, PivotOrder::Listed(vec!["Kim-3".into(), "Kim-2".into(), "Kim-1".into()]))],
+            ..Default::default()
+        },
+    };
+    wb.create_pivot("Result", p).unwrap();
+    assert!(aegis::to_json(&wb, &KeyStore::new()).unwrap().dump().contains("Kim-1"));
+    // what a person can still see of the result is an ordinary cell
+    for r in 1..=5 {
+        wb.set_a1("Result", &format!("A{r}"), "").unwrap();
+    }
+    let mut ks = KeyStore::new();
+    ks.create_key("k", PASS, MIN_KDF_ITERATIONS).unwrap();
+    ks.encrypt_column_titled(&mut wb, "Sheet1", 0, "k", TitleRow::At(0)).unwrap();
+    let saved = aegis::to_json(&wb, &ks).unwrap().dump();
+    assert!(saved.contains("pivot_tables") || saved.contains("pivots"));
+    let json = saved.split("\"history\"").next().unwrap();
+    assert!(!json.contains("Kim-"), "{json}");
 }
 
 #[test]

@@ -639,6 +639,10 @@ fn split_number_unit(s: &str) -> Option<(&str, Option<Unit>)> {
     if rest.strip_prefix('/').is_some_and(|d| d.trim().bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
+    // `2026/1/1` is no number of a unit `/1/1`
+    if rest.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '/' | '*' | '·')) {
+        return None;
+    }
     let u = Unit::parse(rest)?;
     if u.is_empty() {
         return None;
@@ -816,6 +820,10 @@ mod tests {
         assert_eq!(parse_input("42"), Value::int(42));
         assert_eq!(parse_input("00123"), Value::text("00123"));
         assert_eq!(parse_input("1-2"), Value::text("1-2"));
+        for t in ["2026/1/1", "2026/1/2", "1/1/1", "1/1", "5*1", "7 1"] {
+            assert_eq!(parse_input(t), Value::text(t));
+        }
+        assert!(["5/s", "5 1/s", "5 m/s"].iter().all(|t| parse_input(t).is_numeric()));
         assert_eq!(parse_input("1e5"), Value::text("1e5"));
         assert_eq!(parse_field("-7.2e-05"), Value::num(-7.2e-5));
         assert_eq!(parse_field("007"), Value::text("007"));

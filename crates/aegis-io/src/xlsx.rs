@@ -22,7 +22,7 @@ use crate::xlsx_filter;
 use crate::xlsx_fx;
 use crate::xlsx_style::{self, Defaults, StyleSheet};
 use crate::xlsx_table::{range_names, read_node, read_table, rename_own, OwnNames, Tables};
-use crate::xml::{attr, escape, ooxml_unescape, Event, Reader};
+use crate::xml::{attr, escape, escape_attr, escape_text, from_file_text, to_file_text, Event, Reader};
 use crate::zip::{self, Entry};
 use aegis_core::formula::legacy::with_at;
 use aegis_core::formula::parser::StructRef;
@@ -413,10 +413,34 @@ fn local_names(f: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// A formula as a string of the file. Excel does not open a file with a CR between the parts of a
+/// formula; in a text or a title it stands for itself.
+fn formula_text(f: &str) -> String {
+    let b = f.as_bytes();
+    let mut out = String::with_capacity(f.len());
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => i = quoted_end(b, i),
+            b'[' => i = bracket_end(b, i).max(i + 1),
+            b'\r' => {
+                out.push_str(&to_file_text(&f[from..i], false));
+                if b.get(i + 1) != Some(&b'\n') {
+                    out.push('\n');
+                }
+                i += 1;
+                from = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out + &to_file_text(&f[from..], false)
+}
+
 /// Engine formula text -> Excel file-format text (`_xlfn.` for post-2007 functions, `_xlpm.` for
 /// the names of `LET` and `LAMBDA`, `A1#` -> `_xlfn.ANCHORARRAY(A1)`).
 pub fn formula_to_ooxml(f: &str) -> String {
-    let f = f.strip_prefix('=').unwrap_or(f);
+    let f = &formula_text(f.strip_prefix('=').unwrap_or(f));
     let b = f.as_bytes();
     let locals = local_names(f);
     let mut out = String::with_capacity(f.len() + 16);
@@ -746,7 +770,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             Event::Start("sheet", a, _) => {
                 if let (Some(n), Some(id)) = (attr(&a, "name"), attr(&a, "id")) {
                     if let Some(t) = wb_rels.get(id) {
-                        sheets.push((n.to_string(), t.clone()));
+                        sheets.push((from_file_text(n), t.clone()));
                         pages.push(Page { state: SheetState::parse(attr(&a, "state").unwrap_or("")), ..Default::default() });
                     }
                 }
@@ -755,7 +779,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             Event::Start("definedName", a, false) => {
                 let n = attr(&a, "name").unwrap_or("").to_string();
                 let own = attr(&a, "localSheetId").and_then(|v| v.parse::<usize>().ok());
-                let text = r.text_until_end("definedName")?;
+                let text = from_file_text(&r.text_until_end("definedName")?);
                 if n == SCHEMA_HEADER {
                     if let Some(i) = attr(&a, "localSheetId").and_then(|v| v.parse().ok()) {
                         header_idx.insert(i);
@@ -820,7 +844,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     let s = r.text_until_end("t")?;
                     if in_ph == 0 {
                         if let Some(c) = cur.as_mut() {
-                            c.push_str(&ooxml_unescape(&s));
+                            c.push_str(&from_file_text(&s));
                         }
                     }
                 }
@@ -854,7 +878,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             match ev? {
                 Event::Start("numFmt", a, _) => {
                     if let (Some(id), Some(code)) = (attr(&a, "numFmtId").and_then(|v| v.parse().ok()), attr(&a, "formatCode")) {
-                        fmts.insert(id, code.to_string());
+                        fmts.insert(id, from_file_text(code));
                     }
                 }
                 Event::Start("cellXfs", _, empty) => in_xfs = !empty,
@@ -1123,13 +1147,13 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                                 Event::Start("v", _, false) => v_text = Some(r.text_until_end("v")?),
                                 Event::Start("f", fa, fe) => {
                                     f_attrs = fa.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-                                    f_text = Some(if fe { String::new() } else { r.text_until_end("f")? });
+                                    f_text = Some(if fe { String::new() } else { from_file_text(&r.text_until_end("f")?) });
                                 }
                                 Event::Start("is", _, false) => {
                                     let mut s = String::new();
                                     loop {
                                         match r.next().ok_or("unterminated <is>")?? {
-                                            Event::Start("t", _, false) => s.push_str(&ooxml_unescape(&r.text_until_end("t")?)),
+                                            Event::Start("t", _, false) => s.push_str(&from_file_text(&r.text_until_end("t")?)),
                                             Event::Start("rPh", _, false) => {
                                                 r.text_until_end("rPh")?;
                                             }
@@ -1151,7 +1175,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     // value
                     let value = match ty.as_str() {
                         "s" => v_text.as_deref().and_then(|v| v.trim().parse::<usize>().ok()).and_then(|i| sst.get(i)).map(|s| Value::text(s.clone())),
-                        "str" => v_text.map(|s| Value::text(ooxml_unescape(&s))),
+                        "str" => v_text.map(|s| Value::text(from_file_text(&s))),
                         "inlineStr" => is_text.map(Value::text),
                         "b" => v_text.map(|v| Value::Bool(v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))),
                         "e" => v_text.map(|v| ErrorCode::parse(v.trim()).map_or_else(|| Value::text(v.trim()), Value::err)),
@@ -1485,7 +1509,7 @@ struct Sst {
 impl Sst {
     fn id(&mut self, s: &str, runs: Option<&[Run]>) -> usize {
         let space = if s.starts_with([' ', '\t', '\n']) || s.ends_with([' ', '\t', '\n']) { r#" xml:space="preserve""# } else { "" };
-        let xml = runs.map_or_else(|| format!("<t{space}>{}</t>", escape(s, false)), |runs| xlsx_style::runs_xml(runs, s));
+        let xml = runs.map_or_else(|| format!("<t{space}>{}</t>", escape_text(s)), |runs| xlsx_style::runs_xml(runs, s));
         self.refs += 1;
         if let Some(&i) = self.index.get(&xml) {
             return i;
@@ -1552,7 +1576,7 @@ fn text_xml(
         Value::Bool(b) => format!(r#"<c r="{r}"{} t="b">{fx}<v>{}</v></c>"#, style(styles, v), *b as u8),
         Value::Error(e) if EXCEL_ERRORS.contains(e) => format!(r#"<c r="{r}"{} t="e">{fx}<v>{}</v></c>"#, style(styles, v), e.as_str()),
         Value::Error(e) => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), e.as_str()),
-        Value::Text(s) if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), escape(s, false)),
+        Value::Text(s) if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v>{}</v></c>"#, style(styles, v), escape_text(s)),
         Value::Text(s) => format!(r#"<c r="{r}"{} t="s"><v>{}</v></c>"#, style(styles, v), sst.id(s, runs)),
         // without a value Excel would calculate the cell when the file is opened
         Value::Empty if f.is_some() => format!(r#"<c r="{r}"{} t="str">{fx}<v></v></c>"#, style(styles, v)),
@@ -2068,7 +2092,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     wbx.push_str(&format!("<bookViews><workbookView{active}/></bookViews><sheets>"));
     for (i, (name, state)) in sheet_meta.iter().enumerate() {
         let state = if *state == SheetState::Visible { String::new() } else { format!(r#" state="{}""#, state.name()) };
-        wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, escape(name, true), i + 1, state, i + 1));
+        wbx.push_str(&format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, escape_attr(name), i + 1, state, i + 1));
     }
     wbx.push_str("</sheets>");
     let mut names: Vec<String> = wb
@@ -2084,19 +2108,19 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         let last = CellCoord::new(0, (sh.columns.len() as u32).max(1) - 1);
         names.push(format!(
             r#"<definedName name="{SCHEMA_HEADER}" localSheetId="{i}" hidden="1">{}</definedName>"#,
-            escape(&xlsx_extra::sheet_ref(&sh.name, CellCoord::new(0, 0), last), false)
+            escape_text(&xlsx_extra::sheet_ref(&sh.name, CellCoord::new(0, 0), last))
         ));
     }
     for (sheet, cells) in &filter_names {
         if let Some(i) = sheet_meta.iter().position(|m| m.0 == *sheet) {
-            names.push(format!(r#"<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">{}</definedName>"#, escape(cells, false)));
+            names.push(format!(r#"<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">{}</definedName>"#, escape_text(cells)));
         }
     }
     for (i, sh) in wb.sheets().iter().filter_map(|sh| Some((place(sh)?, sh))) {
         let at = sheet_prefix(&sh.name);
         for (name, text) in [("Print_Area", sh.look.page.print_area_text(&at)), ("Print_Titles", sh.look.page.print_titles_text(&at))] {
             if let Some(text) = text {
-                names.push(format!(r#"<definedName name="_xlnm.{name}" localSheetId="{i}">{}</definedName>"#, escape(&text, false)));
+                names.push(format!(r#"<definedName name="_xlnm.{name}" localSheetId="{i}">{}</definedName>"#, escape_text(&text)));
             }
         }
     }
@@ -2413,6 +2437,37 @@ mod tests {
         crate::zip::pack(&entries, &[]).unwrap()
     }
 
+    #[test]
+    fn line_breaks_of_excel_are_line_feeds() {
+        let sheet = "<worksheet NS><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>한빛\r\n상사</t></is></c><c r=\"B1\"><f>SUM(1,\r\n2)</f><v>3</v></c><c r=\"C1\"><f>LEN(\"가\r\n나\")</f><v>3</v></c><c r=\"D1\"><f>LEN(\"가_x000D_\r\n_x005F_x0041_\")</f><v>10</v></c></row></sheetData></worksheet>";
+        let rel = |to: &str, ty: &str| {
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{ty}" Target="{to}"/></Relationships>"#
+            )
+        };
+        let (mut wb, _) = from_excel(&[
+            ("_rels/.rels", &rel("xl/workbook.xml", "officeDocument")),
+            ("xl/workbook.xml", r#"<workbook NS><sheets><sheet name="s_x005f_x0041_" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", &rel("worksheets/sheet1.xml", "worksheet")),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        let name = "s_x0041_";
+        for _ in 0..2 {
+            wb.recalc();
+            let got = ["A1", "B1", "C1", "D1"].map(|a| wb.value_a1(name, a).display());
+            assert_eq!(got, ["한빛\n상사", "3", "3", "10"]);
+            assert_eq!(wb.input(name, CellCoord::new(0, 1)), Some("=SUM(1,\n2)"));
+            let bytes = export(&wb, &ExportOptions::default()).unwrap().0;
+            let xml = part_of(&bytes, "xl/worksheets/sheet1.xml") + &part_of(&bytes, "xl/sharedStrings.xml");
+            assert!(!xml.contains("&#13;") && !xml.contains('\r') && xml.contains("한빛\n상사"), "{xml}");
+            assert!(xml.contains("가_x000D_\n_x005F_x0041_"), "{xml}");
+            assert!(part_of(&bytes, "xl/workbook.xml").contains(r#"name="s_x005F_x0041_""#));
+            wb = import(&bytes, &ImportOptions::default()).unwrap().0;
+        }
+        // formulas and texts that versions to 2.5.2 gave a CR
+        assert_eq!(formula_to_ooxml("=SUM(B2,\r\nB3)&\"a\r\nb\"&'x\"y'!A1&\rT[가\r\n나]"), "SUM(B2,\nB3)&\"a_x000D_\nb\"&'x\"y'!A1&\nT[가_x000D_\n나]");
+    }
+
     fn part_of(bytes: &[u8], name: &str) -> String {
         let parts = crate::zip::unpack(bytes, &Default::default()).unwrap();
         String::from_utf8(crate::zip::find(&parts, name).unwrap().data.clone()).unwrap()
@@ -2465,7 +2520,7 @@ mod tests {
 
     #[test]
     fn pivots_of_several_fields_round_trip() {
-        use aegis_core::pivot::{pivots, PivotPlan};
+        use aegis_core::pivot::{pivots, PivotOrder, PivotPlan};
         use aegis_core::present::Area;
         let at = |a: &str| CellCoord::from_a1(a).unwrap();
         let mut wb = Workbook::new();
@@ -2482,6 +2537,9 @@ mod tests {
             ("둘", plan("지역,제품", "", "합계:매출,평균:수량", "", false)),
             ("셋", plan("지역,날짜,제품", "분기", "count:매출,max:수량", "", true)),
             ("넷", plan("날짜", "지역", "stdDev:매출", "제품=배,분기", false)),
+            ("역순", plan("지역,날짜", "제품", "매출", "", false)),
+            ("직접", plan("지역", "", "매출", "", false)),
+            ("금액순", plan("지역,제품", "분기", "매출,수량", "", false)),
         ];
         for (name, p) in shapes {
             let mut p = wb.plan_pivot("원본", Area::new(at("A1"), at("F5")), p).unwrap();
@@ -2490,8 +2548,22 @@ mod tests {
                 p.more.no_total_col = true;
                 p.more.hidden = vec![(0, "부산".into())];
             }
+            let listed = |l: &[&str]| PivotOrder::Listed(l.iter().map(|t| t.to_string()).collect());
+            match name {
+                "역순" => p.more.orders = vec![(0, PivotOrder::Descending), (3, PivotOrder::Ascending), (1, listed(&["사과", "배"]))],
+                "직접" => p.more.orders = vec![(0, listed(&["서울", "(비어 있음)", "부산"]))],
+                "금액순" => {
+                    p.more.orders = vec![(0, PivotOrder::Value { falling: true, measure: 0 }), (1, PivotOrder::Value { falling: false, measure: 0 })];
+                }
+                _ => {}
+            }
             wb.create_pivot(name, p).unwrap();
         }
+        let first = |wb: &Workbook, sheet: &str| (3..=5).map(|r| wb.value_a1(sheet, &format!("A{r}")).display()).collect::<Vec<_>>();
+        assert_eq!((first(&wb, "역순")[0].as_str(), wb.value_a1("역순", "B2").display().as_str()), ("서울", "사과"));
+        let labels = |s: &str| wb.to_csv(s).lines().map(|l| l.split(',').next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(labels("금액순")[3..], ["서울", "배", "사과", "부산", "사과", "(비어 있음)", "배", "총합계"]);
+        assert_eq!(wb.to_csv("직접").lines().skip(1).map(|l| l.split(',').next().unwrap()).collect::<Vec<_>>(), ["서울", "(비어 있음)", "부산", "총합계"]);
         wb.set("하나", at("H1"), "=GETPIVOTDATA(\"매출\",$A$1,\"지역\",\"서울\",\"제품\",\"배\")").unwrap();
         wb.recalc();
         assert_eq!(wb.value_a1("하나", "H1").display(), "50");

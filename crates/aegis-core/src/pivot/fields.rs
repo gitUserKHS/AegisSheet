@@ -6,6 +6,7 @@ use crate::json::Json;
 use crate::present::{Area, CellStyle};
 use crate::value::{CellCoord, ErrorCode, Value};
 use crate::workbook::Workbook;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
 pub(super) const ROW_LABELS: &str = "행 레이블";
@@ -22,6 +23,20 @@ pub struct PivotValue {
     pub caption: String,
 }
 
+/// The order of the labels of a field where it is not that of `label_order`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PivotOrder {
+    Ascending,
+    Descending,
+    /// as written, and labels that came later behind them
+    Listed(Vec<String>),
+    /// by the total of a value (its number among the values), within each outer label
+    Value {
+        falling: bool,
+        measure: usize,
+    },
+}
+
 /// What a pivot table has besides one row field and one value: empty for the plain ones.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PivotMore {
@@ -34,6 +49,7 @@ pub struct PivotMore {
     pub values: Vec<PivotValue>,
     /// labels left out
     pub hidden: Vec<(u32, String)>,
+    pub orders: Vec<(u32, PivotOrder)>,
     /// every row field in its own column (else one column with indented labels)
     pub tabular: bool,
     pub no_subtotals: bool,
@@ -69,7 +85,33 @@ impl PivotTable {
         out.extend(m.pages.iter_mut().map(|p| &mut p.0));
         out.extend(m.values.iter_mut().map(|v| &mut v.col));
         out.extend(m.hidden.iter_mut().map(|h| &mut h.0));
+        out.extend(m.orders.iter_mut().map(|o| &mut o.0));
         out
+    }
+
+    pub fn order_of(&self, col: u32) -> Option<&PivotOrder> {
+        self.more.orders.iter().find(|o| o.0 == col).map(|o| &o.1)
+    }
+
+    /// Compares two labels of a field by the order of the field.
+    pub fn sorter(&self, col: u32) -> impl Fn(&Value, &Value) -> Ordering {
+        let order = self.order_of(col);
+        let falling = order == Some(&PivotOrder::Descending);
+        let places: HashMap<String, usize> = match order {
+            Some(PivotOrder::Listed(l)) => l.iter().enumerate().rev().map(|(i, t)| (t.to_lowercase(), i)).collect(),
+            _ => HashMap::new(),
+        };
+        move |a, b| {
+            let usual = label_order(a, b);
+            if falling && !a.is_empty() && !b.is_empty() {
+                return usual.reverse();
+            }
+            if places.is_empty() {
+                return usual;
+            }
+            let place = |v: &Value| places.get(&label_text(v).to_lowercase()).copied().unwrap_or(usize::MAX);
+            place(a).cmp(&place(b)).then(usual)
+        }
     }
 
     /// The table reading no further than the used rows of its sheet: a source of whole columns
@@ -98,6 +140,18 @@ pub(super) fn to_json(m: &PivotMore, t: &mut Json) {
     let value = |v: &PivotValue| Json::Arr(vec![Json::Int(v.col as i64), Json::Int(v.op as i64), Json::str(&v.caption)]);
     t.set("values", Json::Arr(m.values.iter().map(value).collect()));
     t.set("hidden", Json::Arr(m.hidden.iter().map(|(c, l)| Json::Arr(vec![Json::Int(*c as i64), Json::str(l)])).collect()));
+    if !m.orders.is_empty() {
+        let order = |(c, o): &(u32, PivotOrder)| {
+            let how = match o {
+                PivotOrder::Ascending => Json::str("ascending"),
+                PivotOrder::Descending => Json::str("descending"),
+                PivotOrder::Listed(l) => Json::Arr(l.iter().map(Json::str).collect()),
+                PivotOrder::Value { falling, measure } => Json::Int(if *falling { -1 - *measure as i64 } else { *measure as i64 }),
+            };
+            Json::Arr(vec![Json::Int(*c as i64), how])
+        };
+        t.set("orders", Json::Arr(m.orders.iter().map(order).collect()));
+    }
     for (k, on) in [("tabular", m.tabular), ("no_subtotals", m.no_subtotals), ("no_total_row", m.no_total_row), ("no_total_col", m.no_total_col)] {
         if on {
             t.set(k, Json::Bool(true));
@@ -125,6 +179,22 @@ pub(super) fn from_json(t: &Json) -> PivotMore {
             })
             .collect(),
         hidden: list("hidden").iter().filter_map(|h| Some((col(&part(h, 0))?, part(h, 1).as_str()?.to_string()))).collect(),
+        orders: list("orders")
+            .iter()
+            .filter_map(|o| {
+                let how = part(o, 1);
+                let order = match how.as_str() {
+                    Some("ascending") => PivotOrder::Ascending,
+                    Some("descending") => PivotOrder::Descending,
+                    _ if how.as_i64().is_some() => {
+                        let n = how.as_i64()?;
+                        PivotOrder::Value { falling: n < 0, measure: usize::try_from(if n < 0 { -1 - n } else { n }).ok()? }
+                    }
+                    _ => PivotOrder::Listed(how.as_arr()?.iter().filter_map(Json::as_str).map(str::to_string).collect()),
+                };
+                Some((col(&part(o, 0))?, order))
+            })
+            .collect(),
         tabular: flag("tabular"),
         no_subtotals: flag("no_subtotals"),
         no_total_row: flag("no_total_row"),
@@ -155,7 +225,7 @@ fn same_label(a: &str, b: &str) -> bool {
 }
 
 /// Numbers and dates before text before the rest; empty labels last.
-pub fn label_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub fn label_order(a: &Value, b: &Value) -> Ordering {
     let rank = |v: &Value| match v {
         Value::Empty => 4,
         Value::Text(_) => 1,
@@ -174,7 +244,8 @@ pub fn label_order(a: &Value, b: &Value) -> std::cmp::Ordering {
 pub struct Side {
     pub fields: Vec<u32>,
     pub labels: Vec<Vec<Value>>,
-    pub keys: BTreeSet<Vec<usize>>,
+    /// in the order shown
+    pub keys: Vec<Vec<usize>>,
 }
 
 /// A row or column of the result.
@@ -247,16 +318,18 @@ impl Cube {
                         seen.entry(label_key(&v)).or_insert(v);
                     }
                     let mut list: Vec<(String, Value)> = seen.into_iter().collect();
-                    list.sort_by(|a, b| label_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+                    let by = p.sorter(c);
+                    list.sort_by(|a, b| by(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
                     lookup.insert(c, list.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect());
                     list.into_iter().map(|x| x.1).collect()
                 })
                 .collect();
-            Side { fields, labels, keys: BTreeSet::new() }
+            Side { fields, labels, keys: Vec::new() }
         };
         let (mut rows, mut cols) = (side(p.row_fields()), side(p.more.cols.clone()));
         let measures = p.measures();
         let mut cells: HashMap<(Vec<usize>, Vec<usize>), Vec<Group>> = HashMap::new();
+        let (mut row_keys, mut col_keys) = (BTreeSet::new(), BTreeSet::new());
         let key = |fields: &[u32], r: u64| fields.iter().map(|c| lookup[c].get(&label_key(&cell(r, *c))).copied().unwrap_or(0)).collect::<Vec<_>>();
         for r in records {
             let (a, b) = (key(&rows.fields, r), key(&cols.fields, r));
@@ -267,10 +340,53 @@ impl Cube {
                     groups.iter_mut().zip(&values).for_each(|(g, v)| g.add(v));
                 }
             }
-            rows.keys.insert(a);
-            cols.keys.insert(b);
+            row_keys.insert(a);
+            col_keys.insert(b);
         }
-        Cube { rows, cols, cells, measures }
+        rows.keys = row_keys.into_iter().collect();
+        cols.keys = col_keys.into_iter().collect();
+        let mut cube = Cube { rows, cols, cells, measures };
+        for down in [true, false] {
+            let side = if down { &cube.rows } else { &cube.cols };
+            let by: Vec<Option<(bool, usize)>> = side
+                .fields
+                .iter()
+                .map(|c| match p.order_of(*c) {
+                    Some(PivotOrder::Value { falling, measure }) if *measure < cube.measures.len() => Some((*falling, *measure)),
+                    _ => None,
+                })
+                .collect();
+            if by.iter().all(Option::is_none) {
+                continue;
+            }
+            let mut totals: HashMap<&[usize], Option<f64>> = HashMap::new();
+            for key in &side.keys {
+                for (i, (_, m)) in by.iter().enumerate().filter_map(|(i, b)| Some((i, (*b)?))) {
+                    let part = &key[..=i];
+                    totals.entry(part).or_insert_with(|| if down { cube.at(part, &[], m) } else { cube.at(&[], part, m) }.as_f64());
+                }
+            }
+            let mut order: Vec<usize> = (0..side.keys.len()).collect();
+            order.sort_by(|x, y| {
+                let (a, b) = (&side.keys[*x], &side.keys[*y]);
+                let Some(i) = a.iter().zip(b).position(|(m, n)| m != n) else { return Ordering::Equal };
+                let usual = a[i].cmp(&b[i]);
+                let Some((falling, _)) = by[i] else { return usual };
+                match (totals[&a[..=i]], totals[&b[..=i]]) {
+                    (Some(m), Some(n)) if falling => n.total_cmp(&m).then(usual),
+                    (Some(m), Some(n)) => m.total_cmp(&n).then(usual),
+                    // nothing to go by
+                    (m, n) => n.is_some().cmp(&m.is_some()).then(usual),
+                }
+            });
+            let keys = order.into_iter().map(|i| side.keys[i].clone()).collect();
+            if down {
+                cube.rows.keys = keys;
+            } else {
+                cube.cols.keys = keys;
+            }
+        }
+        cube
     }
 
     /// The value at a crossing; empty where no record belongs.

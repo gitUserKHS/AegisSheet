@@ -16,7 +16,7 @@ use crate::Decimal128;
 use std::collections::{BTreeMap, HashMap};
 
 mod fields;
-pub use fields::{label_order, label_text, Cube, Line, LineKind, PivotMore, PivotPlan, PivotValue, Side};
+pub use fields::{label_order, label_text, Cube, Line, LineKind, PivotMore, PivotOrder, PivotPlan, PivotValue, Side};
 
 /// Most source cells a pivot reads.
 pub const PIVOT_MAX_CELLS: u64 = 2_000_000;
@@ -234,6 +234,25 @@ pub fn set_pivots(sh: &mut Sheet, list: &[PivotTable]) {
     let (plain, other): (Vec<_>, Vec<_>) = list.iter().partition(|p| p.is_plain());
     set_extra(sh, "pivots", Some(Json::Arr(plain.into_iter().map(one).collect())));
     set_extra(sh, "pivot_tables", (!other.is_empty()).then(|| Json::Arr(other.into_iter().map(one).collect())));
+}
+
+/// The `extras` of `sh` without the labels its pivot tables name of columns that are `secret`
+/// (source sheet, column); None when they name none. Such a table cannot be refreshed anyway.
+pub fn extras_without_labels(sh: &Sheet, secret: &dyn Fn(&str, u32) -> bool) -> Option<Vec<(String, String)>> {
+    let mut list = pivots(sh);
+    let before = list.clone();
+    for p in &mut list {
+        let told = |c: u32| secret(&p.source_sheet, c);
+        p.more.hidden.retain(|h| !told(h.0));
+        p.more.orders.retain(|o| !(matches!(o.1, PivotOrder::Listed(_)) && told(o.0)));
+        p.more.pages.iter_mut().filter(|x| told(x.0)).for_each(|x| x.1 = None);
+    }
+    (list != before).then(|| {
+        let mut bare = Sheet::new("");
+        bare.extras.clone_from(&sh.extras);
+        set_pivots(&mut bare, &list);
+        bare.extras
+    })
 }
 
 /// The input macros of `sh` by name.

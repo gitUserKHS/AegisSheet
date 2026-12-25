@@ -364,6 +364,10 @@ fn database_and_script_tools() {
 #[test]
 fn query_sql_reads_more_than_the_small_dialect() {
     let mut wb = book();
+    // a number that no time in an answer looks like
+    wb.set_a1("Secret", "A1", "7770042").unwrap();
+    let mut open = Gatekeeper::new(wb.clone(), KeyStore::new());
+    assert!(open.query_sql(&CapabilityToken::default(), "WITH t AS (SELECT * FROM Secret) SELECT * FROM t").0.dump().contains("7770042"));
     wb.sheet_mut("Secret").unwrap().column_mut(0).encrypted = true;
     let mut gk = Gatekeeper::new(wb, KeyStore::new());
     let tok = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
@@ -380,7 +384,7 @@ fn query_sql_reads_more_than_the_small_dialect() {
         (&CapabilityToken::default(), "WITH t AS (SELECT * FROM Secret) SELECT * FROM t"),
     ] {
         let (out, _) = gk.query_sql(token, sql);
-        assert!(!out.dump().contains("42"), "{sql}: {}", out.dump());
+        assert!(!out.dump().contains("7770042"), "{sql}: {}", out.dump());
     }
     assert!(gk.query_sql(&tok, "WITH t AS (SELECT * FROM Secret) SELECT * FROM t").1);
 }

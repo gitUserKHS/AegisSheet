@@ -2579,11 +2579,14 @@ impl Criterion {
         for p in parts {
             let (op, rest) = COMPARISONS.iter().find_map(|o| p.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("=", p));
             let operand = match crate::value::parse_input(rest) {
-                // `>=2026-3-1`, `<1,000`: only a comparison by size is about a number for sure
-                Value::Text(_) | Value::Empty if matches!(op, "<" | ">" | "<=" | ">=") => criterion_operand(rest),
-                Value::Text(_) | Value::Empty => Value::text(rest),
+                Value::Text(_) | Value::Empty => criterion_operand(rest),
                 other => other,
             };
+            // `1,500` or `2026/1/1` is the value, and a text written so
+            if op == "=" && !operand.is_text() {
+                alts.push((Ordering::Equal, false, Value::text(rest)));
+                opsv.push(op);
+            }
             alts.push((Ordering::Equal, false, operand));
             opsv.push(op);
         }
@@ -2605,10 +2608,12 @@ impl Criterion {
     }
 
     pub fn matches(&self, v: &Value) -> bool {
-        self.alts
-            .iter()
-            .zip(&self.ops)
-            .any(|((_, _, operand), op)| if self.formula { formula_criterion(op, operand, v) } else { criterion_match(op, operand, v) })
+        self.alts.iter().zip(&self.ops).any(|((_, _, operand), op)| match v {
+            _ if self.formula => formula_criterion(op, operand, v),
+            // a filter in Excel for "is not 1500" keeps the text "1500"
+            Value::Text(_) if *op == "<>" && !operand.is_text() => true,
+            _ => criterion_match(op, operand, v),
+        })
     }
 }
 

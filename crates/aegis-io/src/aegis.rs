@@ -158,10 +158,15 @@ fn decode_cached_cell(j: &Json, ty: StrongType, unit: Option<&aegis_core::Unit>)
     Value::Empty
 }
 
+/// Whether a text is the same text once a file is read, without being marked as one.
+fn reads_back(t: &str, ty: StrongType, unit: Option<&aegis_core::Unit>) -> bool {
+    matches!(parse_typed(t, ty, unit), Ok(Value::Text(u)) if *u == *t)
+}
+
 fn encode_cached_cell(v: &Value, ty: StrongType, unit: Option<&aegis_core::Unit>) -> Json {
     match v {
         Value::Empty => Json::Arr(vec![s(""), s("empty")]),
-        Value::Text(t) if !matches!(parse_typed(t, ty, unit), Ok(Value::Text(_))) || t.is_empty() => Json::Arr(vec![s(t), s("text")]),
+        Value::Text(t) if !reads_back(t, ty, unit) || t.is_empty() => Json::Arr(vec![s(t), s("text")]),
         Value::Error(_) => Json::Arr(vec![s(&v.storage_string()), s("error")]),
         _ => s(&v.storage_string()),
     }
@@ -490,7 +495,7 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                     } else if !cell.value.is_empty() {
                         let mut e = vec![row, s(&cell.value.storage_string())];
                         match &cell.value {
-                            Value::Text(t) if !matches!(parse_typed(t, cs.ty, cs.unit.as_ref()), Ok(Value::Text(_))) => e.push(s("text")),
+                            Value::Text(t) if !reads_back(t, cs.ty, cs.unit.as_ref()) => e.push(s("text")),
                             Value::Error(_) => e.push(s("error")),
                             _ => {}
                         }
@@ -499,7 +504,7 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
                 } else if cell.formula.is_some() && !cell.value.is_empty() {
                     let mut e = vec![row, s(&cell.value.storage_string())];
                     match &cell.value {
-                        Value::Text(t) if !matches!(parse_typed(t, cs.ty, cs.unit.as_ref()), Ok(Value::Text(_))) => e.push(s("text")),
+                        Value::Text(t) if !reads_back(t, cs.ty, cs.unit.as_ref()) => e.push(s("text")),
                         Value::Error(_) => e.push(s("error")),
                         _ => {}
                     }
@@ -508,7 +513,7 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
             } else if !cell.value.is_empty() {
                 let mut e = vec![row, s(&cell.value.storage_string())];
                 match &cell.value {
-                    Value::Text(t) if !matches!(parse_typed(t, cs.ty, cs.unit.as_ref()), Ok(Value::Text(_))) => e.push(s("text")),
+                    Value::Text(t) if !reads_back(t, cs.ty, cs.unit.as_ref()) => e.push(s("text")),
                     Value::Error(_) => e.push(s("error")),
                     _ => {}
                 }
@@ -561,7 +566,9 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         for (k, v) in look.to_json_keys() {
             o.set(k, v);
         }
-        for (k, v) in &sh.extras {
+        let secret = |sheet: &str, c: u32| wb.sheet(sheet).is_some_and(|s| s.is_encrypted(c));
+        let bare = aegis_core::pivot::extras_without_labels(sh, &secret);
+        for (k, v) in bare.as_ref().unwrap_or(&sh.extras) {
             o.set(k, Json::Raw(v.clone()));
         }
         sheets.push(o);
@@ -886,6 +893,21 @@ mod tests {
             assert_eq!(pc_with_stem.extensions, wb.extensions);
             assert_eq!(pc_with_stem.sheet("Sheet1").unwrap().extensions, wb.sheet("Sheet1").unwrap().extensions);
             assert!(pc_with_stem.effective_requires().iter().any(|r| r.id == "stem"));
+        }
+    }
+
+    #[test]
+    fn a_text_with_a_quote_in_front_keeps_it() {
+        let mut wb = Workbook::new();
+        for (a, t) in [("A1", "''25년"), ("A2", "'=1+1"), ("A3", "'007"), ("A4", "=A1&\"\""), ("A5", "'")] {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        wb.recalc();
+        for v in [Version::V2, Version::V3] {
+            let bytes = to_bytes(&wb, &KeyStore::new(), v).unwrap();
+            let (back, _) = load_bytes(&bytes, &mut KeyStore::new()).unwrap();
+            let got = ["A1", "A2", "A3", "A4"].map(|a| back.value_a1("Sheet1", a).display());
+            assert_eq!(got, ["'25년", "=1+1", "007", "'25년"]);
         }
     }
 

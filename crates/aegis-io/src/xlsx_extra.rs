@@ -4,11 +4,13 @@
 
 use crate::xlsx::{file_number, formula_from_ooxml, formula_to_ooxml, resolve, Xlsx};
 use crate::xlsx_style::{self, StyleSheet};
-use crate::xml::{attr, escape, Event, Reader};
+use crate::xlsx_table::read_node;
+use crate::xml::{attr, escape, escape_attr, escape_text, from_file_text, Event, Reader};
 use aegis_core::formula::parser::parse_formula;
 use aegis_core::formula::rewrite::translate;
 use aegis_core::icons::{icon_set, IconRule};
-use aegis_core::pivot::{label_text, Line, LineKind, PivotMore, PivotOp, PivotTable, PivotValue, Side};
+use aegis_core::keep::Node;
+use aegis_core::pivot::{label_order, label_text, Line, LineKind, PivotMore, PivotOp, PivotOrder, PivotTable, PivotValue, Side};
 use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, Mark, ScaleEnds, ScalePoint, Stack};
 use aegis_core::value::{col_name, parse_input};
 use aegis_core::{CellCoord, SecretResults, Sheet, Value, Workbook};
@@ -121,7 +123,7 @@ fn cf_rules_xml(criterion: &str, head: &str, mut priority: u32, top_left: CellCo
                 "<=" => "lessThanOrEqual",
                 _ => "equal",
             };
-            out.push_str(&format!(r#"{head}type="cellIs" operator="{name}"><formula>{}</formula></cfRule>"#, escape(&operand_formula(operand), false)));
+            out.push_str(&format!(r#"{head}type="cellIs" operator="{name}"><formula>{}</formula></cfRule>"#, escape_text(&operand_formula(operand))));
         } else {
             // wildcards: COUNTIF on the cell itself has exactly the criterion's semantics
             let f = format!("COUNTIF({cell},\"{}\")>0", part.replace('"', "\"\""));
@@ -315,7 +317,7 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
     let mut c = CfRule {
         ty: attr(a, "type").unwrap_or("").to_string(),
         op: attr(a, "operator").unwrap_or("").to_string(),
-        text: attr(a, "text").unwrap_or("").to_string(),
+        text: from_file_text(attr(a, "text").unwrap_or("")),
         dxf: attr(a, "dxfId").and_then(|v| v.parse().ok()),
         attrs: a.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
         priority: attr(a, "priority").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -328,7 +330,7 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
     while let Some(ev) = r.next() {
         match ev? {
             Event::Start("formula", _, false) => {
-                let t = r.text_until_end("formula")?;
+                let t = from_file_text(&r.text_until_end("formula")?);
                 if c.formula.is_empty() {
                     c.formula = t;
                 } else {
@@ -525,7 +527,7 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
 pub(crate) fn comments_xml(notes: &BTreeMap<CellCoord, String>) -> String {
     let mut x = format!(r#"{XML_HEAD}<comments xmlns="{MAIN_NS}"><authors><author>AegisSheet</author></authors><commentList>"#);
     for (at, note) in notes {
-        x.push_str(&format!(r#"<comment ref="{}" authorId="0"><text><t xml:space="preserve">{}</t></text></comment>"#, at.to_a1(), escape(note, false)));
+        x.push_str(&format!(r#"<comment ref="{}" authorId="0"><text><t xml:space="preserve">{}</t></text></comment>"#, at.to_a1(), escape_text(note)));
     }
     x.push_str("</commentList></comments>");
     x
@@ -1215,7 +1217,7 @@ fn pivot_item(v: &Value) -> String {
         v if v.is_numeric() => ("n", file_number(v.as_f64().unwrap_or(0.0))),
         other => ("s", other.display()),
     };
-    format!(r#"<{tag} v="{}"/>"#, escape(&text, true))
+    format!(r#"<{tag} v="{}"/>"#, escape_attr(&text))
 }
 
 /// The rows and columns of a pivot table as its part lists them.
@@ -1372,10 +1374,12 @@ impl PivotParts {
         // the items of a field in the order shown: as the records come for a plain table
         let order: Vec<Vec<usize>> = labels
             .iter()
-            .map(|l| {
+            .zip(a.col..)
+            .map(|(l, c)| {
                 let mut o: Vec<usize> = (0..l.len()).collect();
                 if !p.is_plain() {
-                    o.sort_by(|x, y| aegis_core::pivot::label_order(&l[*x], &l[*y]));
+                    let by = p.sorter(c);
+                    o.sort_by(|x, y| by(&l[*x], &l[*y]));
                 }
                 o
             })
@@ -1397,7 +1401,7 @@ impl PivotParts {
             let group = listed(c);
             cache_fields.push_str(&format!(
                 r#"<cacheField numFmtId="0" name="{}"><sharedItems{}{}>"#,
-                escape(&name, true),
+                escape_attr(&name),
                 item_kinds(&labels[(c - a.col) as usize]),
                 if group { format!(r#" count="{}""#, values.len()) } else { String::new() }
             ));
@@ -1418,11 +1422,21 @@ impl PivotParts {
                 let no_total = if more.no_subtotals { r#" defaultSubtotal="0""# } else { "" };
                 let value = if measures.iter().any(|m| m.col == c) { r#" dataField="1""# } else { "" };
                 let total = usize::from(!more.no_subtotals);
-                fields.push_str(&format!(r#"<pivotField{axis}{value}{tabular} showAll="0"{no_total}><items count="{}">"#, values.len() + total));
+                let sort = match p.order_of(c) {
+                    Some(PivotOrder::Ascending) => r#" sortType="ascending""#,
+                    Some(PivotOrder::Descending) => r#" sortType="descending""#,
+                    Some(PivotOrder::Value { falling, .. }) => [r#" sortType="ascending""#, r#" sortType="descending""#][usize::from(*falling)],
+                    _ => "",
+                };
+                fields.push_str(&format!(r#"<pivotField{axis}{value}{tabular} showAll="0"{sort}{no_total}><items count="{}">"#, values.len() + total));
                 for x in &order[i] {
                     fields.push_str(&format!(r#"<item{} x="{x}"/>"#, if hidden(c, &labels[i][*x]) { r#" h="1""# } else { "" }));
                 }
-                fields.push_str(if total == 1 { r#"<item t="default"/></items></pivotField>"# } else { "</items></pivotField>" });
+                fields.push_str(if total == 1 { r#"<item t="default"/></items>"# } else { "</items>" });
+                if let Some(PivotOrder::Value { measure, .. }) = p.order_of(c) {
+                    fields.push_str(&format!(r#"<autoSortScope><pivotArea dataOnly="0" outline="0" fieldPosition="0"><references count="1"><reference field="4294967294" count="1" selected="0"><x v="{measure}"/></reference></references></pivotArea></autoSortScope>"#));
+                }
+                fields.push_str("</pivotField>");
             } else if measures.iter().any(|m| m.col == c) {
                 fields.push_str(&format!(r#"<pivotField dataField="1"{tabular} showAll="0"/>"#));
             } else {
@@ -1498,7 +1512,7 @@ impl PivotParts {
         };
         let measure = |m: &PivotValue| {
             let op = if m.op == PivotOp::Sum { String::new() } else { format!(r#" subtotal="{}""#, m.op.excel_name()) };
-            format!(r#"<dataField name="{}" fld="{}"{op} baseField="0" baseItem="0"/>"#, escape(&m.caption, true), field(m.col))
+            format!(r#"<dataField name="{}" fld="{}"{op} baseField="0" baseItem="0"/>"#, escape_attr(&m.caption), field(m.col))
         };
         let body = [
             loc,
@@ -1542,7 +1556,7 @@ impl PivotParts {
                 rows,
                 a.to_a1(),
                 b.to_a1(),
-                escape(&p.source_sheet, true),
+                escape_attr(&p.source_sheet),
                 width,
                 cache_fields
             ),
@@ -1601,8 +1615,19 @@ impl RawPivot {
 struct RawField {
     items: Vec<Option<usize>>,
     hidden: Vec<usize>,
+    /// by its labels
+    sort: Option<PivotOrder>,
     tabular: bool,
     no_total: bool,
+}
+
+/// The value an `autoSortScope` sorts by; None when it is that of one column or row only.
+fn sort_measure(scope: &Node) -> Option<usize> {
+    let of = scope.item("pivotArea")?.item("references")?;
+    match &of.items[..] {
+        [one] if one.attr("field") == Some("4294967294") => one.item("x")?.attr("v")?.parse().ok(),
+        _ => None,
+    }
 }
 
 /// A pivot table part as this app's live pivot; None when its layout has no equivalent here
@@ -1626,7 +1651,19 @@ pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<RawPivot>, Stri
             }
             Event::Start("location", a, _) => output = attr(&a, "ref").and_then(xlsx_style::area_ref),
             Event::Start("pivotField", a, _) => {
-                fields.push(RawField { tabular: off(&a, "compact"), no_total: off(&a, "defaultSubtotal"), ..Default::default() });
+                let sort = match attr(&a, "sortType") {
+                    Some("ascending") => Some(PivotOrder::Ascending),
+                    Some("descending") => Some(PivotOrder::Descending),
+                    _ => None,
+                };
+                fields.push(RawField { sort, tabular: off(&a, "compact"), no_total: off(&a, "defaultSubtotal"), ..Default::default() });
+            }
+            Event::Start("autoSortScope", a, empty) => {
+                let scope = read_node(&mut r, "autoSortScope", &a, empty)?;
+                if let Some(f) = fields.last_mut() {
+                    let falling = f.sort == Some(PivotOrder::Descending);
+                    f.sort = sort_measure(&scope).map(|measure| PivotOrder::Value { falling, measure });
+                }
             }
             Event::Start("item", a, _) => {
                 let Some(f) = fields.last_mut() else { continue };
@@ -1661,7 +1698,7 @@ pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<RawPivot>, Stri
                 values.push(PivotValue {
                     col: attr(&a, "fld").and_then(|v| v.parse().ok()).unwrap_or(u32::MAX),
                     op: op.unwrap_or_default(),
-                    caption: attr(&a, "name").unwrap_or("").to_string(),
+                    caption: from_file_text(attr(&a, "name").unwrap_or("")),
                 });
             }
             _ => {}
@@ -1677,7 +1714,7 @@ pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<RawPivot>, Stri
         while let Some(ev) = r.next() {
             match ev? {
                 Event::Start("worksheetSource", a, _) if attr(&a, "id").is_none() => {
-                    let sheet = attr(&a, "sheet").unwrap_or("").to_string();
+                    let sheet = from_file_text(attr(&a, "sheet").unwrap_or(""));
                     source = match (attr(&a, "ref").and_then(xlsx_style::area_ref), attr(&a, "name")) {
                         (Some(area), _) if !sheet.is_empty() => Some((None, sheet, area)),
                         (_, Some(n)) => Some((Some(n.to_string()), sheet, Area::default())),
@@ -1727,6 +1764,18 @@ pub(crate) fn read_pivot(x: &Xlsx, table: &str) -> Result<Option<RawPivot>, Stri
     more.no_subtotals = (!more.rows.is_empty() || cols.len() > 1) && outer.is_some_and(|f| f.no_total);
     more.cols = cols;
     more.values = values[1..].to_vec();
+    // a table of this app that says nothing else shows its labels as the records bring them
+    let plain = more == PivotMore::default();
+    let sides: Vec<u32> = std::iter::once(group_col).chain(more.rows.iter().chain(&more.cols).copied()).chain(more.pages.iter().map(|x| x.0)).collect();
+    for c in sides {
+        let Some(f) = fields.get_mut(c as usize) else { continue };
+        let shown: Vec<usize> = f.items.iter().filter_map(|i| *i).collect();
+        let texts: Vec<String> = shown.iter().filter_map(|k| label(c, *k)).collect();
+        let rising = |l: &[String]| l.windows(2).all(|w| label_order(&label_value(&w[0]), &label_value(&w[1])).is_le());
+        let usual = if plain { shown.is_sorted() } else { rising(&texts) };
+        let order = f.sort.take().or_else(|| (!usual).then_some(PivotOrder::Listed(texts)));
+        more.orders.extend(order.map(|o| (c, o)));
+    }
     let table =
         PivotTable { name, source_sheet, source, names_as_titles: false, output, group_col, value_col: first.col, op: first.op, caption: first.caption, more };
     Ok(Some(RawPivot { table, source_name }))
@@ -1736,6 +1785,15 @@ fn off(a: &[(&str, String)], key: &str) -> bool {
     matches!(attr(a, key), Some("0" | "false"))
 }
 
+/// What a label was, as far as its text tells.
+fn label_value(text: &str) -> Value {
+    if text == label_text(&Value::Empty) {
+        Value::Empty
+    } else {
+        parse_input(text)
+    }
+}
+
 /// A label of the cache as the table shows it.
 fn cache_label(tag: &str, v: &str) -> String {
     label_text(&match tag {
@@ -1743,7 +1801,7 @@ fn cache_label(tag: &str, v: &str) -> String {
         "n" => parse_input(v),
         "d" => parse_input(v.trim_end_matches("T00:00:00")),
         "b" => Value::Bool(v == "1" || v == "true"),
-        _ => Value::text(v),
+        _ => Value::text(from_file_text(v)),
     })
 }
 
