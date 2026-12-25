@@ -14,5 +14,12 @@ lto = "thin"
 codegen-units = 1
 panic = "unwind"
 
+# Keeps target/debug small (it had grown to 80 GB). Panics still show file and line numbers;
+# for a debugger that shows variables, build with CARGO_PROFILE_DEV_DEBUG=full.
+# The test profile inherits both settings.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 [profile.test]
 opt-level = 2
