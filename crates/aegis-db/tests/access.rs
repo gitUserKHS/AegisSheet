@@ -822,10 +822,11 @@ fn access_formats() {
         one("FormatNumber(-1234.5,1,-1,-1), FormatCurrency(1.5), FormatPercent(1.5), FormatDateTime(#13:45:00#,4)"),
         ["(1,234.5)", "₩2", "150.00%", "13:45"]
     );
-    assert_eq!(
-        one("Str(-0.005), Hex(-1), Oct(8), Asc('가'), AscW('가'), Chr(-20319), MonthName(3,True)"),
-        ["-.005", "FFFFFFFF", "10", "-20319", "-21504", "가", "3"]
-    );
+    assert_eq!(one("Str(-0.005), Hex(-1), Oct(8), AscW('가'), Chr(Asc('가')), MonthName(3,True)"), ["-.005", "FFFFFFFF", "10", "-21504", "가", "3"]);
+    // the character codes of Korean Windows, which other systems do not have
+    if cfg!(windows) {
+        assert_eq!(one("Asc('가'), Chr(-20319)"), ["-20319", "가"]);
+    }
     assert_eq!(one("Round(Pmt(0.01,12,1000),4), Round(Rate(12,-100,1000),6), SYD(1000,100,5,2), DDB(1000,100,5,2)"), ["-88.8488", "0.029229", "240", "240"]);
     assert_eq!(one("Replace('aAa','a','b'), Replace('aAa','a','b',1,1), Replace('aAa','a','b',2), Replace('aAa','a','b',1,-1,0)"), ["bbb", "bAa", "bb", "bAb"]);
 }
