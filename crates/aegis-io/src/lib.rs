@@ -13,6 +13,7 @@ pub mod xlsx;
 mod xlsx_extra;
 mod xlsx_fx;
 mod xlsx_style;
+mod xlsx_table;
 pub mod xml;
 pub mod zip;
 

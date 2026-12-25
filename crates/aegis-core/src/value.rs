@@ -25,6 +25,8 @@ pub enum ErrorCode {
     WasmTrap,
     /// a WASM UDF hit a sandbox limit (fuel, memory, stack, call depth)
     WasmLimit,
+    /// two references that share no cell (`A1:A3 C1:C3`)
+    Null,
 }
 
 impl ErrorCode {
@@ -44,6 +46,7 @@ impl ErrorCode {
             ErrorCode::Calc => "#CALC!",
             ErrorCode::WasmTrap => "#WASM!",
             ErrorCode::WasmLimit => "#WASM_LIMIT!",
+            ErrorCode::Null => "#NULL!",
         }
     }
 
@@ -63,6 +66,7 @@ impl ErrorCode {
             "#CALC!" => ErrorCode::Calc,
             "#WASM!" => ErrorCode::WasmTrap,
             "#WASM_LIMIT!" => ErrorCode::WasmLimit,
+            "#NULL!" => ErrorCode::Null,
             _ => return None,
         })
     }
@@ -70,6 +74,7 @@ impl ErrorCode {
     /// Excel ERROR.TYPE number (extended codes from 20).
     pub fn type_number(&self) -> i64 {
         match self {
+            ErrorCode::Null => 1,
             ErrorCode::DivZero => 2,
             ErrorCode::Value => 3,
             ErrorCode::Ref => 4,
@@ -298,7 +303,7 @@ impl Value {
     /// Excel text coercion for `&`, CONCAT, TEXT (15 significant digits, no unit).
     pub fn text_value(&self) -> String {
         match self {
-            Value::Double(v, _) => format_general(*v, 15),
+            Value::Double(v, _) => general_text(*v),
             other => other.raw_string(),
         }
     }
@@ -376,10 +381,54 @@ pub fn format_general(v: f64, sig: usize) -> String {
     let exp: i32 = exp.parse().unwrap_or(0);
     if exp < -5 || exp >= sig as i32 {
         let m = trim_zeros(mant);
-        return format!("{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+        return format!("{m}E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     }
     let decimals = (sig as i32 - 1 - exp).max(0) as usize;
     trim_zeros(&format!("{v:.decimals$}")).to_string()
+}
+
+/// A double as Excel turns it into text: 15 significant digits, with an exponent only when the
+/// number needs more than 20 digits before or 18 after the decimal point.
+pub fn general_text(v: f64) -> String {
+    if !v.is_finite() || v == 0.0 {
+        return format_general(v + 0.0, 15);
+    }
+    let sci = format!("{v:.14e}");
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let (m, exp) = (trim_zeros(mant), exp.parse::<i32>().unwrap_or(0));
+    let digits: String = m.chars().filter(char::is_ascii_digit).collect();
+    let places = digits.len() as i32 - 1 - exp;
+    let sign = if v < 0.0 { "-" } else { "" };
+    if exp > 19 || places > 18 {
+        return format!("{m}E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    if exp < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize));
+    }
+    let whole = exp as usize + 1;
+    if places <= 0 {
+        return format!("{sign}{digits}{}", "0".repeat(whole - digits.len()));
+    }
+    format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+}
+
+/// A number in the General format of a cell and of `TEXT`: at most eleven characters besides the sign.
+pub fn general_short(v: f64) -> String {
+    let full = general_text(v);
+    let a = v.abs();
+    if !v.is_finite() || full.trim_start_matches('-').len() <= 11 {
+        return full;
+    }
+    if (1e-4..99_999_999_999.5).contains(&a) {
+        let whole = if a < 1.0 { 1 } else { format!("{:.0}", a.trunc()).len() };
+        // 15 digits first, so that 2.675 does not become 2.67499
+        let exact: f64 = format!("{v:.14e}").parse().unwrap_or(v);
+        return trim_zeros(&format!("{exact:.*}", 10usize.saturating_sub(whole))).to_string();
+    }
+    let sci = format!("{v:.5e}");
+    let (m, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    format!("{}E{}{:02}", trim_zeros(m), if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
 fn trim_zeros(s: &str) -> &str {
@@ -822,8 +871,8 @@ mod tests {
         assert_eq!(format_general(0.1 + 0.2, 10), "0.3");
         assert_eq!(format_general(0.1 + 0.2, 15), "0.3");
         assert_eq!(format_general(1.0 / 3.0, 10), "0.3333333333");
-        assert_eq!(format_general(1e20, 10), "100000000000000000000".to_string().replace("100000000000000000000", "1e+20"));
-        assert_eq!(format_general(1.5e-7, 10), "1.5e-07");
+        assert_eq!(format_general(1e20, 10), "100000000000000000000".to_string().replace("100000000000000000000", "1E+20"));
+        assert_eq!(format_general(1.5e-7, 10), "1.5E-07");
         assert_eq!(format_general(-2.0, 10), "-2");
         assert_eq!(format_roundtrip(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(CellCoord::from_a1("$B$12"), Some(CellCoord::new(11, 1)));

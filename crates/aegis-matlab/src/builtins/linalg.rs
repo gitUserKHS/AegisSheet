@@ -374,7 +374,11 @@ fn interpolate(x: &[f64], y: &[f64], at: &Matrix, method: &str, extrapolate: Opt
     if sx.windows(2).any(|w| w[1] <= w[0]) {
         return Err("the x values must be distinct".into());
     }
-    let moments = if method == "spline" { spline_moments(&sx, &sy) } else { Vec::new() };
+    let moments = match method {
+        "spline" => spline_moments(&sx, &sy),
+        "pchip" => super::more::pchip_slopes(&sx, &sy),
+        _ => Vec::new(),
+    };
     let out = at
         .re
         .iter()
@@ -383,7 +387,7 @@ fn interpolate(x: &[f64], y: &[f64], at: &Matrix, method: &str, extrapolate: Opt
             if v.is_nan() {
                 return f64::NAN;
             }
-            if outside && method != "spline" {
+            if outside && !(matches!(method, "spline" | "pchip") && extrapolate.is_none_or(f64::is_nan)) {
                 if let Some(fill) = extrapolate {
                     return fill;
                 }
@@ -395,6 +399,10 @@ fn interpolate(x: &[f64], y: &[f64], at: &Matrix, method: &str, extrapolate: Opt
                 "nearest" => sy[if t < 0.5 { i } else { i + 1 }],
                 "previous" => sy[if v >= sx[i + 1] { i + 1 } else { i }],
                 "next" => sy[if v <= sx[i] { i } else { i + 1 }],
+                "pchip" => {
+                    let (a, b) = (1.0 - t, t);
+                    (1.0 + 2.0 * t) * a * a * sy[i] + b * b * (3.0 - 2.0 * t) * sy[i + 1] + h * (t * a * a * moments[i] - b * b * a * moments[i + 1])
+                }
                 "spline" if n == 2 => sy[i] + t * (sy[i + 1] - sy[i]),
                 "spline" => {
                     let (a, b) = (sx[i + 1] - v, v - sx[i]);
@@ -640,6 +648,14 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             if a.len() != b.len() {
                 return Err("dot: vectors differ in length".into());
             }
+            if a.rows > 1 && a.cols > 1 {
+                // column by column
+                if (a.rows, a.cols) != (b.rows, b.cols) {
+                    return Err("dot: the matrices differ in size".into());
+                }
+                let sums = (0..a.cols).map(|c| (c * a.rows..(c + 1) * a.rows).map(|i| a.z(i).conj() * b.z(i)).sum()).collect();
+                return one(Matrix::from_complex(1, a.cols, sums));
+            }
             let sum: Complex64 = (0..a.len()).map(|i| a.z(i).conj() * b.z(i)).sum();
             one(Matrix::from_complex(1, 1, vec![sum]))
         })(),
@@ -680,7 +696,8 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         "norm" => norm(args),
         "chol" => matrix(args, 0).and_then(|a| {
             let l = stem_matrix(a)?.cholesky().map_err(|e| e.to_string())?;
-            one(from_stem(&l).transpose(false))
+            let lower = args.get(1).map(MValue::to_text).transpose()?.is_some_and(|t| t.eq_ignore_ascii_case("lower"));
+            one(if lower { from_stem(&l) } else { from_stem(&l).transpose(false) })
         }),
         "lu" => (|| {
             let a = matrix(args, 0)?;
@@ -881,11 +898,17 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             let a = reals(args, 0)?;
             let b = reals(args, 1)?;
             let full = convolve(&a, &b)?;
-            if args.len() > 2 && text_arg(args, 2)? == "same" {
+            if args.len() > 2 && text_arg(args, 2)?.eq_ignore_ascii_case("same") {
                 let start = b.len() / 2;
                 return one(like(matrix(args, 0)?, full.into_iter().skip(start).take(a.len()).collect()));
             }
             let column = matrix(args, 0)?.cols == 1 && a.len() > 1;
+            let full: Vec<f64> = if args.len() > 2 && text_arg(args, 2)?.eq_ignore_ascii_case("valid") {
+                // only where the two overlap completely
+                full.into_iter().skip(b.len().saturating_sub(1)).take((a.len() + 1).saturating_sub(b.len())).collect()
+            } else {
+                full
+            };
             one(if column { Matrix::column(full) } else { Matrix::row(full) })
         })(),
         "deconv" => (|| {
@@ -942,7 +965,8 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 if a.is_char() {
                     match a.to_text()?.to_ascii_lowercase().as_str() {
                         "extrap" => extrapolate = None,
-                        m @ ("linear" | "nearest" | "previous" | "next" | "spline") => method = m.to_string(),
+                        "cubic" => method = "pchip".into(),
+                        m @ ("linear" | "nearest" | "previous" | "next" | "spline" | "pchip") => method = m.to_string(),
                         other => return Err(format!("interp1: method '{other}' is not supported")),
                     }
                 } else {
@@ -951,10 +975,10 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             }
             one(interpolate(&x, &y, at, &method, extrapolate)?)
         })(),
-        "spline" => (|| {
+        "spline" | "pchip" => (|| {
             let x = reals(args, 0)?;
             let y = reals(args, 1)?;
-            one(interpolate(&x, &y, matrix(args, 2)?, "spline", None)?)
+            one(interpolate(&x, &y, matrix(args, 2)?, name, None)?)
         })(),
         "trapz" => trapezoid(args, false),
         "cumtrapz" => trapezoid(args, true),

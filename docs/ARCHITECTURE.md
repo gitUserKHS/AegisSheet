@@ -142,7 +142,7 @@ aegis-core + aegis-stem ──► aegis-stem-fns (STEM 함수 패키지)
 | JSON (MCP 요청, `.aegis`) | `aegis-core::json` | 엄격한 UTF-8, 중첩 깊이 상한, MCP 요청 한 건 8 MiB |
 | CSV | `aegis-io::csv` | UTF-8 BOM 제거, UTF-8이 아니면 시스템 코드 페이지에서 변환, 수식처럼 보이는 필드는 텍스트로 저장하고 CSV로 내보낼 때 `'`로 무력화 |
 | 정규식 (열 계약) | `aegis-core::regex` | 역추적 없는 NFA(입력 길이에 선형), 패턴 2,000바이트, 중첩 64단계, `{n,m}` 1,000 이하, 상태 20,000개 |
-| SQL | `aegis-core::sql` | WHERE 중첩 64단계, AND/OR 조건 1,000개 |
+| SQL | `aegis-core::sql` (그 밖의 문법은 `aegis-db`의 SQLite) | WHERE 중첩 64단계, AND/OR 조건 1,000개 |
 | JSONL / NDJSON | `aegis-io::jsonl` | 한 줄 4 MiB, 200만 행. 깨진 줄은 건너뜀 |
 | WASM | `aegis-core::wasm` (`WasmPolicy`) | 연료 100,000, 메모리 16페이지(1 MiB), 호출 깊이 64, 값 스택 1,024, 가져오기(import) 금지 |
 | 키 파생 | `aegis-security::keystore` | 새 키 PBKDF2 600,000회, 파일에 적힌 반복 횟수는 50,000~10,000,000만 받음 |
@@ -162,7 +162,7 @@ aegis-core + aegis-stem ──► aegis-stem-fns (STEM 함수 패키지)
 
 - AES-256-GCM. AAD는 열 고유 ID와 키 ID입니다(v2). 그래서 열·시트 이름을 바꾸거나 행을 옮겨도 열리고, 다른 열로 옮긴 암호문은 열리지 않습니다. 1.x 초기 파일의 v1 AAD(시트·열·행)도 읽습니다. 키는 메모리에만 있고 **데이터 → 모든 키 잠그기**로 지웁니다(그때 실행 취소 기록도 지움).
 - 키가 잠긴 열은 GUI·CSV/xlsx 내보내기·SQL·통계·MCP 어디서나 `****`로 가려지거나 제외됩니다(fail-closed).
-- **수식 결과**: `=A2`의 결과는 A열과 같은 비밀입니다. `Workbook::secret_results`가 암호화 열을 직접 읽거나 다른 수식을 거쳐 읽는 수식(다른 시트, 이름, 스필, `DB.*`의 표 이름 포함)을 찾습니다. `.aegis`는 그 결과를 `formula_cache`에 넣지 않고, `.xlsx`·CSV·SQLite 내보내기는 `****`로 쓰며(`--include-decrypted` 제외), SQL·DB 쿼리·피벗·Stata·MATLAB은 그 결과가 있는 열을 암호화 열처럼 다룹니다. 값을 밖으로 내보내는 경로를 새로 만들 때는 `is_encrypted_cell`과 함께 이것도 확인하세요. 사람이 값으로 붙여 넣은 복사본은 추적하지 않습니다.
+- **수식 결과**: `=A2`의 결과는 A열과 같은 비밀입니다. `Workbook::secret_results`가 암호화 열을 직접 읽거나 다른 수식을 거쳐 읽는 수식(다른 시트, 이름, 스필, `DB.*`의 표 이름 포함)을 찾습니다. `.aegis`는 그 결과를 `formula_cache`에 넣지 않고, `.xlsx`·CSV·SQLite 내보내기는 `****`로 쓰며(`--include-decrypted` 제외), SQL·DB 쿼리·피벗·Stata·MATLAB은 그 결과가 있는 열을 암호화 열처럼 다룹니다. 키가 잠겨 있으면 `recalc`와 `evaluate`가 그 결과를 `****`로 바꿉니다(`****`의 합은 0이어서 진짜 결과처럼 보이기 때문입니다). 값을 밖으로 내보내는 경로를 새로 만들 때는 `is_encrypted_cell`과 함께 이것도 확인하세요. 사람이 값으로 붙여 넣은 복사본은 추적하지 않습니다.
 - 암호는 명령줄 인자로 받지 않습니다(`AEGIS_PASSPHRASE` 또는 `--pass-env 이름`).
 
 ### 4.4 사람(GUI) 경계

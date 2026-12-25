@@ -2,7 +2,7 @@
 //! renamed sheet, become `#REF!` when their sheet or cells are deleted, and shift when a formula is
 //! copied or filled. Only reference tokens change; the rest of the text stays as written.
 
-use super::parser::{lex, RefExpr, RefPart, Tok};
+use super::parser::{lex, RefExpr, RefPart, StructRef, Tok};
 use crate::value::col_name;
 
 /// Highest row index (Excel's 1,048,576 rows).
@@ -248,40 +248,82 @@ pub fn translate(src: &str, dr: i64, dc: i64) -> String {
 pub fn rename_sheet(src: &str, old: &str, new: &str) -> String {
     let src = map_refs(src, &mut |r| match &r.sheet {
         Some(s) if s.eq_ignore_ascii_case(old) => Edit::Replace(RefExpr { sheet: Some(new.to_string()), ..r.clone() }),
-        _ => Edit::Keep,
+        Some(_) => match r.sheet_span() {
+            Some((a, b)) if a.eq_ignore_ascii_case(old) => Edit::Replace(RefExpr { sheet: Some(format!("{new}:{b}")), ..r.clone() }),
+            Some((a, b)) if b.eq_ignore_ascii_case(old) => Edit::Replace(RefExpr { sheet: Some(format!("{a}:{new}")), ..r.clone() }),
+            _ => Edit::Keep,
+        },
+        None => Edit::Keep,
     });
-    map_structs(&src, &mut |table, column, at| match table {
-        Some(t) if t.eq_ignore_ascii_case(old) => Some(struct_text(Some(new), column, at)),
-        _ => None,
+    map_structs(&src, &mut |s| {
+        let named = s.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(old));
+        named.then(|| struct_text(&StructRef { table: Some(new.to_string()), ..s.clone() }))
     })
 }
 
-/// Text of a structured reference: `Table[Column]`, `[@[Column]]`.
-pub fn struct_text(table: Option<&str>, column: &str, at: bool) -> String {
+/// A column name inside the brackets of a structured reference.
+fn column_text(name: &str) -> String {
     let mut esc = String::new();
-    for c in column.chars() {
+    for c in name.chars() {
         if matches!(c, '[' | ']' | '#' | '\'') {
             esc.push('\'');
         }
         esc.push(c);
     }
-    let lead = table.map(|t| sheet_prefix(t).trim_end_matches('!').to_string()).unwrap_or_default();
-    if at {
-        format!("{lead}[@[{esc}]]")
+    esc
+}
+
+/// Text of a structured reference: `Table[Column]`, `[@[Column]]`, `Table[[#Totals],[a]:[b]]`.
+pub fn struct_text(s: &StructRef) -> String {
+    let lead = s.table.as_deref().map(|t| sheet_prefix(t).trim_end_matches('!').to_string()).unwrap_or_default();
+    let columns = match &s.last {
+        _ if s.column.is_empty() => String::new(),
+        Some(last) => format!("[{}]:[{}]", column_text(&s.column), column_text(last)),
+        None => format!("[{}]", column_text(&s.column)),
+    };
+    if s.at {
+        // `[@Qty]`, but `[@[Unit price]]`
+        let simple = s.last.is_none() && !s.column.is_empty() && s.column.chars().all(|c| c.is_alphanumeric() || c == '_');
+        return if simple { format!("{lead}[@{}]", s.column) } else { format!("{lead}[@{columns}]") };
+    }
+    let all = s.headers && s.data && s.totals;
+    let mut items: Vec<String> = if all {
+        vec!["[#All]".into()]
     } else {
-        format!("{lead}[{esc}]")
+        [(s.headers, "[#Headers]"), (s.data, "[#Data]"), (s.totals, "[#Totals]")].into_iter().filter(|p| p.0).map(|p| p.1.to_string()).collect()
+    };
+    if !columns.is_empty() {
+        items.push(columns);
+    }
+    match &items[..] {
+        [] => format!("{lead}[]"),
+        [one] if s.last.is_none() || s.column.is_empty() => format!("{lead}{one}"),
+        list => format!("{lead}[{}]", list.join(",")),
     }
 }
 
-/// Applies `f(table, column, at)` to every structured reference; None keeps it.
-pub fn map_structs(src: &str, f: &mut dyn FnMut(Option<&str>, &str, bool) -> Option<String>) -> String {
+/// The same as an .xlsx file has it, where the table is always named and `@` is written out.
+pub fn struct_file_text(s: &StructRef) -> String {
+    if !s.at {
+        return struct_text(s);
+    }
+    let lead = s.table.as_deref().map(|t| sheet_prefix(t).trim_end_matches('!').to_string()).unwrap_or_default();
+    match &s.last {
+        _ if s.column.is_empty() => format!("{lead}[#This Row]"),
+        Some(last) => format!("{lead}[[#This Row],[{}]:[{}]]", column_text(&s.column), column_text(last)),
+        None => format!("{lead}[[#This Row],[{}]]", column_text(&s.column)),
+    }
+}
+
+/// Puts what `f` answers in the place of every structured reference; None keeps it.
+pub fn map_structs(src: &str, f: &mut dyn FnMut(&StructRef) -> Option<String>) -> String {
     let Ok(toks) = lex(src) else { return src.to_string() };
     let mut out = String::with_capacity(src.len() + 8);
     let mut last = 0;
     for t in &toks {
         if let Tok::Struct(table, inner) = &t.tok {
-            let Some((column, at)) = super::parser::split_struct(inner) else { continue };
-            let Some(new) = f(table.as_deref(), &column, at) else { continue };
+            let Some(s) = super::parser::split_struct(inner) else { continue };
+            let Some(new) = f(&StructRef { table: table.clone(), ..s }) else { continue };
             out.push_str(&src[last..t.start]);
             out.push_str(&new);
             last = t.end;
@@ -297,17 +339,94 @@ pub fn map_structs(src: &str, f: &mut dyn FnMut(Option<&str>, &str, bool) -> Opt
 /// Structured references to column `old` of `sheet` name `new` instead (`host` is the sheet
 /// holding the formula).
 pub fn rename_column(src: &str, host: &str, sheet: &str, old: &str, new: &str) -> String {
-    map_structs(src, &mut |table, column, at| {
-        let target = table.unwrap_or(host);
-        (target.eq_ignore_ascii_case(sheet) && column.eq_ignore_ascii_case(old)).then(|| struct_text(table, new, at))
+    let same = |c: &str| c.eq_ignore_ascii_case(old);
+    map_structs(src, &mut |s| {
+        let target = s.table.as_deref().unwrap_or(host);
+        if !target.eq_ignore_ascii_case(sheet) || !(same(&s.column) || s.last.as_deref().is_some_and(same)) {
+            return None;
+        }
+        let name = |c: &str| if same(c) { new.to_string() } else { c.to_string() };
+        Some(struct_text(&StructRef { column: name(&s.column), last: s.last.as_deref().map(name), ..s.clone() }))
     })
 }
 
-/// References to a deleted sheet become `#REF!`.
-pub fn delete_sheet(src: &str, name: &str) -> String {
-    map_refs(src, &mut |r| match &r.sheet {
-        Some(s) if s.eq_ignore_ascii_case(name) => Edit::Invalid,
-        _ => Edit::Keep,
+/// Structured references to the table `old` name `new` instead, and its bare name too.
+pub fn rename_table(src: &str, old: &str, new: &str) -> String {
+    let src = map_structs(src, &mut |s| {
+        let named = s.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(old));
+        named.then(|| struct_text(&StructRef { table: Some(new.to_string()), ..s.clone() }))
+    });
+    let Ok(toks) = lex(&src) else { return src };
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut last = 0;
+    for (i, t) in toks.iter().enumerate() {
+        if matches!(&t.tok, Tok::Ident(n) if n.eq_ignore_ascii_case(old)) && toks.get(i + 1).is_none_or(|n| n.tok != Tok::LParen) {
+            out.push_str(&src[last..t.start]);
+            out.push_str(new);
+            last = t.end;
+        }
+    }
+    out.push_str(&src[last..]);
+    out
+}
+
+/// The formula of a name whose references count from the cell that uses it (Excel stores them as
+/// seen from A1): they start again at the other end of the sheet when they run off it.
+pub fn seen_from(src: &str, at: crate::value::CellCoord) -> String {
+    map_refs(src, &mut |r| {
+        let mv = |p: &RefPart| RefPart {
+            row: if p.row_abs || r.whole_col { p.row } else { (p.row + at.row) % (LAST_ROW + 1) },
+            col: if p.col_abs { p.col } else { (p.col + at.col) % (LAST_COL + 1) },
+            ..*p
+        };
+        Edit::Replace(RefExpr { start: mv(&r.start), end: r.end.as_ref().map(mv), ..r.clone() })
+    })
+}
+
+/// Whether a formula has a reference with a part that is not fixed.
+pub fn has_relative(src: &str) -> bool {
+    let mut found = false;
+    map_refs(src, &mut |r| {
+        let whole_row = r.start.col == 0 && r.end.is_some_and(|e| e.col == LAST_COL);
+        found |= [Some(r.start), r.end].iter().flatten().any(|p| !p.col_abs && !whole_row || !p.row_abs && !r.whole_col);
+        Edit::Keep
+    });
+    found
+}
+
+/// An array formula entered over more or fewer cells than its result has: the result is repeated
+/// where it has one row or column, `#N/A` where it ends, and cut off at the end of the cells.
+pub fn wrap_filled(text: &str, rows: u64, cols: u32) -> String {
+    format!("=TAKE(IF(SEQUENCE({rows},{cols}),{}),{rows},{cols})", text.trim_start_matches('='))
+}
+
+/// The formula inside `wrap_filled`, with the rows and columns.
+pub fn unwrap_filled(text: &str) -> Option<(&str, u64, u32)> {
+    let rest = text.strip_prefix("=TAKE(IF(SEQUENCE(")?;
+    let (size, rest) = rest.split_once("),")?;
+    let (rows, cols) = size.split_once(',')?;
+    let inner = rest.strip_suffix(&format!("),{size})"))?;
+    Some((inner, rows.parse().ok()?, cols.parse().ok()?))
+}
+
+/// References to a deleted sheet become `#REF!`. One over several sheets that began or ended with
+/// it now does so with its neighbour; `sheets` are the names in order, the deleted one included.
+pub fn delete_sheet(src: &str, name: &str, sheets: &[String]) -> String {
+    let place = |n: &str| sheets.iter().position(|s| s.eq_ignore_ascii_case(n));
+    map_refs(src, &mut |r| {
+        if r.sheet.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+            return Edit::Invalid;
+        }
+        let Some((a, b)) = r.sheet_span().filter(|(a, b)| [a, b].iter().any(|s| s.eq_ignore_ascii_case(name))) else { return Edit::Keep };
+        let (Some(i), Some(j)) = (place(a), place(b)) else { return Edit::Invalid };
+        if i == j {
+            return Edit::Invalid;
+        }
+        // one step towards the other end
+        let step = |from: usize, to: usize| if from < to { from + 1 } else { from - 1 };
+        let (i, j) = if a.eq_ignore_ascii_case(name) { (step(i, j), j) } else { (i, step(j, i)) };
+        let sheet = if i == j { sheets[i].clone() } else { format!("{}:{}", sheets[i], sheets[j]) };
+        Edit::Replace(RefExpr { sheet: Some(sheet), ..r.clone() })
     })
 }
 
@@ -317,7 +436,7 @@ mod tests {
 
     #[test]
     fn structured_reference_renames() {
-        assert_eq!(rename_column("=SUM([Qty])+[@Qty]+Other[Qty]", "S", "S", "qty", "Count"), "=SUM([Count])+[@[Count]]+Other[Qty]");
+        assert_eq!(rename_column("=SUM([Qty])+[@Qty]+Other[Qty]", "S", "S", "qty", "Count"), "=SUM([Count])+[@Count]+Other[Qty]");
         assert_eq!(rename_column("=Data[Price]", "S", "Data", "Price", "Unit Price"), "=Data[Unit Price]");
         assert_eq!(rename_sheet("=Data[Price]+Data!A1", "Data", "My Data"), "='My Data'[Price]+'My Data'!A1");
     }
@@ -345,7 +464,11 @@ mod tests {
         assert_eq!(translate("=A1", -1, 0), "=#REF!");
         assert_eq!(translate("=SUM(A1:B2)*2", 2, 0), "=SUM(A3:B4)*2");
         assert_eq!(rename_sheet("=Old!A1+old!B2+A1", "Old", "New Name"), "='New Name'!A1+'New Name'!B2+A1");
-        assert_eq!(delete_sheet("=Gone!A1+A1", "gone"), "=#REF!+A1");
+        let sheets = ["Jan", "Feb", "Gone", "Mar"].map(String::from);
+        assert_eq!(delete_sheet("=Gone!A1+A1", "gone", &sheets), "=#REF!+A1");
+        assert_eq!(delete_sheet("=SUM(Jan:Gone!A1)+SUM(Gone:Mar!A1)", "gone", &sheets), "=SUM('Jan:Feb'!A1)+SUM(Mar!A1)");
+        assert_eq!(rename_sheet("=SUM(Jan:Mar!A1)", "Mar", "3 월"), "=SUM('Jan:3 월'!A1)");
+        assert_eq!(translate("=SUM(Jan:Mar!A1:A3)", 1, 0), "=SUM('Jan:Mar'!A2:A4)");
         assert_eq!(translate("=LOG10(A1)", 1, 0), "=LOG10(A2)");
     }
 }

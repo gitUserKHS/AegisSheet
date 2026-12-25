@@ -372,6 +372,7 @@ fn encrypted_columns_stay_hidden() {
     for (a, t) in [("A1", "k"), ("B1", "v"), ("A2", "5"), ("B2".to_string().as_str(), format!("={s}!B3*1").as_str())] {
         wb.set_a1("Copy", a, t).unwrap();
     }
+    wb.set_key_unlocked("", true);
     wb.recalc();
     assert_eq!(wb.value_a1("Copy", "B2").display(), "222");
     let out = Session::new().run("describe\nlist\nuse Copy, clear\nlist", Some(&wb), &s, FileAccess::None);
@@ -692,4 +693,19 @@ fn delta_says_how_far_apart_observations_are() {
     assert!(error("tsset t\narima y, ar(1)").contains("no two observations"));
     assert!(error("tsset t, delta(3)").contains("delta()"));
     assert!(error("tsset q, delta(0)").contains("delta()") && error("format q %tq\ntsset q, delta(3 months)").contains("quarters"));
+}
+
+/// `by ...: keep` decides for every group before it removes anything.
+#[test]
+fn by_groups_keep_and_drop() {
+    let (wb, s) = book(&["firm,year,x", "b,2021,4", "a,2022,2", "a,2021,1", "b,2022,5", "a,2023,3", "c,2021,6"]);
+    let sums = |code: &str| values(&wb, &s, &format!("{code}\nsummarize x"), &["r(N)", "r(sum)"]);
+    assert_eq!(sums("bysort firm (year): keep if _n==1"), [3.0, 11.0]);
+    assert_eq!(sums("bysort firm (year): keep if _n==_N"), [3.0, 14.0]);
+    assert_eq!(sums("bysort firm (year): drop if _n==1"), [3.0, 10.0]);
+    assert_eq!(sums("bysort firm: keep if _N>=2"), [5.0, 15.0]);
+    assert_eq!(sums("bysort firm (year): keep in 1"), [1.0, 1.0]);
+    assert_eq!(sums("bysort firm: drop if x > 100"), [6.0, 21.0]);
+    let e = Session::new().run("bysort firm: collapse (sum) x", Some(&wb), &s, FileAccess::None).error;
+    assert!(e.unwrap().contains("may not be combined with by"));
 }

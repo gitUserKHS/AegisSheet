@@ -43,7 +43,7 @@ fn check(code: &str, expected: &[(&str, f64)]) {
 fn hausman_matches_the_published_output() {
     let models = "xtset company year\nxtreg invest mvalue kstock, fe\nestimates store fixed\nxtreg invest mvalue kstock, re\nestimates store random\n";
     let out = run(&format!("{models}hausman fixed random"));
-    for text in [".1097812   .0104927", ".308113   .0171805", "28.898935", ".0003427   .0055213", ".0019524   .0024516", "= 2.33", "0.3119"] {
+    for text in [".1097812   .0104927", ".308113   .0171805", "28.89894", ".0003427   .0055213", ".0019524   .0024516", "= 2.33", "0.3119"] {
         assert!(out.contains(text), "{text}\n{out}");
     }
     check(&format!("{models}hausman fixed ."), &[("r(df)", 2.0)]);

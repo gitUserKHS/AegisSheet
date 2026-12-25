@@ -359,3 +359,62 @@ fn database_and_script_tools() {
     assert!(gk.run_script(&limited, "matlab", "1+1", "", "").1);
     assert!(gk.audit.verify());
 }
+
+/// Syntax beyond the small dialect, with the same rules for encrypted columns and token scopes.
+#[test]
+fn query_sql_reads_more_than_the_small_dialect() {
+    let mut wb = book();
+    wb.sheet_mut("Secret").unwrap().column_mut(0).encrypted = true;
+    let mut gk = Gatekeeper::new(wb, KeyStore::new());
+    let tok = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
+    let (out, err) = gk.query_sql(
+        &tok,
+        "WITH t AS (SELECT A, B FROM Sheet1 WHERE A IN ('pen', 'ink')) SELECT CASE WHEN B > 60 THEN 'high' ELSE 'low' END AS k FROM t ORDER BY k",
+    );
+    assert!(!err, "{}", out.dump());
+    assert!(out.dump().contains("high") && out.dump().contains("low"), "{}", out.dump());
+    // the other engine is no way around the scope of a token or a locked column
+    for (token, sql) in [
+        (&tok, "WITH t AS (SELECT * FROM Secret) SELECT * FROM t"),
+        (&tok, "SELECT (SELECT COUNT(*) FROM Secret) FROM Sheet1"),
+        (&CapabilityToken::default(), "WITH t AS (SELECT * FROM Secret) SELECT * FROM t"),
+    ] {
+        let (out, _) = gk.query_sql(token, sql);
+        assert!(!out.dump().contains("42"), "{sql}: {}", out.dump());
+    }
+    assert!(gk.query_sql(&tok, "WITH t AS (SELECT * FROM Secret) SELECT * FROM t").1);
+}
+
+/// An import adds sheets; it neither replaces the ones that are there nor loses an encrypted column.
+#[test]
+fn import_adds_sheets_beside_the_existing_ones() {
+    let path = std::env::temp_dir().join(format!("aegis-mcp-import-{}.xlsx", std::process::id()));
+    let mut other = Workbook::new();
+    other.set_a1("Sheet1", "A1", "7").unwrap();
+    other.add_sheet("More").unwrap();
+    other.set_a1("More", "A1", "=Sheet1!A1*6").unwrap();
+    other.recalc();
+    std::fs::write(&path, aegis_io::xlsx::export(&other, &aegis_io::xlsx::ExportOptions::default()).unwrap().0).unwrap();
+    let file = path.to_string_lossy().into_owned();
+
+    let mut wb = book();
+    wb.sheet_mut("Secret").unwrap().column_mut(0).encrypted = true;
+    let mut gk = Gatekeeper::new(wb, KeyStore::new());
+    let tok = CapabilityToken::default();
+    let (out, err, changed) = gk.import_xlsx(&tok, &file, false);
+    assert!(!err && changed, "{}", out.dump());
+    assert_eq!(gk.wb.value_a1("Sheet1", "A1").display(), "Item");
+    assert_eq!(gk.wb.value_a1("Sheet1 (2)", "A1").display(), "7");
+    assert_eq!(gk.wb.value_a1("More", "A1").display(), "42", "formulas follow the new name");
+    assert!(gk.wb.sheet("Secret").unwrap().is_encrypted(0));
+
+    // replacing everything takes a person, and never an encrypted column
+    assert!(gk.import_xlsx(&tok, &file, true).1);
+    gk.auto_apply = true;
+    let (out, err, _) = gk.import_xlsx(&tok, &file, true);
+    assert!(err && out.str_of("error").unwrap().contains("encrypted"), "{}", out.dump());
+    assert_eq!(gk.wb.sheets().len(), 4);
+    let scoped = CapabilityToken { allowed_sheets: vec!["Sheet1".into()], ..Default::default() };
+    assert!(gk.import_xlsx(&scoped, &file, false).1);
+    std::fs::remove_file(&path).unwrap();
+}

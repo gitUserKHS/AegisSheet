@@ -3,6 +3,8 @@
 //! saved queries, draft-branch writes, shared input forms and pivot/chart reports.
 
 mod access_fn;
+mod access_format;
+mod common;
 pub mod compat;
 pub mod engine;
 pub mod import;
@@ -22,6 +24,7 @@ use std::fmt::Display;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+pub use common::{run_common, sql_options};
 pub use engine::QueryResult;
 pub use import::{import_access, import_database, Imported};
 pub use query::{make_table, query_parameters, query_ranges, referenced_sheets, result_sheet, run_query, run_read_query};
@@ -460,6 +463,7 @@ pub fn provider() -> Arc<dyn FunctionProvider> {
 
 pub fn register_default() {
     register_default_provider(provider());
+    aegis_core::sql::register_other_engine(run_common);
 }
 
 pub fn registry_with_db() -> FunctionRegistry {

@@ -160,7 +160,7 @@ pub fn import_sqlite(wb: &Workbook, path: &Path) -> Result<Imported, String> {
             }
             let mut line = Vec::with_capacity(columns.len());
             for (i, col) in columns.iter().enumerate() {
-                line.push(match row.get::<_, Sql>(i).map_err(fail)? {
+                line.push(match crate::engine::stored(row.get_ref(i).map_err(fail)?) {
                     Sql::Null => String::new(),
                     Sql::Integer(x) if col.ty == StrongType::Bool => if x == 0 { "FALSE" } else { "TRUE" }.into(),
                     Sql::Integer(x) => x.to_string(),

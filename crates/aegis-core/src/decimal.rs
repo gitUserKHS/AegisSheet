@@ -258,6 +258,24 @@ impl Decimal128 {
         Some(Decimal128::from_raw(fits_128(&q)?, self.neg != rhs.neg))
     }
 
+    /// The product as long as nine fraction digits lose nothing of it that a double would keep: a small
+    /// product such as 0.000001 × 0.000001 is `None`.
+    pub fn mul_exact(&self, rhs: &Decimal128) -> Option<Decimal128> {
+        let product = self.checked_mul(rhs)?;
+        let (_, rem) = divmod_256(mul_128(self.mag, rhs.mag), SCALE);
+        (rem == 0 || product.mag >= 1_000_000 * SCALE).then_some(product)
+    }
+
+    /// The quotient when nine fraction digits hold all of it.
+    pub fn div_exact(&self, rhs: &Decimal128) -> Option<Decimal128> {
+        if rhs.mag == 0 {
+            return None;
+        }
+        let (q, rem) = divmod_256(mul_128(self.mag, SCALE), rhs.mag);
+        (rem == 0).then_some(())?;
+        Some(Decimal128::from_raw(fits_128(&q)?, self.neg != rhs.neg))
+    }
+
     /// Quotient rounded half up at the ninth digit; `None` for division by zero or overflow.
     pub fn checked_div(&self, rhs: &Decimal128) -> Option<Decimal128> {
         if rhs.mag == 0 {
@@ -277,10 +295,7 @@ impl Decimal128 {
 
     /// True when `self / rhs` is exact at nine fraction digits.
     pub fn divides_exactly(&self, rhs: &Decimal128) -> bool {
-        match self.checked_div(rhs) {
-            Some(q) => q.checked_mul(rhs).is_some_and(|back| back == *self),
-            None => false,
-        }
+        self.div_exact(rhs).is_some()
     }
 
     /// Rounds half away from zero to `digits` fraction digits (negative digits round to tens...).

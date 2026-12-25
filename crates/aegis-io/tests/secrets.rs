@@ -247,3 +247,37 @@ fn a_locked_copy_holds_no_secrets_and_comes_back() {
         assert_eq!(copy.value_a1("Sheet1", a), wb.value_a1("Sheet1", a), "{a}");
     }
 }
+
+/// A sum over `****` is 0, which reads as a real result.
+#[test]
+fn results_that_read_a_locked_column_are_locked_too() {
+    if !aegis_security::sys::available() {
+        return;
+    }
+    let (mut wb, mut ks) = payroll();
+    wb.set_a1("Sheet1", "D5", "=SUM(B2:B3)").unwrap();
+    wb.set_a1("Sheet1", "D6", "=D5/2").unwrap();
+    wb.set_a1("Sheet1", "D7", "=COUNTA(D2:D3)").unwrap();
+    wb.recalc();
+    assert_eq!(wb.value_a1("Sheet1", "D5").display(), "15543");
+    ks.lock(&mut wb, "k").unwrap();
+    for _ in 0..2 {
+        wb.recalc();
+        for a in ["C2", "C3", "D5", "D6", "H1", "F1", "J1", "J2", "K2", "L1"] {
+            assert_eq!(wb.value_a1("Sheet1", a).display(), LOCKED_TEXT, "{a}");
+        }
+        // what reads no secret stays as it is
+        assert_eq!((wb.value_a1("Sheet1", "D7").display(), wb.value_a1("Sheet1", "F2").display()), ("2".into(), "name-title".into()));
+    }
+    let eval = |wb: &Workbook, f: &str| wb.evaluate("Sheet1", f).unwrap().display();
+    for f in ["=SUM(B2:B3)", "=AVERAGE(B:B)", "=D5+1", "=who", "=J1#"] {
+        assert_eq!(eval(&wb, f), LOCKED_TEXT, "{f}");
+    }
+    // computed references never read an encrypted column
+    assert_eq!(eval(&wb, "=INDIRECT(\"B2\")&\"\""), "#REF!");
+    assert_eq!((eval(&wb, "=COUNTA(D2:D3)"), eval(&wb, "=1+1")), ("2".into(), "2".into()));
+    ks.unlock("k", PASS).unwrap();
+    ks.reveal(&mut wb).unwrap();
+    wb.recalc();
+    assert_eq!((wb.value_a1("Sheet1", "D6").display(), eval(&wb, "=SUM(B2:B3)")), ("7771.5".into(), "15543".into()));
+}

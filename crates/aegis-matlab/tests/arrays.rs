@@ -276,6 +276,7 @@ fn no_function_panics_on_unusual_values() {
         include_str!("../src/builtins/func.rs"),
         include_str!("../src/builtins/linalg.rs"),
         include_str!("../src/builtins/math.rs"),
+        include_str!("../src/builtins/more.rs"),
         include_str!("../src/builtins/text.rs"),
         include_str!("../src/nd.rs"),
         include_str!("../src/map.rs"),

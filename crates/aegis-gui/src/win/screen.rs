@@ -168,7 +168,7 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
                 .unwrap_or_else(|| format!("SELECT * FROM {} LIMIT 25", sql_name(&with(|a| a.view.sheet_name()).unwrap_or_default())));
             let Some(q) = ask(hwnd, "SQL 쿼리", "SELECT ... FROM 시트이름 (결과는 검사기에 표시)", &cur) else { return true };
             with(|a| {
-                let opts = aegis_core::sql::SqlOptions { mask_encrypted: true, ..Default::default() };
+                let opts = aegis_db::sql_options();
                 let r = aegis_core::sql::execute(&a.view.wb, &q, &opts);
                 a.ui.sql = Some((q, r));
                 a.ui.tab = Tab::Sql;

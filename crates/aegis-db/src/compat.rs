@@ -234,8 +234,23 @@ fn date_literal(text: &str) -> Result<String, String> {
     let (date, time) = inner.split_once(' ').unwrap_or((inner, ""));
     let parts: Vec<u32> = date.split(['/', '-']).map(|p| p.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
     let [a, b, c] = parts.as_slice() else { return Err(bad()) };
-    let (y, m, d) = if *a > 31 { (*a, *b, *c) } else { (*c, *a, *b) };
-    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let (y, m, d) = match (*a, *b, *c) {
+        (a, b, c) if a > 31 => (a, b, c),
+        // the day first where there is no such month
+        (a, b, c) if a > 12 && b <= 12 => (c, b, a),
+        (a, b, c) => (c, a, b),
+    };
+    // years of two digits, as Access reads them
+    let y = match y {
+        0..=29 => y + 2000,
+        30..=99 => y + 1900,
+        _ => y,
+    };
+    let real = |y, m, d| {
+        let day = IsoDate::ymd(y, m, d);
+        IsoDate::from_days(day.to_days()) == day
+    };
+    if !(100..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || !real(y as i32, m as u8, d as u8) {
         return Err(bad());
     }
     let secs = if time.trim().is_empty() { 0 } else { clock(time).ok_or_else(bad)? };
@@ -340,7 +355,7 @@ fn is_condition(tokens: &[Token]) -> bool {
         } else if t.is(")") || t.is_word("end") {
             depth -= 1;
         }
-        depth == 0 && (is_comparison(t) || ["and", "or", "not", "like", "is", "in", "between"].iter().any(|w| t.is_word(w)))
+        depth == 0 && (is_comparison(t) || ["and", "or", "not", "like", "alike", "is", "in", "between"].iter().any(|w| t.is_word(w)))
     })
 }
 
@@ -419,15 +434,14 @@ fn yes_is_minus_one(tokens: &mut Vec<Token>) {
     if opens.iter().all(|n| *n == 0) {
         return;
     }
-    let punct = |s: &str| Token::new(Kind::Punct, s);
     let old = std::mem::take(tokens);
     for (i, t) in old.into_iter().enumerate() {
         for _ in 0..opens[i] {
-            tokens.extend([punct("("), punct("-"), punct("(")]);
+            tokens.extend([Token::new(Kind::Word, "access_yes"), Token::new(Kind::Punct, "(")]);
         }
         tokens.push(t);
         for _ in 0..closes[i] {
-            tokens.extend([punct(")"), punct(")")]);
+            tokens.push(Token::new(Kind::Punct, ")"));
         }
     }
 }
@@ -485,7 +499,7 @@ pub fn uses_domains(sql: &str) -> Result<bool, String> {
 }
 
 /// Double-quoted names written with backticks, for SQL that comes from SQLite.
-pub(crate) fn from_sqlite(sql: &str) -> String {
+pub fn from_sqlite(sql: &str) -> String {
     let Ok(mut tokens) = tokenize(sql) else { return sql.to_string() };
     for t in tokens.iter_mut().filter(|t| t.kind == Kind::Quoted && t.text.starts_with('"')) {
         t.text = format!("`{}`", t.name().unwrap_or_default().replace('`', "``"));
@@ -499,7 +513,9 @@ fn function_name(name: &str) -> Option<&'static str> {
         "left" => "access_left",
         "right" => "access_right",
         "isnull" => "is_null",
-        "len" => "length",
+        "len" => "access_len",
+        "hex" => "access_hex",
+        "replace" => "access_replace",
         "ucase" => "access_ucase",
         "lcase" => "access_lcase",
         "mid" => "substr",
@@ -517,6 +533,158 @@ pub struct Translated {
     pub sql: String,
     /// names declared by a `PARAMETERS` clause, bound as `:name`
     pub parameters: Vec<String>,
+    headings: Vec<Heading>,
+}
+
+/// What the column of an item of SELECT is called.
+#[derive(Clone, Debug, PartialEq)]
+enum Heading {
+    /// `*`: as many columns as there are
+    Star,
+    /// a column or an alias, which SQLite names itself
+    Named,
+    /// an expression, as it was written
+    Text(String),
+}
+
+impl Translated {
+    /// Expressions without an alias are headed by what the query says, not by its translation.
+    pub fn name_columns(&self, columns: &mut [String]) {
+        let is_star = |h: &Heading| *h == Heading::Star;
+        let first = self.headings.iter().position(is_star).unwrap_or(self.headings.len());
+        let after = self.headings.iter().rposition(is_star).map_or(self.headings.len(), |i| i + 1);
+        let back = self.headings.len() - after;
+        if first + back > columns.len() || (first == self.headings.len() && first != columns.len()) {
+            return;
+        }
+        let shift = columns.len() - back;
+        let pairs = (0..first).map(|i| (i, i)).chain((0..back).map(|i| (shift + i, after + i)));
+        for (column, item) in pairs {
+            if let Heading::Text(text) = &self.headings[item] {
+                columns[column].clone_from(text);
+            }
+        }
+    }
+}
+
+/// The names an expression may use.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    /// lower-case names of the columns of the tables
+    pub columns: HashSet<String>,
+    /// a column holds decimals with more digits than a number has; they compare in their own way
+    pub decimals: bool,
+}
+
+/// An item of a SELECT list: the tokens of its expression and its alias.
+struct Item {
+    start: usize,
+    end: usize,
+    alias: Option<usize>,
+}
+
+fn select_items(tokens: &[Token], select: usize) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Some(mut at) = next_solid(tokens, select + 1) else { return out };
+    while ["distinct", "distinctrow", "all", "top"].iter().any(|w| tokens[at].is_word(w)) {
+        let top = tokens[at].is_word("top");
+        let Some(mut next) = next_solid(tokens, at + 1) else { return out };
+        while top && (tokens[next].kind == Kind::Number || tokens[next].is_word("percent")) {
+            let Some(k) = next_solid(tokens, next + 1) else { return out };
+            next = k;
+        }
+        at = next;
+    }
+    let mut depth = 0i32;
+    let mut start = at;
+    for k in at..=tokens.len() {
+        let t = tokens.get(k);
+        let inner = depth;
+        if let Some(t) = t {
+            depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        }
+        let word = |t: &Token| ["from", "into", "where", "group", "order", "limit", "union", "except", "intersect"].iter().any(|w| t.is_word(w));
+        let last = t.is_none_or(|t| depth < 0 || (inner == 0 && (t.is(";") || t.text.starts_with(" LIMIT ") || word(t))));
+        if !last && !(inner == 0 && t.is_some_and(|t| t.is(","))) {
+            continue;
+        }
+        if let (Some(first), Some(end)) = (next_solid(tokens, start).filter(|&f| f < k), previous_solid(tokens, k)) {
+            let is_name = matches!(tokens[end].kind, Kind::Word | Kind::Quoted) && !tokens[end].is_word("end") && !is_keyword(&tokens[end]);
+            let before = previous_solid(tokens, end).filter(|&p| is_name && p >= first);
+            out.push(match before {
+                Some(p) if tokens[p].is_word("as") => Item { start: first, end: p, alias: Some(end) },
+                Some(p) if ends_operand(&tokens[p]) => Item { start: first, end, alias: Some(end) },
+                _ => Item { start: first, end: end + 1, alias: None },
+            });
+        }
+        if last {
+            break;
+        }
+        start = k + 1;
+    }
+    out
+}
+
+fn headings(tokens: &[Token]) -> Vec<Heading> {
+    let mut depth = 0i32;
+    let select = tokens.iter().position(|t| {
+        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        depth == 0 && t.is_word("select")
+    });
+    let Some(select) = select else { return Vec::new() };
+    let of = |item: Item| {
+        let solid: Vec<&Token> = tokens[item.start..item.end].iter().filter(|t| t.kind != Kind::Space).collect();
+        match solid.last() {
+            Some(t) if t.is("*") => Heading::Star,
+            _ if item.alias.is_some() || solid.iter().all(|t| t.is(".") || matches!(t.kind, Kind::Word | Kind::Quoted)) => Heading::Named,
+            _ => Heading::Text(join(&tokens[item.start..item.end]).trim().to_string()),
+        }
+    };
+    select_items(tokens, select).into_iter().map(of).collect()
+}
+
+/// `SELECT a * 2 AS x, x + 1 AS y`: Access lets an item use the alias of an earlier one.
+fn rewrite_aliases(tokens: &mut Vec<Token>, names: &Names) -> Result<(), String> {
+    let mut select = 0;
+    while select < tokens.len() {
+        if !tokens[select].is_word("select") {
+            select += 1;
+            continue;
+        }
+        let mut known: Vec<(String, Vec<Token>)> = Vec::new();
+        for n in 0.. {
+            let Some(item) = select_items(tokens, select).into_iter().nth(n) else { break };
+            let mut end = item.end;
+            let mut nested = false;
+            let mut k = item.start;
+            while k < end && !known.is_empty() {
+                nested |= tokens[k].is_word("select");
+                let used = tokens[k].name().map(|n| n.to_lowercase()).and_then(|n| known.iter().find(|x| x.0 == n)).filter(|_| {
+                    let part = |t: Option<usize>, marks: &[&str]| t.is_some_and(|i| marks.iter().any(|m| tokens[i].is(m)));
+                    !nested && !part(previous_solid(tokens, k), &["."]) && !part(next_solid(tokens, k + 1), &[".", "("])
+                });
+                let Some((_, expression)) = used else {
+                    k += 1;
+                    continue;
+                };
+                let mut new = vec![Token::new(Kind::Punct, "(")];
+                new.extend(expression.iter().cloned());
+                new.push(Token::new(Kind::Punct, ")"));
+                let added = new.len();
+                tokens.splice(k..=k, new);
+                (k, end) = (k + added, end + added - 1);
+                if tokens.len() > 50_000 {
+                    return Err("the query is too long".into());
+                }
+            }
+            let Some(item) = select_items(tokens, select).into_iter().nth(n) else { break };
+            if let Some(alias) = item.alias.and_then(|a| tokens[a].name()).map(|a| a.to_lowercase()).filter(|a| !names.columns.contains(a)) {
+                known.push((alias, tokens[item.start..item.end].to_vec()));
+            }
+        }
+        select += 1;
+    }
+    Ok(())
 }
 
 /// `PARAMETERS [from] DateTime, n Long;` declares names used later in the query.
@@ -555,98 +723,12 @@ pub fn translate_parameters(sql: &str) -> Result<String, String> {
     Ok(join(&tokens))
 }
 
-// Access & binds below arithmetic and above comparisons. SQLite || binds
-// above arithmetic and propagates a single NULL, so wrap each chain as a
-// variadic call. Track nested expressions separately, without recursive parsing.
-fn rewrite_concat(tokens: &mut [Token]) -> Result<(), String> {
-    if !tokens.iter().any(|t| t.is("&")) {
-        return Ok(());
-    }
-    let mut stack = Vec::new();
-    let mut start = None;
-    let mut active = false;
-    let mut prev: Option<usize> = None;
-    for i in 0..tokens.len() {
-        let t = &tokens[i];
-        if t.kind == Kind::Space {
-            continue;
-        }
-        let open = t.is("(") || t.is_word("case");
-        let close = t.is(")") || t.is_word("end");
-        let separator = match t.kind {
-            Kind::Punct => matches!(t.text.as_str(), "," | ";" | "=" | "==" | "<" | ">" | "<=" | ">=" | "<>" | "!=") || t.text.starts_with(" LIMIT "),
-            Kind::Word => matches!(
-                t.text.to_ascii_lowercase().as_str(),
-                "select"
-                    | "distinct"
-                    | "all"
-                    | "as"
-                    | "from"
-                    | "where"
-                    | "on"
-                    | "by"
-                    | "having"
-                    | "limit"
-                    | "offset"
-                    | "and"
-                    | "or"
-                    | "not"
-                    | "is"
-                    | "in"
-                    | "like"
-                    | "glob"
-                    | "between"
-                    | "when"
-                    | "then"
-                    | "else"
-                    | "union"
-                    | "order"
-                    | "group"
-                    | "asc"
-                    | "desc"
-                    | "collate"
-                    | "returning"
-                    | "except"
-                    | "intersect"
-            ),
-            _ => false,
-        };
-        // An unadorned output alias after the right operand is outside the expression.
-        let alias = active
-            && matches!(t.kind, Kind::Word | Kind::Quoted)
-            && prev.is_some_and(|p| matches!(tokens[p].kind, Kind::Word | Kind::Quoted | Kind::Str | Kind::Number) || tokens[p].is(")"));
-        if separator || close || alias {
-            if active {
-                tokens[prev.ok_or("missing concatenation operand")?].text.push(')');
-            }
-            (start, active) = if close { stack.pop().ok_or("unbalanced SQL expression")? } else { (None, false) };
-        } else if open {
-            stack.push((start.or(Some(i)), active));
-            (start, active) = (None, false);
-        } else if t.is("&") {
-            let first: usize = start.ok_or("missing left operand of &")?;
-            if !active {
-                tokens[first].text.insert_str(0, "access_concat(");
-                active = true;
-            }
-            tokens[i].text = ",".into();
-        } else {
-            start.get_or_insert(i);
-        }
-        prev = Some(i);
-    }
-    if active {
-        tokens[prev.ok_or("missing concatenation operand")?].text.push(')');
-    }
-    Ok(())
-}
-
 // ---- Access operators -----------------------------------------------------------------------------
 
 /// Words that cannot be an operand of an arithmetic operator.
 fn is_keyword(t: &Token) -> bool {
     const WORDS: &str =
-        " select distinct distinctrow all as from where on by having limit offset and or not is in like glob between when then else union order \
+        " select distinct distinctrow all as from where on by having limit offset and or not is in like alike glob between when then else union order \
         group asc desc collate returning except intersect set values into insert update delete join inner left right full outer cross natural using with \
         recursive exists partition rows range filter over top ";
     t.kind == Kind::Word && WORDS.contains(&format!(" {} ", t.text.to_ascii_lowercase()))
@@ -763,6 +845,7 @@ fn strength(t: &Token) -> Option<u8> {
         return Some(2);
     }
     match (t.kind == Kind::Punct).then_some(t.text.as_str())? {
+        "&" => Some(0),
         "+" | "-" => Some(1),
         "%" => Some(2),
         "\\" => Some(3),
@@ -773,6 +856,11 @@ fn strength(t: &Token) -> Option<u8> {
     }
 }
 
+/// Is the `-` or `+` at `at` a sign?
+fn is_sign(tokens: &[Token], at: usize) -> bool {
+    (tokens[at].is("-") || tokens[at].is("+")) && previous_solid(tokens, at).is_none_or(|p| !ends_operand(&tokens[p]))
+}
+
 /// The tokens an operator at `at` applies to: operands joined by stronger operators.
 fn operands(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
     let level = strength(&tokens[at])?;
@@ -781,6 +869,10 @@ fn operands(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
     while let Some(p) = previous_solid(tokens, start).filter(|&p| stronger(p)) {
         start = operand_start(tokens, p)?;
     }
+    // the sign of a number belongs to it: -2^2 is 4, although -n^2 is -(n^2)
+    if let Some(p) = previous_solid(tokens, start).filter(|&p| tokens[start].kind == Kind::Number && is_sign(tokens, p)) {
+        start = p;
+    }
     let mut end = operand_end(tokens, at + 1)?;
     while let Some(p) = next_solid(tokens, end + 1).filter(|&p| stronger(p)) {
         end = operand_end(tokens, p + 1)?;
@@ -788,58 +880,341 @@ fn operands(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// Does the expression mention a date: a literal, a date function or a date column?
-fn mentions_date(tokens: &[Token], dates: &HashSet<String>) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| {
-        t.kind == Kind::Date
-            || t.name().is_some_and(|n| {
-                let n = n.to_lowercase();
-                dates.contains(&n)
-                    || (matches!(n.as_str(), "date" | "now" | "datevalue" | "dateserial" | "dateadd" | "cdate" | "access_add" | "access_sub")
-                        && next_solid(tokens, i + 1).is_some_and(|k| tokens[k].is("(")))
-            })
-    })
+/// Signs of anything but numbers: the negative of a date is a number, and of a text an error.
+fn rewrite_signs(tokens: &mut Vec<Token>) {
+    for i in (0..tokens.len()).rev() {
+        if !tokens[i].is("-") || !is_sign(tokens, i) || next_solid(tokens, i + 1).is_none_or(|k| tokens[k].kind == Kind::Number) {
+            continue;
+        }
+        if let Some(end) = operand_end(tokens, i + 1) {
+            tokens.insert(end + 1, Token::new(Kind::Punct, ")"));
+            tokens.splice(i..=i, [Token::new(Kind::Word, "access_neg"), Token::new(Kind::Punct, "(")]);
+        }
+    }
 }
 
-/// `\`, `Mod` and `^` do not exist in SQLite, `/` would cut whole numbers, and dates are text
-/// there, so `+` and `-` on them need a function.
-fn rewrite_operators(tokens: &mut Vec<Token>, dates: &HashSet<String>) {
-    for pass in ["^", "\\", "mod", "+-"] {
+/// `\\`, `Mod`, `^` and `&` do not exist in SQLite, and the others work in another way there: it cuts
+/// the quotient of whole numbers, takes text for 0 and cannot count with dates. All become calls,
+/// the strongest first. With `access` off only what SQLite lacks is replaced.
+fn rewrite_operators(tokens: &mut Vec<Token>, access: bool) -> Result<(), String> {
+    if tokens.iter().filter(|t| strength(t).is_some()).count() > 5_000 {
+        return Err("the query has too many operators".into());
+    }
+    for pass in ["^", "*/", "\\", "mod", "+-", "&"] {
         let mut i = 0;
         while i < tokens.len() {
             let t = &tokens[i];
             let function = match pass {
                 "^" if t.is("^") => "access_power",
+                "*/" if access && t.is("*") => "access_mul",
+                "*/" if access && t.is("/") => "access_div",
                 "\\" if t.is("\\") => "access_idiv",
                 "mod" if t.is_word("mod") => "access_mod",
-                "+-" if t.is("+") => "access_add",
-                "+-" if t.is("-") => "access_sub",
+                "+-" if access && t.is("+") => "access_add",
+                "+-" if access && t.is("-") => "access_sub",
+                "&" if t.is("&") => "access_concat",
                 _ => {
                     i += 1;
                     continue;
                 }
             };
             let Some((start, end)) = operands(tokens, i) else {
+                if pass == "&" {
+                    return Err("missing operand of &".into());
+                }
                 i += 1;
                 continue;
             };
-            if pass == "+-" && !mentions_date(&tokens[start..=end], dates) {
+            tokens.insert(end + 1, Token::new(Kind::Punct, ")"));
+            tokens[i] = Token::new(Kind::Punct, ",");
+            // a & b & c is one call: each part that is not Null counts
+            let chained = pass == "&" && tokens[start].is_word(function);
+            if let Some(close) = previous_solid(tokens, i).filter(|_| chained) {
+                tokens.remove(close);
+                continue;
+            }
+            tokens.splice(start..start, [Token::new(Kind::Word, function), Token::new(Kind::Punct, "(")]);
+            i += 3;
+        }
+        if pass == "^" && access {
+            rewrite_signs(tokens);
+        }
+    }
+    for t in tokens.iter_mut().filter(|t| t.is("/")) {
+        t.text = DIVIDE.into();
+    }
+    Ok(())
+}
+
+/// `Xor`, `Eqv` and `Imp`, which bind less than `Or`.
+fn rewrite_logic(tokens: &mut Vec<Token>) {
+    const OPERATORS: [(&str, &str); 3] = [("xor", "access_xor"), ("eqv", "access_eqv"), ("imp", "access_imp")];
+    for (word, function) in OPERATORS {
+        let mut i = 0;
+        while i < tokens.len() {
+            let left = previous_solid(tokens, i).filter(|&p| tokens[i].is_word(word) && ends_operand(&tokens[p]));
+            let right = next_solid(tokens, i + 1).filter(|&n| starts_operand(tokens, n) || tokens[n].is("-") || tokens[n].is_word("not"));
+            if left.is_none() || right.is_none() {
                 i += 1;
                 continue;
             }
+            let ends = |t: &Token, words: &str| {
+                t.is(",")
+                    || t.is(";")
+                    || t.text.starts_with(" LIMIT ")
+                    || OPERATORS.iter().any(|o| t.is_word(o.0))
+                    || (t.kind == Kind::Word && words.contains(&format!(" {} ", t.text.to_ascii_lowercase())))
+            };
+            let opens = |t: &Token| i32::from(t.is("(") || t.is_word("case"));
+            let closes = |t: &Token| i32::from(t.is(")") || t.is_word("end"));
+            let mut depth = 0;
+            let start = (0..i).rev().find(|&k| {
+                let t = &tokens[k];
+                depth += closes(t) - opens(t);
+                depth < 0 || (depth == 0 && ends(t, " select distinct all where on having by when then else "))
+            });
+            let start = next_solid(tokens, start.map_or(0, |s| s + 1)).unwrap_or(i);
+            depth = 0;
+            let stop = (i + 1..tokens.len()).find(|&k| {
+                let t = &tokens[k];
+                depth += opens(t) - closes(t);
+                let join = ["left", "right"].iter().any(|w| t.is_word(w)) && !next_solid(tokens, k + 1).is_some_and(|n| tokens[n].is("("));
+                let words = " as from where group order having union except intersect limit when then else asc desc inner join pivot ";
+                depth < 0 || (depth == 0 && (join || ends(t, words)))
+            });
+            let end = previous_solid(tokens, stop.unwrap_or(tokens.len())).unwrap_or(i);
             tokens.insert(end + 1, Token::new(Kind::Punct, ")"));
             tokens[i] = Token::new(Kind::Punct, ",");
             tokens.splice(start..start, [Token::new(Kind::Word, function), Token::new(Kind::Punct, "(")]);
             i += 3;
         }
     }
+}
+
+/// Texts compare without regard to case and in the order of a Korean Access. Columns bring that rule
+/// along; literals, calls and aliases need it written out. Also gives `LIKE` the mark that stands
+/// for the patterns of Access and puts the limits of `BETWEEN` in order.
+fn rewrite_comparisons(tokens: &mut Vec<Token>, names: Option<&Names>) {
+    // does the operand that ends at `end` bring its own rule?
+    let column = |tokens: &[Token], end: usize| match tokens[end].kind {
+        Kind::Word | Kind::Quoted if !tokens[end].is_word("end") => {
+            names.is_none_or(|n| n.decimals || tokens[end].name().is_some_and(|x| n.columns.contains(&x.to_lowercase())))
+        }
+        Kind::Number => true,
+        Kind::Punct if tokens[end].is(")") => {
+            let open = operand_start(tokens, end + 1).unwrap_or(end);
+            let mut depth = 0;
+            // `(a, b) IN ...`
+            tokens[open].is("(")
+                && (names.is_some_and(|n| n.decimals)
+                    || tokens[open..end].iter().any(|t| {
+                        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+                        depth == 1 && t.is(",")
+                    }))
+        }
+        _ => false,
+    };
+    let rule = || {
+        [
+            Token::new(Kind::Space, " "),
+            Token::new(Kind::Word, "COLLATE"),
+            Token::new(Kind::Space, " "),
+            Token::new(Kind::Word, crate::access_fn::TEXT_COLLATION),
+        ]
+    };
+    let mut assigns = false;
+    let mut depth = 0i32;
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].is("/") {
-            tokens[i].text = DIVIDE.into();
+        let t = &tokens[i];
+        depth += i32::from(t.is("(")) - i32::from(t.is(")"));
+        if t.is_word("set") {
+            assigns = true;
+        } else if t.is_word("where") || t.is_word("from") {
+            assigns = false;
+        }
+        if t.is_word("like") || t.is_word("alike") {
+            let mark = if t.is_word("like") { "'*'" } else { "'%'" };
+            tokens[i] = Token::new(Kind::Word, "LIKE");
+            if let Some(end) = operand_end(tokens, i + 1).filter(|&e| !next_solid(tokens, e + 1).is_some_and(|k| tokens[k].is_word("escape"))) {
+                tokens.splice(end + 1..end + 1, tokenize(&format!(" ESCAPE {mark}")).unwrap_or_default());
+            }
+        } else if t.is_word("by") {
+            let mut inner = 0i32;
+            let mut start = i + 1;
+            let mut k = i + 1;
+            loop {
+                let t = tokens.get(k);
+                let level = inner;
+                if let Some(t) = t {
+                    inner += i32::from(t.is("(")) - i32::from(t.is(")"));
+                }
+                let word = |t: &Token| "asc desc having order limit union except intersect rows range nulls pivot collate".split(' ').any(|w| t.is_word(w));
+                let last = t.is_none_or(|t| inner < 0 || (level == 0 && (t.is(";") || t.text.starts_with(" LIMIT ") || word(t))));
+                if !last && !(level == 0 && t.is_some_and(|t| t.is(","))) {
+                    k += 1;
+                    continue;
+                }
+                let ordered = t.is_some_and(|t| t.is_word("asc") || t.is_word("desc"));
+                let end = previous_solid(tokens, k).filter(|&e| e >= start && !t.is_some_and(|t| t.is_word("collate")) && !column(tokens, e));
+                if let Some(end) = end {
+                    tokens.splice(end + 1..end + 1, rule());
+                    k += 4;
+                }
+                if ordered {
+                    // on to the next item
+                    k += 1;
+                    if next_solid(tokens, k).is_some_and(|n| tokens[n].is(",")) {
+                        k = next_solid(tokens, k).unwrap_or(k) + 1;
+                        start = k;
+                        continue;
+                    }
+                    break;
+                }
+                if last {
+                    break;
+                }
+                k += 1;
+                start = k;
+            }
+        } else if (is_comparison(t) && !(assigns && depth == 0)) || t.is_word("in") || t.is_word("between") {
+            let between = t.is_word("between");
+            let left = previous_solid(tokens, i).and_then(|p| if tokens[p].is_word("not") { previous_solid(tokens, p) } else { Some(p) });
+            let left = left.filter(|&p| ends_operand(&tokens[p]) && !column(tokens, p));
+            let right = operand_end(tokens, i + 1);
+            if between {
+                let and = right.and_then(|e| next_solid(tokens, e + 1)).filter(|&a| tokens[a].is_word("and"));
+                let limits = and.and_then(|a| Some(((next_solid(tokens, i + 1)?, right?), (next_solid(tokens, a + 1)?, operand_end(tokens, a + 1)?))));
+                if let Some(((a, b), (c, d))) = limits {
+                    let text = |a: usize, b: usize| join(&tokens[a..=b]);
+                    let order = match (tokens[b].kind.clone(), tokens[d].kind.clone()) {
+                        (Kind::Number, Kind::Number) => text(a, b).parse::<f64>().ok().zip(text(c, d).parse::<f64>().ok()).and_then(|(x, y)| x.partial_cmp(&y)),
+                        (Kind::Str, Kind::Str) => Some(crate::access_fn::compare_texts(&text(a, b), &text(c, d))),
+                        _ => None,
+                    };
+                    if order == Some(std::cmp::Ordering::Greater) {
+                        let (low, high) = (tokens[c..=d].to_vec(), tokens[a..=b].to_vec());
+                        tokens.splice(c..=d, high);
+                        tokens.splice(a..=b, low);
+                    }
+                }
+            }
+            // a column on the right brings its rule
+            let brings = right.is_some_and(|e| matches!(tokens[e].kind, Kind::Word | Kind::Quoted) && column(tokens, e));
+            if let Some(p) = left.filter(|_| !brings) {
+                tokens.splice(p + 1..p + 1, rule());
+                i += 4;
+            }
         }
         i += 1;
     }
+}
+
+/// The tables of a FROM clause: the token that names each one and what the query calls it.
+fn sources(tokens: &[Token], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut expected = true;
+    let mut k = from;
+    while k < to {
+        let t = &tokens[k];
+        if t.is(",") || t.is_word("join") {
+            expected = true;
+        } else if expected && matches!(t.kind, Kind::Word | Kind::Quoted) {
+            expected = false;
+            let mut alias = next_solid(tokens, k + 1).filter(|&n| n < to);
+            if alias.is_some_and(|a| tokens[a].is_word("as")) {
+                alias = alias.and_then(|a| next_solid(tokens, a + 1));
+            }
+            let alias = alias.filter(|&a| matches!(tokens[a].kind, Kind::Word | Kind::Quoted) && !is_keyword(&tokens[a]));
+            out.push((k, alias.unwrap_or(k)));
+        }
+        k += 1;
+    }
+    out
+}
+
+/// `UPDATE a INNER JOIN b ON ... SET a.x = b.y` and `DELETE a.* FROM a INNER JOIN b ON ...`: the
+/// records of one table are found with a query over all of them.
+fn rewrite_joined_write(tokens: &mut Vec<Token>) -> Result<(), String> {
+    let Some(first) = next_solid(tokens, 0) else { return Ok(()) };
+    let mut depth = 0i32;
+    let clauses: Vec<usize> = (0..tokens.len())
+        .filter(|&k| {
+            depth += i32::from(tokens[k].is("(")) - i32::from(tokens[k].is(")"));
+            depth == 0
+        })
+        .collect();
+    let find = |word: &str| clauses.iter().copied().find(|&k| tokens[k].is_word(word));
+    let end = clauses.iter().copied().find(|&k| tokens[k].is(";")).unwrap_or(tokens.len());
+    let filter = find("where").unwrap_or(end);
+    let pick = |tables: &[(usize, usize)], wanted: Option<String>| {
+        let named = |k: usize, name: &str| tokens[k].name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        match wanted {
+            None => tables.first().copied().ok_or_else(|| "no table name in the statement".to_string()),
+            Some(name) => {
+                tables.iter().copied().find(|t| named(t.0, &name) || named(t.1, &name)).ok_or_else(|| format!("unknown table '{name}' in the statement"))
+            }
+        }
+    };
+    let several = |from: usize, to: usize| tokens[from..to].iter().any(|t| t.is(",") || t.is_word("join"));
+    let text = |s: &str| tokenize(s);
+    if tokens[first].is_word("delete") {
+        let Some(from) = find("from") else { return Ok(()) };
+        if !several(from + 1, filter) {
+            // Access allows `DELETE * FROM t` and `DELETE t.* FROM t`
+            tokens.splice(first + 1..from, [Token::new(Kind::Space, " ")]);
+            return Ok(());
+        }
+        let wanted = (first + 1..from).find(|&k| tokens[k].is(".")).and_then(|k| tokens[previous_solid(tokens, k)?].name());
+        let (table, called) = pick(&sources(tokens, from + 1, filter), wanted)?;
+        let mut new = text(&format!("DELETE FROM {} WHERE rowid IN (SELECT {}.rowid ", tokens[table].text, tokens[called].text))?;
+        new.extend(tokens[from..end].iter().cloned());
+        new.push(Token::new(Kind::Punct, ")"));
+        tokens.splice(first..end, new);
+        return Ok(());
+    }
+    let Some(set) = find("set").filter(|_| tokens[first].is_word("update")) else { return Ok(()) };
+    // column, its table and the expression of each assignment
+    let mut assignments: Vec<(usize, Option<usize>, usize, usize)> = Vec::new();
+    let mut start = set + 1;
+    for k in clauses.iter().copied().filter(|&k| k > set && k < filter && tokens[k].is(",")).chain([filter]).collect::<Vec<_>>() {
+        let equals = (start..k).find(|&e| tokens[e].is("=")).ok_or("SET needs column = value")?;
+        let column = previous_solid(tokens, equals).filter(|&c| c >= start).ok_or("SET needs a column name")?;
+        let owner = previous_solid(tokens, column).filter(|&d| d >= start && tokens[d].is(".")).and_then(|d| previous_solid(tokens, d));
+        assignments.push((column, owner, equals, k));
+        start = k + 1;
+    }
+    if !several(first + 1, set) {
+        // SQLite takes no `t.` before the column
+        for (column, owner, ..) in assignments.into_iter().rev() {
+            if let Some(owner) = owner {
+                tokens.drain(owner..column);
+            }
+        }
+        return Ok(());
+    }
+    let owners: Vec<String> = assignments.iter().filter_map(|a| tokens[a.1?].name()).collect();
+    if owners.iter().any(|o| !o.eq_ignore_ascii_case(&owners[0])) {
+        return Err("an UPDATE may change the columns of one table only".into());
+    }
+    let (table, called) = pick(&sources(tokens, first + 1, set), owners.into_iter().next())?;
+    let table = tokens[table].text.clone();
+    let mut new = text(&format!("UPDATE {table} SET "))?;
+    let mut query = text(&format!("SELECT {}.rowid AS aegis_id", tokens[called].text))?;
+    for (n, (column, _, equals, to)) in assignments.iter().enumerate() {
+        new.extend(text(&format!("{}{} = aegis_q.aegis_v{n}", if n > 0 { ", " } else { "" }, tokens[*column].text))?);
+        query.extend(text(", ")?);
+        query.extend(tokens[equals + 1..*to].iter().cloned());
+        query.extend(text(&format!(" AS aegis_v{n}"))?);
+    }
+    query.extend(text(" FROM ")?);
+    query.extend(tokens[first + 1..set].iter().cloned());
+    query.extend(tokens[filter..end].iter().cloned());
+    new.extend(text(" FROM (")?);
+    new.extend(query);
+    new.extend(text(&format!(") AS aegis_q WHERE {table}.rowid = aegis_q.aegis_id"))?);
+    tokens.splice(first..end, new);
+    Ok(())
 }
 
 /// How a division is written for SQLite, which would cut the quotient of two whole numbers.
@@ -848,29 +1223,11 @@ const DIVIDE: &str = " * 1.0 / ";
 /// A column heading without the names used inside the engine.
 pub fn heading(text: &str) -> String {
     let text = text.replace(DIVIDE, "/");
-    let text = text.strip_prefix("(-(").and_then(|t| t.strip_suffix("))")).map(str::to_string).unwrap_or(text);
     if text.contains('(') {
         text.replace("access_", "").replace("(-1)", "True")
     } else {
         text
     }
-}
-
-/// Names given to date expressions with `AS`, so that arithmetic on them works too.
-pub fn date_aliases(sql: &str, dates: &HashSet<String>) -> Result<Vec<String>, String> {
-    let tokens = tokenize(sql)?;
-    let mut out = Vec::new();
-    for i in 0..tokens.len() {
-        if tokens[i].is_word("as") {
-            let name = next_solid(&tokens, i + 1).and_then(|k| tokens[k].name());
-            if let (Some(name), Some(start)) = (name, operand_start(&tokens, i)) {
-                if mentions_date(&tokens[start..i], dates) {
-                    out.push(name.to_lowercase());
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// An Access pattern with `#` or `[a-z]` as a GLOB pattern that ignores the case of letters.
@@ -973,28 +1330,39 @@ fn value_columns(tokens: &[Token], select: usize, end: usize) -> Option<usize> {
 }
 
 pub fn translate(sql: &str) -> Result<Translated, String> {
-    translate_with(sql, &HashSet::new())
+    rewrite(sql, None, Dialect::Access)
 }
 
-/// `dates` holds the lower-case names of the date columns.
-pub fn translate_with(sql: &str, dates: &HashSet<String>) -> Result<Translated, String> {
-    rewrite(sql, dates, true)
+/// With the names of the columns, so that aliases can be told from them.
+pub fn translate_with(sql: &str, names: &Names) -> Result<Translated, String> {
+    rewrite(sql, Some(names), Dialect::Access)
 }
 
 /// For a database in which Yes is 1, as SQLite writes it.
 pub fn translate_for_sqlite(sql: &str) -> Result<Translated, String> {
-    rewrite(sql, &HashSet::new(), false)
+    rewrite(sql, None, Dialect::Sqlite)
 }
 
-fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Translated, String> {
+/// Common SQL, as in the queries over sheets: double quotes hold names, texts differ by case and
+/// conditions give 1 and 0. Divisions keep their fractions and dates can be calculated with.
+pub fn translate_common(sql: &str, names: &Names) -> Result<Translated, String> {
+    rewrite(&from_sqlite(sql), Some(names), Dialect::Common)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialect {
+    Access,
+    Common,
+    /// what SQLite itself is to understand
+    Sqlite,
+}
+
+fn rewrite(sql: &str, names: Option<&Names>, dialect: Dialect) -> Result<Translated, String> {
+    let access_yes = dialect == Dialect::Access;
     let mut tokens = tokenize(sql)?;
     let declared = parameters(&mut tokens)?;
-    // Access allows `DELETE * FROM t` and `DELETE t.* FROM t`
-    if let Some(first) = next_solid(&tokens, 0).filter(|&i| tokens[i].is_word("delete")) {
-        if let Some(from) = (first..tokens.len()).find(|&i| tokens[i].is_word("from")) {
-            tokens.splice(first + 1..from, [Token::new(Kind::Space, " ")]);
-        }
-    }
+    let headings = headings(&tokens);
+    rewrite_joined_write(&mut tokens)?;
     // TOP n: remove it and remember where the LIMIT goes
     let mut i = 0;
     while i < tokens.len() {
@@ -1006,7 +1374,11 @@ fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Trans
         if j.is_some_and(|j| tokens[j].is_word("distinct") || tokens[j].is_word("all") || tokens[j].is_word("distinctrow")) {
             let k = j.unwrap_or(0);
             if tokens[k].is_word("distinctrow") {
-                tokens[k] = Token::new(Kind::Word, "DISTINCT");
+                // each record of the tables once, which is what one table gives anyway
+                let from = (k..tokens.len()).find(|&f| tokens[f].is_word("from")).unwrap_or(k);
+                let stop = |t: &Token| ["where", "group", "order", "having", "union"].iter().any(|w| t.is_word(w));
+                let several = tokens[from..].iter().take_while(|t| !stop(t)).any(|t| t.is(",") || t.is_word("join"));
+                tokens[k] = Token::new(Kind::Word, if several { "DISTINCT" } else { "ALL" });
             }
             j = next_solid(&tokens, k + 1);
         }
@@ -1064,10 +1436,14 @@ fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Trans
     }
     double_quoted_text(&mut tokens);
     rewrite_quantified(&mut tokens)?;
+    rewrite_logic(&mut tokens);
+    if let Some(names) = names {
+        rewrite_aliases(&mut tokens, names)?;
+    }
     if access_yes {
         yes_is_minus_one(&mut tokens);
     }
-    rewrite_operators(&mut tokens, dates);
+    rewrite_operators(&mut tokens, dialect != Dialect::Sqlite)?;
     if access_yes {
         rewrite_true(&mut tokens);
     }
@@ -1086,7 +1462,7 @@ fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Trans
                 continue;
             }
             tokens[i] = Token::new(Kind::Str, date_literal(&tokens[i].text)?);
-        } else if tokens[i].is_word("like") {
+        } else if tokens[i].is_word("like") && dialect == Dialect::Sqlite {
             if let Some(k) = next_solid(&tokens, i + 1).filter(|&k| tokens[k].kind != Kind::Word) {
                 let t = &tokens[k];
                 if matches!(t.kind, Kind::Str | Kind::Quoted) && !t.text.starts_with('[') {
@@ -1107,7 +1483,8 @@ fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Trans
             let open = next_solid(&tokens, i + 1).unwrap_or(i + 1);
             if let Some(close) = next_solid(&tokens, open + 1).filter(|&k| tokens[k].is(")")) {
                 let new = if tokens[i].is_word("now") { "datetime('now','localtime')" } else { "date('now','localtime')" };
-                tokens.splice(i..=close, [Token::new(Kind::Punct, new)]);
+                // an operand like any other text
+                tokens.splice(i..=close, [Token::new(Kind::Str, new)]);
             }
         } else if call && tokens[i].is_word("try_cast") {
             let open = next_solid(&tokens, i + 1).unwrap_or(i + 1);
@@ -1116,14 +1493,17 @@ fn rewrite(sql: &str, dates: &HashSet<String>, access_yes: bool) -> Result<Trans
             tokens.drain(as_at..close);
             tokens[i] = Token::new(Kind::Word, "to_number");
         } else if call {
-            if let Some(new) = function_name(&tokens[i].text) {
+            let own = dialect == Dialect::Common && ["replace", "hex", "instr"].iter().any(|w| tokens[i].is_word(w));
+            if let Some(new) = function_name(&tokens[i].text).filter(|_| !own) {
                 tokens[i] = Token::new(Kind::Word, new);
             }
         }
         i += 1;
     }
-    rewrite_concat(&mut tokens)?;
-    Ok(Translated { sql: join(&tokens), parameters: declared })
+    if access_yes {
+        rewrite_comparisons(&mut tokens, names);
+    }
+    Ok(Translated { sql: join(&tokens), parameters: declared, headings })
 }
 
 /// The parts of `TRANSFORM agg(x) SELECT rows FROM ... GROUP BY ... PIVOT column [IN (...)]`.
@@ -1282,7 +1662,7 @@ mod tests {
     fn access_syntax_is_rewritten() {
         assert_eq!(t("SELECT TOP 3 a FROM t ORDER BY a"), "SELECT a FROM t ORDER BY a LIMIT 3");
         assert_eq!(t("SELECT * FROM (SELECT TOP 1 a FROM t) x"), "SELECT * FROM (SELECT a FROM t LIMIT 1 ) x");
-        assert_eq!(t("WHERE d >= #3/1/2024# AND n LIKE 'Kim*'"), "WHERE d >= '2024-03-01' AND n LIKE 'Kim%'");
+        assert_eq!(t("WHERE d >= #3/1/2024# AND n LIKE 'Kim*'"), "WHERE d >= '2024-03-01' AND n LIKE 'Kim*' ESCAPE '*'");
         assert_eq!(
             t("SELECT Left(n,1) & UCase(n) FROM t LEFT JOIN (u) ON 1"),
             "SELECT access_concat(access_left(n,1) , access_ucase(n)) FROM t LEFT JOIN (u) ON 1"
@@ -1314,10 +1694,10 @@ mod tests {
 
     #[test]
     fn yes_is_minus_one_where_it_is_a_value() {
-        assert_eq!(t("SELECT a>b AS x, c FROM t WHERE (a=1) AND (b=2)"), "SELECT (-(a>b)) AS x, c FROM t WHERE (a=1) AND (b=2)");
-        assert_eq!(t("SELECT a AS n, b = c d FROM t"), "SELECT a AS n, (-(b = c)) d FROM t");
-        assert_eq!(t("SELECT SUM(a>b), IIf(a>b,1,0) FROM t"), "SELECT SUM((-(a>b))), IIf(a>b,1,0) FROM t");
-        assert_eq!(t("SELECT a FROM t WHERE (a>b) = True AND c IS TRUE"), "SELECT a FROM t WHERE (-((a>b))) = (-1) AND c IS TRUE");
+        assert_eq!(t("SELECT a>b AS x, c FROM t WHERE (a=1) AND (b=2)"), "SELECT access_yes(a>b) AS x, c FROM t WHERE (a=1) AND (b=2)");
+        assert_eq!(t("SELECT a AS n, b = c d FROM t"), "SELECT a AS n, access_yes(b = c) d FROM t");
+        assert_eq!(t("SELECT SUM(a>b), IIf(a>b,1,0) FROM t"), "SELECT SUM(access_yes(a>b)), IIf(a>b,1,0) FROM t");
+        assert_eq!(t("SELECT a FROM t WHERE (a>b) = True AND c IS TRUE"), "SELECT a FROM t WHERE access_yes((a>b)) COLLATE AEGIS_TEXT = (-1) AND c IS TRUE");
         assert_eq!(t("SELECT a FROM t WHERE a IN (1,2) AND NOT b ORDER BY a"), "SELECT a FROM t WHERE a IN (1,2) AND NOT b ORDER BY a");
         assert_eq!(translate_for_sqlite("SELECT a>b FROM t WHERE c = TRUE").unwrap().sql, "SELECT a>b FROM t WHERE c = TRUE");
     }

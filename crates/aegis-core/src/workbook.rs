@@ -7,7 +7,7 @@
 //! known after evaluation, so the pass repeats until the spill layout is stable.
 
 use crate::formula::eval::{Evaluator, Host};
-use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, INVOKE, RANGE, UNION};
+use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, StructRef, INTERSECT, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
 use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
@@ -109,6 +109,11 @@ pub struct DefinedName {
     /// Formula without the leading `=`
     pub formula: String,
     pub comment: String,
+    /// its references without `$` count from the cell that uses the name, as in Excel (written as
+    /// seen from A1); names made here mean the cells they say
+    pub relative: bool,
+    /// Excel does not list it
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -283,6 +288,7 @@ impl Sheet {
         let title = self.column(at.col).and_then(ColumnSchema::title_cell).filter(|(row, _)| *row == at.row);
         let v = Value::text(title.map_or_else(|| LOCKED_TEXT.to_string(), |(_, text)| text));
         self.put_value(at, crate::value::input_text(&v), v);
+        self.look.kept.rich.remove(&at);
     }
 
     /// Stores a formula; text that does not parse is kept as written and shows `#NAME?`.
@@ -331,6 +337,7 @@ impl Sheet {
     pub fn remove(&mut self, at: CellCoord) {
         self.cells.remove(&at);
         self.blobs.remove(&at);
+        self.look.kept.rich.remove(&at);
     }
 
     pub fn cell(&self, at: CellCoord) -> Option<&Cell> {
@@ -595,7 +602,7 @@ impl Workbook {
         let mut unknown = Vec::new();
         expr.visit_calls(&mut |name| {
             let up = name.to_ascii_uppercase();
-            if up == "LAMBDA" || up == INVOKE || up == RANGE || up == UNION || up == "WASM" || up.starts_with("WASM.") {
+            if up == "LAMBDA" || up == INVOKE || up == RANGE || up == UNION || up == INTERSECT || up == "WASM" || up.starts_with("WASM.") {
                 return;
             }
             if locals.contains(&up) || self.names.contains_key(&up) {
@@ -752,6 +759,26 @@ impl Workbook {
     /// Adds a sheet built elsewhere (an imported workbook): a sheet of the same name is
     /// replaced when `replace` is set, else the new one is renamed `Name (2)`. Returns its name.
     pub fn adopt_sheet(&mut self, mut sheet: Sheet, replace: bool) -> String {
+        let leaving = self.sheet_index(&sheet.name).filter(|_| replace);
+        for k in 0..sheet.look.tables.len() {
+            let old = sheet.look.tables[k].name.clone();
+            if self.table(&old).is_none_or(|t| Some(t.0) == leaving) && !self.names.contains_key(&old.to_uppercase()) {
+                continue;
+            }
+            let new = self.free_table_name(&old);
+            let changed: Vec<(CellCoord, String)> = sheet
+                .cells
+                .iter()
+                .filter(|(_, c)| c.formula.is_some())
+                .map(|(at, c)| (*at, crate::formula::rewrite::rename_table(&c.input, &old, &new)))
+                .filter(|(at, text)| sheet.cells[at].input != *text)
+                .collect();
+            for (at, text) in changed {
+                let cached = sheet.value(at);
+                sheet.put_formula_cached(at, &text, cached);
+            }
+            sheet.look.tables[k].name = new;
+        }
         if let Some(i) = self.sheet_index(&sheet.name) {
             if replace {
                 sheet.name = self.sheets[i].name.clone();
@@ -806,7 +833,13 @@ impl Workbook {
             self.names.remove(&up);
         } else {
             parse_name_formula(formula).map_err(|e| e.to_string())?;
-            let def = DefinedName { name: name.trim().to_string(), formula: formula.trim().trim_start_matches('=').to_string(), comment: comment.to_string() };
+            let def = DefinedName {
+                name: name.trim().to_string(),
+                formula: formula.trim().trim_start_matches('=').to_string(),
+                comment: comment.to_string(),
+                relative: false,
+                hidden: false,
+            };
             self.names.insert(up, def);
         }
         self.dirty = true;
@@ -820,9 +853,22 @@ impl Workbook {
         if up.is_empty() || formula.trim().is_empty() {
             return Err(format!("invalid name '{name}'"));
         }
-        let def = DefinedName { name: name.trim().to_string(), formula: formula.trim().trim_start_matches('=').to_string(), comment: comment.to_string() };
+        let def = DefinedName {
+            name: name.trim().to_string(),
+            formula: formula.trim().trim_start_matches('=').to_string(),
+            comment: comment.to_string(),
+            relative: false,
+            hidden: false,
+        };
         self.names.insert(up, def);
         Ok(())
+    }
+
+    /// Whether the references of a name count from the cell that uses it, and whether Excel lists it.
+    pub fn set_name_kind(&mut self, name: &str, relative: bool, hidden: bool) {
+        if let Some(d) = self.names.get_mut(&name.trim().to_uppercase()) {
+            (d.relative, d.hidden) = (relative, hidden);
+        }
     }
 
     /// Sets a cell from typed text: `=formula`, a literal (strictly typed by its column) or
@@ -865,6 +911,7 @@ impl Workbook {
             Cell { input: text.to_string(), value, formula: None, spill: None, cached_preserved: false, missing_functions: Vec::new() }
         };
         s.cells.insert(at, cell);
+        s.look.kept.rich.remove(&at);
         // new plaintext in an encrypted column is encrypted again on save
         s.blobs.remove(&at);
         Ok(())
@@ -896,7 +943,42 @@ impl Workbook {
     pub fn evaluate(&self, sheet: &str, formula: &str) -> Result<Value, String> {
         let expr = parse_formula(formula).map_err(|e| e.to_string())?;
         let mut ev = Evaluator::new(self, sheet, None);
-        Ok(ev.eval(&expr))
+        let v = ev.eval(&expr);
+        if self.has_locked_columns() {
+            let mut areas: Vec<Area> = ev.take_dynamic().iter().filter_map(|r| Some((self.sheet_index(&r.sheet)?, r.r0, r.c0, r.r1, r.c1))).collect();
+            let mut spills = Vec::new();
+            if let Some(si) = self.sheet_index(sheet) {
+                self.collect_refs(&expr, si, None, &mut areas, &mut spills, &mut Vec::new());
+            }
+            if spills.iter().any(|(si, at)| self.shows_locked(*si, *at)) || areas.iter().any(|a| self.reads_locked(a)) {
+                return Ok(Value::text(LOCKED_TEXT));
+            }
+        }
+        Ok(if self.keeps_blanks(&expr) { v } else { blank_as_zero(v) })
+    }
+
+    /// True when a column is encrypted with a key that is not unlocked: its cells hold `****`.
+    fn has_locked_columns(&self) -> bool {
+        self.sheets.iter().flat_map(|s| &s.columns).any(|c| c.encrypted && !self.unlocked.contains(&c.key_id))
+    }
+
+    fn shows_locked(&self, si: usize, at: CellCoord) -> bool {
+        self.sheets[si].cells.get(&at).is_some_and(|c| matches!(&c.value, Value::Text(t) if &**t == LOCKED_TEXT))
+    }
+
+    /// True when an area holds a locked cell, or the result of a formula that reads one.
+    fn reads_locked(&self, &(si, r0, c0, r1, c1): &Area) -> bool {
+        let rows = CellCoord::new(r0, 0)..=CellCoord::new(r1, u32::MAX);
+        let s = &self.sheets[si];
+        s.cells.range(rows).any(|(at, _)| (c0..=c1).contains(&at.col) && self.shows_locked(si, *at))
+            || s.ghosts.iter().any(|(at, anchor)| (r0..=r1).contains(&at.row) && (c0..=c1).contains(&at.col) && self.shows_locked(si, *anchor))
+    }
+
+    /// Package functions (`DB.SQL`, `STATA.RUN`) return tables whose blanks mean missing values.
+    fn keeps_blanks(&self, expr: &Expr) -> bool {
+        let mut package = false;
+        expr.visit_calls(&mut |n| package |= !n.starts_with('#') && !crate::formula::functions::is_core(n) && !self.names.contains_key(&n.to_uppercase()));
+        package
     }
 
     // ---- recalculation -----------------------------------------------------------------------
@@ -958,6 +1040,7 @@ impl Workbook {
                 let (v, dynamic) = {
                     let mut ev = Evaluator::new(&*self, &name, Some(at));
                     let v = ev.eval(&expr);
+                    let v = if self.keeps_blanks(&expr) { v } else { blank_as_zero(v) };
                     let areas: Vec<Area> = ev.take_dynamic().iter().filter_map(|r| Some((self.sheet_index(&r.sheet)?, r.r0, r.c0, r.r1, r.c1))).collect();
                     (v, areas)
                 };
@@ -974,6 +1057,11 @@ impl Workbook {
                 break;
             }
             layout = next;
+        }
+        // a sum over `****` would be 0, and read as a real result
+        if self.has_locked_columns() {
+            let secret = self.results_of(&|c| !self.unlocked.contains(&c.key_id));
+            self.hide(&secret);
         }
         self.dirty = false;
         evaluations
@@ -1081,7 +1169,7 @@ impl Workbook {
             let mut deps: Vec<usize> = Vec::new();
             let mut rects: Vec<(usize, u64, u32, u64, u32)> = Vec::new();
             let mut spills: Vec<(usize, CellCoord)> = Vec::new();
-            self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+            self.collect_refs(&expr, si, Some(at), &mut rects, &mut spills, &mut Vec::new());
             rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
             for area in rects {
                 if let Some(&k) = shared.get(&area) {
@@ -1135,7 +1223,7 @@ impl Workbook {
         let Some(expr) = self.sheets.get(si).and_then(|s| s.cells.get(&at)).and_then(|c| c.formula.clone()) else { return Vec::new() };
         let mut rects = Vec::new();
         let mut spills = Vec::new();
-        self.collect_refs(&expr, si, &mut rects, &mut spills, &mut Vec::new());
+        self.collect_refs(&expr, si, Some(at), &mut rects, &mut spills, &mut Vec::new());
         rects.extend(self.dynamic_refs.get(&(si, at)).into_iter().flatten().copied());
         for (rs, a) in spills {
             let (h, w) = self.sheets[rs].cells.get(&a).and_then(|c| c.spill.as_ref()).map_or((1, 1), |arr| (arr.rows as u64, arr.cols as u32));
@@ -1147,11 +1235,16 @@ impl Workbook {
     /// The formulas that show what encrypted columns hold, whether their keys are unlocked or not.
     /// Reading only the title of such a column is no secret.
     pub fn secret_results(&self) -> SecretResults {
+        self.results_of(&|_| true)
+    }
+
+    /// The same for the encrypted columns that `of` picks.
+    fn results_of(&self, of: &dyn Fn(&ColumnSchema) -> bool) -> SecretResults {
         let encrypted: Vec<Vec<(u32, Option<u64>)>> = self
             .sheets
             .iter()
             .map(|s| {
-                let cols = s.columns.iter().enumerate().filter(|(_, c)| c.encrypted);
+                let cols = s.columns.iter().enumerate().filter(|(_, c)| c.encrypted && of(c));
                 cols.map(|(i, _)| (i as u32, s.readable_title(i as u32).map(|(row, _)| row))).collect()
             })
             .collect();
@@ -1198,9 +1291,17 @@ impl Workbook {
     /// calculated before the table it reads by name, and must not find the old results there.
     pub fn hide_secret_results(&mut self) {
         let secret = self.secret_results();
+        self.hide(&secret);
+    }
+
+    fn hide(&mut self, secret: &SecretResults) {
         for s in &mut self.sheets {
             for at in secret.0.get(&s.name).into_iter().flatten() {
                 let Some(c) = s.cells.get_mut(at) else { continue };
+                // an unknown function has calculated nothing
+                if !c.missing_functions.is_empty() && matches!(c.value, Value::Error(_)) {
+                    continue;
+                }
                 c.value = Value::text(LOCKED_TEXT);
                 c.spill = c.spill.take().map(|a| Arc::new(Array::new(a.rows, a.cols, vec![c.value.clone(); a.rows * a.cols])));
             }
@@ -1279,20 +1380,21 @@ impl Workbook {
         &self,
         expr: &Expr,
         si: usize,
+        at: Option<CellCoord>,
         rects: &mut Vec<(usize, u64, u32, u64, u32)>,
         spills: &mut Vec<(usize, CellCoord)>,
         names_seen: &mut Vec<String>,
     ) {
-        let sheet_of = |r: &RefExpr| -> Option<usize> {
-            match &r.sheet {
-                Some(n) => self.sheet_index(n),
-                None => Some(si),
-            }
-        };
         expr.visit_read_refs(&mut |r, spill| {
-            let Some(rs) = sheet_of(r) else { return };
+            // the cells of a reference over several sheets are read on each of them
+            let sheets = match (&r.sheet, r.sheet_span()) {
+                (None, _) => Some((si, si)),
+                (_, Some((a, b))) => self.sheet_index(a).zip(self.sheet_index(b)).map(|(a, b)| (a.min(b), a.max(b))),
+                (Some(n), None) => self.sheet_index(n).map(|i| (i, i)),
+            };
+            let Some((first, last)) = sheets else { return };
             if spill {
-                spills.push((rs, CellCoord::new(r.start.row, r.start.col)));
+                spills.extend((first..=last).map(|rs| (rs, CellCoord::new(r.start.row, r.start.col))));
                 return;
             }
             let (mut r0, mut c0) = (r.start.row, r.start.col);
@@ -1307,17 +1409,28 @@ impl Workbook {
             if c1 < c0 {
                 std::mem::swap(&mut c0, &mut c1);
             }
-            rects.push((rs, r0, c0, r1, c1));
+            rects.extend((first..=last).map(|rs| (rs, r0, c0, r1, c1)));
         });
         expr.visit(&mut |e| {
             if let Expr::Struct(s) = e {
+                if let Some((rs, found)) = self.table_cells(si, at, s) {
+                    if let Ok(a) = found {
+                        rects.push((rs, a.r0, a.c0, a.r1, a.c1));
+                        return;
+                    }
+                    if at.is_some() {
+                        return;
+                    }
+                }
                 let rs = match &s.table {
                     Some(t) => self.sheet_index(t),
                     None => Some(si),
                 };
                 if let Some(rs) = rs {
-                    if let Some(c) = self.column_index(&self.sheets[rs].name, &s.column) {
-                        rects.push((rs, 0, c, u64::MAX, c));
+                    let find = |n: &str| self.column_index(&self.sheets[rs].name, n);
+                    if let Some(a) = find(&s.column) {
+                        let b = s.last.as_deref().and_then(find).unwrap_or(a);
+                        rects.push((rs, 0, a.min(b), u64::MAX, a.max(b)));
                     }
                 }
             }
@@ -1330,10 +1443,10 @@ impl Workbook {
             if names_seen.contains(&n) || names_seen.len() > 32 {
                 continue;
             }
-            if let Some(def) = self.names.get(&n) {
-                if let Ok(e) = parse_name_formula(&def.formula) {
+            if let Some(text) = self.name_formula_at(&n, at) {
+                if let Ok(e) = parse_name_formula(&text) {
                     names_seen.push(n);
-                    self.collect_refs(&e, si, rects, spills, names_seen);
+                    self.collect_refs(&e, si, at, rects, spills, names_seen);
                 }
             }
         }
@@ -1358,6 +1471,18 @@ impl Workbook {
             out.push('\n');
         }
         out
+    }
+}
+
+/// A formula never results in a blank: `=A1` of a blank cell is 0, as in Excel.
+fn blank_as_zero(v: Value) -> Value {
+    match v {
+        Value::Empty => Value::int(0),
+        Value::Array(a) if a.data.iter().any(Value::is_empty) => {
+            let data = a.data.iter().map(|v| if v.is_empty() { Value::int(0) } else { v.clone() }).collect();
+            Value::array(Array::new(a.rows, a.cols, data))
+        }
+        v => v,
     }
 }
 
@@ -1406,6 +1531,10 @@ impl Host for Workbook {
         self.sheets.len()
     }
 
+    fn sheet_name(&self, i: usize) -> Option<String> {
+        self.sheets.get(i).map(|s| s.name.clone())
+    }
+
     fn formula_text(&self, sheet: &str, at: CellCoord) -> Option<String> {
         self.sheet(sheet)?.cell(at).filter(|c| c.formula.is_some()).map(|c| if c.input.starts_with('=') { c.input.clone() } else { format!("={}", c.input) })
     }
@@ -1426,7 +1555,25 @@ impl Host for Workbook {
     }
 
     fn name_formula(&self, name: &str) -> Option<String> {
-        self.names.get(&name.to_uppercase()).map(|d| d.formula.clone())
+        self.name_formula_at(name, None)
+    }
+
+    fn name_formula_at(&self, name: &str, at: Option<CellCoord>) -> Option<String> {
+        if let Some(d) = self.names.get(&name.to_uppercase()) {
+            return Some(match at.filter(|_| d.relative) {
+                Some(at) => crate::formula::rewrite::seen_from(&d.formula, at),
+                None => d.formula.clone(),
+            });
+        }
+        // the name of a table stands for its records
+        let (si, t) = self.table(name)?;
+        let cells = t.cells_of(&self.sheets[si], &StructRef::default(), at).ok()?;
+        Some(crate::formula::rewrite::ref_text(&crate::table::reference(Some(self.sheets[si].name.clone()), cells)))
+    }
+
+    fn table_ref(&self, sheet: &str, at: Option<CellCoord>, s: &StructRef) -> Option<Result<RefExpr, ErrorCode>> {
+        let (si, cells) = self.table_cells(self.sheet_index(sheet)?, at, s)?;
+        Some(cells.map(|a| crate::table::reference(Some(self.sheets[si].name.clone()), a)))
     }
 
     fn wasm_call(&self, module: &str, func: &str, args: &[Value]) -> Value {
@@ -1602,7 +1749,7 @@ mod tests {
             ("B7", "=COUNTIF(A1:A6,\"<>\")"),
             ("B8", "=SUBTOTAL(109,A1:A3)"),
         ]);
-        for (at, expected) in [("B1", "3"), ("B2", "6"), ("B3", "3"), ("B4", "#DIV/0!"), ("B5", "2"), ("B6", "2"), ("B7", "4")] {
+        for (at, expected) in [("B1", "3"), ("B2", "6"), ("B3", "3"), ("B4", "#DIV/0!"), ("B5", "2"), ("B6", "2"), ("B7", "5")] {
             assert_eq!(v(&wb, at), expected, "{at}");
         }
         wb.sheet_mut("Sheet1").unwrap().look.hidden_rows.insert(1);

@@ -10,6 +10,33 @@ pub const MAX_VARS: usize = 1_000;
 /// Days from 1960-01-01 (Stata's day zero) to 1970-01-01.
 const STATA_EPOCH: i64 = 3653;
 
+/// Stata's missing values: `.` is the plain NaN, `.a` to `.z` (1 to 26) carry their letter in it.
+pub fn missing(letter: u8) -> f64 {
+    f64::from_bits(f64::NAN.to_bits() | u64::from(letter))
+}
+
+/// 0 for `.`, 1 for `.a` and so on.
+pub fn missing_letter(x: f64) -> u8 {
+    let letter = (x.to_bits() & 0xff) as u8;
+    if x.is_nan() && letter <= 26 {
+        letter
+    } else {
+        0
+    }
+}
+
+pub fn missing_text(x: f64) -> String {
+    match missing_letter(x) {
+        0 => ".".into(),
+        k => format!(".{}", char::from(b'a' + k - 1)),
+    }
+}
+
+/// Numbers in Stata's order: every missing value is larger than all numbers, and `. < .a < .z`.
+pub fn compare_numbers(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| (a.is_nan(), missing_letter(a)).cmp(&(b.is_nan(), missing_letter(b))))
+}
+
 #[derive(Clone, Debug)]
 pub enum Column {
     Num(Vec<f64>),
@@ -45,7 +72,7 @@ impl Column {
     /// Missing values sort last for numbers and first for strings, as in Stata.
     pub fn compare(&self, i: usize, j: usize) -> std::cmp::Ordering {
         match self {
-            Column::Num(v) => v[i].partial_cmp(&v[j]).unwrap_or_else(|| v[i].is_nan().cmp(&v[j].is_nan())),
+            Column::Num(v) => compare_numbers(v[i], v[j]),
             Column::Str(v) => v[i].cmp(&v[j]),
         }
     }
@@ -179,7 +206,7 @@ impl Dataset {
                     l.to_string()
                 } else if matches!(v.format.as_str(), "%td" | "%d") && x.is_finite() {
                     // sheets show dates this way as well; a mask such as %tdDDmonCCYY is followed
-                    date_of(x).map_or_else(|| ".".into(), |d| d.to_string())
+                    date_of(x).map_or_else(|| missing_text(x), |d| d.to_string())
                 } else {
                     crate::table::format_number(x, &v.format)
                 }
@@ -191,7 +218,7 @@ impl Dataset {
     pub fn display_raw(&self, var: usize, row: usize) -> String {
         match &self.vars[var].data {
             Column::Str(s) => s[row].clone(),
-            Column::Num(x) => crate::table::general(x[row], 16),
+            Column::Num(x) => crate::table::general(x[row], 18),
         }
     }
 

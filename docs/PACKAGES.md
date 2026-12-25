@@ -78,7 +78,7 @@ AegisSheet는 스프레드시트 코어(`aegis-core`)를 가볍고 독립적으�
   - `LIKE`의 `#`(숫자 한 자)와 `[a-c]`, `[!a]`도 됩니다. `Round`는 Excel처럼 0.5를 올립니다(Access는 짝수 쪽으로 맞춥니다).
 - 문자열을 연결하기 전에 산술식을 계산합니다. `1 + 2 & '원'`은 `3원`입니다. `&` 양쪽이 모두 NULL이면 NULL을 반환하고 한쪽만 NULL이면 빈 문자열로 처리합니다.
 - **실행 쿼리**: `INSERT`/`UPDATE`/`DELETE`는 무결성을 먼저 검사한 뒤 **초안 브랜치(`draft/db-...`)**로 만들고 사람이 승인합니다(화면의 AI 초안 검토 또는 `aegis draft`). 가져오기와 승인은 감사 기록에 남습니다. 암호화 열은 쓰기를 거부하고, 조회에서는 `****`로만 보이며 조건에 쓸 수 없습니다. `SELECT … INTO 새표`는 새 시트를 만듭니다.
-- **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산), 피벗 + 차트 보고서.
+- **폼·보고서**: 레코드 추가·수정·삭제 폼, 그룹 머리글·소계·총계 보고서(수식으로 계산. 암호화 열의 소계와 총계는 `****`), 피벗 + 차트 보고서.
 - **함수**: `DB.LOOKUP` `DB.COUNT` `DB.SUM` `DB.EXISTS` `DB.UNIQUE_CHECK`, `DB.SQL(쿼리, 범위1, ...)`(범위는 `t1`, `t2`, … 표, 첫 범위는 `t`), `DB.CROSSTAB(범위, 행필드, 열필드, 값필드, [집계])`. 범위의 첫 행이 제목입니다. CSV처럼 제목이 열 이름에만 있는 시트의 범위는 열 이름을 제목으로 쓰고 첫 행부터 데이터로 읽습니다(`STATA.RUN`도 같습니다).
 - **메뉴**: 데이터 → 관계형 데이터베이스 (DB). `.accdb`/`.mdb`/`.sqlite` 파일은 **열기**로도 새 통합 문서가 됩니다.
 - 시트 탭을 오른쪽 클릭하고 **DB 표 지정 해제**를 선택하면 표 정의를 제거하고 머리글, 행 데이터, 저장 쿼리는 유지합니다. 다른 표에서 외래 키로 참조 중이면 먼저 그 관계를 해제해야 합니다.
@@ -113,11 +113,11 @@ aegis db check shop.aegis
 
 | 분류 | 명령 |
 |---|---|
-| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `merge` `append` `duplicates` `preserve` `restore` `assert` `isid` `levelsof` `misstable summarize` `contract` `cumul` `winsor2` `tempvar` `set obs/seed` `input … end` `xtile` |
-| 기술통계·검정 | `summarize` `centile` `tabulate`(`chi2` `exact`) `table` `tabstat` `xtsum` `correlate` `pwcorr` `ttest`(`unpaired` `unequal`) `sdtest` `prtest` `oneway` `ranksum` `kwallis` `signrank` `sktest` `swilk` `ci` `dfuller` `return list` |
-| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `poisson` `nbreg` `glm`(분포·연결 함수) `tobit` `qreg` `rreg` `areg` `xtset`+`xtreg fe/re` `mixed`(임의 절편·기울기) `sureg` `prais` `tsset`(`delta()`) `newey` `arima`(전체 최대우도, `vce(opg)`·`vce(oim)`, 빠진 시점은 시간 간격대로) `pca` `stepwise` |
+| 데이터 | `use` `save` `import delimited/excel` `export delimited/sheet` `describe` `list` `count` `generate` `replace` `egen` `drop` `keep` `rename` `sort` `gsort` `order` `label` `format` `encode` `decode` `destring` `tostring` `recode` `collapse` `reshape` `expand` `split` `separate` `stack` `xpose` `fillin` `tsfill` `sample` `mvencode` `mvdecode` `merge` `append` `duplicates` `preserve` `restore` `assert` `isid` `levelsof` `misstable summarize` `contract` `cumul` `winsor2` `tempvar` `set obs/seed` `input … end` `xtile` |
+| 기술통계·검정 | `summarize` `centile` `codebook` `inspect` `tabulate`(`chi2` `exact`) `tab1` `tab2` `table` `tabstat` `xtsum` `correlate` `pwcorr` `spearman` `ktau` `ttest`(`unpaired` `unequal`) `sdtest` `prtest` `oneway` `ranksum` `kwallis` `signrank` `sktest` `swilk` `ci` `dfuller` `return list` |
+| 추정 | `regress`(robust·cluster) `ivregress 2sls` `logit` `logistic` `probit` `ologit` `oprobit` `mlogit` `poisson` `nbreg` `glm`(분포·연결 함수) `tobit` `qreg` `rreg` `areg` `reghdfe`(고정효과 여러 개, 강건·군집 표준오차) `anova` `cnsreg`(`constraint`로 정한 제약) `xtset`+`xtreg fe/re` `mixed`(임의 절편·기울기) `sureg` `prais` `tsset`(`delta()`) `newey` `arima`(전체 최대우도, `vce(opg)`·`vce(oim)`, 빠진 시점은 시간 간격대로) `pca` `stepwise` |
 | 반복 추정 | `bootstrap` `jackknife` `permute` `simulate` `statsby` 접두 명령, `bsqreg` |
-| 추정 후 | `predict`(`xb` `residuals` `rstandard` `rstudent` `leverage` `cooksd` `dfits` 등) `test` `lincom` `margins`(그룹 평균 예측, `dydx()`) `hausman` `estat vif/hettest/ic/ovtest/classification` `lroc` `roctab` `estimates store/table` `eststo` `esttab`(화면 표. 이름을 적지 않으면 `eststo`로 저장한 모형, 없으면 마지막 모형) `outreg2`(시트로 저장) |
+| 추정 후 | `predict`(`xb` `residuals` `rstandard` `rstudent` `leverage` `cooksd` `dfits` 등) `test` `testparm` `lincom` `nlcom` `margins`(그룹 평균 예측, `dydx()`) `hausman` `estat vif/hettest/ic/ovtest/classification` `lroc` `roctab` `estimates store/table` `eststo` `esttab`(화면 표. 이름을 적지 않으면 `eststo`로 저장한 모형, 없으면 마지막 모형) `outreg2`(시트로 저장) |
 | 행렬 | `matrix A = (1,2\3,4)`, `'` `*` `#` `inv()` `det()` `trace()` `diag()` `cholesky()` 등, `matrix list/rownames/colnames`, `matrix accum`, `symeigen` `svd`, `e(b)` `e(V)` `r(table)`, `mkmat` `svmat` |
 | 프로그램 | `program define … end`(`rclass` `eclass`), `args` `syntax` `marksample` `tokenize` `gettoken` `confirm` `return`/`ereturn`, `postfile`/`post`, `while` `continue` `exit` |
 | 문법 | 명령 줄임말, `if`/`in`, `by`/`bysort`, `i.`·`c.`·`#`·`##`, `L.`·`D.`·`F.`, `local`/`global`/`scalar`, `foreach`/`forvalues`/`if`, `display`, `_n` `_N` `r()` `e()` `_b[]` `_se[]`, 날짜 상수 `td(01jan2024)` `tm(2024m3)` `tq(2024q1)`, 날짜 함수 `date` `mdy` `mofd` `qofd` `dofm` `ym` `clock` 등과 `%td` `%tm` `%tq` `%tdCCYY-NN-DD` 서식 |
@@ -128,7 +128,7 @@ aegis db check shop.aegis
 - **함수**: `=STATA.RUN(A1:C20, "regress y x1 x2")` — 첫 행이 변수 이름인 범위에 명령을 실행해 결과 표를 돌려줍니다.
 - **CLI**: `aegis stata analysis.do --book data.xlsx [--sheet 이름] [--output 결과.aegis]`. `.dta`·`.csv` 읽기·쓰기는 CLI에서 do 파일이 있는 폴더 안에서만 됩니다.
 
-**하지 않는 것**: Mata, ado 패키지 설치, 가중치(`[aw=]` 등)와 설문 분석(`svy`), `mixed`의 교차 임의 효과, `nbreg`의 `dispersion(constant)`, `graph combine`·`graph export`와 그래프의 세부 옵션(겹쳐 그린 막대는 테두리만 나옵니다). 결과 수치는 Stata와 같은 공식을 씁니다. Stata 프로그램으로 직접 대조하지는 않았고, 공개 자료(Grunfeld)의 Stata 공식 출력(`xtreg` `hausman`)과 scipy·numpy 계산값으로 확인합니다.
+**하지 않는 것**: Mata, ado 패키지 설치, 가중치(`[aw=]` 등)와 설문 분석(`svy`), `mixed`의 교차 임의 효과, `anova`의 내포 항, `reghdfe` 뒤의 `predict`·`margins`, `nbreg`의 `dispersion(constant)`, `graph combine`·`graph export`와 그래프의 세부 옵션(겹쳐 그린 막대는 테두리만 나옵니다). 결과 수치는 Stata와 같은 공식을 씁니다. Stata 프로그램으로 직접 대조하지는 않았고, 공개 자료(Grunfeld)의 Stata 공식 출력(`xtreg` `hausman`)과 scipy·numpy 계산값으로 확인합니다.
 
 ### 3.6 행렬 언어 — MATLAB 방식 (`aegis-matlab`, 함수 1개 + 명령 창)
 
@@ -139,13 +139,13 @@ MATLAB 문법 스크립트를 실행합니다. MATLAB 프로그램은 필요 없
 | 분류 | 내용 |
 |---|---|
 | 문법 | 행렬 `[ ]`, `:` 범위, 색인·`end`·논리 색인·삭제, 요소별 연산, `if`/`for`/`while`/`switch`/`try`, 사용자 `function`, 익명 함수, 셀 배열, 구조체와 구조체 배열(`s(2).a = 5`, `[s.a]`), `containers.Map`, 3차원 이상 배열(`A(:,:,2)`), 표(`table`), 복소수 |
-| 수학 | `\` `inv` `det` `eig` `svd` `qr` `lu` `chol` `expm`, 통계, `polyfit`/`polyval`/`roots`, `interp1`/`spline`, `trapz`/`integral`, `histc`, `magic`, `null`, 비트 연산(`bitand` 등), 분포 함수(`normcdf` `tcdf` `chi2cdf` `fcdf` `binocdf` `poisscdf`와 역함수·밀도), `fzero` `fminsearch` `fminbnd` `ode45`, `fft`/`ifft` |
+| 수학 | `\` `inv` `det` `eig` `svd` `qr` `lu` `chol` `expm`, 통계, `polyfit`/`polyval`/`roots`, `interp1`/`spline`, `trapz`/`integral`, `histc`, `magic`, `null`, 비트 연산(`bitand` 등), 분포 함수(`normcdf` `tcdf` `chi2cdf` `fcdf` `binocdf` `poisscdf`와 역함수·밀도), `fzero` `fminsearch` `fminbnd` `ode45`, `fft`/`ifft`, `cov` `corr` `corrcoef` `histcounts` `normalize` `zscore` `bounds` `maxk` `mink` `nchoosek`, `union` `intersect` `setdiff` `setxor` |
 | 회귀·최적화 | `regress`(신뢰 구간·이상치 구간·R²·F·p) `fitlm` `linprog` `quadprog` `lsqnonneg` `fsolve` |
 | 재무 | `irr` `xirr` `pvvar` `fvvar` `pvfix` `fvfix` `payper` `amortize` `blsprice` |
 | 다차원·모음 | `cat` `permute` `squeeze` `reshape` `repmat` `pagemtimes` `ndgrid`, 차원을 지정한 집계(`sum(A,3)`, `mean(A,[1 2])`), `keys` `values` `isKey` `remove`, `struct2cell` `cell2struct` `orderfields` `arrayfun` `cellfun` |
 | 표·묶음 | 색인 `T(1:3,:)` `T{:,'이름'}` `T(T.나이>30,:)`, 행·열 추가와 삭제, `T.Properties.VariableNames`, `table` `array2table` `table2array` `struct2table` `cell2table` `sortrows` `head` `innerjoin` `outerjoin` `varfun` `height` `width` `groupsummary` `findgroups` `splitapply` `join` `accumarray` `ismember` `unique` `fillmissing` `rmmissing` |
 | 문자열 | `"큰따옴표"`는 문자열 배열, `'작은따옴표'`는 문자 배열. `+`로 잇기, `strlength` `split` `replace` `erase` `extractBefore` `extractAfter` `pad`, `sprintf` `fprintf` `disp` `num2str` `strsplit` `strjoin` `regexp` `regexprep` |
-| 날짜 | `datetime`(`'InputFormat'` `'ConvertFrom'`) `days` `hours` `minutes` `calmonths` `calyears` `dateshift` `datenum` `datestr` `year` `month` `weekday` `eomday`, 날짜끼리 빼기와 `시작:calmonths(1):끝` |
+| 날짜 | `datetime`(`'InputFormat'` `'ConvertFrom'`) `days` `hours` `minutes` `calmonths` `calyears` `dateshift` `datenum` `datestr` `year` `month` `weekday` `eomday` `duration` `isbetween`, 날짜끼리 빼기와 `시작:calmonths(1):끝` |
 | 통합 문서 | `readmatrix` `readcell` `readtable`, `writematrix` `writecell` `writetable` (`'Sheet1!A1:C9'`) |
 | 그림 | `plot`(`'r--o'` 같은 선·표식·색 지정, 점선은 실선으로 나옵니다) `scatter` `stairs` `bar` `histogram` `title` `xlabel` `ylabel` `legend` → 시트 차트(분산형, 축 제목 포함) |
 
@@ -155,7 +155,7 @@ MATLAB 문법 스크립트를 실행합니다. MATLAB 프로그램은 필요 없
 
 - **저장**: `.mat`에는 3차원 이상 배열과 구조체 배열도 저장합니다. 표는 구조체로 저장하고 `containers.Map`은 저장하지 않습니다. 시트에는 `A(:,:,1)`처럼 한 장씩 씁니다.
 
-**하지 않는 것**: 툴박스(위에 적은 함수는 됩니다), Simulink, `classdef`, MEX, 행 이름이 있는 표, `dictionary`, 정수형 연산 규칙. `ode23`·`ode113`은 `ode45`와 같은 풀이를, `ode15s`·`ode23s`는 음해법을 씁니다.
+**하지 않는 것**: 툴박스(위에 적은 함수는 됩니다), Simulink, `classdef`, MEX, 행 이름이 있는 표, `dictionary`, 정수형 연산 규칙. 모르는 옵션은 무시하지 않고 오류로 알립니다. `ode23`·`ode113`은 `ode45`와 같은 풀이를, `ode15s`·`ode23s`는 음해법을 씁니다.
 
 ### 3.7 스크립트와 쿼리의 안전 규칙
 

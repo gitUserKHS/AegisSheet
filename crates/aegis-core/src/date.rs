@@ -228,50 +228,11 @@ impl IsoDate {
     }
 
     /// A date in text the way a calculation in (Korean) Excel reads it: `2026-1-31`, `26-1-31`, `1/2`
-    /// (2 January of this year), `2026/1` (the first of the month), with an optional time. Unlike
-    /// `parse_loose` it does not take `2026.1.31`.
+    /// (2 January of this year), `2026/1` (the first of the month), `5-Jan-26`, `Jan 5, 2026`, with an
+    /// optional time. Unlike `parse_loose` it does not take `2026.1.31`.
     pub fn parse_typed(text: &str) -> Option<IsoDate> {
-        let half = half_width(text);
-        let t = half.trim();
-        if let Some(d) = IsoDate::parse(t).or_else(|| IsoDate::parse_loose(t)).filter(|_| !t.contains('.')) {
-            return (d.year >= 1900).then_some(d);
-        }
-        // the clock starts after the last space before the first colon
-        let (day, clock) = match t.find(':') {
-            Some(colon) => t[..colon].rfind(' ').map(|space| (&t[..space], Some(&t[space + 1..])))?,
-            None => (t, None),
-        };
-        let sep = day.chars().find(|c| matches!(c, '/' | '-'))?;
-        let mut parts = Vec::new();
-        for p in day.split(sep).map(str::trim) {
-            if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            parts.push((p.parse::<i32>().ok()?, p.len()));
-        }
-        let year = |(y, digits): (i32, usize)| match (digits, y) {
-            (1 | 2, 0..=29) => Some(2000 + y),
-            (1 | 2, _) => Some(1900 + y),
-            (4, 1900..) => Some(y),
-            _ => None,
-        };
-        let valid = |y: i32, m: i32, d: i32| {
-            ((1..=12).contains(&m) && d >= 1 && d <= i32::from(days_in_month(i64::from(y), m as u8))).then(|| IsoDate::ymd(y, m as u8, d as u8))
-        };
-        let mut date = match parts[..] {
-            [y, m, d] if m.1 < 3 && d.1 < 3 => valid(year(y)?, m.0, d.0),
-            [y, m] if y.1 == 4 && m.1 < 3 => valid(year(y)?, m.0, 1),
-            // month and day; day and month where only that is possible
-            [a, b] if a.1 < 3 && b.1 < 3 => {
-                let this = local_now().year;
-                valid(this, a.0, b.0).or_else(|| (a.0 > 12).then(|| valid(this, b.0, a.0)).flatten())
-            }
-            _ => None,
-        }?;
-        if let Some(clock) = clock {
-            date.secs = IsoDate::parse_loose(&format!("2000-1-1 {clock}"))?.secs;
-        }
-        Some(date)
+        let t = Moment::parse(text)?;
+        t.date.map(|d| t.clock.map_or(d, |s| IsoDate::from_days_secs(d.to_days(), s.round() as i64)))
     }
 
     /// Days since 1970-01-01 (Howard Hinnant's days-from-civil).
@@ -326,6 +287,33 @@ impl IsoDate {
         self.to_days() as f64 + if self.secs > 0 { self.secs as f64 / 86_400.0 } else { 0.0 }
     }
 
+    /// Whole days of the Excel serial number; unlike `to_days` it counts Excel's 29 February 1900.
+    pub fn serial(&self) -> i64 {
+        if self.year < 1900 {
+            return self.to_days() - IsoDate::ymd(1899, 12, 30).to_days();
+        }
+        self.date_only().to_excel_serial() as i64
+    }
+
+    /// The date of a serial number of whole days; 0 is Excel's `1900-01-00`.
+    pub fn from_serial(n: i64) -> Option<IsoDate> {
+        match n {
+            0 => Some(IsoDate::ymd(1900, 1, 0)),
+            n if n < 0 => None,
+            n => IsoDate::from_excel_serial(n as f64),
+        }
+    }
+
+    /// Weekday as Excel counts it, 1 = Monday .. 7 = Sunday: the days before March 1900 are one off.
+    pub fn excel_weekday(&self) -> u8 {
+        ((self.serial() + 5).rem_euclid(7) + 1) as u8
+    }
+
+    /// Days from `self` to `end` the way Excel counts them, which has a 29 February 1900.
+    pub fn days_until(&self, end: &IsoDate) -> i64 {
+        end.serial() - self.serial()
+    }
+
     /// Excel 1900 date-system serial (honours the phantom 1900-02-29).
     pub fn to_excel_serial(&self) -> f64 {
         let base = IsoDate::ymd(1899, 12, 30).to_days();
@@ -358,6 +346,164 @@ impl IsoDate {
     /// ISO weekday 1 = Monday .. 7 = Sunday.
     pub fn iso_weekday(&self) -> u8 {
         ((self.to_days() + 3).rem_euclid(7) + 1) as u8
+    }
+}
+
+/// A date, a time of day or both, read from text as a calculation in (Korean) Excel reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    pub date: Option<IsoDate>,
+    /// seconds after midnight; `25:30` goes on past a day
+    pub clock: Option<f64>,
+}
+
+const MONTH_NAMES: [&str; 12] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
+
+impl Moment {
+    pub fn parse(text: &str) -> Option<Moment> {
+        let half = half_width(text);
+        let t = half.trim_matches(' ');
+        if !t.contains(|c: char| c.is_ascii_digit()) || t.len() > 64 {
+            return None;
+        }
+        let only = |date| Moment { date, clock: None };
+        if let Some(d) = IsoDate::parse(t).or_else(|| IsoDate::parse_loose(t)).filter(|_| !t.contains('.')) {
+            let day = (d.year >= 1900).then_some(d.date_only())?;
+            return Some(Moment { date: Some(day), clock: d.has_time().then_some(f64::from(d.secs)) });
+        }
+        if let Some(d) = typed_day(t) {
+            return Some(only(Some(d)));
+        }
+        if let Some(s) = typed_clock(t) {
+            return Some(Moment { date: None, clock: Some(s) });
+        }
+        // a date and a time in either order
+        t.match_indices(' ').find_map(|(i, _)| {
+            let (a, b) = (t[..i].trim(), t[i..].trim());
+            let (date, clock) = match (typed_day(a), typed_clock(b)) {
+                (Some(d), Some(s)) => (d, s),
+                _ => (typed_day(b)?, typed_clock(a)?),
+            };
+            Some(Moment { date: Some(date), clock: Some(clock) })
+        })
+    }
+
+    /// As an Excel serial number.
+    pub fn serial(&self) -> f64 {
+        self.date.map_or(0.0, |d| d.serial() as f64) + self.clock.unwrap_or(0.0) / 86_400.0
+    }
+}
+
+/// `9:30`, `9:30:15.5`, `9:30 PM`, `9 am`, `9시 30분`: seconds after midnight. One part may run over
+/// (`25:00`, `9:60`).
+fn typed_clock(t: &str) -> Option<f64> {
+    let up = t.to_ascii_uppercase();
+    let (body, half) = match ["AM", "PM", "A", "P"].iter().find_map(|m| up.strip_suffix(m).map(|b| (b, m.starts_with('P')))) {
+        // the mark stands apart from the time
+        Some((b, pm)) => (b.strip_suffix(' ')?.trim_end(), Some(pm)),
+        None => (up.as_str(), None),
+    };
+    let korean = body.contains('시');
+    let parts: Vec<String> = if korean {
+        let mut rest = body;
+        let mut out = Vec::new();
+        for (i, mark) in ['시', '분', '초'].into_iter().enumerate() {
+            let Some((n, after)) = rest.split_once(mark) else { break };
+            // the parts stand apart: `9시 30분`
+            if i > 0 && !n.starts_with(' ') {
+                return None;
+            }
+            out.push(n.trim().to_string());
+            rest = after;
+        }
+        if !rest.is_empty() || out.len() < 2 {
+            return None;
+        }
+        out
+    } else {
+        body.split(':').map(|p| p.trim().to_string()).collect()
+    };
+    if parts.len() > 3 || (parts.len() < 2 && half.is_none()) {
+        return None;
+    }
+    let last = parts.len() - 1;
+    let mut n = [0f64; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let (whole, frac) = p.split_once('.').unwrap_or((p, "0"));
+        let digits = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || whole.len() > 4 || !digits(frac) || (p.contains('.') && !(i == last && i > 0 && !korean)) {
+            return None;
+        }
+        n[i] = p.parse().ok()?;
+    }
+    if [n[0] > 23.0, n[1] > 59.0, n[2] >= 60.0].iter().filter(|over| **over).count() > 1 {
+        return None;
+    }
+    if let Some(pm) = half {
+        if !(0.0..=12.0).contains(&n[0]) {
+            return None;
+        }
+        n[0] = n[0] % 12.0 + if pm { 12.0 } else { 0.0 };
+    }
+    Some(n[0] * 3600.0 + n[1] * 60.0 + n[2])
+}
+
+/// A day without a time.
+fn typed_day(t: &str) -> Option<IsoDate> {
+    let year = |y: i32, digits: usize| match (digits, y) {
+        (1 | 2, 0..=29) => Some(2000 + y),
+        (1 | 2, _) => Some(1900 + y),
+        (4, 1900..) => Some(y),
+        _ => None,
+    };
+    let valid = |y: i32, m: i32, d: i32| {
+        ((1..=12).contains(&m) && d >= 1 && d <= i32::from(days_in_month(i64::from(y), m as u8))).then(|| IsoDate::ymd(y, m as u8, d as u8))
+    };
+    let number = |p: &str| -> Option<(i32, usize)> {
+        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((p.parse().ok()?, p.len()))
+    };
+    let this = local_now().year;
+    if let Some(from) = t.find(|c: char| c.is_ascii_alphabetic()) {
+        // 5-Jan-2026, 5 Jan, Jan-26, January 5, 2026
+        let len = t[from..].bytes().take_while(u8::is_ascii_alphabetic).count();
+        let name = t[from..from + len].to_ascii_uppercase();
+        let m = MONTH_NAMES.iter().position(|n| *n == name || n[..3] == name)? as i32 + 1;
+        let sep = |c: char| matches!(c, ' ' | '-' | '/');
+        let (before, after) = (t[..from].trim_end_matches(sep), t[from + len..].trim_start_matches(sep));
+        // the last of the month's days that fit, else a year
+        let day_or_year = |n: (i32, usize)| match valid(this, m, n.0) {
+            Some(d) if n.1 < 3 => Some(d),
+            _ => valid(year(n.0, n.1)?, m, 1),
+        };
+        if before.is_empty() {
+            let mut parts = after.splitn(2, ',');
+            let first = number(parts.next()?.trim())?;
+            return match parts.next() {
+                Some(y) => {
+                    let y = number(y.trim())?;
+                    valid(year(y.0, y.1)?, m, first.0)
+                }
+                None => day_or_year(first),
+            };
+        }
+        let first = number(before)?;
+        if after.is_empty() {
+            return day_or_year(first);
+        }
+        let y = number(after)?;
+        return if first.1 < 3 { valid(year(y.0, y.1)?, m, first.0) } else { None };
+    }
+    let sep = t.chars().find(|c| matches!(c, '/' | '-'))?;
+    let parts: Vec<(i32, usize)> = t.split(sep).map(|p| number(p.trim())).collect::<Option<_>>()?;
+    match parts[..] {
+        [y, m, d] if m.1 < 3 && d.1 < 3 => valid(year(y.0, y.1)?, m.0, d.0),
+        [y, m] if y.1 == 4 && m.1 < 3 => valid(year(y.0, y.1)?, m.0, 1),
+        // month and day; day and month where only that is possible
+        [a, b] if a.1 < 3 && b.1 < 3 => valid(this, a.0, b.0).or_else(|| (a.0 > 12).then(|| valid(this, b.0, a.0)).flatten()),
+        _ => None,
     }
 }
 
@@ -425,6 +571,8 @@ mod tests {
         ] {
             assert_eq!(ymd(t), Some(want), "{t}");
         }
+        // hours beyond a day carry over
+        assert_eq!(ymd("1/2 25:00"), Some((this, 1, 3)));
         assert_eq!(IsoDate::parse_typed("26-1-31 10:30").unwrap().secs, 10 * 3600 + 30 * 60);
         for t in [
             "26.1.31",
@@ -447,7 +595,6 @@ mod tests {
             "",
             "-",
             "2026-13-1",
-            "1/2 25:00",
             "5",
             "1-2-3-4",
         ] {

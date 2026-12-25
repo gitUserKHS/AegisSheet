@@ -29,6 +29,11 @@ impl RefExpr {
     pub fn is_range(&self) -> bool {
         self.end.is_some() || self.whole_col
     }
+
+    /// The first and last sheet of `Sheet1:Sheet3!A1`, which means A1 on every sheet between them.
+    pub fn sheet_span(&self) -> Option<(&str, &str)> {
+        self.sheet.as_deref()?.split_once(':')
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,17 +67,24 @@ pub enum Expr {
     Array(Vec<Vec<Expr>>),
     /// an omitted argument: `IF(A1,,1)`
     Missing,
-    /// `Table[Column]`, `[Column]`, `[@Column]`: a column found by its schema name (the table is
-    /// a sheet name)
+    /// `Table[Column]`, `[Column]`, `[@Column]`: columns found by name, in a table of a sheet or
+    /// among the schema names of a sheet, which the table then names
     Struct(StructRef),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StructRef {
     pub table: Option<String>,
+    /// the first column; empty = every column
     pub column: String,
+    /// `[[a]:[b]]`: the last column
+    pub last: Option<String>,
     /// `[@Column]`: only the formula's own row
     pub at: bool,
+    /// `#Headers`, `#Data`, `#Totals` (all three for `#All`); none of them = the records
+    pub headers: bool,
+    pub data: bool,
+    pub totals: bool,
 }
 
 /// Name of the call node `LAMBDA(x, x*2)(5)` parses to: the callee, then the arguments.
@@ -80,6 +92,9 @@ pub const INVOKE: &str = "#INVOKE";
 
 /// Name of the call node a computed range parses to: `A1:INDEX(A:A,5)`.
 pub const RANGE: &str = "#RANGE";
+
+/// Name of the call node `A1:B5 B2:C9` parses to: the cells both references have.
+pub const INTERSECT: &str = "#INTERSECT";
 
 /// Name of the call node several areas in parentheses parse to: `(A1:A4,D1:D4)`.
 pub const UNION: &str = "#UNION";
@@ -93,34 +108,97 @@ pub fn strip_xlpm(name: &str) -> &str {
     }
 }
 
-/// Splits the text inside a structured reference's brackets: `Col`, `@Col`, `@[Col]`, `[Col]`,
-/// `[#This Row],[Col]`. `'` escapes `[`, `]`, `#` and `'` in a column name.
-pub fn split_struct(inner: &str) -> Option<(String, bool)> {
-    let mut body = inner.trim();
-    let mut at = false;
-    if body.len() >= 11 && body.is_char_boundary(11) && body[..11].eq_ignore_ascii_case("[#this row]") {
-        at = true;
-        body = body[11..].trim_start().strip_prefix(',')?.trim();
-    } else if let Some(rest) = body.strip_prefix('@') {
-        at = true;
-        body = rest.trim();
-    }
-    if let Some(b) = body.strip_prefix('[').and_then(|b| b.strip_suffix(']')) {
-        body = b;
-    }
-    if body.is_empty() || body.starts_with('#') {
-        return None;
-    }
-    let mut col = String::new();
-    let mut chars = body.chars();
+/// A piece of the text inside a structured reference's brackets.
+enum Piece {
+    Column(String),
+    Item(String),
+    Colon,
+}
+
+/// `[Col]:[Col 2]`, `[#Headers],[Col]` as pieces. `'` escapes `[`, `]`, `#`, `@` and `'` in a name.
+fn pieces(text: &str) -> Option<Vec<Piece>> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\'' => col.push(chars.next()?),
-            '[' | ']' => return None,
-            c => col.push(c),
+            '[' => {
+                let (mut name, mut item, mut first) = (String::new(), false, true);
+                loop {
+                    match chars.next()? {
+                        '\'' => name.push(chars.next()?),
+                        ']' => break,
+                        '[' => return None,
+                        '#' if first => item = true,
+                        c => name.push(c),
+                    }
+                    first = false;
+                }
+                out.push(if item { Piece::Item(name) } else { Piece::Column(name) });
+            }
+            ':' => out.push(Piece::Colon),
+            ',' => {}
+            c if c.is_whitespace() => {}
+            _ => return None,
         }
     }
-    Some((col, at))
+    Some(out)
+}
+
+/// Reads the text inside a structured reference's brackets: nothing, `Col`, `@`, `@Col`, `@[Col]`,
+/// `#Totals`, `[Col]:[Col 2]`, `[#This Row],[Col]`.
+pub fn split_struct(inner: &str) -> Option<StructRef> {
+    let mut s = StructRef::default();
+    let item = |s: &mut StructRef, name: &str| {
+        match name.trim().to_lowercase().as_str() {
+            "headers" | "머리글" => s.headers = true,
+            "data" | "데이터" => s.data = true,
+            "totals" | "요약" => s.totals = true,
+            "all" | "모두" => (s.headers, s.data, s.totals) = (true, true, true),
+            "this row" | "이 행" => s.at = true,
+            _ => return None,
+        }
+        Some(())
+    };
+    let body = inner.trim();
+    if let Some(name) = body.strip_prefix('#') {
+        item(&mut s, name)?;
+        return Some(s);
+    }
+    let body = match body.strip_prefix('@') {
+        Some(rest) => {
+            s.at = true;
+            rest.trim()
+        }
+        None => body,
+    };
+    if body.is_empty() {
+        return Some(s);
+    }
+    if !body.starts_with('[') {
+        // a name without brackets of its own
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => s.column.push(chars.next()?),
+                '[' | ']' => return None,
+                c => s.column.push(c),
+            }
+        }
+        return Some(s);
+    }
+    // `@[[a]:[b]]`
+    let body = body.strip_prefix('[').filter(|b| b.starts_with('[')).and_then(|b| b.strip_suffix(']')).unwrap_or(body);
+    let mut range = false;
+    for p in pieces(body)? {
+        match p {
+            Piece::Item(name) => item(&mut s, &name)?,
+            Piece::Colon if !s.column.is_empty() && s.last.is_none() => range = true,
+            Piece::Column(name) if s.column.is_empty() && !name.is_empty() => s.column = name,
+            Piece::Column(name) if range && s.last.is_none() => s.last = Some(name),
+            _ => return None,
+        }
+    }
+    (range == s.last.is_some()).then_some(s)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,6 +488,17 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
                 k = j;
                 continue;
             }
+            // Sheet1:Sheet3!A1
+            if sheet.is_none() && at(k) == ':' && !word.contains('$') {
+                let mut j = k + 1;
+                while j < n && is_word_char(at(j)) {
+                    j += 1;
+                }
+                if j > k + 1 && at(j) == '!' {
+                    word = chars[w0..j].iter().map(|c| c.1).collect();
+                    k = j;
+                }
+            }
             if sheet.is_none() && at(k) == '!' {
                 sheet = Some(word.clone());
                 k += 1;
@@ -516,7 +605,13 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, ParseError> {
 
 /// What may stand on either side of a computed `:`.
 fn is_range_end(e: &Expr) -> bool {
-    matches!(e, Expr::Ref(_) | Expr::Name(_)) || matches!(e, Expr::Call(n, _) if matches!(n.as_str(), "INDEX" | "OFFSET" | "INDIRECT" | RANGE))
+    matches!(e, Expr::Ref(_) | Expr::Name(_) | Expr::Struct(_))
+        || matches!(e, Expr::Call(n, _) if matches!(n.as_str(), "INDEX" | "OFFSET" | "INDIRECT" | RANGE))
+}
+
+/// What may stand on either side of the space of an intersection.
+fn is_cells(e: &Expr) -> bool {
+    is_range_end(e) || matches!(e, Expr::Spill(_)) || matches!(e, Expr::Call(n, _) if matches!(n.as_str(), INTERSECT | UNION | "CHOOSE" | "IF"))
 }
 
 /// What may be one of the areas of `(A1:A4,D1:D4)`.
@@ -661,13 +756,33 @@ impl Parser {
     }
 
     fn postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut e = self.reference()?;
+        // `A1:B5 B2:C9`: a space between two references is an operator
+        while is_cells(&e)
+            && self.i > 0
+            && self.toks[self.i - 1].end < self.pos()
+            && matches!(self.peek(), Tok::Ref(_) | Tok::Ident(_) | Tok::Struct(..) | Tok::LParen)
+        {
+            let start = self.i;
+            let right = self.reference()?;
+            if !is_cells(&right) {
+                self.i = start;
+                return self.err("a space between two values is not an operator");
+            }
+            e = Expr::Call(INTERSECT.into(), vec![e, right]);
+        }
+        while *self.peek() == Tok::Op("%") {
+            self.next();
+            e = Expr::Percent(Box::new(e));
+        }
+        Ok(e)
+    }
+
+    /// A value or a reference with what belongs to it: `#`, `:` and the arguments of a LAMBDA.
+    fn reference(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.primary()?;
         loop {
             match self.peek() {
-                Tok::Op("%") => {
-                    self.next();
-                    e = Expr::Percent(Box::new(e));
-                }
                 Tok::Hash => {
                     self.next();
                     e = match e {
@@ -755,7 +870,7 @@ impl Parser {
                 }
             }
             Tok::Struct(table, inner) => match split_struct(&inner) {
-                Some((column, at)) => Ok(Expr::Struct(StructRef { table, column, at })),
+                Some(s) => Ok(Expr::Struct(StructRef { table, ..s })),
                 None => self.err(format!("unsupported structured reference [{inner}]")),
             },
             Tok::LParen => {
@@ -933,6 +1048,11 @@ mod tests {
         assert!(refs[0].start.col_abs && refs[0].start.row_abs);
         assert_eq!(refs[1].sheet.as_deref(), Some("Sheet2"));
         assert_eq!(refs[2].sheet.as_deref(), Some("My Sheet"));
+        for t in ["=SUM(Jan:Mar!A1:B2)", "=SUM('Jan:Mar'!A1:B2)"] {
+            let mut spans = Vec::new();
+            parse_formula(t).unwrap().visit_refs(&mut |r, _| spans.push(r.sheet_span().map(|(a, b)| format!("{a}-{b}"))));
+            assert_eq!(spans, [Some("Jan-Mar".to_string())], "{t}");
+        }
         assert!(refs[3].whole_col);
         assert!(matches!(parse_formula("=A1#").unwrap(), Expr::Spill(_)));
         assert!(matches!(parse_formula("=LOG10(100)").unwrap(), Expr::Call(..)));
@@ -945,7 +1065,19 @@ mod tests {
         assert_eq!(s("=[매출]"), (None, "매출".into(), false));
         assert_eq!(s("=Data[@[Unit Price]]"), (Some("Data".into()), "Unit Price".into(), true));
         assert_eq!(s("='My Data'[[#This Row],[a']b]]"), (Some("My Data".into()), "a]b".into(), true));
-        assert!(parse_formula("=[#Headers]").is_err());
+        let s = |f: &str| match parse_formula(f).unwrap() {
+            Expr::Struct(s) => s,
+            e => panic!("{e:?}"),
+        };
+        assert!(s("=[#Headers]").headers);
+        assert!(s("=T[#All]").totals && s("=T[[#Headers],[#Data],[a]]").data);
+        assert_eq!(s("=T[[a]:[b c]]"), StructRef { table: Some("T".into()), column: "a".into(), last: Some("b c".into()), ..Default::default() });
+        assert_eq!(s("=[@[a]:[b]]"), StructRef { column: "a".into(), last: Some("b".into()), at: true, ..Default::default() });
+        assert_eq!(s("=T[[#This Row],[a]:[b]]").last.as_deref(), Some("b"));
+        assert!(s("=T[]").column.is_empty() && s("=T[@]").at);
+        assert!(parse_formula("=T[#Nothing]").is_err() && parse_formula("=T[[a]:]").is_err());
+        assert!(matches!(parse_formula("=SUM(A1:B5 B2:C9)").unwrap(), Expr::Call(_, a) if matches!(&a[0], Expr::Call(n, _) if n == INTERSECT)));
+        assert!(parse_formula("=1 2").is_err() && parse_formula("=A1 2").is_err());
         assert!(matches!(parse_formula("=LAMBDA(x,x*2)(5)").unwrap(), Expr::Call(n, a) if n == INVOKE && a.len() == 2));
         assert_eq!(parse_formula("=_xlpm.x").unwrap(), Expr::Name("x".into()));
     }

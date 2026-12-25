@@ -313,6 +313,10 @@ POISSON 포아송 분포 (이전 이름)
 POISSON.DIST 포아송 분포
 POWER 거듭제곱
 PPMT 대출 상환금 가운데 원금
+ODDFPRICE 첫 이자 기간이 다른 채권의 가격
+ODDFYIELD 첫 이자 기간이 다른 채권의 수익률
+ODDLPRICE 마지막 이자 기간이 다른 채권의 가격
+ODDLYIELD 마지막 이자 기간이 다른 채권의 수익률
 PRICE 정기적으로 이자를 주는 채권의 가격 (액면 100당)
 PRICEDISC 할인 채권의 가격 (액면 100당)
 PRICEMAT 만기에 이자를 주는 채권의 가격 (액면 100당)

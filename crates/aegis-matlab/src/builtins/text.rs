@@ -10,16 +10,19 @@ use regex::{Regex, RegexBuilder};
 
 const MAX_TEXT: usize = 1_000_000;
 
+#[derive(Clone)]
 enum Item {
     Num(f64),
     Text(String),
+    /// text in single quotes: `%d` takes the numbers of its characters
+    Chars(String),
 }
 
 fn flatten(args: &[MValue]) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     for a in args {
         match a {
-            MValue::Num(m) if m.class == Class::Char => out.push(Item::Text(m.text())),
+            MValue::Num(m) if m.class == Class::Char => out.push(Item::Chars(m.text())),
             MValue::Num(m) if time::is_time(m.class) => out.extend(m.re.iter().map(|&x| Item::Text(time::text(m.class, x)))),
             MValue::Str(s) => out.extend(s.data.iter().map(|t| Item::Text(t.clone()))),
             MValue::Num(m) => out.extend(m.re.iter().map(|&x| Item::Num(x))),
@@ -113,7 +116,7 @@ fn convert(spec: &Spec, item: &Item) -> String {
         }
     };
     let v = match item {
-        Item::Text(t) => {
+        Item::Text(t) | Item::Chars(t) => {
             let mut t = t.clone();
             if spec.conversion == 's' {
                 if let Some(p) = spec.precision {
@@ -144,6 +147,9 @@ fn convert(spec: &Spec, item: &Item) -> String {
         'X' => format!("{}{:X}", if spec.alternate { "0X" } else { "" }, v as i64),
         'o' => format!("{:o}", v as i64),
         'c' => crate::value::char_of(v).to_string(),
+        // the character with that number, as in sprintf('%s', 65)
+        's' if v.fract() == 0.0 && (0.0..1_114_112.0).contains(&v) => crate::value::char_of(v).to_string(),
+        's' => exponential(v, spec.precision.unwrap_or(6)),
         _ => format::num2str(v),
     };
     match spec.conversion {
@@ -154,7 +160,7 @@ fn convert(spec: &Spec, item: &Item) -> String {
 
 /// MATLAB's `sprintf`: the format is reused until every value has been printed.
 pub fn sprintf(fmt: &str, args: &[MValue]) -> Result<String, String> {
-    let items = flatten(args)?;
+    let mut items = flatten(args)?;
     let chars: Vec<char> = unescape(fmt).chars().collect();
     let mut out = String::new();
     let mut next = 0usize;
@@ -186,7 +192,7 @@ pub fn sprintf(fmt: &str, args: &[MValue]) -> Result<String, String> {
                 }
                 i += 1;
             }
-            let number = |i: &mut usize, next: &mut usize| -> Option<usize> {
+            let number = |items: &[Item], i: &mut usize, next: &mut usize| -> Option<usize> {
                 if chars.get(*i) == Some(&'*') {
                     *i += 1;
                     let v = match items.get(*next) {
@@ -203,10 +209,10 @@ pub fn sprintf(fmt: &str, args: &[MValue]) -> Result<String, String> {
                 }
                 v
             };
-            spec.width = number(&mut i, &mut next).unwrap_or(0);
+            spec.width = number(&items, &mut i, &mut next).unwrap_or(0);
             if chars.get(i) == Some(&'.') {
                 i += 1;
-                spec.precision = Some(number(&mut i, &mut next).unwrap_or(0));
+                spec.precision = Some(number(&items, &mut i, &mut next).unwrap_or(0));
             }
             // length modifiers such as %ld mean nothing here
             while matches!(chars.get(i), Some('l' | 'h')) {
@@ -225,6 +231,12 @@ pub fn sprintf(fmt: &str, args: &[MValue]) -> Result<String, String> {
             if items.is_empty() {
                 out.push_str(&pad(String::new(), &spec, false));
                 continue;
+            }
+            if let Some(Item::Chars(t)) = items.get(next).filter(|_| !"sc".contains(c)) {
+                if !t.is_empty() {
+                    let codes: Vec<Item> = t.chars().map(|c| Item::Num(f64::from(u32::from(c)))).collect();
+                    items.splice(next..=next, codes);
+                }
             }
             let Some(item) = items.get(next) else {
                 return Ok(out);
@@ -337,8 +349,16 @@ fn num2str(args: &[MValue]) -> Outputs {
     if m.len() > 10_000 {
         return Err("num2str: the array is too large".into());
     }
-    let cells: Vec<String> = (0..m.len()).map(text).collect();
-    let width = cells.iter().map(String::len).max().unwrap_or(0);
+    // columns of whole numbers stand two apart; others share one precision and a width that goes with it
+    let whole = m.re.iter().all(|x| !x.is_finite() || x.fract() == 0.0);
+    let largest = m.re.iter().filter(|x| x.is_finite()).fold(0.0f64, |a, x| a.max(x.abs()));
+    let digits = precision.unwrap_or_else(|| if largest > 0.0 { (largest.log10().floor() as i64 + 5).clamp(5, 16) as usize } else { 5 });
+    let spread = m.im.is_none() && (!whole || precision.is_some());
+    let cells: Vec<String> = (0..m.len()).map(|i| if spread { fmt_g(m.re[i], digits) } else { text(i) }).collect();
+    let mut width = cells.iter().map(String::len).max().unwrap_or(0);
+    if spread {
+        width = width.max(digits + 5 + usize::from(m.re.iter().any(|x| *x < 0.0)));
+    }
     let lines: Vec<String> = (0..m.rows).map(|r| (0..m.cols).map(|c| format!("{:>width$}", cells[c * m.rows + r])).collect::<Vec<_>>().join("  ")).collect();
     // rows of one char matrix must have equal length
     let strip = lines.iter().map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
@@ -523,6 +543,15 @@ fn message(args: &[MValue]) -> Result<(String, String), String> {
             }
         }
         None => Err("not enough input arguments".into()),
+    }
+}
+
+/// `'IgnoreCase', true` after the pattern.
+fn ignore_case(args: &[MValue]) -> Result<bool, String> {
+    match (args.get(2), args.get(3)) {
+        (None, _) => Ok(false),
+        (Some(_), Some(v)) => Ok(v.num()?.truthy()),
+        _ => Err("'IgnoreCase' needs true or false".into()),
     }
 }
 
@@ -756,6 +785,12 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 None => vec![" ".into(), "\t".into(), "\n".into()],
             };
             let delimiters: Vec<String> = delimiters.into_iter().filter(|d| !d.is_empty()).collect();
+            // strsplit takes delimiters side by side for one, split does not
+            let collapse = match args.get(3) {
+                Some(v) => v.num()?.truthy(),
+                None if args.len() == 3 => return Err(format!("{name}: 'CollapseDelimiters' needs true or false")),
+                None => name == "strsplit",
+            };
             let mut parts = Vec::new();
             let mut current = String::new();
             let mut rest = s.as_str();
@@ -765,6 +800,9 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                     Some(d) => {
                         parts.push(std::mem::take(&mut current));
                         rest = &rest[d.len()..];
+                        while let Some(d) = delimiters.iter().filter(|d| collapse && rest.starts_with(d.as_str())).max_by_key(|d| d.len()) {
+                            rest = &rest[d.len()..];
+                        }
                     }
                     None => {
                         let c = rest.chars().next().unwrap_or(' ');
@@ -810,7 +848,11 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 MValue::Cell(c) => c.data.iter().map(MValue::to_text).collect::<Result<_, _>>()?,
                 other => vec![other.to_text()?],
             };
+            let fold = ignore_case(args)?;
+            let patterns: Vec<String> = patterns.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect();
             test_text(arg(args, 0)?, &|s| {
+                let low = if fold { s.to_lowercase() } else { String::new() };
+                let s = if fold { low.as_str() } else { s };
                 patterns.iter().any(|p| match name {
                     "contains" => s.contains(p.as_str()),
                     "startsWith" => s.starts_with(p.as_str()),
@@ -944,8 +986,14 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             vec![crate::interp::transpose(cell_of_text(lines), false)]
         }),
         "count" => (|| {
+            let fold = ignore_case(args)?;
             let p = text_arg(args, 1)?;
-            let n = |s: &str| if p.is_empty() { 0.0 } else { s.matches(p.as_str()).count() as f64 };
+            let p = if fold { p.to_lowercase() } else { p };
+            let n = |s: &str| match (p.is_empty(), fold) {
+                (true, _) => 0.0,
+                (_, true) => s.to_lowercase().matches(p.as_str()).count() as f64,
+                _ => s.matches(p.as_str()).count() as f64,
+            };
             match arg(args, 0)? {
                 MValue::Cell(c) => {
                     let v = c.data.iter().map(|x| x.to_text().map(|s| n(&s))).collect::<Result<_, _>>()?;
@@ -987,9 +1035,24 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         "regexp" => regexp(args, nargout, false),
         "regexpi" => regexp(args, nargout, true),
         "regexprep" => (|| {
-            let re = compile(&text_arg(args, 1)?, false)?;
-            let with = replacement(&text_arg(args, 2)?);
-            map_text(arg(args, 0)?, &|s| MValue::string(&re.replace_all(s, with.as_str()))).map(|v| vec![v])
+            let options: Vec<String> = args.iter().skip(3).map(|a| a.to_text().map(|t| t.to_ascii_lowercase())).collect::<Result<_, _>>()?;
+            let has = |o: &str| options.iter().any(|x| x == o);
+            let list = |v: &MValue| crate::tables::names_of(v);
+            let (old, new) = (list(arg(args, 1)?)?, list(arg(args, 2)?)?);
+            if new.len() != 1 && new.len() != old.len() {
+                return Err("regexprep: one replacement, or one for each expression, is needed".into());
+            }
+            let old: Vec<Regex> = old.iter().map(|p| compile(p, has("ignorecase"))).collect::<Result<_, _>>()?;
+            let new: Vec<String> = new.iter().map(|r| replacement(r)).collect();
+            let limit = usize::from(has("once"));
+            map_text(arg(args, 0)?, &|s| {
+                let mut s = s.to_string();
+                for (i, re) in old.iter().enumerate() {
+                    s = re.replacen(&s, limit, new[if new.len() == 1 { 0 } else { i }].as_str()).into_owned();
+                }
+                MValue::string(&s)
+            })
+            .map(|v| vec![v])
         })(),
         _ => return None,
     })

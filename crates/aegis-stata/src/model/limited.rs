@@ -21,47 +21,73 @@ pub(super) struct Fit {
     pub scores: Vec<Vec<f64>>,
 }
 
+/// Log likelihood of one observation at the values of its indexes. Fills the first derivatives in
+/// them and the second ones, row by row; both arrive as zeros.
+type Likelihood<'a> = dyn Fn(usize, &[f64], &mut [f64], &mut [f64]) -> f64 + 'a;
+
 /// Newton's method for `sum f(i, xb_i, a)`; the Hessian is exact.
 fn maximize(ctx: &mut Ctx, x: &[Vec<f64>], offset: &[f64], start: Vec<f64>, extra: bool, f: &dyn Fn(usize, f64, f64) -> Point) -> Result<Fit, String> {
-    let (n, k) = (offset.len(), x.len());
-    let p = k + usize::from(extra);
+    let n = offset.len();
+    let one = vec![1.0; n];
+    let mut indexes: Vec<Vec<&[f64]>> = vec![x.iter().map(Vec::as_slice).collect()];
+    if extra {
+        indexes.push(vec![&one]);
+    }
+    maximize_indexes(ctx, n, &indexes, start, &|i, eta, g, h| {
+        let p = f(i, eta[0] + offset[i], eta.get(1).copied().unwrap_or(0.0));
+        g[0] = p.g[0];
+        h[0] = p.h[0];
+        if extra {
+            g[1] = p.g[1];
+            (h[1], h[2], h[3]) = (p.h[1], p.h[1], p.h[2]);
+        }
+        p.ll
+    })
+}
+
+/// Newton's method for a likelihood of several indexes, each a linear combination of its own
+/// columns. The parameters are the coefficients of the first index, then of the second and so on.
+pub(super) fn maximize_indexes(ctx: &mut Ctx, n: usize, indexes: &[Vec<&[f64]>], start: Vec<f64>, f: &Likelihood) -> Result<Fit, String> {
+    let m = indexes.len();
+    let owner: Vec<usize> = indexes.iter().enumerate().flat_map(|(e, c)| std::iter::repeat_n(e, c.len())).collect();
+    let x: Vec<&[f64]> = indexes.iter().flatten().copied().collect();
+    let p = x.len();
     let scale: Vec<f64> = x.iter().map(|c| (dot(c, c) / n as f64).sqrt().max(1e-300)).collect();
     let z: Vec<Vec<f64>> = x.iter().zip(&scale).map(|(c, s)| c.iter().map(|v| v / s).collect()).collect();
-    let mut b: Vec<f64> = start.iter().enumerate().map(|(j, v)| if j < k { v * scale[j] } else { *v }).collect();
-    let points = |b: &[f64]| -> Vec<Point> {
-        let mut xb = fitted(&z, b, n);
-        xb.iter_mut().zip(offset).for_each(|(v, o)| *v += o);
-        let a = if extra { b[k] } else { 0.0 };
-        xb.iter().enumerate().map(|(i, &v)| f(i, v, a)).collect()
-    };
-    let total = |pts: &[Point]| -> f64 { pts.iter().map(|p| p.ll).sum() };
-    let gradient_of = |pts: &[Point]| -> Vec<f64> {
-        let mut g: Vec<f64> = z.iter().map(|c| c.iter().zip(pts).map(|(v, p)| v * p.g[0]).sum()).collect();
-        if extra {
-            g.push(pts.iter().map(|p| p.g[1]).sum());
+    let mut b: Vec<f64> = start.iter().zip(&scale).map(|(v, s)| v * s).collect();
+    struct Points {
+        ll: f64,
+        /// `m` numbers per observation, and `m * m`
+        g: Vec<f64>,
+        h: Vec<f64>,
+    }
+    let points = |b: &[f64]| -> Points {
+        let mut eta = vec![0.0; n * m];
+        for ((column, &e), &beta) in z.iter().zip(&owner).zip(b) {
+            column.iter().enumerate().for_each(|(i, v)| eta[i * m + e] += beta * v);
         }
-        g
+        let mut out = Points { ll: 0.0, g: vec![0.0; n * m], h: vec![0.0; n * m * m] };
+        for i in 0..n {
+            out.ll += f(i, &eta[i * m..(i + 1) * m], &mut out.g[i * m..(i + 1) * m], &mut out.h[i * m * m..(i + 1) * m * m]);
+        }
+        out
     };
+    let gradient_of =
+        |pts: &Points| -> Vec<f64> { z.iter().zip(&owner).map(|(c, &e)| c.iter().enumerate().map(|(i, v)| v * pts.g[i * m + e]).sum()).collect() };
     // minus the second derivatives
-    let information = |pts: &[Point]| -> Vec<Vec<f64>> {
-        let mut m = vec![vec![0.0; p]; p];
-        for a in 0..k {
-            for c in a..k {
-                m[a][c] = -(0..n).map(|i| z[a][i] * pts[i].h[0] * z[c][i]).sum::<f64>();
-                m[c][a] = m[a][c];
-            }
-            if extra {
-                m[a][k] = -(0..n).map(|i| z[a][i] * pts[i].h[1]).sum::<f64>();
-                m[k][a] = m[a][k];
+    let information = |pts: &Points| -> Vec<Vec<f64>> {
+        let mut out = vec![vec![0.0; p]; p];
+        for a in 0..p {
+            for c in a..p {
+                let place = owner[a] * m + owner[c];
+                out[a][c] = -(0..n).map(|i| z[a][i] * pts.h[i * m * m + place] * z[c][i]).sum::<f64>();
+                out[c][a] = out[a][c];
             }
         }
-        if extra {
-            m[k][k] = -pts.iter().map(|p| p.h[2]).sum::<f64>();
-        }
-        m
+        out
     };
     let mut pts = points(&b);
-    let mut ll = total(&pts);
+    let mut ll = pts.ll;
     if !ll.is_finite() {
         return Err("initial values not feasible; convergence not achieved".into());
     }
@@ -90,13 +116,12 @@ fn maximize(ctx: &mut Ctx, x: &[Vec<f64>], offset: &[f64], start: Vec<f64>, extr
         for _ in 0..50 {
             let trial: Vec<f64> = b.iter().zip(&step).map(|(b, s)| b + length * s).collect();
             let next = points(&trial);
-            let value = total(&next);
             // close to the top, rounding of the terms outweighs what a step gains
             let slack = if decrement < 1e-5 { 1e-9 } else { 1e-13 };
-            if value.is_finite() && value >= ll - slack * ll.abs() {
+            if next.ll.is_finite() && next.ll >= ll - slack * ll.abs() {
                 b = trial;
+                ll = next.ll;
                 pts = next;
-                ll = value;
                 moved = true;
                 break;
             }
@@ -114,13 +139,9 @@ fn maximize(ctx: &mut Ctx, x: &[Vec<f64>], offset: &[f64], start: Vec<f64>, extr
         return Err("convergence not achieved".into());
     }
     let inverse = Matrix::from_rows(&information(&pts)).and_then(|m| m.inverse()).map_err(|_| "the variance matrix is singular")?;
-    let s = |j: usize| if j < k { scale[j] } else { 1.0 };
-    let cov = (0..p).map(|a| (0..p).map(|c| inverse[(a, c)] / (s(a) * s(c))).collect()).collect();
-    let mut scores: Vec<Vec<f64>> = x.iter().map(|c| c.iter().zip(&pts).map(|(v, p)| v * p.g[0]).collect()).collect();
-    if extra {
-        scores.push(pts.iter().map(|p| p.g[1]).collect());
-    }
-    Ok(Fit { b: b.iter().enumerate().map(|(j, v)| v / s(j)).collect(), cov, ll, scores })
+    let cov = (0..p).map(|a| (0..p).map(|c| inverse[(a, c)] / (scale[a] * scale[c])).collect()).collect();
+    let scores = x.iter().zip(&owner).map(|(c, &e)| c.iter().enumerate().map(|(i, v)| v * pts.g[i * m + e]).collect()).collect();
+    Ok(Fit { b: b.iter().zip(&scale).map(|(v, s)| v / s).collect(), cov, ll, scores })
 }
 
 /// The covariance `vce()` asks for, and the number of clusters.

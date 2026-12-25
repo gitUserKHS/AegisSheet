@@ -16,7 +16,7 @@ use aegis_core::packages::ExtensionMap;
 use aegis_core::page::SheetState;
 use aegis_core::pivot::{PivotPlan, PivotTable};
 use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, CondLook, CondRule, Extents, HAlign, Look, Validation, ValidationKind};
-use aegis_core::sql::{SqlOptions, SqlResult};
+use aegis_core::sql::SqlResult;
 use aegis_core::structure::Layout;
 use aegis_core::tidy::TidyResult;
 use aegis_core::value::{col_index, col_name};
@@ -2046,8 +2046,11 @@ impl View {
             let bold = CellStyle { bold: true, fill_color: Some(0xE2EFDA), ..Default::default() };
             sh.look.styles.set(CellCoord::new(0, 0), bold.clone());
             sh.look.styles.set(CellCoord::new(0, 1), bold);
-            sh.column_mut(0).width_px = 160;
-            sh.column_mut(1).width_px = 140;
+            // a pivot has widened the columns its numbers need
+            for (c, width) in [(0, 160), (1, 140)] {
+                let column = sh.column_mut(c);
+                column.width_px = column.width_px.max(width);
+            }
             Ok(())
         })?;
         if let Some(i) = self.wb.sheet_index(&name) {
@@ -2077,8 +2080,10 @@ impl View {
             wb.create_pivot(&name, p)?;
             let sh = wb.sheet_mut(&name).ok_or("pivot sheet missing")?;
             let width = sh.used_size().1;
-            sh.column_mut(0).width_px = 160;
-            (1..width).for_each(|c| sh.column_mut(c).width_px = 110);
+            for c in 0..width {
+                let column = sh.column_mut(c);
+                column.width_px = column.width_px.max(if c == 0 { 160 } else { 110 });
+            }
             Ok(())
         })?;
         if let Some(i) = self.wb.sheet_index(&name) {
@@ -2277,7 +2282,7 @@ impl View {
         let author = self.author.clone();
         let mut n = 0;
         self.change_layout("Refresh SQL sheets", |wb| {
-            let (done, errs) = wb.refresh_all_queries(&SqlOptions { mask_encrypted: true, ..Default::default() }, &author);
+            let (done, errs) = wb.refresh_all_queries(&aegis_db::sql_options(), &author);
             n = done;
             match errs.first() {
                 Some(e) if done == 0 => Err(e.clone()),
@@ -2478,7 +2483,7 @@ impl View {
     /// Runs a query and writes its result into a new sheet "QueryN", which is shown.
     pub fn run_sql(&mut self, sql: &str) -> Result<(String, SqlResult), String> {
         let target = self.free_name("Query");
-        let opts = SqlOptions { mask_encrypted: true, ..Default::default() };
+        let opts = aegis_db::sql_options();
         let author = self.author.clone();
         let mut out = None;
         self.change_layout(&format!("SQL into {target}"), |wb| {

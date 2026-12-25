@@ -10,6 +10,7 @@
 
 pub mod autofill;
 pub mod changes;
+pub mod codepage;
 pub mod contract;
 pub mod date;
 pub mod decimal;
@@ -18,6 +19,7 @@ pub mod fx;
 pub mod history;
 pub mod icons;
 pub mod json;
+pub mod keep;
 pub mod lineage;
 pub mod optimize;
 pub mod outline;
@@ -32,6 +34,7 @@ pub mod samples;
 pub mod sha256;
 pub mod sql;
 pub mod structure;
+pub mod table;
 pub mod tidy;
 pub mod unit;
 pub mod value;

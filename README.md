@@ -78,7 +78,7 @@
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y`로 편집, 서식, 정렬, 행·열·시트 편집, 피벗, 가져오기, BI·DB 지정과 해제를 되돌리거나 다시 실행합니다. 암호화·키 잠금 뒤에는 평문이 남지 않도록 되돌리기 기록을 비웁니다. |
 | 자동 저장 | 저장하지 않은 문서를 5분마다 복구용으로 저장하고, 비정상 종료 뒤 다음 실행에서 복구를 묻습니다. |
 
-### 지원 함수 (스프레드시트 함수 443개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
+### 지원 함수 (스프레드시트 함수 447개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
 
 - **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, VSTACK/HSTACK, TAKE/DROP, WRAPROWS/WRAPCOLS, EXPAND, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
@@ -92,7 +92,7 @@
 - **여러 범위 묶음**: `=SUM((A1:A4,D1:D4))`, `=LARGE((A1:A4,D1:D4),2)`, `=INDEX((A1:B4,D1:E4),1,2,2)`, AREAS — `=A1:A4,D1:D4`처럼 정의한 이름과 `=LET(r,(A1:A4,D1:D4),SUM(r))`, LAMBDA 인수도 됩니다
 - **날짜·시간**: TODAY, NOW(이 컴퓨터의 현지 시각), DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS(.INTL), WORKDAY(.INTL), WEEKNUM, ISOWEEKNUM, YEARFRAC, DAYS360. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)
 - **필터 연동 집계**: SUBTOTAL(1–11, 101–111), AGGREGATE(1–19, 옵션 0–7) — 필터로 숨긴 행, 직접 숨긴 행, 중첩 부분합, 오류 값을 골라서 제외. 그 밖에 MODE(.SNGL), PERCENTILE(.INC/.EXC), QUARTILE(.INC/.EXC)
-- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR, MIRR, SLN, SYD, DB, DDB, VDB, AMORLINC, AMORDEGRC, EFFECT, NOMINAL, CUMIPMT, CUMPRINC, 채권(PRICE, YIELD, DURATION, MDURATION, ACCRINT, DISC, COUPNUM 등 COUP 계열, TBILL 계열) (Excel과 같은 배정밀도, Excel 2016이 직접 계산한 값과 대조)
+- **재무**: PMT, IPMT, PPMT, PV, FV, NPER, RATE, NPV, IRR, XNPV, XIRR, MIRR, SLN, SYD, DB, DDB, VDB, AMORLINC, AMORDEGRC, EFFECT, NOMINAL, CUMIPMT, CUMPRINC, 채권(PRICE, YIELD, DURATION, MDURATION, ACCRINT, DISC, COUPNUM 등 COUP 계열, ODDFPRICE 등 ODD 계열, TBILL 계열) (Excel과 같은 배정밀도, Excel 2016이 직접 계산한 값과 대조)
 - **조건 표 집계와 한글 금액**: DSUM, DAVERAGE, DCOUNT, DGET 등 데이터베이스 함수 12개, `NUMBERSTRING(1234567,1)` = 일백이십삼만사천오백육십칠, `TEXT(A1,"[DBNum4]")`, 바이트로 세는 LEFTB·MIDB·LENB 계열
 - **이름과 함수 만들기**: LET(이름, 값, …, 계산), LAMBDA(매개변수, …, 계산) — `=LAMBDA(x, x*2)(5)`, `=LET(f, LAMBDA(x, x+1), f(f(1)))`. MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY와 함께 씁니다. **수식 → 이름 정의 / 이름 관리자**로 범위·상수·수식에 이름을 붙이고(`=SUM(매출)*세율`), `=LAMBDA(…)`로 정의하면 함수처럼 부릅니다(`=부가세(100)`)
 - **구조적 열 참조**: `=SUM(Sales[Revenue])`, 같은 시트에서 `=[@수량]*[@단가]`. 열 이름으로 찾으므로 열을 끼워 넣어도 깨지지 않고, 열 이름을 바꾸면 수식도 함께 바뀝니다. Excel로 내보낼 때는 `Sales!$C:$C`와 같은 행의 셀 주소로 바뀝니다
@@ -115,7 +115,7 @@
 - **통화 안전 계산**: ISO 4217 통화를 단위로 씁니다. 환율표가 없으면 `KRW + USD`는 `#UNIT!`이고, 있으면 기준일 환율로 정확히 환산합니다.
 - **열 데이터 계약과 격리**: 잘못된 행을 조용히 문자열로 바꾸지 않고 `_Quarantine_<시트>`로 분리합니다.
 - **AI 제안 영향 미리보기**: AI가 바꾸자는 셀이 어떤 집계 셀을 얼마나 바꾸는지 반영 전에 보고, 셀 단위로 골라 승인합니다. 모든 변경에 사람/AI 구분과 권한 토큰이 해시 체인으로 기록됩니다.
-- **열 암호화**: 민감한 열을 AES-256-GCM으로 암호화하면 AI·내보내기·SQL·통계 어디에서도 평문이 나가지 않습니다. 그 열을 읽는 수식의 결과도 마찬가지입니다(`.aegis`에는 결과를 저장하지 않고, 내보낼 때는 `****`로 씁니다).
+- **열 암호화**: 민감한 열을 AES-256-GCM으로 암호화하면 AI·내보내기·SQL·통계 어디에서도 평문이 나가지 않습니다. 그 열을 읽는 수식의 결과도 마찬가지입니다(`.aegis`에는 결과를 저장하지 않고, 내보낼 때는 `****`로 씁니다). 키가 잠겨 있으면 합계 같은 결과도 0이 아니라 `****`로 보입니다.
 - **안전한 최적화와 정리**: 최적화는 결과 값이 모두 같을 때만 적용하고, 지저분한 보고서 시트는 원본을 건드리지 않고 분석용 표로 바꿉니다.
 - **시나리오 분기·병합**: Git처럼 시나리오를 나눠 고치고 비교·병합합니다. 같은 셀을 다르게 고친 곳만 충돌로 보여 줍니다.
 - **VBA 대신 WASM**: 사용자 함수는 파일·네트워크에 접근할 수 없는 샌드박스에서 실행됩니다.

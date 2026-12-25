@@ -7,6 +7,7 @@ pub(crate) mod functions_db;
 mod functions_finance;
 mod functions_more;
 pub mod guide;
+pub mod legacy;
 pub mod math;
 pub mod numfmt;
 pub mod ops;

@@ -3,12 +3,13 @@
 /// `%9.0g`-like general format: no leading zero before the decimal point, as Stata prints.
 pub fn general(x: f64, width: usize) -> String {
     if !x.is_finite() {
-        return ".".into();
+        return crate::dataset::missing_text(x);
     }
     if x == 0.0 {
         return "0".into();
     }
-    let digits = width.saturating_sub(1).clamp(4, 16);
+    // the sign and the point take their room: seven digits with %9.0g
+    let digits = width.saturating_sub(2).clamp(4, 16);
     if x.fract() == 0.0 && x.abs() < 10f64.powi(digits as i32) {
         return format!("{x:.0}");
     }
@@ -19,7 +20,7 @@ pub fn general(x: f64, width: usize) -> String {
         let e: i32 = e.parse().unwrap_or(0);
         return format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
     }
-    let decimals = (digits as i32 - 1 - magnitude.max(0)).clamp(0, 12) as usize;
+    let decimals = (digits as i32 - 1 - magnitude.max(-1)).clamp(0, 16) as usize;
     let mut s = format!("{x:.decimals$}");
     if s.contains('.') {
         s = s.trim_end_matches('0').trim_end_matches('.').to_string();
@@ -53,7 +54,7 @@ fn commas(s: &str) -> String {
 pub fn format_number(x: f64, format: &str) -> String {
     let Some(spec) = format.strip_prefix('%') else { return general(x, 10) };
     if x.is_nan() {
-        return ".".into();
+        return crate::dataset::missing_text(x);
     }
     if let Some(text) = crate::dates::text(x, format) {
         return text;
@@ -64,6 +65,9 @@ pub fn format_number(x: f64, format: &str) -> String {
     let rest = rest.strip_prefix('.').unwrap_or(&rest);
     let decimals: usize = rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
     let kind: String = rest.chars().skip_while(char::is_ascii_digit).collect();
+    if kind == "x" {
+        return hexadecimal(x);
+    }
     let body = match kind.chars().next() {
         Some('f') => format!("{x:.*}", decimals.min(30)),
         // two digits of exponent at least, with its sign
@@ -83,6 +87,17 @@ pub fn format_number(x: f64, format: &str) -> String {
     } else {
         body
     }
+}
+
+/// `%21x`: the bits of a number, as in `+1.fe00000000000X+007`.
+fn hexadecimal(x: f64) -> String {
+    let bits = x.to_bits();
+    let sign = if x.is_sign_negative() { '-' } else { '+' };
+    let power = (bits >> 52 & 0x7ff) as i32 - 1023;
+    if x == 0.0 {
+        return format!("{sign}0.{:013x}X-3ff", 0);
+    }
+    format!("{sign}1.{:013x}X{}{:03x}", bits & 0xf_ffff_ffff_ffff, if power < 0 { '-' } else { '+' }, power.abs())
 }
 
 /// `text` filled up to the width its display format asks for: on the left, or on the right with
@@ -196,6 +211,9 @@ mod tests {
     fn stata_style_numbers() {
         assert_eq!(general(1.0 / 3.0, 9), ".3333333");
         assert_eq!(general(-0.5, 9), "-.5");
+        assert_eq!((general(1234567.0, 9), general(12345678.0, 9), general(123456789.0, 10)), ("1234567".into(), "1.23e+07".into(), "1.235e+08".into()));
+        assert_eq!((general(1234.5678, 9), general(1234.5678, 10)), ("1234.568".into(), "1234.5678".into()));
+        assert_eq!(format_number(255.0, "%21x"), "+1.fe00000000000X+007");
         assert_eq!(general(1234.0, 9), "1234");
         assert_eq!(general(f64::NAN, 9), ".");
         assert_eq!(format_number(1234567.891, "%12.2fc"), "1,234,567.89");

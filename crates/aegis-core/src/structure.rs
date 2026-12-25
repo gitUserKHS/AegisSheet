@@ -331,9 +331,10 @@ impl Workbook {
             return Err("Cannot delete the last remaining sheet".into());
         }
         let si = self.sheet_index(name).ok_or_else(|| format!("Sheet not found: {name}"))?;
+        let order: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
         let exact = self.sheets.remove(si).name;
         self.eval_us.clear();
-        self.rewrite_formulas(|text, _| rewrite::delete_sheet(text, &exact));
+        self.rewrite_formulas(|text, _| rewrite::delete_sheet(text, &exact, &order));
         self.dirty = true;
         self.recalc();
         Ok(())
@@ -378,7 +379,12 @@ impl Workbook {
                 }
             }
         }
-        for d in self.names.values_mut() {
+        for sh in &mut self.sheets {
+            let host = sh.name.clone();
+            sh.look.kept.items.iter_mut().for_each(|k| k.node.map_formulas(&|src| f(src, &host)));
+        }
+        // names that count from the cell using them mean no cell of their own that could move
+        for d in self.names.values_mut().filter(|d| !d.relative) {
             let src = format!("={}", d.formula);
             let n = f(&src, "\u{0}");
             if n != src {

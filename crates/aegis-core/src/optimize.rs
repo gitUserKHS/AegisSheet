@@ -245,7 +245,7 @@ fn sql_join(wb: &Workbook, c: &Cluster) -> String {
 /// `A:A` → `$A$1:$A$<last used row>` in a formula.
 fn tighten(wb: &Workbook, host: &str, text: &str) -> String {
     map_refs(text, &mut |r| {
-        if !r.whole_col {
+        if !r.whole_col || r.sheet_span().is_some() {
             return Edit::Keep;
         }
         let sheet = r.sheet.clone().unwrap_or_else(|| host.to_string());

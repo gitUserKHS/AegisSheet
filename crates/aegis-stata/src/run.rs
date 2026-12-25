@@ -6,7 +6,7 @@ use crate::expr::{Constants, Env, Ex, Parser, TimeIndex, Val};
 use crate::matrix::{self, Mat};
 use crate::program::{self, Returns};
 use crate::script::{self, Command, Node};
-use crate::{data_cmds, graph_cmds, model, more_cmds, resample, stat_cmds, Session};
+use crate::{data_cmds, graph_cmds, look_cmds, model, more_cmds, resample, shape_cmds, stat_cmds, Session};
 use aegis_core::changes::{ChangeSet, FileAccess, ScriptOutcome};
 use aegis_core::value::Value;
 use aegis_core::workbook::Workbook;
@@ -43,6 +43,8 @@ pub struct Ctx<'a> {
     flow: Flow,
     /// observations of the current `by` group
     pub group: Option<(usize, usize)>,
+    /// observations `by ...: keep` or `drop` removes once every group is done
+    pub doomed: Vec<usize>,
     steps: u64,
     max_steps: u64,
     time: Duration,
@@ -55,6 +57,7 @@ impl Constants for Session {
         match class {
             "r" => self.r.get(name).cloned(),
             "e" => self.e.get(name).cloned(),
+            "c" => system_value(self, name),
             _ => None,
         }
     }
@@ -77,6 +80,12 @@ impl Constants for Session {
         self.scalars.get(name).cloned()
     }
 }
+
+/// Commands `by` refuses because they change the observations of the other groups too.
+const CHANGES_ROWS: &[&str] = &[
+    "sort", "gsort", "collapse", "contract", "reshape", "merge", "append", "expand", "sample", "stack", "xpose", "tsfill", "fillin", "clear", "use", "import",
+    "preserve", "restore", "set",
+];
 
 /// Full names of the commands with the shortest accepted abbreviation.
 const COMMANDS: &[(&str, usize)] = &[
@@ -218,6 +227,31 @@ const COMMANDS: &[(&str, usize)] = &[
     ("prais", 5),
     ("rreg", 4),
     ("pca", 3),
+    ("expand", 6),
+    ("split", 5),
+    ("sample", 6),
+    ("separate", 5),
+    ("stack", 5),
+    ("xpose", 5),
+    ("tsfill", 6),
+    ("fillin", 6),
+    ("mvencode", 8),
+    ("mvdecode", 8),
+    ("codebook", 5),
+    ("inspect", 3),
+    ("tab1", 4),
+    ("tab2", 4),
+    ("spearman", 8),
+    ("ktau", 4),
+    ("anova", 3),
+    ("constraint", 4),
+    ("cnsreg", 6),
+    ("reghdfe", 7),
+    ("testparm", 5),
+    ("nlcom", 5),
+    ("ologit", 4),
+    ("oprobit", 4),
+    ("mlogit", 4),
 ];
 
 /// Whether a name already means something, so that no program may take it.
@@ -272,9 +306,39 @@ pub fn numlist(text: &str) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
+/// `c(name)`: what a do-file may ask about the program and the day.
+fn system_value(session: &Session, name: &str) -> Option<Val> {
+    let text = |s: String| Some(Val::Str(s));
+    let number = |x: f64| Some(Val::Num(x));
+    match name {
+        "current_date" => text(crate::dates::text(crate::functions::today(), "%tddd_Mon_CCYY")?),
+        "current_time" => text(crate::dates::text(crate::functions::now(), "%tcHH:MM:SS")?),
+        "k" => number(session.data.vars.len() as f64),
+        "version" | "stata_version" => number(18.0),
+        "level" => number(95.0),
+        "epsdouble" => number(f64::EPSILON),
+        "epsfloat" => number(f64::from(f32::EPSILON)),
+        "maxbyte" => number(100.0),
+        "maxint" => number(32_740.0),
+        "maxlong" => number(2_147_483_620.0),
+        "maxfloat" => number(1.701_411_733_192_644_3e38),
+        "maxdouble" => number(8.988_465_674_311_579e307),
+        "alpha" => text("a b c d e f g h i j k l m n o p q r s t u v w x y z".into()),
+        "ALPHA" => text("A B C D E F G H I J K L M N O P Q R S T U V W X Y Z".into()),
+        "Mons" => text("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".into()),
+        "Months" => text("January February March April May June July August September October November December".into()),
+        "Wdays" => text("Sun Mon Tue Wed Thu Fri Sat".into()),
+        "Weekdays" => text("Sunday Monday Tuesday Wednesday Thursday Friday Saturday".into()),
+        "os" => text(if cfg!(windows) { "Windows" } else { "Unix" }.into()),
+        "dirsep" => text("/".into()),
+        "rc" => session.scalars.get("_rc").cloned(),
+        _ => None,
+    }
+}
+
 pub fn macro_number(x: f64) -> String {
     if x.is_nan() {
-        ".".into()
+        crate::dataset::missing_text(x)
     } else if x.fract() == 0.0 && x.abs() < 1e16 {
         format!("{x:.0}")
     } else {
@@ -297,6 +361,7 @@ impl<'a> Ctx<'a> {
             calls: 0,
             flow: Flow::Next,
             group: None,
+            doomed: Vec::new(),
             steps: 0,
             max_steps: 200_000,
             time: Duration::from_secs(60),
@@ -618,7 +683,7 @@ impl<'a> Ctx<'a> {
                 return Ok(next);
             }
         }
-        if name.starts_with("r(") || name.starts_with("e(") || name.starts_with("_b[") || name.starts_with("_se[") {
+        if name.starts_with("r(") || name.starts_with("e(") || name.starts_with("c(") || name.starts_with("_b[") || name.starts_with("_se[") {
             return Ok(match self.evaluate(name)? {
                 Val::Num(x) => macro_number(x),
                 Val::Str(s) => s,
@@ -717,6 +782,7 @@ impl<'a> Ctx<'a> {
                 return Ok(());
             }
             "macro" => return self.manage_macros(rest),
+            "constraint" => return model::constraint(self, rest),
             "post" => return more_cmds::post(self, rest),
             "bootstrap" | "jackknife" | "simulate" | "permute" | "statsby" => return resample::prefix(self, name, rest),
             "stepwise" => return model::stepwise(self, rest),
@@ -746,8 +812,10 @@ impl<'a> Ctx<'a> {
     fn dispatch(&mut self, c: &Command) -> Result<(), String> {
         // commands that work without any data loaded
         let needs_data =
-            !matches!(c.name.as_str(), "use" | "import" | "clear" | "set" | "preserve" | "restore" | "estimates" | "assert" | "test" | "lincom" | "ci")
-                && !matches!(c.name.as_str(), "tempvar" | "tempname" | "tempfile" | "hausman" | "esttab" | "outreg2" | "svmat" | "postfile" | "postclose");
+            !matches!(
+                c.name.as_str(),
+                "use" | "import" | "clear" | "set" | "preserve" | "restore" | "estimates" | "assert" | "test" | "testparm" | "lincom" | "nlcom" | "ci"
+            ) && !matches!(c.name.as_str(), "tempvar" | "tempname" | "tempfile" | "hausman" | "esttab" | "outreg2" | "svmat" | "postfile" | "postclose");
         if needs_data {
             self.ensure_data()?;
         }
@@ -855,6 +923,28 @@ impl<'a> Ctx<'a> {
             "prais" => model::prais(self, c),
             "rreg" => model::rreg(self, c),
             "pca" => model::pca(self, c),
+            "expand" => shape_cmds::expand(self, c),
+            "split" => shape_cmds::split(self, c),
+            "sample" => shape_cmds::sample(self, c),
+            "separate" => shape_cmds::separate(self, c),
+            "stack" => shape_cmds::stack(self, c),
+            "xpose" => shape_cmds::xpose(self, c),
+            "tsfill" => shape_cmds::tsfill(self, c),
+            "fillin" => shape_cmds::fillin(self, c),
+            "mvencode" => shape_cmds::mvencode(self, c),
+            "mvdecode" => shape_cmds::mvdecode(self, c),
+            "codebook" => look_cmds::codebook(self, c),
+            "inspect" => look_cmds::inspect(self, c),
+            "tab1" | "tab2" => look_cmds::tables(self, c),
+            "spearman" => look_cmds::spearman(self, c),
+            "ktau" => look_cmds::ktau(self, c),
+            "anova" => model::anova(self, c),
+            "cnsreg" => model::cnsreg(self, c),
+            "reghdfe" => model::reghdfe(self, c),
+            "testparm" => model::testparm(self, c),
+            "nlcom" => model::nlcom(self, c),
+            "ologit" | "oprobit" => model::ordered(self, c),
+            "mlogit" => model::multinomial(self, c),
             other => Err(format!("command {other} is not supported")),
         }
     }
@@ -903,6 +993,12 @@ impl<'a> Ctx<'a> {
             let c = script::command(name, rest)?;
             return data_cmds::generate_by(self, &c, name, &groups);
         }
+        // commands that change which observations there are have no meaning for one group
+        if CHANGES_ROWS.contains(&name) {
+            return Err(format!("{name} may not be combined with by"));
+        }
+        let before = self.s.data.n;
+        self.doomed.clear();
         for (start, len) in groups {
             self.step()?;
             let header: Vec<String> = keys.iter().map(|&k| format!("{} = {}", self.s.data.vars[k].name, self.s.data.display(k, start))).collect();
@@ -910,13 +1006,25 @@ impl<'a> Ctx<'a> {
             self.group = Some((start, len));
             let result = self.execute(command);
             self.group = None;
-            result?;
+            if let Err(e) = result {
+                self.doomed.clear();
+                return Err(e);
+            }
+            if self.s.data.n != before {
+                return Err(format!("{name} changed the observations and may not be combined with by"));
+            }
             if let Some(t) = self.table.take() {
                 collected.push(vec![Value::text(header.join(", "))]);
                 collected.extend(t);
             }
         }
         self.table = (!collected.is_empty()).then_some(collected);
+        if !self.doomed.is_empty() {
+            let doomed: std::collections::HashSet<usize> = self.doomed.drain(..).collect();
+            let rows: Vec<usize> = (0..self.s.data.n).filter(|i| !doomed.contains(i)).collect();
+            self.s.data.take_rows(&rows);
+            self.print(&format!("({} observations deleted)", doomed.len()));
+        }
         Ok(())
     }
 
@@ -1372,7 +1480,7 @@ pub fn varlist(data: &Dataset, text: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-fn wildcard(pattern: &str, name: &str) -> bool {
+pub fn wildcard(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     // matching positions of the pattern after each character of the name
@@ -1408,7 +1516,10 @@ pub fn key_of(data: &Dataset, vars: &[usize], row: usize) -> String {
     let mut key = String::new();
     for &v in vars {
         match &data.vars[v].data {
-            Column::Num(x) => key.push_str(&format!("{:016x};", (x[row] + 0.0).to_bits())),
+            Column::Num(x) => key.push_str(&format!(
+                "{:016x};",
+                if x[row].is_nan() { crate::dataset::missing(crate::dataset::missing_letter(x[row])) } else { x[row] + 0.0 }.to_bits()
+            )),
             Column::Str(s) => key.push_str(&format!("{}:{};", s[row].len(), s[row])),
         }
     }

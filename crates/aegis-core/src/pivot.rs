@@ -11,7 +11,7 @@ use crate::formula::rewrite::translate;
 use crate::json::Json;
 use crate::present::Area;
 use crate::value::{input_text, CellCoord, ErrorCode, Value};
-use crate::workbook::{Sheet, Workbook};
+use crate::workbook::{ColumnSchema, Sheet, Workbook};
 use crate::Decimal128;
 use std::collections::{BTreeMap, HashMap};
 
@@ -441,6 +441,15 @@ impl Workbook {
                 sh.remove(CellCoord::new(r, c));
             }
         }
+        // numbers wider than the column would show as ####
+        for c in 0..w as usize {
+            let numbers = g.cells.iter().map(|line| &line[c]).filter(|v| v.is_numeric());
+            let need = numbers.map(|v| v.display().len() as u32 * 8 + 20).max().unwrap_or(0).min(400);
+            let column = start.col + c as u32;
+            if sh.column(column).map_or(ColumnSchema::new(column).width_px, |s| s.width_px) < need {
+                sh.column_mut(column).width_px = need;
+            }
+        }
         for (r, line) in g.cells.into_iter().enumerate() {
             for (c, v) in line.into_iter().enumerate().filter(|x| !x.1.is_empty()) {
                 sh.put_value(CellCoord::new(start.row + r as u64, start.col + c as u32), input_text(&v), v);
@@ -602,6 +611,23 @@ mod tests {
 
     fn at(a: &str) -> CellCoord {
         CellCoord::from_a1(a).unwrap()
+    }
+
+    #[test]
+    fn columns_have_room_for_the_numbers() {
+        let mut wb = Workbook::new();
+        for (a, t) in [("A1", "지역"), ("B1", "매출"), ("A2", "서울"), ("B2", "123456789012345.25"), ("A3", "부산"), ("B3", "1")] {
+            wb.set_a1("Sheet1", a, t).unwrap();
+        }
+        let plan = PivotPlan { rows: "지역", values: "매출", ..Default::default() };
+        let p = wb.plan_pivot("Sheet1", Area::new(at("A1"), at("B3")), plan).unwrap();
+        wb.create_pivot("P", p).unwrap();
+        let sheet = wb.sheet("P").unwrap();
+        assert!(sheet.column(1).unwrap().width_px > 150);
+        // a column the person has made wider stays
+        wb.sheet_mut("P").unwrap().column_mut(1).width_px = 300;
+        wb.refresh_pivot("P", 0).unwrap();
+        assert_eq!(wb.sheet("P").unwrap().column(1).unwrap().width_px, 300);
     }
 
     #[test]

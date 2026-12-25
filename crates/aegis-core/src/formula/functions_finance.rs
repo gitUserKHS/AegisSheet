@@ -25,6 +25,10 @@ pub const SPECS: &[(&str, usize, usize)] = &[
     ("DURATION", 5, 6),
     ("INTRATE", 4, 5),
     ("MDURATION", 5, 6),
+    ("ODDFPRICE", 8, 9),
+    ("ODDFYIELD", 8, 9),
+    ("ODDLPRICE", 7, 8),
+    ("ODDLYIELD", 7, 8),
     ("PRICE", 6, 7),
     ("PRICEDISC", 4, 5),
     ("PRICEMAT", 5, 6),
@@ -49,17 +53,18 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
     }))
 }
 
+/// The functions Excel took over from its Analysis ToolPak: all of these but VDB.
+pub(super) fn is_analysis(name: &str) -> bool {
+    name != "VDB" && SPECS.iter().any(|s| s.0 == name)
+}
+
 fn day(v: &[Value], i: usize) -> Result<IsoDate, ErrorCode> {
-    match v.get(i).ok_or(ErrorCode::Value)? {
-        Value::Text(t) => super::functions::read_date(t).ok_or(ErrorCode::Value),
-        x => to_date(x),
-    }
-    .map(|d| d.date_only())
+    to_date(v.get(i).ok_or(ErrorCode::Value)?).map(|d| d.date_only())
 }
 
 /// A choice given as a number: coupons a year (1, 2, 4) or a day count basis (0 to 4).
 fn choice(x: f64, allowed: &[i64]) -> Result<i64, ErrorCode> {
-    let n = x.trunc() as i64;
+    let n = x.floor() as i64;
     need(allowed.contains(&n))?;
     Ok(n)
 }
@@ -81,7 +86,7 @@ fn months(d: &IsoDate, by: i64, to_end: bool) -> IsoDate {
 }
 
 fn actual(s: &IsoDate, e: &IsoDate) -> f64 {
-    (e.to_days() - s.to_days()) as f64
+    s.days_until(e) as f64
 }
 
 fn thirty(s: &IsoDate, e: &IsoDate, b: i64) -> f64 {
@@ -113,7 +118,7 @@ fn period(s: &IsoDate, e: &IsoDate, freq: f64, b: i64) -> f64 {
 }
 
 /// Days of a 30/360 year; after the end of February the 31st stays the 31st.
-fn accrued_360(s: &IsoDate, e: &IsoDate) -> f64 {
+pub(super) fn accrued_360(s: &IsoDate, e: &IsoDate) -> f64 {
     let feb_end = |d: &IsoDate| d.month == 2 && last_day(d);
     let (mut d1, mut d2) = (i64::from(s.day), i64::from(e.day));
     if (d2 == 31 && d1 >= 30) || (feb_end(s) && feb_end(e)) {
@@ -214,19 +219,7 @@ impl Coupon {
             let paid = price / 100.0 + self.accrued() / e * c;
             return Ok((redemption / 100.0 + c - paid) / paid * self.freq * e / self.to_next());
         }
-        // the price falls as the yield rises
-        let f = |y: f64| self.price(rate, y, redemption) - price;
-        let mut lo = -self.freq * 0.999_999;
-        let mut hi = 1.0;
-        while f(hi) > 0.0 {
-            hi *= 2.0;
-            need(hi < 1e9)?;
-        }
-        if !f(lo).is_finite() {
-            lo = -self.freq * 0.99;
-        }
-        need(f(lo) > 0.0)?;
-        super::math::brent(f, lo, hi, 1e-15).map_err(|_| ErrorCode::Num)
+        solve_yield(|y| self.price(rate, y, redemption) - price, self.freq)
     }
 
     /// Macaulay duration in years.
@@ -238,6 +231,112 @@ impl Coupon {
         let timed: f64 = (0..self.count as u64).map(|k| k as f64 + w).map(|t| t * c * g.powf(-t)).sum();
         (timed + last * face) / (c * self.annuity(g, w) + face) / self.freq
     }
+}
+
+/// The yield at which `f`, a price less the wanted one, is zero: the price falls as the yield rises.
+fn solve_yield(f: impl Fn(f64) -> f64, freq: f64) -> Num {
+    let mut lo = -freq * 0.999_999;
+    let mut hi = 1.0;
+    while f(hi) > 0.0 {
+        hi *= 2.0;
+        need(hi < 1e9)?;
+    }
+    if !f(lo).is_finite() {
+        lo = -freq * 0.99;
+    }
+    need(f(lo) > 0.0)?;
+    super::math::brent(f, lo, hi, 1e-15).map_err(|_| ErrorCode::Num)
+}
+
+/// ODDFPRICE and ODDFYIELD: a bond whose first period is shorter or longer than the others.
+fn odd_first(v: &[Value], to_yield: bool) -> Num {
+    let (settle, maturity, issue, first) = (day(v, 0)?, day(v, 1)?, day(v, 2)?, day(v, 3)?);
+    let (rate, x, redemption) = (at(v, 4)?, at(v, 5)?, at(v, 6)?);
+    let freq = choice(at(v, 7)?, &[1, 2, 4])?;
+    let b = basis(v, 8)?;
+    need(issue < settle && settle < first && first < maturity && rate >= 0.0 && redemption > 0.0)?;
+    need(if to_yield { x > 0.0 } else { x >= 0.0 })?;
+    let (step, f) = (12 / freq, freq as f64);
+    // the first coupon has to be one of the dates counted back from the maturity
+    let mut count = 0;
+    while months(&maturity, -count * step, last_day(&maturity)) > first {
+        count += 1;
+    }
+    need(months(&maturity, -count * step, last_day(&maturity)) == first)?;
+    let quasi = |k: i64| months(&first, -k * step, false);
+    let before = quasi(1);
+    // a whole first period is not odd; Excel refuses it
+    need(issue != before)?;
+    // the first coupon and the interest accrued, in periods, and the periods until it is paid
+    let (mut coupon, mut accrued, mut wait) = (0.0, 0.0, 0.0);
+    if issue > before {
+        let whole = period(&before, &first, f, b);
+        coupon = days(&issue, &first, b) / whole;
+        accrued = days(&issue, &settle, b) / whole;
+        wait = days(&settle, &first, b) / whole;
+    } else {
+        for k in 1.. {
+            let (s, e) = (quasi(k), quasi(k - 1));
+            let whole = period(&s, &e, f, b);
+            coupon += if issue <= s { 1.0 } else { days(&issue, &e, b) / whole };
+            let from = s.max(issue);
+            if settle > from {
+                accrued += days(&from, &settle.min(e), b) / whole;
+            }
+            if s <= settle && settle < e {
+                wait = days(&settle, &e, b) / whole + (k - 1) as f64;
+            }
+            if s <= issue {
+                break;
+            }
+        }
+        // Excel waits one period more when the first coupon is paid at the end of a month
+        if last_day(&first) {
+            wait += 1.0;
+        }
+    }
+    let c = 100.0 * rate / f;
+    let price = |y: f64| {
+        let g = 1.0 + y / f;
+        let regular: f64 = (1..=count).map(|k| g.powf(-(k as f64 + wait))).sum();
+        redemption * g.powf(-(count as f64 + wait)) + c * coupon * g.powf(-wait) + c * regular - c * accrued
+    };
+    if to_yield {
+        solve_yield(|y| price(y) - x, f)
+    } else {
+        Ok(price(x))
+    }
+}
+
+/// ODDLPRICE and ODDLYIELD: a bond bought after its last regular coupon.
+fn odd_last(v: &[Value], to_yield: bool) -> Num {
+    let (settle, maturity, last) = (day(v, 0)?, day(v, 1)?, day(v, 2)?);
+    let (rate, x, redemption) = (at(v, 3)?, at(v, 4)?, at(v, 5)?);
+    let freq = choice(at(v, 6)?, &[1, 2, 4])?;
+    let b = basis(v, 7)?;
+    need(last < settle && settle < maturity && rate >= 0.0 && redemption > 0.0)?;
+    need(if to_yield { x > 0.0 } else { x >= 0.0 })?;
+    let (step, f) = (12 / freq, freq as f64);
+    // in periods: the last coupon, the interest accrued and the time to the maturity
+    let (mut coupon, mut accrued, mut wait) = (0.0, 0.0, 0.0);
+    for k in 0.. {
+        let (s, e) = (months(&last, k * step, false), months(&last, (k + 1) * step, false));
+        if s >= maturity {
+            break;
+        }
+        // the actual length also in the bases with years of 360 and 365 days
+        let whole = if matches!(b, 1..=3) { actual(&s, &e) } else { period(&s, &e, f, b) };
+        let end = e.min(maturity);
+        coupon += days(&s, &end, b) / whole;
+        if settle > s {
+            accrued += days(&s, &settle.min(end), b) / whole;
+        }
+        if settle < end {
+            wait += days(&s.max(settle), &end, b) / whole;
+        }
+    }
+    let c = 100.0 * rate / f;
+    Ok(if to_yield { ((redemption + coupon * c) / (x + accrued * c) - 1.0) * f / wait } else { (redemption + coupon * c) / (1.0 + wait * x / f) - accrued * c })
 }
 
 /// Interest of a bond bought at its issue, up to the settlement, by whole coupon periods counted
@@ -363,9 +462,10 @@ fn first_share(mut bought: IsoDate, mut end: IsoDate, b: i64) -> Num {
 
 fn amortize(v: &[Value], declining: bool) -> Num {
     let (cost, bought, end, salvage) = (at(v, 0)?, day(v, 1)?, day(v, 2)?, at(v, 3)?);
-    let (per, rate) = (at(v, 4)?.trunc(), at(v, 5)?);
+    let (per, rate) = (at(v, 4)?, at(v, 5)?);
+    let per = if declining { per.trunc() } else { per.ceil() };
     let b = basis(v, 6)?;
-    need(cost > 0.0 && salvage >= 0.0 && salvage <= cost && per >= 0.0 && rate > 0.0 && bought <= end && b != 2)?;
+    need(cost > 0.0 && salvage >= 0.0 && salvage <= cost && per >= 0.0 && rate > 0.0 && (rate <= 1.0 || !declining) && bought <= end && b != 2)?;
     let share = first_share(bought, end, b)?;
     if !declining {
         let (one, all) = (cost * rate, cost - salvage);
@@ -420,7 +520,7 @@ fn vdb(v: &[Value]) -> Num {
     let (cost, salvage, life) = (at(v, 0)?, at(v, 1)?, at(v, 2)?);
     let (start, end, factor) = (at(v, 3)?, at(v, 4)?, opt(v, 5, 2.0)?);
     let stay = flag(v, 6, false)?;
-    need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && start >= 0.0 && start <= end && end <= life && factor > 0.0 && end <= 1e6)?;
+    need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && start >= 0.0 && start <= end && end <= life && factor >= 0.0 && end <= 1e6)?;
     if salvage > cost {
         return Ok(if start == 0.0 && end > 0.0 { cost - salvage } else { 0.0 });
     }
@@ -513,7 +613,10 @@ fn finance(name: &str, v: &[Value]) -> R {
         "VDB" => vdb(v)?,
         "DOLLARDE" => dollars(v, true)?,
         "DOLLARFR" => dollars(v, false)?,
-        "COUPPCD" => return date(Coupon::read(v, 2)?.before),
+        "COUPPCD" => {
+            let d = Coupon::read(v, 2)?.before;
+            return date(if d.year < 1900 { IsoDate::ymd(1900, 1, 0) } else { d });
+        }
         "COUPNCD" => return date(Coupon::read(v, 2)?.after),
         "COUPNUM" => Coupon::read(v, 2)?.count,
         "COUPDAYS" => Coupon::read(v, 2)?.shown_days(),
@@ -531,6 +634,8 @@ fn finance(name: &str, v: &[Value]) -> R {
                 c.yield_of(rate, x, redemption)?
             }
         }
+        "ODDFPRICE" | "ODDFYIELD" => odd_first(v, name == "ODDFYIELD")?,
+        "ODDLPRICE" | "ODDLYIELD" => odd_last(v, name == "ODDLYIELD")?,
         "DURATION" | "MDURATION" => {
             let c = Coupon::read(v, 4)?;
             let (rate, yld) = (at(v, 2)?, at(v, 3)?);
@@ -579,11 +684,11 @@ fn finance(name: &str, v: &[Value]) -> R {
         }
         "TBILLEQ" => {
             let (n, rate) = bill(v)?;
+            let price = 1.0 - rate * n / 360.0;
+            need(price > 0.0)?;
             if n <= 182.0 {
                 365.0 * rate / (360.0 - rate * n)
             } else {
-                let price = 1.0 - rate * n / 360.0;
-                need(price > 0.0)?;
                 let t = n / if n == 366.0 { 366.0 } else { 365.0 };
                 (-2.0 * t + 2.0 * (t * t - (2.0 * t - 1.0) * (1.0 - 1.0 / price)).sqrt()) / (2.0 * t - 1.0)
             }

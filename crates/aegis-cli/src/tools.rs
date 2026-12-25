@@ -193,7 +193,9 @@ pub fn import_jsonl(o: &Opts) -> Result<String, Fail> {
     }
     if let Some(q) = o.get("sql") {
         let target = o.get("sql-sheet").unwrap_or("SqlView");
-        let res = wb.bind_query(target, q, &SqlOptions::default(), "cli").map_err(|e| err1(format!("SQL error: {e}")))?;
+        let res = wb
+            .bind_query(target, q, &SqlOptions { other: Some(aegis_db::run_common), ..Default::default() }, "cli")
+            .map_err(|e| err1(format!("SQL error: {e}")))?;
         let _ = writeln!(out, "\nSQL Bound View [{target}] ({} rows, scanned {} in {:.1} ms):", res.rows.len(), res.rows_scanned, res.elapsed_ms);
         out.push_str(&sql_table(&res, o.rows));
     }

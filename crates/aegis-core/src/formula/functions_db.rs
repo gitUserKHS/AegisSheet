@@ -1,7 +1,7 @@
 //! Excel's database functions (`DSUM` ...), byte-counting text functions for Korean text
 //! (`LEFTB` ...), `NUMBERSTRING`, `CELL` and a few statistics.
 
-use super::eval::{to_number, Evaluator, Rect, R};
+use super::eval::{to_date, to_number, Evaluator, Rect, R};
 use super::functions::{self, combinations, criterion_match};
 use super::functions_more::{at, need, num, opt, scalar_fn, text};
 use super::math as special;
@@ -374,8 +374,8 @@ fn from_bytes(b: &[(char, u8)]) -> String {
 }
 
 fn count_arg(v: &[Value], i: usize, default: f64, least: f64) -> Result<usize, ErrorCode> {
-    let n = opt(v, i, default)?.trunc();
-    if n < least {
+    let n = opt(v, i, default)?.floor();
+    if n < least || n > 2_147_483_647.0 {
         return Err(ErrorCode::Value);
     }
     Ok(n.min(1e9) as usize)
@@ -439,11 +439,8 @@ fn scalar(name: &str, v: &[Value]) -> R {
         }
         "DATESTRING" => {
             let d = match &v[0] {
-                Value::Text(t) => Value::Date(super::functions::read_date(t).ok_or(ErrorCode::Value)?),
-                x => {
-                    to_number(x)?;
-                    x.clone()
-                }
+                Value::Date(d) => Value::Date(*d),
+                x => Value::Date(to_date(x).map_err(|_| ErrorCode::Value)?),
             };
             Value::text(numfmt::format_pattern(&d, "yy\"년\"mm\"월\"dd\"일\""))
         }
@@ -453,7 +450,7 @@ fn scalar(name: &str, v: &[Value]) -> R {
             return num(0.5 * ((x + 1.0) / (x - 1.0)).ln());
         }
         "BINOM.DIST.RANGE" => {
-            let (n, p, from) = (at(v, 0)?.trunc(), at(v, 1)?, at(v, 2)?.trunc());
+            let (n, p, from) = (at(v, 0)?.floor(), at(v, 1)?, at(v, 2)?.floor());
             let to = opt(v, 3, from)?.trunc();
             need((0.0..=1e6).contains(&n) && (0.0..=1.0).contains(&p) && from >= 0.0 && from <= to && to <= n)?;
             let term = |k: f64| {

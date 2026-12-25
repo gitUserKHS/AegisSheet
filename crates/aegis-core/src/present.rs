@@ -10,6 +10,7 @@ use crate::formula::functions::{format_pattern, Criterion};
 use crate::formula::rewrite::{shift_line, shift_span, Axis, LAST_COL, LAST_ROW};
 use crate::icons::{Icon, IconRule};
 use crate::json::Json;
+use crate::keep::Kept;
 use crate::page::Page;
 use crate::value::{CellCoord, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,11 +81,116 @@ pub struct CellStyle {
     pub unlocked: bool,
     /// Excel does not show the formula while the sheet is protected
     pub hide_formula: bool,
+    /// what only some cells have
+    pub more: Option<Box<StyleMore>>,
+}
+
+/// Formatting few cells have. Numbers are positions in lists of words of the file format.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StyleMore {
+    pub strike: bool,
+    /// 1 superscript, 2 subscript
+    pub script: u8,
+    /// kind of an underline (0 = a single line)
+    pub under: u8,
+    /// an alignment `HAlign` has no word for
+    pub across: u8,
+    /// place between top and bottom (0 = as in the rest of the workbook)
+    pub valign: u8,
+    /// Excel's `textRotation`
+    pub turn: u8,
+    pub shrink: bool,
+    /// hatching with its colours
+    pub pattern: u8,
+    pub pattern_front: Option<u32>,
+    pub pattern_back: Option<u32>,
+    /// 1 from bottom left to top right, 2 from top left to bottom right
+    pub diagonal: u8,
+    pub diagonal_pen: Pen,
+}
+
+/// Words for the numbers in `StyleMore`; 0 is the usual one.
+pub const UNDERLINES: [&str; 4] = ["single", "double", "singleAccounting", "doubleAccounting"];
+pub const ALIGN_ACROSS: [&str; 5] = ["general", "fill", "justify", "centerContinuous", "distributed"];
+pub const ALIGN_DOWN: [&str; 6] = ["", "top", "center", "bottom", "justify", "distributed"];
+pub const PATTERNS: [&str; 18] = [
+    "none",
+    "mediumGray",
+    "darkGray",
+    "lightGray",
+    "darkHorizontal",
+    "darkVertical",
+    "darkDown",
+    "darkUp",
+    "darkGrid",
+    "darkTrellis",
+    "lightHorizontal",
+    "lightVertical",
+    "lightDown",
+    "lightUp",
+    "lightGrid",
+    "lightTrellis",
+    "gray125",
+    "gray0625",
+];
+
+impl StyleMore {
+    /// None when nothing is set.
+    pub fn boxed(self) -> Option<Box<StyleMore>> {
+        (self != StyleMore::default()).then(|| Box::new(self))
+    }
+
+    fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        for (k, on) in [("strike", self.strike), ("shrink", self.shrink)] {
+            if on {
+                o.set(k, Json::Bool(true));
+            }
+        }
+        let numbers = [("script", self.script), ("under", self.under), ("across", self.across), ("valign", self.valign), ("turn", self.turn)];
+        for (k, v) in numbers.into_iter().chain([("pattern", self.pattern), ("diagonal", self.diagonal)]) {
+            if v != 0 {
+                o.set(k, Json::Int(i64::from(v)));
+            }
+        }
+        let pen = (self.diagonal_pen != Pen::default()).then_some(u32::from(self.diagonal_pen.pattern));
+        for (k, v) in [("front", self.pattern_front), ("back", self.pattern_back), ("pen", pen), ("pen_color", self.diagonal_pen.rgb)] {
+            if let Some(v) = v {
+                o.set(k, Json::Int(i64::from(v)));
+            }
+        }
+        o
+    }
+
+    fn from_json(o: &Json) -> Option<Box<StyleMore>> {
+        let on = |k: &str| o.get(k).and_then(Json::as_bool).unwrap_or(false);
+        let num = |k: &str, most: i64| o.get(k).and_then(Json::as_i64).unwrap_or(0).clamp(0, most) as u8;
+        let color = |k: &str| o.get(k).and_then(Json::as_i64).map(|c| (c as u32) & 0xFF_FFFF);
+        StyleMore {
+            strike: on("strike"),
+            script: num("script", 2),
+            under: num("under", 3),
+            across: num("across", 4),
+            valign: num("valign", 5),
+            turn: num("turn", 255),
+            shrink: on("shrink"),
+            pattern: num("pattern", 17),
+            pattern_front: color("front"),
+            pattern_back: color("back"),
+            diagonal: num("diagonal", 3),
+            diagonal_pen: Pen { pattern: num("pen", 13).max(1), rgb: color("pen_color") },
+        }
+        .boxed()
+    }
 }
 
 impl CellStyle {
     pub fn is_default(&self) -> bool {
         *self == CellStyle::default() || (self.borders == 0 && CellStyle { pens: [Pen::default(); 4], ..self.clone() } == CellStyle::default())
+    }
+
+    pub fn more(&self) -> StyleMore {
+        self.more.as_deref().cloned().unwrap_or_default()
     }
 
     pub fn to_json(&self) -> Json {
@@ -129,6 +235,9 @@ impl CellStyle {
         if self.hide_formula {
             o.set("hide_formula", Json::Bool(true));
         }
+        if let Some(m) = &self.more {
+            o.set("more", m.to_json());
+        }
         o
     }
 
@@ -158,6 +267,7 @@ impl CellStyle {
         st.indent = o.get("indent").and_then(Json::as_i64).unwrap_or(0).clamp(0, 250) as u8;
         st.unlocked = flag("unlocked");
         st.hide_formula = flag("hide_formula");
+        st.more = o.get("more").and_then(StyleMore::from_json);
         st
     }
 
@@ -339,6 +449,8 @@ pub struct CondRule {
     /// where a data bar or colour scale starts, turns and ends
     pub ends: ScaleEnds,
     pub icons: Option<IconRule>,
+    /// on a match, the rules before this one in the list do not apply
+    pub stop: bool,
 }
 
 impl CondRule {
@@ -352,6 +464,7 @@ impl CondRule {
             mid_color: None,
             ends: ScaleEnds::default(),
             icons: None,
+            stop: false,
         }
     }
 
@@ -460,7 +573,13 @@ pub struct Validation {
     pub items: Vec<String>,
     pub min: f64,
     pub max: f64,
+    /// Excel's messages and the like (attributes of `dataValidation`)
+    pub notes: Vec<(String, String)>,
 }
+
+/// Attributes of `dataValidation` kept with a rule.
+pub const VALIDATION_NOTES: [&str; 9] =
+    ["allowBlank", "errorStyle", "error", "errorTitle", "prompt", "promptTitle", "showErrorMessage", "showInputMessage", "showDropDown"];
 
 impl Validation {
     /// `서울,부산,인천` (list), `1~100` (decimal range) or `정수 1~100` / `int 1~100` (whole range).
@@ -482,7 +601,7 @@ impl Validation {
             if let (Ok(lo), Ok(hi)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
                 if lo.is_finite() && hi.is_finite() {
                     let kind = if whole { ValidationKind::Whole } else { ValidationKind::Decimal };
-                    return Some(Validation { area, kind, items: Vec::new(), min: lo.min(hi), max: lo.max(hi) });
+                    return Some(Validation { area, kind, items: Vec::new(), min: lo.min(hi), max: lo.max(hi), notes: Vec::new() });
                 }
             }
         }
@@ -495,7 +614,7 @@ impl Validation {
                 items.push(it.to_string());
             }
         }
-        (!items.is_empty() && items.len() <= 1000).then_some(Validation { area, kind: ValidationKind::List, items, min: 0.0, max: 0.0 })
+        (!items.is_empty() && items.len() <= 1000).then_some(Validation { area, kind: ValidationKind::List, items, min: 0.0, max: 0.0, notes: Vec::new() })
     }
 
     pub fn spec(&self) -> String {
@@ -691,6 +810,19 @@ pub struct Chart {
     pub x_title: String,
     /// title of the value (y) axis
     pub y_title: String,
+    /// how series share a column, bar, line or area
+    pub stack: Stack,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stack {
+    /// as the type of the chart says
+    #[default]
+    Usual = 0,
+    /// on top of each other
+    Sum = 1,
+    /// on top of each other, as shares of 100%
+    Percent = 2,
 }
 
 impl Chart {
@@ -715,6 +847,7 @@ impl Chart {
             marks: Vec::new(),
             x_title: String::new(),
             y_title: String::new(),
+            stack: Stack::Usual,
         }
     }
 
@@ -793,10 +926,14 @@ pub struct Look {
     pub charts: Vec<Chart>,
     /// hidden tab, protection and page setup
     pub page: Page,
+    /// blocks formulas read by the names of their columns
+    pub tables: Vec<crate::table::Table>,
+    /// what only Excel files need
+    pub kept: Kept,
 }
 
 /// Keys of a sheet's JSON object the presentation layer owns.
-pub const LOOK_KEYS: [&str; 15] = [
+pub const LOOK_KEYS: [&str; 17] = [
     "styles",
     "style_table",
     "style_runs",
@@ -812,6 +949,8 @@ pub const LOOK_KEYS: [&str; 15] = [
     "filter",
     "charts",
     "page",
+    "tables",
+    "kept",
 ];
 
 /// Sheets with more styled cells than this are written as a style table plus runs.
@@ -852,6 +991,8 @@ impl Look {
             && self.filter.is_none()
             && self.charts.is_empty()
             && self.page.is_empty()
+            && self.tables.is_empty()
+            && self.kept.is_empty()
     }
 
     pub fn style(&self, at: CellCoord) -> Option<&CellStyle> {
@@ -908,7 +1049,8 @@ impl Look {
         out
     }
 
-    /// What conditional formats add to a cell, given the sheet's values.
+    /// What conditional formats add to a cell, given the sheet's values. Where rules disagree the
+    /// last one in the list wins.
     /// `formula(criterion, rule origin, cell)` evaluates a Formula rule's criterion moved to the cell.
     pub fn cond_style(
         &self,
@@ -919,7 +1061,7 @@ impl Look {
         extents: &mut Extents,
     ) -> CondLook {
         let mut look = CondLook::default();
-        for (i, r) in self.cond_rules.iter().enumerate() {
+        for (i, r) in self.cond_rules.iter().enumerate().rev() {
             if !r.area.contains(at) {
                 continue;
             }
@@ -954,8 +1096,10 @@ impl Look {
                         }
                     });
                     if let Some(icons) = &r.icons {
-                        look.icon = icons.icon(x, points);
-                        look.no_text = icons.only_icon;
+                        if look.icon.is_none() {
+                            look.icon = icons.icon(x, points);
+                            look.no_text = icons.only_icon;
+                        }
                         continue;
                     }
                     let [lo0, hi0, median] = points[..] else { continue };
@@ -976,7 +1120,7 @@ impl Look {
                     }
                     let fraction = if hi == lo { 1.0 } else { ((x - lo) / (hi - lo)).clamp(0.0, 1.0) };
                     if r.kind == CondKind::DataBar {
-                        look.bar = Some(DataBar { fraction, color });
+                        look.bar.get_or_insert(DataBar { fraction, color });
                     } else {
                         let mut rgb = 0u32;
                         for shift in [0, 8, 16] {
@@ -984,7 +1128,7 @@ impl Look {
                             let b = ((color >> shift) & 255) as f64;
                             rgb |= ((a + (b - a) * fraction).round() as u32) << shift;
                         }
-                        look.style.get_or_insert_with(CellStyle::default).fill_color = Some(rgb);
+                        look.style.get_or_insert_with(CellStyle::default).fill_color.get_or_insert(rgb);
                     }
                     continue;
                 }
@@ -998,11 +1142,10 @@ impl Look {
             o.bold |= r.style.bold;
             o.italic |= r.style.italic;
             o.underline |= r.style.underline;
-            if r.style.font_color.is_some() {
-                o.font_color = r.style.font_color;
-            }
-            if r.style.fill_color.is_some() {
-                o.fill_color = r.style.fill_color;
+            o.font_color = o.font_color.or(r.style.font_color);
+            o.fill_color = o.fill_color.or(r.style.fill_color);
+            if r.stop {
+                break;
             }
         }
         look
@@ -1078,6 +1221,8 @@ impl Look {
         let sc = |c: CellCoord| shift_coord(c, axis, at, count);
         self.styles.remap(sc);
         self.page.shift(axis, at, count);
+        self.kept.shift(axis, at, count);
+        self.tables = self.tables.iter().filter_map(|t| t.shifted(axis, at, count)).collect();
         self.merges = self.merges.iter().filter_map(|m| m.shifted(axis, at, count)).filter(|m| m.cell_count() > 1).collect();
         for map in [&mut self.notes, &mut self.links] {
             *map = std::mem::take(map).into_iter().filter_map(|(k, v)| Some((sc(k)?, v))).collect();
@@ -1249,6 +1394,7 @@ impl Look {
                             high: o.get("high_at").and_then(ScalePoint::from_json),
                         },
                         icons: None,
+                        stop: o.get("stop").and_then(Json::as_bool).unwrap_or(false),
                     });
                 }
             }
@@ -1261,7 +1407,11 @@ impl Look {
             }
             "validations" => {
                 for o in arr {
-                    if let Some(v) = area_of(o).and_then(|a| Validation::parse(o.str_of("spec").unwrap_or_default(), a)) {
+                    if let Some(mut v) = area_of(o).and_then(|a| Validation::parse(o.str_of("spec").unwrap_or_default(), a)) {
+                        if let Some(Json::Obj(list)) = o.get("notes") {
+                            let known = list.iter().filter(|(k, _)| VALIDATION_NOTES.contains(&k.as_str()));
+                            v.notes = known.filter_map(|(k, t)| Some((k.to_string(), t.as_str()?.to_string()))).collect();
+                        }
                         self.validations.push(v);
                     }
                 }
@@ -1295,6 +1445,8 @@ impl Look {
                 self.filter = Some(f);
             }
             "page" => self.page = Page::from_json(v),
+            "kept" => self.kept = Kept::from_json(v),
+            "tables" => self.tables = arr.iter().filter_map(crate::table::Table::from_json).collect(),
             "charts" => {
                 for o in arr {
                     let Some(data) = area_of(o) else { continue };
@@ -1321,6 +1473,11 @@ impl Look {
                     ch.marks = list("marks").map(|m| Mark::from_i64(m.as_i64().unwrap_or(0))).collect();
                     ch.x_title = o.str_of("x_title").unwrap_or_default().to_string();
                     ch.y_title = o.str_of("y_title").unwrap_or_default().to_string();
+                    ch.stack = match o.get("stack").and_then(Json::as_i64) {
+                        Some(1) => Stack::Sum,
+                        Some(2) => Stack::Percent,
+                        _ => Stack::Usual,
+                    };
                     self.charts.push(ch);
                 }
             }
@@ -1385,6 +1542,9 @@ impl Look {
                 }
                 o.set("criterion", Json::str(&r.criterion));
                 o.set("style", r.style.to_json());
+                if r.stop {
+                    o.set("stop", Json::Bool(true));
+                }
                 o
             })
             .collect();
@@ -1410,6 +1570,12 @@ impl Look {
                 out.push((k, Json::Arr(m.iter().map(|(at, t)| Json::Arr(vec![a1(*at), Json::str(t)])).collect())));
             }
         }
+        if !self.kept.is_empty() {
+            out.push(("kept", self.kept.to_json()));
+        }
+        if !self.tables.is_empty() {
+            out.push(("tables", Json::Arr(self.tables.iter().map(crate::table::Table::to_json).collect())));
+        }
         let vals = self
             .validations
             .iter()
@@ -1418,6 +1584,11 @@ impl Look {
                 o.set("from", a1(v.area.start()));
                 o.set("to", a1(v.area.end()));
                 o.set("spec", Json::str(v.spec()));
+                if !v.notes.is_empty() {
+                    let mut notes = Json::obj();
+                    v.notes.iter().for_each(|(k, t)| notes.set(k, Json::str(t)));
+                    o.set("notes", notes);
+                }
                 o
             })
             .collect();
@@ -1462,6 +1633,9 @@ impl Look {
                 o.set("h", Json::Int(ch.height as i64));
                 if ch.labels {
                     o.set("labels", Json::Bool(true));
+                }
+                if ch.stack != Stack::Usual {
+                    o.set("stack", Json::Int(ch.stack as i64));
                 }
                 if !ch.legend {
                     o.set("legend", Json::Bool(false));

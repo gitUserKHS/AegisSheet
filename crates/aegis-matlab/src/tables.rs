@@ -15,6 +15,10 @@ pub fn value(mut t: StructValue) -> MValue {
     MValue::Struct(Box::new(t))
 }
 
+pub fn is_table(v: &MValue) -> bool {
+    matches!(v, MValue::Struct(s) if s.table)
+}
+
 pub fn names_of(v: &MValue) -> Result<Vec<String>, String> {
     match strings::to_list(v) {
         MValue::Cell(c) => c.data.iter().map(MValue::to_text).collect(),

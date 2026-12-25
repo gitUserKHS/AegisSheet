@@ -18,6 +18,9 @@
 //! row (`title_row`); every other row with a value is a record. A query that names columns by their
 //! letters (A, B, ...) sees a title row above them as a record too. Sums of integers and decimals are exact (Decimal128). Encrypted columns: values can
 //! be masked, and predicates, joins, grouping, sorting and aggregates on them are refused.
+//!
+//! What this dialect cannot read (`CASE`, `WITH`, `UNION`, subqueries, window functions) goes to the
+//! engine in `SqlOptions::other`, if there is one: the hosts give SQLite of `aegis-db`.
 
 use crate::date::IsoDate;
 use crate::formula::ops;
@@ -27,7 +30,7 @@ use crate::workbook::{ColumnSchema, SecretResults, Sheet, Workbook};
 use crate::{Decimal128, Unit};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Value shown for an encrypted cell when masking is on.
@@ -50,11 +53,29 @@ pub struct SqlOptions {
     /// empty = every sheet
     pub allowed_sheets: Vec<String>,
     pub max_scan_rows: u64,
+    /// runs the queries this dialect has no syntax for
+    pub other: Option<OtherEngine>,
+}
+
+/// An engine with more syntax, over the same tables and with the same rules for encrypted columns.
+pub type OtherEngine = fn(&Workbook, &str, &SqlOptions) -> Result<SqlResult, String>;
+
+static OTHER: OnceLock<OtherEngine> = OnceLock::new();
+
+/// The engine of `SqlOptions::default()`, set by a program when it starts.
+pub fn register_other_engine(engine: OtherEngine) {
+    let _ = OTHER.set(engine);
 }
 
 impl Default for SqlOptions {
     fn default() -> Self {
-        SqlOptions { mask_encrypted: false, forbid_encrypted_predicates: true, allowed_sheets: Vec::new(), max_scan_rows: 2_000_000 }
+        SqlOptions {
+            mask_encrypted: false,
+            forbid_encrypted_predicates: true,
+            allowed_sheets: Vec::new(),
+            max_scan_rows: 2_000_000,
+            other: OTHER.get().copied(),
+        }
     }
 }
 
@@ -613,6 +634,10 @@ impl Parser<'_> {
                 v.map(Scalar::Lit).ok_or_else(|| format!("Invalid number in SQL: {n}"))
             }
             Tk::Str => Ok(Scalar::Lit(Value::text(self.advance().text))),
+            Tk::Ident if self.peek(0).upper == "NULL" => {
+                self.advance();
+                Ok(Scalar::Lit(Value::Empty))
+            }
             Tk::Ident if self.peek(1).kind == Tk::LParen => match self.peek(0).upper.as_str() {
                 "ROUND" => self.call("ROUND", 1, 2),
                 "ABS" => self.call("ABS", 1, 1),
@@ -758,7 +783,14 @@ impl Parser<'_> {
                 return Err("Expected BY after GROUP".into());
             }
             loop {
-                q.group_by.push(self.column()?);
+                if self.kind() == Tk::Num && !matches!(self.peek(1).kind, Tk::Plus | Tk::Minus | Tk::Star | Tk::Slash) {
+                    // position in the SELECT list
+                    let n = self.count("GROUP BY")?;
+                    let item = n.checked_sub(1).and_then(|k| q.items.get(k as usize)).filter(|it| !it.star && it.agg.is_empty());
+                    q.group_by.push(item.ok_or_else(|| format!("GROUP BY position {n} is not a column of the SELECT list"))?.col.clone());
+                } else {
+                    q.group_by.push(self.column()?);
+                }
                 if self.kind() != Tk::Comma {
                     break;
                 }
@@ -1104,22 +1136,23 @@ fn sort_compare(a: &Value, b: &Value) -> Ordering {
     num(a).total_cmp(&num(b)).then_with(|| if exact(a) && exact(b) { a.as_decimal().cmp(&b.as_decimal()) } else { exact(b).cmp(&exact(a)) })
 }
 
-/// One comparison of a condition; blanks and errors never match.
-fn matches_op(lv: &Value, op: CmpOp, rv: &Value) -> bool {
+/// One comparison of a condition. Unknown (NULL) for blanks, errors and values that do not compare,
+/// such as a footnote in a column of numbers: neither the condition nor its opposite holds.
+fn matches_op(lv: &Value, op: CmpOp, rv: &Value) -> Option<bool> {
     if lv.is_empty() || rv.is_empty() || lv.is_error() || rv.is_error() {
-        return false;
+        return None;
     }
     // a date column against '2026-03-15'
     let (mut l, mut r) = (lv, rv);
     let parsed;
     match (lv, rv) {
         (Value::Date(_), Value::Text(t)) => {
-            let Some(d) = IsoDate::parse_loose(t) else { return false };
+            let d = IsoDate::parse_loose(t)?;
             parsed = Value::Date(d);
             r = &parsed;
         }
         (Value::Text(t), Value::Date(_)) => {
-            let Some(d) = IsoDate::parse_loose(t) else { return false };
+            let d = IsoDate::parse_loose(t)?;
             parsed = Value::Date(d);
             l = &parsed;
         }
@@ -1127,16 +1160,25 @@ fn matches_op(lv: &Value, op: CmpOp, rv: &Value) -> bool {
     }
     // never compare text footnotes against numbers (or dates against non-dates)
     if l.is_numeric() != r.is_numeric() || matches!(l, Value::Date(_)) != matches!(r, Value::Date(_)) {
-        return false;
+        return None;
     }
     let o = compare(l, r);
-    match op {
+    Some(match op {
         CmpOp::Eq => o == Ordering::Equal,
         CmpOp::Ne => o != Ordering::Equal,
         CmpOp::Lt => o == Ordering::Less,
         CmpOp::Le => o != Ordering::Greater,
         CmpOp::Gt => o == Ordering::Greater,
         CmpOp::Ge => o != Ordering::Less,
+    })
+}
+
+/// `AND` of three-valued conditions.
+fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
     }
 }
 
@@ -1189,30 +1231,40 @@ impl Ctx<'_> {
         })
     }
 
-    fn eval(&self, c: &Cond, row: &[Value]) -> Result<bool, String> {
+    /// True, false or unknown.
+    fn eval(&self, c: &Cond, row: &[Value]) -> Result<Option<bool>, String> {
+        let turned = |found: Option<bool>, not: bool| found.map(|b| b != not);
         Ok(match c {
-            Cond::And(a, b) => self.eval(a, row)? && self.eval(b, row)?,
-            Cond::Or(a, b) => self.eval(a, row)? || self.eval(b, row)?,
-            Cond::Not(a) => !self.eval(a, row)?,
+            Cond::And(a, b) => match self.eval(a, row)? {
+                Some(false) => Some(false),
+                a => both(a, self.eval(b, row)?),
+            },
+            Cond::Or(a, b) => match self.eval(a, row)? {
+                Some(true) => Some(true),
+                a => both(a.map(|x| !x), self.eval(b, row)?.map(|x| !x)).map(|x| !x),
+            },
+            Cond::Not(a) => self.eval(a, row)?.map(|x| !x),
             Cond::IsNull { lhs, try_num, not } => {
                 let v = &row[self.col(lhs)?];
                 let empty = if *try_num { try_number(v).is_empty() } else { v.is_empty() };
-                empty != *not
+                Some(empty != *not)
             }
-            Cond::IsNumeric(lhs) => row[self.col(lhs)?].is_numeric(),
+            Cond::IsNumeric(lhs) => Some(row[self.col(lhs)?].is_numeric()),
             Cond::Like { lhs, pattern, not } => {
                 let v = &row[self.col(lhs)?];
-                !v.is_empty() && like(&raw_text(v), pattern) != *not
+                turned((!v.is_empty()).then(|| like(&raw_text(v), pattern)), *not)
             }
             Cond::Cmp { lhs, try_num, op, rhs } => matches_op(&self.left(lhs, *try_num, row)?, *op, &self.right(rhs, row)?),
             Cond::In { lhs, try_num, list, not } => {
                 let v = self.left(lhs, *try_num, row)?;
-                !v.is_empty() && list.iter().any(|x| matches_op(&v, CmpOp::Eq, x)) != *not
+                let found = list.iter().any(|x| matches_op(&v, CmpOp::Eq, x) == Some(true));
+                let unknown = v.is_empty() || (!found && list.iter().any(Value::is_empty));
+                turned((!unknown).then_some(found), *not)
             }
             Cond::Between { lhs, try_num, lo, hi, not } => {
                 let v = self.left(lhs, *try_num, row)?;
                 let (lo, hi) = (self.right(lo, row)?, self.right(hi, row)?);
-                !(v.is_empty() || lo.is_empty() || hi.is_empty()) && (matches_op(&v, CmpOp::Ge, &lo) && matches_op(&v, CmpOp::Le, &hi)) != *not
+                turned(both(matches_op(&v, CmpOp::Ge, &lo), matches_op(&v, CmpOp::Le, &hi)), *not)
             }
         })
     }
@@ -1273,11 +1325,12 @@ impl NumAgg {
     fn result(&self, f: &str, ty: StrongType, unit: &Option<Unit>) -> Value {
         let u = unit.clone().map(Arc::new);
         let dec = !self.inexact && ty != StrongType::Double;
+        if self.count == 0 {
+            // also the sum of nothing is NULL
+            return Value::Empty;
+        }
         if f == "SUM" {
             return if dec { Value::Decimal(self.dec_sum, None).with_unit(u) } else { Value::num(self.sum).with_unit(u) };
-        }
-        if self.count == 0 {
-            return Value::Empty;
         }
         if f == "AVG" {
             return Value::num(self.sum / self.count as f64).with_unit(u);
@@ -1319,6 +1372,18 @@ fn table_columns(sh: &Sheet) -> Vec<ColumnSchema> {
 /// without a readable title of its own keeps its name.
 pub fn title_row(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>)> {
     find_titles(sh, secret).map(|(row, names, _)| (row, names))
+}
+
+/// The row the records of a sheet's table begin at and the names of its columns: its titles, or with
+/// `titles` off the names of the columns themselves (A, B, ...).
+pub fn table_head(sh: &Sheet, secret: &SecretResults, titles: bool) -> (u64, Vec<String>) {
+    let found = find_titles(sh, secret).filter(|(_, _, sure)| titles || *sure);
+    let first = found.as_ref().map_or(0, |t| t.0 + 1);
+    let names = match found {
+        Some((_, names, _)) if titles => names,
+        _ => table_columns(sh).into_iter().map(|c| c.name).collect(),
+    };
+    (first, names)
 }
 
 /// `title_row`, and whether the row is surely one. Rows of text over more text may be records.
@@ -1487,6 +1552,10 @@ fn cond_columns<'c>(c: &'c mut Cond, out: &mut Vec<&'c mut ColRef>) {
 
 /// Runs a query.
 pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult, String> {
+    if let (Some(other), Err(e)) = (opts.other, parse(sql)) {
+        // a mistake in the text is explained by this parser
+        return other(wb, sql, opts).map_err(|m| if ["syntax error", "incomplete input", "must start with"].iter().any(|w| m.contains(w)) { e } else { m });
+    }
     let secret = if opts.mask_encrypted { wb.secret_results() } else { SecretResults::default() };
     match run(wb, sql, opts, &secret, true) {
         // the query may name the columns by their letters, over a title row
@@ -1495,7 +1564,7 @@ pub fn execute(wb: &Workbook, sql: &str, opts: &SqlOptions) -> Result<SqlResult,
     }
 }
 
-fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, headers: bool) -> Result<SqlResult, String> {
+fn parse(sql: &str) -> Result<Query, String> {
     let (toks, spans) = tokenize(sql)?;
     let parser = Parser {
         src: sql,
@@ -1510,7 +1579,11 @@ fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, head
         calcs: Vec::new(),
         posts: Vec::new(),
     };
-    let q = parser.parse()?;
+    parser.parse()
+}
+
+fn run(wb: &Workbook, sql: &str, opts: &SqlOptions, secret: &SecretResults, headers: bool) -> Result<SqlResult, String> {
+    let q = parse(sql)?;
     let texts: Vec<(char, usize, String)> =
         [(CALC, &q.calcs), (POST, &q.posts)].iter().flat_map(|(m, l)| l.iter().enumerate().map(|(n, (t, _))| (*m, n, t.clone()))).collect();
     // messages name a calculation by its text
@@ -1585,7 +1658,7 @@ fn run_query(wb: &Workbook, mut q: Query, opts: &SqlOptions, secret: &SecretResu
     if let Some(cond) = &q.filter {
         let mut kept = Vec::with_capacity(table.rows.len());
         for row in std::mem::take(&mut table.rows) {
-            if ctx.eval(cond, &row)? {
+            if ctx.eval(cond, &row)? == Some(true) {
                 kept.push(row);
             }
         }
@@ -1733,7 +1806,7 @@ fn run_query(wb: &Workbook, mut q: Query, opts: &SqlOptions, secret: &SecretResu
             let having = Ctx { schema: &schema, opts };
             let mut kept = Vec::new();
             for row in std::mem::take(&mut res.rows) {
-                if having.eval(h, &row)? {
+                if having.eval(h, &row)? == Some(true) {
                     kept.push(row);
                 }
             }
@@ -1924,6 +1997,31 @@ mod tests {
     }
 
     #[test]
+    fn conditions_have_three_values() {
+        let mut wb = Workbook::new();
+        for (i, (a, b)) in [("k", "n"), ("a", "1"), ("b", "5"), ("c", ""), ("d", "x")].iter().enumerate() {
+            wb.set("Sheet1", CellCoord::new(i as u64, 0), a).unwrap();
+            wb.set("Sheet1", CellCoord::new(i as u64, 1), b).unwrap();
+        }
+        let q = |sql: &str| {
+            let r = execute(&wb, sql, &SqlOptions::default()).unwrap();
+            cells(&r).iter().map(|r| r.join(",")).collect::<Vec<_>>().join(";")
+        };
+        // a blank and a text are neither above 2 nor not above it
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE n > 2"), "b");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE NOT n > 2"), "a");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE NOT (n > 2 AND k = 'b')"), "a;c;d");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE NOT (n > 2 OR k = 'a')"), "");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE n NOT BETWEEN 2 AND 9 OR k = 'c'"), "a;c");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE k NOT IN ('a', NULL)"), "");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE k IN ('a', NULL)"), "a");
+        assert_eq!(q("SELECT k FROM Sheet1 WHERE NOT n IS NULL"), "a;b;d");
+        assert_eq!(q("SELECT SUM(n), COUNT(n), COUNT(*) FROM Sheet1 WHERE k = 'c'"), ",0,1");
+        assert_eq!(q("SELECT k, COUNT(*) FROM Sheet1 GROUP BY 1 ORDER BY 1 DESC LIMIT 1"), "d,1");
+        assert!(execute(&wb, "SELECT COUNT(*) FROM Sheet1 GROUP BY 1", &SqlOptions::default()).is_err());
+    }
+
+    #[test]
     fn select_filter_order() {
         let wb = wb();
         let o = SqlOptions::default();
@@ -1942,12 +2040,12 @@ mod tests {
         let wb = wb();
         let o = SqlOptions::default();
         let r = execute(&wb, "SELECT Region, SUM(Price) AS total, COUNT(*) FROM Sheet1 GROUP BY Region ORDER BY total DESC", &o).unwrap();
-        assert_eq!(cells(&r), vec![vec!["East", "3.35", "2"], vec!["West", "2.25", "1"], vec!["North", "0", "1"]]);
+        assert_eq!(cells(&r), vec![vec!["East", "3.35", "2"], vec!["West", "2.25", "1"], vec!["North", "", "1"]]);
         assert_eq!(r.columns[1].name, "total");
         let r = execute(&wb, "SELECT COUNT(Qty), MAX(Price), AVG(Qty) FROM Sheet1", &o).unwrap();
         assert_eq!(cells(&r), vec![vec!["4", "2.25", "3.333333333"]]);
         let r = execute(&wb, "SELECT s.Region, r.Manager, SUM(s.Qty) FROM Sheet1 s LEFT JOIN Regions r ON s.Region = r.Region GROUP BY s.Region", &o).unwrap();
-        assert_eq!(cells(&r), vec![vec!["East", "Kim", "5"], vec!["North", "", "0"], vec!["West", "Lee", "5"]]);
+        assert_eq!(cells(&r), vec![vec!["East", "Kim", "5"], vec!["North", "", ""], vec!["West", "Lee", "5"]]);
     }
 
     #[test]

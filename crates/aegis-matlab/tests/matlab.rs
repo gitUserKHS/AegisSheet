@@ -528,3 +528,123 @@ fn regression_and_programming() {
         assert(isequal(fillmissing([1 NaN 3],'linear'), [1 2 3]))
     "#);
 }
+
+/// Inputs that used to stop the program or never came back.
+#[test]
+fn odd_inputs_are_answered() {
+    ok(r#"
+        assert(isnan(prctile(3, NaN)))
+        assert(isequal(datestr(Inf), 'Inf'))
+        assert(isequal(datestr(NaN), 'NaT'))
+    "#);
+    err("scatter(\"x\", 1, 0)");
+    err("datestr(1e300)");
+}
+
+/// Values from MATLAB's documentation, scipy and numpy.
+#[test]
+fn options_do_what_they_say() {
+    ok(r#"
+        near = @(a, b) isequal(size(a), size(b)) && all(abs(a(:) - b(:)) < 1e-9);
+        assert(isequal(round([1234.5678 0.00123456], 3, 'significant'), [1230 0.00123]))
+        assert(isequal(round(1250, -2), 1300) && isequal(round(2.675, 2), 2.68))
+        assert(isequal(cumsum([1 2 3], 'reverse'), [6 5 3]) && isequal(cumsum([1 NaN 2], 'omitnan'), [1 1 3]))
+        assert(isequal(cumprod([NaN 2 3], 'omitnan'), [1 2 6]))
+        assert(isnan(max([1 NaN 3], [], 'includenan')) && max([1 NaN 3]) == 3)
+        [m, i] = max([1 9; 7 2], [], 'all'); assert(m == 9 && i == 3)
+        assert(near(var([1 2 3], [.2 .3 .5]), 0.61))
+        assert(isequal(normalize([1 2 3], 'range'), [0 .5 1]) && isequal(normalize([2 4], 'range', [-1 1]), [-1 1]))
+        assert(near(normalize([1 2 3], 'center', 'mean'), [-1 0 1]))
+        assert(isequal(find([0 1 0 1], 1, 'last'), 4))
+        assert(isequal(unique([1 2; 1 2; 3 4], 'rows'), [1 2; 3 4]))
+        assert(isequal(size(unique([NaN NaN 1])), [1 3]))
+        [c, ia, ib] = intersect([5 1 3 3], [3 5]); assert(isequal(c, [3 5]) && isequal(ia, [3; 1]) && isequal(ib, [1; 2]))
+        assert(isequal(setdiff([5 1 3 1], 3, 'stable'), [5 1]))
+        assert(isequal(ismember([1 2; 3 4], [3 4; 5 6], 'rows'), [false; true]))
+        assert(isequal(accumarray([1 1; 2 2; 1 1], [1; 2; 3]), [4 0; 0 2]))
+        assert(isequal(histcounts([1 2 2 3], [0 2 4], 'Normalization', 'probability'), [.25 .75]))
+        assert(near(corr([1; 2; 3; 4], [2; 4; 5; 9]), 0.964763821237732))
+        assert(near(corr([1; 2; 3; 4], [2; 9; 5; 6], 'Type', 'Spearman'), 0.4))
+        assert(near(cov([1 2 3], 1), 2/3))
+        assert(near(normcdf(1.96, 'upper'), 0.0249978951482204))
+        assert(near(tcdf(2, 5, 'upper'), 0.0509697394149292))
+        assert(isequal(nchoosek([1 2 3], 2), [1 2; 1 3; 2 3]) && nchoosek(5, 2) == 10)
+        assert(near(interp1([1 2 3 4], [1 4 9 16], 2.5, 'pchip'), 6.239583333333333))
+        assert(near(2^[1 2; 3 4], [10.4827 14.1519; 21.2278 31.7106]) || max(max(abs(2^[1 2; 3 4] - [10.4827 14.1519; 21.2278 31.7106]))) < 1e-3)
+        assert(isequal(contains({'abc', 'x'}, 'B', 'IgnoreCase', true), [true false]))
+        assert(strcmp(sprintf('%s', 65), 'A') && strcmp(sprintf('%d', 'ab'), '9798'))
+        assert(isequal(strsplit('a,,b', ','), {'a', 'b'}))
+        assert(isequal(strsplit('a,,b', ',', 'CollapseDelimiters', false), {'a', '', 'b'}))
+        assert(strcmp(regexprep('aXbx', 'x', '-', 'once', 'ignorecase'), 'a-bx'))
+        assert(strcmp(func2str(@(x) x + 1), '@(x)x+1'))
+        assert(intmin('int8') == -128 && intmax == 2147483647)
+        assert(exist('sin') == 5 && exist('mean') == 2 && exist('nothing_here') == 0)
+        assert(isequal(dot([1 2; 3 4], [1 2; 3 4]), [10 20]))
+        assert(isequal(rmmissing([1 NaN; 2 3], 2), [1; 2]))
+        d = datetime(2026, 3, 1);
+        assert(day(d, 'dayofyear') == 60 && day(d, 'dayofweek') == 1 && week(datetime(2026, 1, 31)) == 5)
+        assert(isequal(month(d, 'shortname'), {'Mar'}))
+    "#);
+}
+
+/// An option nobody knows is an error: the answer would be another one than MATLAB's.
+#[test]
+fn unknown_options_are_refused() {
+    for call in [
+        "sum([1 2 3], 'zzz')",
+        "std([1 2 3], 0, 'zzz')",
+        "cumsum([1 2], 'zzz')",
+        "sort([3 1], 'zzz')",
+        "unique([3 1], 'zzz')",
+        "round(2.5, 0, 'zzz')",
+        "mod(5, 3, 1)",
+        "sqrt(4, 2)",
+        "eig([2 1; 1 2], 'zzz')",
+        "normcdf(1, 0, 1, 'zzz')",
+        "strrep('abc', 'b', 'c', 'd')",
+        "contains('abc', 'b', 'zzz')",
+        "upper('a', 'b')",
+        "year(datetime(2026, 1, 1), 'zzz')",
+        "datetime(2026, 1, 1, 0, 0, 0, 'zzz')",
+        "zeros(1, 2, 'zzz')",
+        "repmat(1, 2, 2, 'zzz')",
+        "histcounts([1 2], [0 1 2], 'zzz')",
+        "fillmissing([1 NaN], 'linear', 'zzz')",
+        "irr([-1 2], 0, 'zzz')",
+        "integral(@(x) x, 0, 1, 'zzz')",
+    ] {
+        err(call);
+    }
+}
+
+#[test]
+fn functions_added_later() {
+    ok(r#"
+        near = @(a, b) isequal(size(a), size(b)) && all(abs(a(:) - b(:)) < 1e-9);
+        assert(near(iqr([1 2 3 4]), 2) && near(geomean([1 4]), 2) && near(harmmean([1 3]), 1.5))
+        assert(near(mad([1 2 6]), 2) && mad([1 2 6], 1) == 1 && trimmean([1 2 3 4 100], 40) == 3)
+        assert(isequal(movsum(1:5, 3), [3 6 9 12 9]) && isequal(movmean(1:5, [2 0]), [1 1.5 2 3 4]))
+        assert(isequal(movmax([1 5 2 4], 2), [1 5 5 4]) && isequal(movsum(1:5, 3, 'Endpoints', 'discard'), [6 9 12]))
+        [v, i] = maxk([3 1 2], 2); assert(isequal(v, [3 2]) && isequal(i, [1 3]) && isequal(mink([3 1 2], 2), [1 2]))
+        [lo, hi] = bounds([3 1 2]); assert(lo == 1 && hi == 3)
+        assert(isequal(topkrows([3 1; 1 9; 3 2], 2), [3 2; 3 1]))
+        assert(isequal(discretize([1 5 9 12], [0 4 8 12]), [1 2 3 3]) && isnan(discretize(13, [0 4])))
+        assert(isequal(rescale([1 2 3]), [0 .5 1]) && isequal(vecnorm([3 0; 4 5]), [5 5]))
+        assert(isequal(isoutlier([1 1 1 1 50]), logical([0 0 0 0 1])))
+        assert(isequaln(standardizeMissing([1 -99], -99), [1 NaN]))
+        assert(near(beta(2, 3), 1/12) && near(gammainc(1, 2), 0.264241117657115) && near(betainc(.5, 2, 3), 0.6875))
+        assert(isequal(factor(12), [2 2 3]) && isequal(nonzeros([1 0 2]), [1; 2]))
+        assert(near(integral2(@(x, y) x .* y, 0, 1, 0, 1), .25) && near(integral2(@(x, y) x, 0, 1, 0, @(x) x), 1/3))
+        assert(isequal(toeplitz([1 2 3]), [1 2 3; 2 1 2; 3 2 1]) && isequal(hankel([1 2]), [1 2; 2 0]))
+        assert(isequal(vander([1 2 3]), [1 1 1; 4 2 1; 9 3 1]) && isequal(blkdiag(1, [2 3]), [1 0 0; 0 2 3]))
+        assert(near(hilb(2), [1 .5; .5 1/3]) && near(invhilb(2), [4 -6; -6 12]) && isequal(compan([1 2 3]), [-2 -3; 1 0]))
+        assert(issorted([1 2 3]) && ~issorted([1 3 2]) && issymmetric([1 2; 2 1]))
+        [t, r] = strtok('  ab cd'); assert(strcmp(t, 'ab') && strcmp(r, ' cd'))
+        assert(strcmp(strjust('a  ', 'right'), '  a') && strcmp(dec2base(10, 3), '101') && base2dec('101', 3) == 10)
+        assert(strcmp(validatestring('app', {'apple', 'banana'}), 'apple'))
+        assert(hours(duration(1, 30, 0)) == 1.5)
+        assert(near(yearfrac(datetime(2001, 3, 14), datetime(2001, 9, 14)), 184/365))
+        assert(near(yearfrac(datetime(2026, 1, 1), datetime(2026, 7, 1), 1), 0.5))
+        assert(isbetween(datetime(2026, 1, 5), datetime(2026, 1, 1), datetime(2026, 1, 31)))
+    "#);
+}

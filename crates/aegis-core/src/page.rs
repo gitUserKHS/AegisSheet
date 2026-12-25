@@ -39,7 +39,8 @@ impl SheetState {
 
 /// Elements of a worksheet kept as Excel wrote them, with the attributes that are kept (all but
 /// references to other parts of the file).
-pub const PARTS: [&str; 8] = ["sheetProtection", "printOptions", "pageMargins", "pageSetup", "headerFooter", "tabColor", "pageSetUpPr", "sheetView"];
+pub const PARTS: [&str; 10] =
+    ["outlinePr", "sheetFormatPr", "sheetProtection", "printOptions", "pageMargins", "pageSetup", "headerFooter", "tabColor", "pageSetUpPr", "sheetView"];
 
 /// Texts of `headerFooter`, stored among its attributes.
 pub const HEADER_TEXTS: [&str; 6] = ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"];
@@ -95,7 +96,11 @@ impl Page {
         let list: Vec<(String, String)> = attrs
             .into_iter()
             // `id` is the relationship to a printer settings file, which is not kept
-            .filter(|(k, _)| word(k) && !matches!(k.as_str(), "id" | "uid") && (part != "sheetView" || VIEW_ATTRS.contains(&k.as_str())))
+            .filter(|(k, _)| {
+                word(k)
+                    && !matches!(k.as_str(), "id" | "uid" | "dyDescent" | "outlineLevelRow" | "outlineLevelCol")
+                    && (part != "sheetView" || VIEW_ATTRS.contains(&k.as_str()))
+            })
             .collect();
         if list.is_empty() {
             self.parts.remove(part);

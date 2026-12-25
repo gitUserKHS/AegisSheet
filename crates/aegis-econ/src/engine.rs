@@ -652,30 +652,25 @@ fn mackinnon_cv(trend: TrendSpec, t: f64) -> (f64, f64, f64) {
     }
 }
 
-/// Approximate MacKinnon p-value by smooth interpolation across critical-value anchors.
-fn adf_approx_p(stat: f64, trend: TrendSpec, t: f64) -> f64 {
-    let (c1, c5, c10) = mackinnon_cv(trend, t);
-    // Approximate 50% and 95% quantiles for each Dickey-Fuller distribution
-    let (c01, c50, c95) = match trend {
-        TrendSpec::None => (c1 - 0.9, -0.49, 1.28),
-        TrendSpec::Constant => (c1 - 0.9, -1.56, -0.07),
-        TrendSpec::ConstantTrend => (c1 - 0.9, -2.18, -0.94),
+/// Approximate p-value of a Dickey-Fuller statistic: MacKinnon's (1994) response surfaces, a
+/// normal probability of a polynomial, one for the lower tail and one for the rest.
+fn adf_approx_p(stat: f64, trend: TrendSpec) -> f64 {
+    let (lowest, highest, split, small, large) = match trend {
+        TrendSpec::None => (-19.04, f64::INFINITY, -1.04, [0.6344, 1.2378, 0.032496], [0.4797, 0.93557, -0.06999, 0.033066]),
+        TrendSpec::Constant => (-18.83, 2.74, -1.61, [2.1659, 1.4412, 0.038269], [1.7339, 0.93202, -0.12745, -0.010368]),
+        TrendSpec::ConstantTrend => (-16.18, 0.7, -2.89, [3.2512, 1.6047, 0.049588], [2.5261, 0.61654, -0.37956, -0.060285]),
     };
-    let knots = [(c01, 0.001), (c1, 0.01), (c5, 0.05), (c10, 0.10), (c50, 0.50), (c95, 0.95)];
-    if stat <= knots[0].0 {
-        return 0.0005;
+    if stat.is_nan() {
+        return f64::NAN;
     }
-    if stat >= knots[knots.len() - 1].0 {
-        return 0.99;
+    if stat <= lowest {
+        return 0.0;
     }
-    for w in knots.windows(2) {
-        let ((x0, p0), (x1, p1)) = (w[0], w[1]);
-        if stat >= x0 && stat <= x1 {
-            let frac = (stat - x0) / (x1 - x0);
-            return p0 + frac * (p1 - p0);
-        }
+    if stat >= highest {
+        return 1.0;
     }
-    0.5
+    let polynomial = |c: &[f64]| c.iter().rev().fold(0.0, |sum, a| sum * stat + a);
+    norm_cdf(if stat <= split { polynomial(&small) } else { polynomial(&large) })
 }
 
 /// NaN stands for a period without an observation: regressions that would need it are left out.
@@ -758,7 +753,7 @@ pub fn adf_test(y: &[f64], lags: Option<usize>, trend: TrendSpec) -> Result<AdfR
     };
     let (stat, _, n_obs) = adf_fit(y, chosen_lags, trend)?;
     let (crit_1, crit_5, crit_10) = mackinnon_cv(trend, n_obs as f64);
-    let p_value = adf_approx_p(stat, trend, n_obs as f64);
+    let p_value = adf_approx_p(stat, trend);
     Ok(AdfResult { stat, p_value, lags: chosen_lags, n_obs, trend, crit_1, crit_5, crit_10, stationary_5pct: stat < crit_5 })
 }
 

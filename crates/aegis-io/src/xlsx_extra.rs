@@ -2,15 +2,15 @@
 //! did: conditional formats (with `dxfs`), notes (comments + VML), charts (drawing + chartSpace),
 //! pivot tables (cache and table definitions) and relationship helpers.
 
-use crate::xlsx::{formula_from_ooxml, formula_to_ooxml, resolve, Xlsx};
+use crate::xlsx::{file_number, formula_from_ooxml, formula_to_ooxml, resolve, Xlsx};
 use crate::xlsx_style::{self, StyleSheet};
 use crate::xml::{attr, escape, Event, Reader};
 use aegis_core::formula::parser::parse_formula;
 use aegis_core::formula::rewrite::translate;
 use aegis_core::icons::{icon_set, IconRule};
 use aegis_core::pivot::{label_text, Line, LineKind, PivotMore, PivotOp, PivotTable, PivotValue, Side};
-use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, Mark, ScaleEnds, ScalePoint};
-use aegis_core::value::{col_name, format_roundtrip, parse_input};
+use aegis_core::present::{Area, CellStyle, Chart, ChartKind, CondKind, CondRule, Look, Mark, ScaleEnds, ScalePoint, Stack};
+use aegis_core::value::{col_name, parse_input};
 use aegis_core::{CellCoord, SecretResults, Sheet, Value, Workbook};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -100,14 +100,14 @@ fn operand_formula(operand: &str) -> String {
 }
 
 /// One AegisSheet criterion (`>=1000`, `서울`, `*역*`, `a|b`) -> one Excel cfRule per alternative.
-fn cf_rules_xml(criterion: &str, dxf: usize, priority: &mut u32, top_left: CellCoord) -> String {
+fn cf_rules_xml(criterion: &str, head: &str, mut priority: u32, top_left: CellCoord) -> String {
     let cell = top_left.to_a1();
     let mut out = String::new();
     for part in criterion.split('|') {
         let part = part.trim();
         let (op, operand) = ["<>", ">=", "<=", ">", "<", "="].iter().find_map(|p| part.strip_prefix(p).map(|rest| (*p, rest))).unwrap_or(("", part));
-        let head = format!(r#"<cfRule dxfId="{dxf}" priority="{}" "#, *priority);
-        *priority += 1;
+        let head = format!(r#"<cfRule {head} priority="{priority}" "#);
+        priority += 1;
         if part.is_empty() {
             out.push_str(&format!(r#"{head}type="containsBlanks"><formula>LEN(TRIM({cell}))=0</formula></cfRule>"#));
         } else if part == "<>" {
@@ -131,32 +131,48 @@ fn cf_rules_xml(criterion: &str, dxf: usize, priority: &mut u32, top_left: CellC
     out
 }
 
-/// `<conditionalFormatting>` elements of a sheet ("" when it has none).
-pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
+/// The priority of each rule in Excel, where 1 wins; here the last rule does.
+fn priorities(rules: &[CondRule]) -> Vec<u32> {
+    let mut out = vec![0; rules.len()];
+    let mut next = 1;
+    for (i, r) in rules.iter().enumerate().rev() {
+        out[i] = next;
+        next += if r.kind == CondKind::Highlight { r.criterion.split('|').count() as u32 } else { 1 };
+    }
+    out
+}
+
+/// `<conditionalFormatting>` elements of a sheet ("" when it has none). `formula`: a formula of the
+/// cell for a file.
+pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet, formula: &dyn Fn(&str, CellCoord) -> String) -> String {
     let mut x = String::new();
-    let mut priority = 1u32;
-    for rule in rules {
+    for (rule, priority) in rules.iter().zip(priorities(rules)).rev() {
         if is_newer(rule) {
-            priority += 1;
             continue;
         }
         let (a, sqref) = (rule.area.start(), rule.area.label());
         x.push_str(&format!(r#"<conditionalFormatting sqref="{sqref}">"#));
+        let mut head = String::new();
+        if matches!(rule.kind, CondKind::Highlight | CondKind::Formula) {
+            if !rule.style.is_default() {
+                head = format!(r#"dxfId="{}""#, styles.dxf(&rule.style));
+            }
+            if rule.stop {
+                head.push_str(r#" stopIfTrue="1""#);
+            }
+        }
         match rule.kind {
-            CondKind::Highlight => x.push_str(&cf_rules_xml(&rule.criterion, styles.dxf(&rule.style), &mut priority, a)),
+            CondKind::Highlight => x.push_str(&cf_rules_xml(&rule.criterion, &head, priority, a)),
             CondKind::Formula => {
                 x.push_str(&format!(
-                    r#"<cfRule type="expression" priority="{priority}" dxfId="{}"><formula>{}</formula></cfRule>"#,
-                    styles.dxf(&rule.style),
-                    escape(&formula_to_ooxml(&rule.criterion), false)
+                    r#"<cfRule type="expression" priority="{priority}" {head}><formula>{}</formula></cfRule>"#,
+                    escape(&formula_to_ooxml(&formula(&rule.criterion, a)), false)
                 ));
-                priority += 1;
             }
             CondKind::DataBar | CondKind::ColorScale => {
                 let tag = if rule.kind == CondKind::DataBar { "dataBar" } else { "colorScale" };
                 let color = |c: u32| format!(r#"<color rgb="FF{:06X}"/>"#, c & 0xFF_FFFF);
                 x.push_str(&format!(r#"<cfRule type="{tag}" priority="{priority}"><{tag}>"#));
-                priority += 1;
                 x.push_str(&cfvo_xml(rule.ends.low.unwrap_or(ScalePoint::Min)));
                 if rule.mid_color.is_some() {
                     x.push_str(&cfvo_xml(rule.ends.mid.unwrap_or(ScalePoint::Percentile(50.0))));
@@ -174,7 +190,6 @@ pub(crate) fn cond_xml(rules: &[CondRule], styles: &mut StyleSheet) -> String {
             CondKind::Icons => {
                 let Some(icons) = &rule.icons else { continue };
                 x.push_str(&format!(r#"<cfRule type="iconSet" priority="{priority}">{}</cfRule>"#, icon_set_xml(icons, "")));
-                priority += 1;
             }
         }
         x.push_str("</conditionalFormatting>");
@@ -214,17 +229,17 @@ fn icon_set_xml(icons: &IconRule, prefix: &str) -> String {
     x
 }
 
-/// The `<extLst>` of a sheet: the icon sets Excel 2010 added ("" when it has none).
+/// The icon sets Excel 2010 added, for the `<extLst>` of a sheet ("" when it has none).
 pub(crate) fn cond_ext_xml(rules: &[CondRule]) -> String {
     let mut x = String::new();
-    for (i, rule) in rules.iter().enumerate().filter(|(_, r)| is_newer(r)) {
+    for (i, (rule, priority)) in rules.iter().zip(priorities(rules)).enumerate().filter(|(_, (r, _))| is_newer(r)) {
         let Some(icons) = &rule.icons else { continue };
         x.push_str(&format!(
             concat!(
                 r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">"#,
                 r#"<x14:cfRule type="iconSet" priority="{}" id="{{A3615000-0000-4000-8000-{:012X}}}">{}</x14:cfRule><xm:sqref>{}</xm:sqref></x14:conditionalFormatting>"#
             ),
-            i + 1,
+            priority,
             i + 1,
             icon_set_xml(icons, "x14:"),
             rule.area.label()
@@ -235,8 +250,8 @@ pub(crate) fn cond_ext_xml(rules: &[CondRule]) -> String {
     }
     format!(
         concat!(
-            r#"<extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">"#,
-            r#"<x14:conditionalFormattings>{}</x14:conditionalFormattings></ext></extLst>"#
+            r#"<ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">"#,
+            r#"<x14:conditionalFormattings>{}</x14:conditionalFormattings></ext>"#
         ),
         x
     )
@@ -281,6 +296,11 @@ pub(crate) struct CfRule {
     icons: String,
     reverse: bool,
     only_icon: bool,
+    formula2: String,
+    /// `rank`, `aboveAverage` ...
+    attrs: Vec<(String, String)>,
+    pub priority: i64,
+    stop: bool,
 }
 
 impl CfRule {
@@ -297,6 +317,9 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
         op: attr(a, "operator").unwrap_or("").to_string(),
         text: attr(a, "text").unwrap_or("").to_string(),
         dxf: attr(a, "dxfId").and_then(|v| v.parse().ok()),
+        attrs: a.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        priority: attr(a, "priority").and_then(|v| v.parse().ok()).unwrap_or(0),
+        stop: matches!(attr(a, "stopIfTrue"), Some("1" | "true")),
         ..Default::default()
     };
     if empty {
@@ -308,6 +331,8 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
                 let t = r.text_until_end("formula")?;
                 if c.formula.is_empty() {
                     c.formula = t;
+                } else {
+                    c.formula2 = t;
                 }
             }
             Event::Start("color", ca, _) => {
@@ -341,16 +366,82 @@ pub(crate) fn read_cf_rule(r: &mut Reader, a: &[(&str, String)], empty: bool) ->
     Ok(c)
 }
 
+impl CfRule {
+    /// The formula (without `=`) that is true where a rule with no equivalent here applies.
+    fn as_formula(&self, ranges: &[Area]) -> Option<String> {
+        let cell = ranges.first()?.start().to_a1();
+        let all: Vec<String> =
+            ranges.iter().map(|a| if a.cell_count() == 1 { abs_ref(a.start()) } else { format!("{}:{}", abs_ref(a.start()), abs_ref(a.end())) }).collect();
+        let (list, one) = (all.join(","), if all.len() == 1 { all[0].clone() } else { format!("({})", all.join(",")) });
+        let word = |k: &str| self.attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let (on, off) = (|k: &str| matches!(word(k), Some("1" | "true")), |k: &str| matches!(word(k), Some("0" | "false")));
+        let f = self.formula.trim();
+        Some(match self.ty.as_str() {
+            "cellIs" => {
+                let g = self.formula2.trim();
+                match self.op.as_str() {
+                    "between" if !g.is_empty() => format!("AND({cell}>=MIN({f},{g}),{cell}<=MAX({f},{g}))"),
+                    "notBetween" if !g.is_empty() => format!("OR({cell}<MIN({f},{g}),{cell}>MAX({f},{g}))"),
+                    "equal" => format!("{cell}={f}"),
+                    "notEqual" => format!("{cell}<>{f}"),
+                    "greaterThan" => format!("{cell}>{f}"),
+                    "greaterThanOrEqual" => format!("{cell}>={f}"),
+                    "lessThan" => format!("{cell}<{f}"),
+                    "lessThanOrEqual" => format!("{cell}<={f}"),
+                    _ => return None,
+                }
+            }
+            "aboveAverage" => {
+                let sign = if off("aboveAverage") { "<" } else { ">" };
+                let same = if on("equalAverage") { "=" } else { "" };
+                let away = match word("stdDev").filter(|n| n.parse::<u8>().is_ok()) {
+                    Some(n) => format!("{}{n}*STDEV.P({list})", if sign == ">" { "+" } else { "-" }),
+                    None => String::new(),
+                };
+                format!("AND(ISNUMBER({cell}),{cell}{sign}{same}AVERAGE({list}){away})")
+            }
+            "top10" => {
+                let rank: u32 = word("rank")?.parse().ok()?;
+                let k = if on("percent") { format!("MAX(1,INT(COUNT({list})*{rank}/100))") } else { format!("MIN({rank},COUNT({list}))") };
+                let (name, sign) = if on("bottom") { ("SMALL", "<=") } else { ("LARGE", ">=") };
+                format!("AND(ISNUMBER({cell}),{cell}{sign}{name}({one},{k}))")
+            }
+            "duplicateValues" | "uniqueValues" => {
+                let count: Vec<String> = all.iter().map(|a| format!("COUNTIF({a},{cell})")).collect();
+                format!("AND({cell}<>\"\",{}{})", count.join("+"), if self.ty == "uniqueValues" { "=1" } else { ">1" })
+            }
+            "containsText" | "notContainsText" | "beginsWith" | "endsWith" | "containsErrors" | "notContainsErrors" | "timePeriod" if !f.is_empty() => {
+                f.to_string()
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// The rules a `<cfRule>` stands for, one per range of its `sqref`; Err(type) when this app has
 /// no equivalent.
 pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -> Result<Vec<CondRule>, String> {
     let unsupported = || Err(c.ty.clone());
     let f = c.formula.trim();
+    let quoted = f.len() >= 2 && f.starts_with('"') && f.ends_with('"') && !f[1..f.len() - 1].replace("\"\"", "").contains('"');
+    let own_words = match c.ty.as_str() {
+        "cellIs" => !matches!(c.op.as_str(), "between" | "notBetween") && (quoted || f.parse::<f64>().is_ok()),
+        "containsText" => !c.text.is_empty(),
+        _ => false,
+    };
     let operand = if f.len() >= 2 && f.starts_with('"') && f.ends_with('"') { f[1..f.len() - 1].replace("\"\"", "\"") } else { f.to_string() };
     let Some(first) = ranges.first() else { return unsupported() };
     let mut kind = CondKind::Highlight;
     let mut ends = ScaleEnds::default();
     let crit = match c.ty.as_str() {
+        _ if !own_words && c.as_formula(ranges).is_some() => {
+            kind = CondKind::Formula;
+            let text = format!("={}", formula_from_ooxml(&c.as_formula(ranges).unwrap_or_default()));
+            if parse_formula(&text).is_err() {
+                return unsupported();
+            }
+            text
+        }
         "iconSet" => {
             let Some(set) = icon_set(&c.icons).filter(|s| s.icons.len() == c.points.len()) else { return unsupported() };
             let from: Option<Vec<(ScalePoint, bool)>> = c.points.iter().zip(&c.at_point).skip(1).map(|(p, at)| Some(((*p)?, *at))).collect();
@@ -406,7 +497,8 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
         _ => return unsupported(),
     };
     let mut style = c.dxf.and_then(|i| dxfs.get(i)).cloned().unwrap_or_default();
-    if style.is_default() {
+    // a format this app does not have, such as a border
+    if style.is_default() && c.dxf.is_some() {
         style.fill_color = Some(0xFFC7CE);
     }
     if let Some(last) = c.colors.last() {
@@ -423,6 +515,7 @@ pub(crate) fn cond_rules_from(c: &CfRule, ranges: &[Area], dxfs: &[CellStyle]) -
             mid_color: if c.colors.len() == 3 { Some(c.colors[1]) } else { None },
             ends,
             icons: None,
+            stop: c.stop,
         })
         .collect())
 }
@@ -485,7 +578,7 @@ fn num_cache(values: &[Option<f64>], code: &str) -> String {
     let mut x = format!(r#"<c:numCache><c:formatCode>{}</c:formatCode><c:ptCount val="{}"/>"#, escape(code, false), values.len());
     for (i, v) in values.iter().enumerate() {
         if let Some(v) = v.filter(|v| v.is_finite()) {
-            x.push_str(&format!(r#"<c:pt idx="{i}"><c:v>{}</c:v></c:pt>"#, format_roundtrip(v)));
+            x.push_str(&format!(r#"<c:pt idx="{i}"><c:v>{}</c:v></c:pt>"#, file_number(v)));
         }
     }
     x.push_str("</c:numCache>");
@@ -582,9 +675,6 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
         }
         ser.push_str("</c:ser>");
         sers.push_str(&ser);
-        if pie {
-            break; // pie and doughnut charts show one series
-        }
     }
     let dlbls = if ch.labels {
         r#"<c:dLbls><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/></c:dLbls>"#
@@ -615,18 +705,31 @@ pub(crate) fn chart_xml(ch: &Chart, sh: &Sheet, hidden: &dyn Fn(CellCoord) -> bo
         if ch.grid { "<c:majorGridlines/>" } else { "" },
         axis_title(&ch.y_title)
     );
+    let grouping = |usual: &'static str| match ch.stack {
+        Stack::Percent => "percentStacked",
+        Stack::Sum => "stacked",
+        Stack::Usual => usual,
+    };
+    let over = if ch.stack == Stack::Usual { "" } else { r#"<c:overlap val="100"/>"# };
     let plot = match ch.kind {
         ChartKind::Column | ChartKind::Bar => format!(
-            r#"<c:barChart><c:barDir val="{}"/><c:grouping val="clustered"/><c:varyColors val="0"/>{sers}{dlbls}<c:gapWidth val="150"/>{ids}</c:barChart>{axes}"#,
-            if bar { "bar" } else { "col" }
+            r#"<c:barChart><c:barDir val="{}"/><c:grouping val="{}"/><c:varyColors val="0"/>{sers}{dlbls}<c:gapWidth val="150"/>{over}{ids}</c:barChart>{axes}"#,
+            if bar { "bar" } else { "col" },
+            grouping("clustered")
         ),
         ChartKind::StackedColumn => format!(
-            r#"<c:barChart><c:barDir val="col"/><c:grouping val="stacked"/><c:varyColors val="0"/>{sers}{dlbls}<c:gapWidth val="150"/><c:overlap val="100"/>{ids}</c:barChart>{axes}"#
+            r#"<c:barChart><c:barDir val="col"/><c:grouping val="{}"/><c:varyColors val="0"/>{sers}{dlbls}<c:gapWidth val="150"/><c:overlap val="100"/>{ids}</c:barChart>{axes}"#,
+            grouping("stacked")
         ),
         ChartKind::Line => {
-            format!(r#"<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>{sers}{dlbls}<c:marker val="1"/>{ids}</c:lineChart>{axes}"#)
+            format!(
+                r#"<c:lineChart><c:grouping val="{}"/><c:varyColors val="0"/>{sers}{dlbls}<c:marker val="1"/>{ids}</c:lineChart>{axes}"#,
+                grouping("standard")
+            )
         }
-        ChartKind::Area => format!(r#"<c:areaChart><c:grouping val="standard"/><c:varyColors val="0"/>{sers}{dlbls}{ids}</c:areaChart>{axes}"#),
+        ChartKind::Area => {
+            format!(r#"<c:areaChart><c:grouping val="{}"/><c:varyColors val="0"/>{sers}{dlbls}{ids}</c:areaChart>{axes}"#, grouping("standard"))
+        }
         ChartKind::Pie => format!(r#"<c:pieChart><c:varyColors val="1"/>{sers}{dlbls}<c:firstSliceAng val="0"/></c:pieChart>"#),
         ChartKind::Doughnut => {
             format!(r#"<c:doughnutChart><c:varyColors val="1"/>{sers}{dlbls}<c:firstSliceAng val="0"/><c:holeSize val="55"/></c:doughnutChart>"#)
@@ -703,10 +806,11 @@ struct Anchor {
     rid: String,
 }
 
-/// The charts of a drawing part whose kind this app can show (see `RawChart::resolve`), and how
-/// many it cannot.
-pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<(Vec<RawChart>, usize), String> {
-    let Some(text) = x.text(drawing)? else { return Ok((Vec::new(), 0)) };
+/// The charts of a drawing part whose kind this app can show (see `RawChart::resolve`), how many it
+/// cannot, and how many pictures and shapes there are.
+pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<(Vec<RawChart>, usize, usize), String> {
+    let Some(text) = x.text(drawing)? else { return Ok((Vec::new(), 0, 0)) };
+    let mut shapes = 0;
     let rels = rels_of(x, drawing)?;
     let mut anchors = Vec::new();
     let mut cur: Option<Anchor> = None;
@@ -736,6 +840,7 @@ pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<(Vec<RawChart>, usi
                     an.size = Some((w.round().clamp(160.0, 2000.0) as u32, h.round().clamp(120.0, 1500.0) as u32));
                 }
             }
+            Event::Start("pic" | "sp" | "cxnSp", _, false) => shapes += 1,
             Event::Start("chart", a, _) => {
                 if let (Some(an), Some(id)) = (cur.as_mut(), attr(&a, "id")) {
                     an.rid = id.to_string();
@@ -769,7 +874,7 @@ pub(crate) fn read_charts(x: &Xlsx, drawing: &str) -> Result<(Vec<RawChart>, usi
             other += 1;
         }
     }
-    Ok((out, other))
+    Ok((out, other, shapes))
 }
 
 /// One `<c:ser>`: where its name, categories and values are, and its colours.
@@ -807,6 +912,9 @@ pub(crate) struct RawChart {
     x_title: String,
     y_title: String,
     series: Vec<RawSeries>,
+    stack: Stack,
+    /// drawn in perspective, which is not kept
+    solid: bool,
 }
 
 /// `'My sheet'!$A$1:$B$2` as the sheet's name and the area.
@@ -833,6 +941,8 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
         x_title: String::new(),
         y_title: String::new(),
         series: Vec::new(),
+        stack: Stack::Usual,
+        solid: false,
     };
     // the side of the chart the axis being read is on
     let mut side = String::new();
@@ -856,11 +966,20 @@ fn parse_chart(text: &str) -> Result<Option<RawChart>, String> {
                         _ => None,
                     };
                 }
+                ch.solid |= tag.ends_with("3DChart");
                 match tag {
                     "ser" if !empty => ch.series.push(RawSeries::default()),
                     "barDir" if attr(&a, "val") == Some("bar") => kind = Some(ChartKind::Bar),
-                    "grouping" if matches!(attr(&a, "val"), Some("stacked" | "percentStacked")) && kind == Some(ChartKind::Column) => {
-                        kind = Some(ChartKind::StackedColumn)
+                    "grouping" => {
+                        ch.stack = match attr(&a, "val") {
+                            Some("percentStacked") => Stack::Percent,
+                            Some("stacked") => Stack::Sum,
+                            _ => Stack::Usual,
+                        };
+                        if kind == Some(ChartKind::Column) && ch.stack != Stack::Usual {
+                            kind = Some(ChartKind::StackedColumn);
+                            ch.stack = if ch.stack == Stack::Sum { Stack::Usual } else { ch.stack };
+                        }
                     }
                     "marker" if path.last().is_some_and(|p| p == "lineChart") => ch.markers = attr(&a, "val") != Some("0"),
                     "showVal" if inside("dLbls") && attr(&a, "val") != Some("0") => ch.labels = true,
@@ -1034,7 +1153,10 @@ impl RawChart {
         };
         let mut ch = Chart::new(self.kind, Area::new(from, to), self.anchor);
         (ch.title, ch.x_title, ch.y_title) = (self.title.clone(), self.x_title.clone(), self.y_title.clone());
-        (ch.width, ch.height) = (self.width, self.height);
+        (ch.width, ch.height, ch.stack) = (self.width, self.height, self.stack);
+        if self.solid {
+            notes.push(format!("{label}: the 3-D look is not kept"));
+        }
         (ch.labels, ch.legend, ch.grid, ch.switch_rc) = (self.labels, self.legend, self.grid, by_row);
         let usual = if matches!(self.kind, ChartKind::Pie | ChartKind::Doughnut) { "r" } else { "b" };
         ch.legend_pos = if self.legend_pos == usual { String::new() } else { self.legend_pos.clone() };
@@ -1090,7 +1212,7 @@ fn pivot_item(v: &Value) -> String {
         Value::Bool(b) => ("b", (*b as u8).to_string()),
         Value::Error(e) => ("e", e.as_str().to_string()),
         Value::Date(d) => ("d", format!("{}T00:00:00", d.date_only())),
-        v if v.is_numeric() => ("n", format_roundtrip(v.as_f64().unwrap_or(0.0))),
+        v if v.is_numeric() => ("n", file_number(v.as_f64().unwrap_or(0.0))),
         other => ("s", other.display()),
     };
     format!(r#"<{tag} v="{}"/>"#, escape(&text, true))
@@ -1172,7 +1294,7 @@ fn item_kinds(labels: &[Value]) -> String {
             flag("containsInteger", true);
         }
         let (lo, hi) = of().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
-        x.push_str(&format!(r#" minValue="{}" maxValue="{}""#, format_roundtrip(lo), format_roundtrip(hi)));
+        x.push_str(&format!(r#" minValue="{}" maxValue="{}""#, file_number(lo), file_number(hi)));
     }
     if dates && !text {
         let mut days: Vec<String> = labels.iter().filter_map(|v| if let Value::Date(d) = v { Some(d.date_only().to_string()) } else { None }).collect();
@@ -1631,7 +1753,7 @@ mod tests {
 
     #[test]
     fn criteria_become_rules_and_back() {
-        let mut styles = StyleSheet::new();
+        let mut styles = StyleSheet::new(Default::default());
         let area = Area::new(CellCoord::new(1, 1), CellCoord::new(9, 1));
         let st = CellStyle { bold: true, fill_color: Some(0x00FF00), ..Default::default() };
         let rules = vec![
@@ -1639,7 +1761,7 @@ mod tests {
             CondRule::highlight(area, "*역*", st.clone()),
             CondRule { kind: CondKind::Formula, criterion: "=B2>A2".into(), ..CondRule::highlight(area, "", st.clone()) },
         ];
-        let x = cond_xml(&rules, &mut styles);
+        let x = cond_xml(&rules, &mut styles, &|f, _| f.to_string());
         assert!(x.contains(r#"operator="greaterThanOrEqual"><formula>1000</formula>"#), "{x}");
         assert!(x.contains("COUNTIF(B2,&quot;*역*&quot;)&gt;0") || x.contains("COUNTIF(B2,\"*역*\")&gt;0"), "{x}");
         let dxfs = vec![st.clone()];
@@ -1656,9 +1778,10 @@ mod tests {
                 _ => {}
             }
         }
+        // Excel lists the rule that wins first; here it is the last one
         let crits: Vec<&str> = back.iter().map(|r| r.criterion.as_str()).collect();
-        assert_eq!(crits, [">=1000", "<0", "*역*", "=B2>A2"]);
-        assert_eq!(back[3].kind, CondKind::Formula);
+        assert_eq!(crits, ["=B2>A2", "*역*", ">=1000", "<0"]);
+        assert_eq!(back[0].kind, CondKind::Formula);
         assert!(back[0].style.bold);
     }
 
@@ -1761,9 +1884,9 @@ mod tests {
             ends: ScaleEnds { mid: Some(ScalePoint::Percent(30.0)), ..Default::default() },
             ..bar.clone()
         };
-        let mut styles = StyleSheet::new();
+        let mut styles = StyleSheet::new(Default::default());
         for rule in [bar, scale] {
-            let x = cond_xml(std::slice::from_ref(&rule), &mut styles);
+            let x = cond_xml(std::slice::from_ref(&rule), &mut styles, &|f, _| f.to_string());
             let mut r = Reader::new(&x);
             let back = loop {
                 if let Event::Start("cfRule", a, empty) = r.next().unwrap().unwrap() {
@@ -1778,7 +1901,7 @@ mod tests {
         for icons in [arrows.clone(), IconRule { from: numbers, only_icon: true, reverse: false, set: "3Stars".into() }] {
             let rule = CondRule::icons(area, icons);
             let newer = is_newer(&rule);
-            let x = cond_xml(std::slice::from_ref(&rule), &mut styles) + &cond_ext_xml(std::slice::from_ref(&rule));
+            let x = cond_xml(std::slice::from_ref(&rule), &mut styles, &|f, _| f.to_string()) + &cond_ext_xml(std::slice::from_ref(&rule));
             assert_eq!(newer, x.contains("x14:") && !x.contains("<cfRule"), "{x}");
             let mut r = Reader::new(&x);
             let back = loop {
