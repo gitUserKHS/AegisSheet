@@ -49,7 +49,7 @@ convergence...), `#REF!`, `#NAME?` (unknown function or name), `#DIV/0!`, `#N/A`
 | `try_formula` | evaluate any formula in an empty scratch workbook | no |
 | `get_schema` | sheets, columns, types, units, statistics, formula graph summary | no |
 | `read_range` | cell values and formulas of a block | no |
-| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only); columns by title or letter (a year title is `[2024]`), arithmetic such as `SUM(qty*price)`, `ROUND`/`ABS`/`COALESCE` also around aggregates | no |
+| `query_sql` | `SELECT ... FROM <sheet> WHERE ... GROUP BY ... ORDER BY ... LIMIT` (read-only); columns by title or letter (a year title is `[2024]`), arithmetic such as `SUM(qty*price)`, functions such as `ROUND`/`COALESCE`/`SUBSTR`/`strftime`, `CASE`, `WITH`, `UNION`, subqueries and window functions (SQLite's) | no |
 | `get_scientific_briefing` | profile one sheet: missing %, distributions, outliers, correlations | no |
 | `inspect_dag` / `inspect_formula_lineage` | what a cell depends on and what depends on it; slow cells | no |
 | `debug_formula` | step-by-step evaluation of one formula cell | no |
@@ -58,7 +58,7 @@ convergence...), `#REF!`, `#NAME?` (unknown function or name), `#DIV/0!`, `#N/A`
 | `get_staging_diff` | the diff of a draft | no |
 | `list_audit_log` | the hash-chained log of every change | no |
 | `tidy_sheet` | normalize a messy report into a tidy table (`dry_run: true` first) | yes (new sheets) |
-| `import_xlsx` | add the sheets of an Excel file | yes |
+| `import_xlsx` | add the sheets of an Excel file beside the existing ones (a name in use gets ` (2)`); `replace_workbook` swaps the whole workbook, only under `--auto-approve` and never when a column is encrypted | yes |
 | `run_wasm_udf` | call a sandboxed WebAssembly function (if allowed) | no |
 | `db_query` | full SQL `SELECT` / saved / crosstab / parameter query over database tables | no |
 | `db_write` | one `INSERT`, `UPDATE` or `DELETE`, integrity-checked, as a draft | draft / yes |

@@ -272,10 +272,10 @@ pub fn tools_list() -> Json {
         ),
         tool(
             "import_xlsx",
-            "Imports sheets from an Excel (.xlsx/.xlsm) file directly into the session with zero-trust ZIP bomb, zip-slip, and XXE guards.",
+            "Adds the sheets of an Excel (.xlsx/.xlsm) file to the workbook, with ZIP bomb, zip-slip and XXE guards. A sheet whose name is taken is added under a new name (see `sheets` and `warnings`); nothing existing is overwritten.",
             vec![
                 ("path", prop("string", "Absolute or relative path to a local .xlsx or .xlsm Excel workbook")),
-                ("replace_workbook", prop("boolean", "If true, replaces existing sheets instead of appending (default false)")),
+                ("replace_workbook", prop("boolean", "If true, replaces the whole workbook instead (default false). Refused unless the host applies changes automatically, and always while a column is encrypted")),
             ],
             &["path"],
         ),

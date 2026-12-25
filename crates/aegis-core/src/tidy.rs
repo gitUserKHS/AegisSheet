@@ -291,16 +291,31 @@ pub fn is_period_header(header: &str) -> bool {
     b.len() == 7 && (b'1'..=b'4').contains(&b[0]) && &sv[1..] == "분기"
 }
 
-/// A column worked out from the periods beside it: `합계`, `Total`, `누계`, `평균`, and flattened
-/// `매출_합계`. Kept, it would be repeated for every period.
-fn is_total_header(name: &str) -> bool {
-    let derived = |part: &str| {
-        let low = part.trim().to_ascii_lowercase();
-        contains_subtotal_keyword(&low)
-            || ["누계", "누적", "평균"].iter().any(|k| low.ends_with(k))
-            || matches!(low.as_str(), "계" | "average" | "avg" | "avg." | "mean" | "ytd" | "cumulative")
-    };
-    derived(name) || name.rsplit('_').next().is_some_and(derived)
+/// What the title of a column beside the periods says about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Derived {
+    /// `합계`, `Total`, `매출_합계`: a total of the row. Kept, it would be repeated for every period.
+    Total,
+    /// `누계`, `평균`, `증감`: worked out from the periods, or a figure of its own such as
+    /// `감가상각누계` and `전년평균`. The numbers tell (`Report::worked_out`).
+    Perhaps,
+    No,
+}
+
+fn derived_header(name: &str) -> Derived {
+    let parts = [name, name.rsplit('_').next().unwrap_or(name)].map(|p| p.trim().to_ascii_lowercase());
+    if parts.iter().any(|p| contains_subtotal_keyword(p) || p == "계") {
+        return Derived::Total;
+    }
+    let endings = ["누계", "누적", "평균", "증감", "증감액", "증감률", "증감율", "증가율", "성장률", "차이", "대비"];
+    let words =
+        ["average", "avg", "avg.", "mean", "ytd", "cumulative", "change", "% change", "difference", "diff", "diff.", "variance", "growth", "yoy", "mom", "qoq"];
+    let perhaps = |p: &String| endings.iter().any(|k| p.ends_with(k)) || words.contains(&p.as_str());
+    if parts.iter().any(perhaps) {
+        Derived::Perhaps
+    } else {
+        Derived::No
+    }
 }
 
 fn contains_subtotal_keyword(text: &str) -> bool {
@@ -430,6 +445,36 @@ impl<'a> Report<'a> {
         open > 0 && single > 0 && lower + 1 < self.nrows && self.looks_like_data(lower + 1)
     }
 
+    /// True when the numbers of column `c` are the sum, the average or the change of the periods in
+    /// `cols`, as rounded in the report, in at least four rows of five.
+    fn worked_out(&self, c: u32, cols: &[u32], rows: std::ops::Range<u64>) -> bool {
+        const WAYS: usize = 8;
+        let (mut found, mut seen) = ([0u32; WAYS], 0u32);
+        for r in rows {
+            let (v, _) = self.cell(r, c);
+            let periods: Vec<f64> = cols.iter().filter_map(|&p| self.cell(r, p).0.as_f64()).collect();
+            let (Some(x), [first, .., last]) = (v.as_f64().filter(|_| v.is_numeric()), &periods[..]) else { continue };
+            let before = periods[periods.len() - 2];
+            let sum: f64 = periods.iter().sum();
+            let ways: [f64; WAYS] = [
+                sum,
+                sum / periods.len() as f64,
+                last - before,
+                last - first,
+                last / before - 1.0,
+                (last / before - 1.0) * 100.0,
+                last / first - 1.0,
+                (last / first - 1.0) * 100.0,
+            ];
+            let places = v.raw_string().split_once('.').map_or(0, |(_, f)| f.len().min(15)) as i32;
+            seen += 1;
+            for (n, w) in found.iter_mut().zip(ways) {
+                *n += u32::from((x - w).abs() <= 0.5 * 10f64.powi(-places) + 1e-9 * w.abs());
+            }
+        }
+        seen > 0 && found.iter().any(|n| n * 5 >= seen * 4)
+    }
+
     fn sum_formula(&self, r: u64, cols: &[u32]) -> bool {
         cols.iter().any(|&c| {
             self.sh.cell(CellCoord::new(r, c)).is_some_and(|cell| {
@@ -546,11 +591,23 @@ pub fn analyze(wb: &Workbook, sheet: &str) -> Result<TidyAnalysis, String> {
     if runs >= 3 || two_years {
         out.wide_periods = true;
         recipe.unpivot = true;
+        let group = |c: usize| recipe.column_names[c].rsplit_once('_').map(|(g, _)| g);
+        let periods: Vec<u32> = (0..ncols).filter(|&c| is_period[c as usize]).collect();
+        let is_derived = |c: u32| match derived_header(&recipe.column_names[c as usize]) {
+            Derived::Total => true,
+            Derived::No => false,
+            Derived::Perhaps => {
+                // `매출_평균` is about the periods of `매출`
+                let own: Vec<u32> = periods.iter().copied().filter(|&p| group(c as usize).is_some() && group(p as usize) == group(c as usize)).collect();
+                rep.worked_out(c, if own.is_empty() { &periods } else { &own }, recipe.data_start_row..nrows)
+            }
+        };
+        let derived: Vec<bool> = (0..ncols).map(|c| c > first_period && !is_period[c as usize] && is_derived(c)).collect();
         for c in 0..ncols {
             if is_period[c as usize] {
                 out.period_cols.push(c);
                 recipe.value_cols.push(c);
-            } else if c > first_period && is_total_header(&recipe.column_names[c as usize]) {
+            } else if derived[c as usize] {
                 out.excluded_total_cols.push(c);
             } else {
                 recipe.id_cols.push(c);
@@ -1078,6 +1135,11 @@ mod tests {
         assert_eq!(two, (vec![1, 2, 3, 4, 5, 6], vec![], 12, "27".into()));
         // a column after the periods that is not worked out from them stays, and so does one before
         assert_eq!(sheet(&["팀|평균|1월|2월|3월|평균단가", "가|9|1|2|3|7", "나|9|1|2|3|7"]), (vec![2, 3, 4], vec![], 6, "12".into()));
+        // figures of their own under such a name stay; changes from year to year go
+        let kept = sheet(&["자산|2024|2025|감가상각누계|전년평균|증감|증감률", "건물|100|120|900|77|20|20.0", "차량|70|90|310|81|20|28.6"]);
+        assert_eq!(kept, (vec![1, 2], vec![5, 6], 4, "380".into()));
+        let growth = sheet(&["팀|2024|2025|성장률|증감", "가|100|120|0.2|7", "나|50|40|-0.2|9"]);
+        assert_eq!(growth, (vec![1, 2], vec![3], 4, "310".into()));
         // figures that happen to be years are data
         let (cols, _, rows, _) = sheet(&["팀|입사|퇴사", "가|2019|2020", "나|2021|2022"]);
         assert_eq!((cols, rows), (vec![], 2));

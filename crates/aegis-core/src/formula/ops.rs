@@ -38,6 +38,10 @@ fn decimal_operand(v: &Value) -> Option<Decimal128> {
 pub fn coerce_numeric_text(v: &Value) -> Value {
     if let Value::Text(s) = v {
         let s = &crate::date::half_width(s);
+        // a no-break space is a character of the text, not a blank around the number
+        if s.contains('\u{a0}') {
+            return v.clone();
+        }
         let p = crate::value::parse_input(s);
         if p.is_numeric() {
             return p;
@@ -83,13 +87,14 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
     }
     // Date arithmetic
     if let (Value::Date(x), Value::Date(y)) = (&a, &b) {
+        // the sum of two dates means nothing, but Excel adds their serial numbers
         if !sub {
-            return Value::err(ErrorCode::Type);
+            return finite_or_int(x.to_excel_serial() + y.to_excel_serial());
         }
         if !x.has_time() && !y.has_time() {
-            return Value::int(x.to_days() - y.to_days());
+            return Value::int(y.days_until(x));
         }
-        let secs = (x.to_days() - y.to_days()) * 86_400 + x.secs.max(0) as i64 - y.secs.max(0) as i64;
+        let secs = y.days_until(x) * 86_400 + x.secs.max(0) as i64 - y.secs.max(0) as i64;
         return if secs % 86_400 == 0 { Value::int(secs / 86_400) } else { Value::num(secs as f64 / 86_400.0) };
     }
     if matches!(a, Value::Date(_)) || matches!(b, Value::Date(_)) {
@@ -100,20 +105,29 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
         } else {
             unreachable!()
         };
-        if sub && !matches!(a, Value::Date(_)) {
-            return Value::err(ErrorCode::Type);
-        }
         let truth = matches!(nv, Value::Bool(_));
         if !nv.is_empty() && !truth && !plain_number(nv) {
-            return Value::err(ErrorCode::Type);
+            return Value::err(if nv.is_text() { ErrorCode::Value } else { ErrorCode::Type });
         }
         let days = if truth { f64::from(u8::from(*nv == Value::Bool(true))) } else { nv.as_f64().unwrap_or(0.0) };
+        if sub && !matches!(a, Value::Date(_)) {
+            return finite_or_int(days - dv.to_excel_serial());
+        }
         if !days.is_finite() || days.abs() > 4.0e6 {
             return Value::err(ErrorCode::Num);
         }
         let out = if !dv.has_time() && days == days.floor() {
-            let delta = days as i64;
-            IsoDate::from_days(dv.to_days() + if sub { -delta } else { delta })
+            let delta = if sub { -(days as i64) } else { days as i64 };
+            if dv.year >= 1900 {
+                // by serial number, which counts Excel's 29 February 1900
+                let n = dv.serial() + delta;
+                match IsoDate::from_serial(n).filter(|_| n >= 0) {
+                    Some(d) => d,
+                    None => return if n < 0 { Value::int(n) } else { Value::err(ErrorCode::Num) },
+                }
+            } else {
+                IsoDate::from_days(dv.to_days() + delta)
+            }
         } else {
             let ds = (days * 86_400.0).round() as i64 * if sub { -1 } else { 1 };
             IsoDate::from_days_secs(dv.to_days(), dv.secs.max(0) as i64 + ds)
@@ -177,6 +191,13 @@ pub fn add_sub(a: &Value, b: &Value, sub: bool) -> Value {
     finite(if sub { va - vb } else { va + vb }, out_unit)
 }
 
+fn finite_or_int(v: f64) -> Value {
+    if v == v.trunc() && v.abs() < 9.0e15 {
+        return Value::int(v as i64);
+    }
+    Value::num(v)
+}
+
 fn finite(v: f64, u: UnitRef) -> Value {
     if v.is_finite() {
         Value::Double(v, u)
@@ -223,18 +244,14 @@ pub fn mul_div(a: &Value, b: &Value, div: bool) -> Value {
     if matches!(lhs, Value::Decimal(..)) || matches!(rhs, Value::Decimal(..)) {
         if let (Some(da), Some(db)) = (decimal_operand(&lhs), decimal_operand(&rhs)) {
             let raw = if div {
-                match da.checked_div(&db) {
-                    // Inexact quotients (100/3) are computed in double precision like Excel
-                    Some(q) if q.checked_mul(&db) == Some(da) => Some(q),
-                    Some(_) => None,
-                    None => return Value::err(ErrorCode::Num),
-                }
+                // Inexact quotients (100/3) are computed in double precision like Excel
+                da.div_exact(&db)
             } else {
-                da.checked_mul(&db)
+                da.mul_exact(&db)
             };
             if let Some(mut r) = raw {
                 if has_factor {
-                    match exact_factor(factor).and_then(|f| r.checked_mul(&f)) {
+                    match exact_factor(factor).and_then(|f| r.mul_exact(&f)) {
                         Some(v) => r = v,
                         None => {
                             return finite(
@@ -277,6 +294,9 @@ pub fn pow(a: &Value, b: &Value) -> Value {
     if b.unit().is_some_and(|u| !u.is_dimensionless()) {
         return Value::err(ErrorCode::Unit);
     }
+    if x == 0.0 && y == 0.0 {
+        return Value::err(ErrorCode::Num);
+    }
     // Units: an integer power of a unit (m^2), otherwise only dimensionless bases
     let unit = match a.unit() {
         Some(u) if !u.is_dimensionless() => {
@@ -308,7 +328,7 @@ pub fn pow(a: &Value, b: &Value) -> Value {
     if let (Value::Decimal(d, _), true) = (&a, y.fract() == 0.0 && (0.0..=32.0).contains(&y)) {
         let mut acc = Some(Decimal128::ONE);
         for _ in 0..y as u32 {
-            acc = acc.and_then(|v| v.checked_mul(d));
+            acc = acc.and_then(|v| v.mul_exact(d));
         }
         if let Some(v) = acc {
             if v.to_f64() != 0.0 || x == 0.0 {
@@ -367,22 +387,48 @@ fn type_rank(v: &Value) -> u8 {
     }
 }
 
-/// Case-insensitive text comparison (Unicode lower case).
+/// Punctuation in the order Excel sorts it, before digits and letters.
+const MARKS: &str = " !\"#$%&()*,./:;?@[]^_`{|}~₩\\€+<=>·";
+
+/// Place of a character in Excel's order: punctuation, digits, letters, Hangul, Chinese characters.
+/// `None` for the hyphen and the apostrophe, which count only when nothing else differs.
+fn sort_weight(c: char) -> Option<u32> {
+    // full-width forms stand next to the plain ones
+    let c = if ('！'..='～').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
+    Some(match c {
+        '-' | '\'' => return None,
+        '0'..='9' => 1000 + c as u32,
+        'a'..='z' => 2000 + c as u32,
+        'A'..='Z' => 2000 + c.to_ascii_lowercase() as u32,
+        'à'..='å' | 'À'..='Å' => 2000 + 'a' as u32,
+        'ç' | 'Ç' => 2000 + 'c' as u32,
+        'è'..='ë' | 'È'..='Ë' => 2000 + 'e' as u32,
+        'ì'..='ï' | 'Ì'..='Ï' => 2000 + 'i' as u32,
+        'ñ' | 'Ñ' => 2000 + 'n' as u32,
+        'ò'..='ö' | 'Ò'..='Ö' => 2000 + 'o' as u32,
+        'ù'..='ü' | 'Ù'..='Ü' => 2000 + 'u' as u32,
+        '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' => 0x20_0000 + c as u32,
+        c => match MARKS.chars().position(|m| m == c) {
+            Some(p) => 1 + p as u32,
+            None if c.is_ascii() => 100 + c as u32,
+            None if c.is_alphabetic() => 0x1_0000 + c.to_lowercase().next().unwrap_or(c) as u32,
+            None => 500 + (c as u32 & 0xFF),
+        },
+    })
+}
+
+/// Case-insensitive text comparison in the order of Korean Excel: punctuation, digits, letters, Hangul.
 pub fn cmp_text(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        let mut ia = a.bytes().map(|c| c.to_ascii_lowercase());
-        let mut ib = b.bytes().map(|c| c.to_ascii_lowercase());
-        loop {
-            match (ia.next(), ib.next()) {
-                (None, None) => return Ordering::Equal,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(_), None) => return Ordering::Greater,
-                (Some(x), Some(y)) if x != y => return x.cmp(&y),
-                _ => {}
-            }
-        }
+    if a.len() == b.len() && a.eq_ignore_ascii_case(b) {
+        return Ordering::Equal;
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    let (low_a, low_b) = (a.to_lowercase(), b.to_lowercase());
+    if low_a == low_b {
+        return Ordering::Equal;
+    }
+    let (wa, wb) = (a.chars().filter_map(sort_weight), b.chars().filter_map(sort_weight));
+    // the same letters: the shorter, then the plainer text comes first
+    wa.cmp(wb).then_with(|| low_a.chars().count().cmp(&low_b.chars().count())).then_with(|| low_a.cmp(&low_b))
 }
 
 /// Numeric value used for ordering (dates as Excel serials).
@@ -528,7 +574,10 @@ mod tests {
         assert_eq!(mul_div(&tiny, &d("1.0"), false).as_f64(), Some(1e-12));
         assert_eq!(mul_div(&d("1.0"), &tiny, true).as_f64(), Some(1e12));
         assert_eq!(mul_div(&d("1.0"), &Value::num(0.0), true), Value::err(ErrorCode::DivZero));
-        assert_eq!(mul_div(&d("10000000000000000000000000000"), &d("0.000000001"), true), Value::err(ErrorCode::Num));
+        // nine fraction digits hold neither of these, a double does
+        assert_eq!(mul_div(&d("0.000001"), &d("0.000001"), false).as_f64(), Some(1e-12));
+        assert_eq!(mul_div(&d("0.674"), &d("0.24"), true).as_f64(), Some(0.674 / 0.24));
+        assert_eq!(mul_div(&d("10000000000000000000000000000"), &d("0.000000001"), true).as_f64(), Some(1e28 / 1e-9));
     }
 
     #[test]

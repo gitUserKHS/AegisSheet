@@ -379,6 +379,12 @@ fn format_with(x: f64, pattern: &str) -> Result<String, String> {
     if x.is_nan() {
         return Ok("NaT".into());
     }
+    if x.is_infinite() {
+        return Ok(if x > 0.0 { "Inf" } else { "-Inf" }.into());
+    }
+    if x.abs() > 1e8 {
+        return Err(format!("{x} is too large for a date"));
+    }
     let [y, m, d, h, mi, s] = parts(x);
     let p: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
@@ -574,6 +580,13 @@ const ACCEPT: &[&str] = &[
     "exceltime",
     "posixtime",
     "yyyymmdd",
+    "week",
+    "isbetween",
+    "yearfrac",
+    "bounds",
+    "maxk",
+    "mink",
+    "issorted",
 ];
 
 pub fn accepts(name: &str) -> bool {
@@ -683,6 +696,9 @@ fn options(args: &[MValue]) -> Result<Options<'_>, String> {
         }
         end = end.min(i);
     }
+    if let Some(word) = args[..end].iter().skip(1).find(|a| a.is_text()) {
+        return Err(format!("'{}' is not an option of datetime (InputFormat, ConvertFrom and Format are)", word.to_text()?));
+    }
     Ok((&args[..end], input, convert))
 }
 
@@ -748,6 +764,39 @@ pub fn formatted(m: &Matrix, pattern: &str) -> Result<Vec<String>, String> {
     m.re.iter().map(|&x| format_with(x, pattern)).collect()
 }
 
+/// `month(d, 'name')`, `day(d, 'dayofyear')`, `week(d)`: numbers, or names in a cell array.
+fn calendar_part(name: &str, args: &[MValue]) -> Result<Vec<MValue>, String> {
+    let m = dates(args, 0)?;
+    let kind = args.get(1).map(MValue::to_text).transpose()?.unwrap_or_default().to_ascii_lowercase();
+    if kind.ends_with("name") {
+        let text = |x: f64| {
+            let full = if x.is_nan() {
+                ""
+            } else if name == "month" {
+                MONTHS[parts(x)[1] as usize - 1]
+            } else {
+                DAYS[weekday(x)]
+            };
+            MValue::string(if kind == "shortname" { full.get(..3).unwrap_or(full) } else { full })
+        };
+        return Ok(vec![MValue::Cell(CellArray { rows: m.rows, cols: m.cols, data: m.re.iter().map(|&x| text(x)).collect() })]);
+    }
+    let number = |x: f64| {
+        let [y, mo, d, ..] = parts(x);
+        // weeks begin on Sunday, and the first one holds the first day of the year or month
+        let weeks = |first: f64| ((x.floor() - first + weekday(first) as f64) / 7.0).floor() + 1.0;
+        match (name, kind.as_str()) {
+            ("month", _) => mo,
+            ("week", "weekofmonth") => weeks(serial(y, mo, 1.0)),
+            ("week", _) => weeks(serial(y, 1.0, 1.0)),
+            (_, "dayofyear") => x.floor() - serial(y, 1.0, 1.0) + 1.0,
+            (_, "dayofweek") => weekday(x) as f64 + 1.0,
+            _ => d,
+        }
+    };
+    Ok(vec![matrix(&m, Class::Double, m.re.iter().map(|&x| if x.is_nan() { x } else { number(x) }).collect())])
+}
+
 pub fn call(clock: bool, name: &str, args: &[MValue], nargout: usize) -> Option<Result<Vec<MValue>, String>> {
     let one = |v: MValue| Ok(vec![v]);
     let part = |k: usize| dates(args, 0).and_then(|m| one(matrix(&m, Class::Double, m.re.iter().map(|&x| parts(x)[k]).collect())));
@@ -779,8 +828,7 @@ pub fn call(clock: bool, name: &str, args: &[MValue], nargout: usize) -> Option<
         "now" => now(clock).map(|x| vec![MValue::scalar(x)]),
         "today" => now(clock).map(|x| vec![MValue::scalar(x.floor())]),
         "year" => part(0),
-        "month" => part(1),
-        "day" => part(2),
+        "month" | "day" | "week" => calendar_part(name, args),
         "hour" => part(3),
         "minute" => part(4),
         "second" => part(5),
@@ -811,6 +859,83 @@ pub fn call(clock: bool, name: &str, args: &[MValue], nargout: usize) -> Option<
         "calmonths" => calendar(1.0),
         "calyears" => calendar(12.0),
         "caldays" => unit(1.0),
+        "duration" => (|| {
+            let ms: Vec<&Matrix> = args.iter().map(MValue::num).collect::<Result<_, _>>()?;
+            let length = |h: f64, m: f64, s: f64, ms: f64| h / 24.0 + m / 1440.0 + (s + ms / 1000.0) / 86_400.0;
+            if let [m] = ms[..] {
+                // one row for each length
+                if m.cols != 3 {
+                    return Err("duration needs hours, minutes and seconds".into());
+                }
+                let re = (0..m.rows).map(|r| length(m.at(r, 0), m.at(r, 1), m.at(r, 2), 0.0)).collect();
+                return one(MValue::Num(Matrix { rows: m.rows, cols: 1, re, im: None, class: Class::Duration }));
+            }
+            if ms.len() < 3 {
+                return Err("duration needs hours, minutes and seconds".into());
+            }
+            let shape = ms.iter().find(|m| !m.is_scalar()).unwrap_or(&ms[0]);
+            if ms.iter().any(|m| !m.is_scalar() && (m.rows, m.cols) != (shape.rows, shape.cols)) {
+                return Err("the parts of a duration must have the same size".into());
+            }
+            let at = |k: usize, i: usize| ms.get(k).map_or(0.0, |m| if m.is_scalar() { m.re[0] } else { m.re[i] });
+            one(matrix(shape, Class::Duration, (0..shape.len()).map(|i| length(at(0, i), at(1, i), at(2, i), at(3, i))).collect()))
+        })(),
+        // yearfrac(from, to, basis): 0 actual/actual, 1 30/360, 2 actual/360, 3 actual/365
+        "yearfrac" => (|| {
+            let (a, b) = (dates(args, 0)?, dates(args, 1)?);
+            let basis = args.get(2).map_or(Ok(0.0), MValue::to_scalar)?;
+            if ![0.0, 1.0, 2.0, 3.0].contains(&basis) {
+                return Err("yearfrac: the bases 0 to 3 are supported".into());
+            }
+            let between = |from: f64, to: f64| {
+                let ([y1, m1, d1, ..], [y2, m2, d2, ..]) = (parts(from), parts(to));
+                match basis as u8 {
+                    0 => {
+                        // whole years, then the rest as a part of the year it lies in
+                        let after = |n: f64| serial(y1 + n, m1, d1);
+                        let mut n = y2 - y1;
+                        if after(n) > to {
+                            n -= 1.0;
+                        }
+                        n + (to - after(n)) / (after(n + 1.0) - after(n))
+                    }
+                    1 => {
+                        let d1 = d1.min(30.0);
+                        let d2 = if d2 == 31.0 && d1 == 30.0 { 30.0 } else { d2 };
+                        ((y2 - y1) * 360.0 + (m2 - m1) * 30.0 + d2 - d1) / 360.0
+                    }
+                    2 => (to - from) / 360.0,
+                    _ => (to - from) / 365.0,
+                }
+            };
+            let mut out = Vec::new();
+            let (r, c) = broadcast_dims((a.rows, a.cols), (b.rows, b.cols), |i, j| {
+                let (x, y) = (a.re[i].floor(), b.re[j].floor());
+                out.push(if x.is_nan() || y.is_nan() {
+                    f64::NAN
+                } else if x <= y {
+                    between(x, y)
+                } else {
+                    -between(y, x)
+                });
+            })?;
+            one(MValue::Num(Matrix::new(r, c, out)))
+        })(),
+        "isbetween" => (|| {
+            let (x, lo, hi) = (dates(args, 0)?, dates(args, 1)?, dates(args, 2)?);
+            let kind = args.get(3).map_or(Ok("closed".to_string()), MValue::to_text)?.to_ascii_lowercase();
+            let (open_low, open_high) =
+                (matches!(kind.as_str(), "open" | "openleft" | "closedright"), matches!(kind.as_str(), "open" | "openright" | "closedleft"));
+            let mut above = Vec::new();
+            let (rows, cols) =
+                broadcast_dims((x.rows, x.cols), (lo.rows, lo.cols), |i, j| above.push((i, if open_low { x.re[i] > lo.re[j] } else { x.re[i] >= lo.re[j] })))?;
+            let mut out = Vec::new();
+            let (rows, cols) = broadcast_dims((rows, cols), (hi.rows, hi.cols), |i, j| {
+                let (at, above) = above[i];
+                out.push(f64::from(u8::from(above && if open_high { x.re[at] < hi.re[j] } else { x.re[at] <= hi.re[j] })));
+            })?;
+            one(MValue::Num(Matrix::new(rows, cols, out).into_logical()))
+        })(),
         "datenum" => (|| {
             let m = if args.len() >= 3 || matches!(args.first(), Some(MValue::Num(m)) if m.class == Class::Double && m.cols >= 3) {
                 from_parts(args)?
@@ -879,7 +1004,15 @@ pub fn call(clock: bool, name: &str, args: &[MValue], nargout: usize) -> Option<
             let m = dates(args, 0)?;
             let side = args.get(1).ok_or("dateshift needs 'start' or 'end' and a unit")?.to_text()?;
             let what = args.get(2).ok_or("dateshift needs 'start' or 'end' and a unit")?.to_text()?;
-            let shift = args.get(3).map(MValue::to_scalar).transpose()?.unwrap_or(0.0);
+            let shift = match args.get(3) {
+                Some(v) if v.is_text() => match v.to_text()?.to_ascii_lowercase().as_str() {
+                    "next" => 1.0,
+                    "previous" => -1.0,
+                    _ => 0.0,
+                },
+                Some(v) => v.to_scalar()?,
+                None => 0.0,
+            };
             let end = match side.as_str() {
                 "start" => false,
                 "end" => true,

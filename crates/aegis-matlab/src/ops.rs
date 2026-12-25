@@ -253,6 +253,11 @@ pub fn matrix_power(a: &Matrix, p: &Matrix) -> Result<Matrix, String> {
     if a.is_scalar() && p.is_scalar() {
         return elementwise(".^", a, p);
     }
+    if a.is_scalar() && p.rows == p.cols && a.im.is_none() && a.re[0] > 0.0 {
+        // 2^A = expm(log(2) A)
+        let scaled = elementwise(".*", p, &Matrix::scalar(a.re[0].ln()))?;
+        return Ok(from_stem(&stem_matrix(&scaled)?.expm().map_err(|e| e.to_string())?));
+    }
     if !p.is_scalar() || a.rows != a.cols {
         return Err("matrix power needs a square matrix and a scalar exponent; use .^ for element-wise".into());
     }

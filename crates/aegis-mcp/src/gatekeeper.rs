@@ -400,7 +400,7 @@ impl Gatekeeper {
     }
 
     pub fn query_sql(&mut self, tok: &CapabilityToken, text: &str) -> (Json, bool) {
-        let opts = SqlOptions { mask_encrypted: true, forbid_encrypted_predicates: true, allowed_sheets: tok.allowed_sheets.clone(), ..Default::default() };
+        let opts = SqlOptions { allowed_sheets: tok.allowed_sheets.clone(), ..aegis_db::sql_options() };
         match sql::execute(&self.wb, text, &opts) {
             Ok(r) => {
                 self.log(tok, "query_sql", "main", &format!("Executed SQL ({} rows)", r.rows.len()), true, "");
@@ -1225,7 +1225,9 @@ impl Gatekeeper {
         (out, false, true)
     }
 
-    /// Guarded Excel import (`replace` swaps the whole workbook).
+    /// Guarded Excel import. Sheets are added under names of their own and never replace one that
+    /// is there; `replace` swaps the whole workbook, which only the automatic mode may do and
+    /// never while a column is encrypted.
     pub fn import_xlsx(&mut self, tok: &CapabilityToken, path: &str, replace: bool) -> (Json, bool, bool) {
         let fail = |gk: &mut Gatekeeper, e: &str| {
             gk.log(tok, "import_xlsx", "main", e, false, "");
@@ -1238,13 +1240,27 @@ impl Gatekeeper {
         if !tok.allowed_sheets.is_empty() {
             return fail(self, "Sheet-scoped capability tokens cannot import external workbooks");
         }
+        if replace {
+            if !self.auto_apply || tok.require_staging {
+                return fail(
+                    self,
+                    "Replacing the workbook needs the person's approval. Import without replace_workbook: the sheets are added beside the existing ones",
+                );
+            }
+            if self.wb.sheets().iter().any(|sh| sh.columns.iter().any(|c| c.encrypted)) {
+                return fail(
+                    self,
+                    "The workbook has encrypted columns and cannot be replaced. Import without replace_workbook: the sheets are added beside the existing ones",
+                );
+            }
+        }
         let low = path.to_ascii_lowercase();
         if !(low.ends_with(".xlsx") || low.ends_with(".xlsm")) {
             return fail(self, "Only .xlsx and .xlsm files are permitted by import_xlsx");
         }
         let loaded = aegis_security::fs::read_limited(std::path::Path::new(path), 1 << 30)
             .and_then(|bytes| aegis_io::xlsx::import(&bytes, &aegis_io::xlsx::ImportOptions::default()));
-        let (imported, rep) = match loaded {
+        let (mut imported, mut rep) = match loaded {
             Ok(x) => x,
             Err(e) => return fail(self, &format!("Import failed: {e}")),
         };
@@ -1255,8 +1271,36 @@ impl Gatekeeper {
             self.wb.history = history;
             self.wb.wasm = wasm;
         } else {
+            // renamed inside the imported workbook first, so that its formulas follow
+            for i in 0..imported.sheets().len() {
+                let old = imported.sheets()[i].name.clone();
+                if self.wb.sheet_index(&old).is_none() {
+                    continue;
+                }
+                let base: String = old.chars().take(25).collect();
+                let new = (2..).map(|n| format!("{base} ({n})")).find(|n| self.wb.sheet_index(n).is_none() && imported.sheet_index(n).is_none());
+                let new = new.unwrap_or_default();
+                if let Err(e) = imported.rename_sheet(&old, &new) {
+                    return fail(self, &format!("Import failed: {e}"));
+                }
+                rep.warnings.push(format!("a sheet named '{old}' exists; the imported one was added as '{new}'"));
+            }
+            rep.sheets = imported.sheets().iter().map(|sh| sh.name.clone()).collect();
+            let names: Vec<_> = imported.names().cloned().collect();
+            for n in names {
+                let here = self.wb.names().find(|m| m.name.eq_ignore_ascii_case(&n.name)).map(|m| m.formula.clone());
+                match here {
+                    Some(f) if f == n.formula => {}
+                    Some(_) => rep.warnings.push(format!("the name '{}' already means something else here and was not imported", n.name)),
+                    None => {
+                        if let Err(e) = self.wb.load_name(&n.name, &n.formula, &n.comment) {
+                            rep.warnings.push(format!("the name '{}' was not imported: {e}", n.name));
+                        }
+                    }
+                }
+            }
             for sh in imported.into_sheets() {
-                self.wb.adopt_sheet(sh, true);
+                self.wb.adopt_sheet(sh, false);
             }
         }
         self.wb.recalc();

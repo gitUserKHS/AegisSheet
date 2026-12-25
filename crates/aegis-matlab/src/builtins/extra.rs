@@ -785,15 +785,27 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
             let normal = name == "normrnd";
             super::generate(&args[2..], |_, _| if normal { a + b * it.rng.normal() } else { a + (b - a) * it.rng.uniform() })
         })(),
-        "bsxfun" => it.apply(arg(args, 0).ok()?, args[1..].to_vec()).map(|v| vec![v]),
+        "bsxfun" => arg(args, 2).and_then(|_| it.apply(&args[0], args[1..].to_vec())).map(|v| vec![v]),
         "fillmissing" => (|| {
             let m = matrix(args, 0)?;
             let method = text_arg(args, 1)?;
             let constant = if method == "constant" { scalar(args, 2)? } else { 0.0 };
+            let dim = super::data::dimension(m, args, if method == "constant" { 3 } else { 2 })?;
             let mut out = m.re.clone();
-            let column = if m.rows == 1 { m.cols } else { m.rows };
-            out.chunks_mut(column.max(1)).try_for_each(|c| fill(c, &method, constant))?;
-            one(like(m, out))
+            for s in super::data::slices(m, dim).2 {
+                let mut v: Vec<f64> = s.iter().map(|&i| m.re[i]).collect();
+                fill(&mut v, &method, constant)?;
+                s.iter().zip(v).for_each(|(&i, x)| out[i] = x);
+            }
+            one(Matrix { class: m.class, ..like(m, out) })
+        })(),
+        "ismissing" if args.len() > 1 => (|| {
+            // the codes that stand for a missing value
+            let (v, codes) = (arg(args, 0)?, super::data::keys_of(&args[1])?);
+            let keys = super::data::keys_of(v)?;
+            // characters are one text here
+            let (r, c) = if v.is_char() { (1, 1) } else { v.dims() };
+            one(Matrix::new(r, c, keys.iter().map(|k| f64::from(u8::from(codes.contains(k)))).collect()).into_logical())
         })(),
         "ismissing" => arg(args, 0).and_then(|v| match v {
             MValue::Num(m) if m.class != Class::Char => one(like(m, m.re.iter().map(|x| f64::from(u8::from(x.is_nan()))).collect()).into_logical()),
@@ -813,7 +825,13 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
                 _ => false,
             };
             let list = |pos: Vec<usize>| Index::List { rows: 1, cols: pos.len(), pos, mask: false };
-            let idx = if rows == 1 {
+            let by_column = match args.get(1).filter(|d| !d.is_empty()) {
+                Some(d) if rows > 1 => d.to_count()? == 2,
+                _ => rows == 1,
+            };
+            let idx = if by_column && rows > 1 {
+                [Index::All, list((0..cols).filter(|&c| !(0..rows).any(|r| missing(r, c))).collect())]
+            } else if by_column {
                 [Index::All, list((0..cols).filter(|&c| !missing(0, c)).collect())]
             } else {
                 [list((0..rows).filter(|&r| !(0..cols).any(|c| missing(r, c))).collect()), Index::All]

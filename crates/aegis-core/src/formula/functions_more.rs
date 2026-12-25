@@ -3,7 +3,7 @@
 //! and finance. `functions::call` falls through to this module.
 
 use super::eval::{lift_values, to_date, to_number, Evaluator, Rect, R};
-use super::functions::{self, combinations, text_number};
+use super::functions::{self, combinations, freedom, text_number};
 use super::math as special;
 use super::parser::{parse_formula, Expr};
 use crate::date::{days_in_month, is_leap, IsoDate};
@@ -25,7 +25,7 @@ pub const SPECS: &[(&str, usize, usize)] = &[
     ("ISFORMULA", 1, 1),
     ("FORMULATEXT", 1, 1),
     ("SHEET", 0, 1),
-    ("SHEETS", 0, 0),
+    ("SHEETS", 0, 1),
     ("HYPERLINK", 1, 2),
     // LAMBDA helpers and arrays
     ("MAP", 2, 254),
@@ -187,9 +187,10 @@ pub(super) fn need(ok: bool) -> Result<(), ErrorCode> {
     }
 }
 
-/// The number at `i`, or `default` when the argument is left out.
+/// The number at `i`, or `default` when there is no such argument. As in Excel, one left empty
+/// after a comma or pointing to a blank cell is 0.
 pub(super) fn opt(v: &[Value], i: usize, default: f64) -> Num {
-    v.get(i).filter(|x| !x.is_empty()).map_or(Ok(default), to_number)
+    v.get(i).map_or(Ok(default), to_number)
 }
 
 pub(super) fn at(v: &[Value], i: usize) -> Num {
@@ -197,7 +198,7 @@ pub(super) fn at(v: &[Value], i: usize) -> Num {
 }
 
 pub(super) fn flag(v: &[Value], i: usize, default: bool) -> Result<bool, ErrorCode> {
-    v.get(i).filter(|x| !x.is_empty()).map_or(Ok(default), Value::truthy)
+    v.get(i).map_or(Ok(default), Value::truthy)
 }
 
 pub(super) fn text(v: &Value) -> Result<String, ErrorCode> {
@@ -205,6 +206,33 @@ pub(super) fn text(v: &Value) -> Result<String, ErrorCode> {
         Value::Error(e) => Err(*e),
         v => Ok(v.text_value()),
     }
+}
+
+/// Fewest arguments of a function here or among the bond functions; 0 for others.
+pub(super) fn fewest(name: &str) -> usize {
+    match name {
+        // a second limit is required once there is a comma for it
+        "ERF" => 2,
+        _ => SPECS.iter().chain(super::functions_finance::SPECS).find(|s| s.0 == name).map_or(0, |s| s.1),
+    }
+}
+
+/// Without the arguments left empty at the end, for the functions that take their defaults then.
+pub(super) fn trimmed(a: &[Expr], fewest: usize) -> &[Expr] {
+    let mut n = a.len();
+    while n > fewest && matches!(a[n - 1], Expr::Missing) {
+        n -= 1;
+    }
+    &a[..n]
+}
+
+/// The arguments with `default` in place of argument `i` when it was left empty.
+pub(super) fn filled(a: &[Expr], i: usize, default: i64) -> Vec<Expr> {
+    let mut a = a.to_vec();
+    if let Some(e) = a.get_mut(i).filter(|e| matches!(e, Expr::Missing)) {
+        *e = Expr::Lit(Value::int(default));
+    }
+    a
 }
 
 /// Numeric functions of scalar arguments, applied element by element to arrays.
@@ -215,9 +243,9 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
             need(x >= 0.0)?;
             Ok((x * std::f64::consts::PI).sqrt())
         },
-        "SEC" => |v| Ok(1.0 / at(v, 0)?.cos()),
-        "CSC" => |v| nonzero(at(v, 0)?).map(|x| 1.0 / x.sin()),
-        "COT" => |v| nonzero(at(v, 0)?).map(|x| 1.0 / x.tan()),
+        "SEC" => |v| Ok(1.0 / angle(v)?.cos()),
+        "CSC" => |v| nonzero(angle(v)?).map(|x| 1.0 / x.sin()),
+        "COT" => |v| nonzero(angle(v)?).map(|x| 1.0 / x.tan()),
         "ACOT" => |v| Ok(std::f64::consts::FRAC_PI_2 - at(v, 0)?.atan()),
         "SECH" => |v| Ok(1.0 / at(v, 0)?.cosh()),
         "CSCH" => |v| nonzero(at(v, 0)?).map(|x| 1.0 / x.sinh()),
@@ -248,13 +276,13 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
             Ok(r)
         },
         "COMBINA" => |v| {
-            let (n, k) = (at(v, 0)?.trunc(), at(v, 1)?.trunc());
-            need(n >= 0.0 && k >= 0.0 && (n > 0.0 || k == 0.0))?;
+            let (n, k) = (at(v, 0)?.floor(), at(v, 1)?.floor());
+            need(n >= 0.0 && k >= 0.0 && n + k <= 2_147_483_648.0 && (n > 0.0 || k == 0.0))?;
             Ok(if k == 0.0 { 1.0 } else { combinations(n + k - 1.0, k) })
         },
         "PERMUTATIONA" => |v| {
-            let (n, k) = (at(v, 0)?.trunc(), at(v, 1)?.trunc());
-            need(n >= 0.0 && k >= 0.0)?;
+            let (n, k) = (at(v, 0)?.floor(), at(v, 1)?.floor());
+            need(n >= 0.0 && k >= 0.0 && n <= 2_147_483_647.0)?;
             Ok(n.powf(k))
         },
         "BITAND" => |v| bits(v, |a, b| a & b),
@@ -272,22 +300,22 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         "GAUSS" => |v| Ok(special::norm_cdf(at(v, 0)?) - 0.5),
         "PHI" => |v| Ok(special::norm_pdf(at(v, 0)?)),
         "T.DIST.RT" => |v| {
-            let (t, df) = (at(v, 0)?, at(v, 1)?);
+            let (t, df) = (at(v, 0)?, freedom(&v[1])?);
             need(df >= 1.0)?;
             Ok(special::t_cdf(-t, df))
         },
         "TDIST" => |v| {
-            let (t, df, tails) = (at(v, 0)?, at(v, 1)?, at(v, 2)?.trunc());
+            let (t, df, tails) = (at(v, 0)?, freedom(&v[1])?, at(v, 2)?.trunc());
             need(t >= 0.0 && df >= 1.0 && (tails == 1.0 || tails == 2.0))?;
             Ok(tails * special::t_cdf(-t, df))
         },
         "TINV" => |v| {
-            let (p, df) = (at(v, 0)?, at(v, 1)?);
-            need(p > 0.0 && p <= 1.0 && df >= 1.0)?;
+            let (p, df) = (at(v, 0)?, freedom(&v[1])?);
+            need(p > 0.0 && p < 2.0 && df >= 1.0)?;
             Ok(-special::t_inv(p / 2.0, df))
         },
         "CHISQ.DIST.RT" | "CHIDIST" => |v| {
-            let (x, k) = (at(v, 0)?, at(v, 1)?);
+            let (x, k) = (at(v, 0)?, freedom(&v[1])?);
             need(x >= 0.0 && k >= 1.0)?;
             Ok(special::gamma_q(k / 2.0, x / 2.0))
         },
@@ -337,7 +365,7 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         },
         "BETA.INV" => |v| {
             let (p, a, b, lo, hi) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, opt(v, 3, 0.0)?, opt(v, 4, 1.0)?);
-            need(p > 0.0 && p <= 1.0 && a > 0.0 && b > 0.0 && hi > lo)?;
+            need(p > 0.0 && p < 1.0 && a > 0.0 && b > 0.0 && hi > lo)?;
             Ok(lo + (hi - lo) * bisect(|x| special::beta_inc(a, b, x), p, 0.0, 1.0))
         },
         "LOGNORM.DIST" => |v| {
@@ -359,18 +387,22 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         },
         "HYPGEOM.DIST" => |v| {
             let (k, n, m, pop) = (at(v, 0)?.trunc(), at(v, 1)?.trunc(), at(v, 2)?.trunc(), at(v, 3)?.trunc());
-            need(k >= 0.0 && n > 0.0 && m >= 0.0 && n <= pop && m <= pop && pop <= 1e9 && k <= n.min(m) && k >= n + m - pop)?;
+            need(k >= 0.0 && n >= 0.0 && m >= 0.0 && n <= pop && m <= pop && pop <= 1e9)?;
+            if v[4].truthy()? && k >= n.min(m) {
+                return Ok(1.0);
+            }
+            need(n > 0.0 && k <= n.min(m) && k >= n + m - pop)?;
             let pmf = |i: f64| (ln_comb(m, i) + ln_comb(pop - m, n - i) - ln_comb(pop, n)).exp();
             Ok(if v[4].truthy()? { ((n + m - pop).max(0.0) as i64..=k as i64).map(|i| pmf(i as f64)).sum::<f64>().min(1.0) } else { pmf(k) })
         },
         "NEGBINOM.DIST" => |v| {
-            let (f, s, p) = (at(v, 0)?.trunc(), at(v, 1)?.trunc(), at(v, 2)?);
+            let (f, s, p) = (at(v, 0)?.floor(), at(v, 1)?.floor(), at(v, 2)?);
             need(f >= 0.0 && s >= 1.0 && p > 0.0 && p < 1.0)?;
             Ok(if v[3].truthy()? { special::beta_inc(s, f + 1.0, p) } else { (ln_comb(f + s - 1.0, f) + s * p.ln() + f * (1.0 - p).ln()).exp() })
         },
         "BINOM.INV" => |v| {
             let (n, p, alpha) = (at(v, 0)?.trunc(), at(v, 1)?, at(v, 2)?);
-            need((0.0..=1e7).contains(&n) && (0.0..=1.0).contains(&p) && alpha > 0.0 && alpha < 1.0)?;
+            need((0.0..=1e7).contains(&n) && p > 0.0 && p < 1.0 && alpha > 0.0 && alpha < 1.0)?;
             let mut sum = 0.0;
             for k in 0..=n as u64 {
                 let k = k as f64;
@@ -401,25 +433,25 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         },
         "SYD" => |v| {
             let (cost, salvage, life, per) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, at(v, 3)?);
-            need(life > 0.0 && per >= 1.0 && per <= life)?;
+            need(salvage >= 0.0 && life > 0.0 && per > 0.0 && per <= life)?;
             Ok((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0)))
         },
         "DB" => |v| {
-            let (cost, salvage, life, per, month) = (at(v, 0)?, at(v, 1)?, at(v, 2)?.trunc(), at(v, 3)?.trunc(), opt(v, 4, 12.0)?.trunc());
-            need(cost >= 0.0 && salvage >= 0.0 && (1.0..=1e5).contains(&life) && per >= 1.0 && (1.0..=12.0).contains(&month))?;
+            let (cost, salvage, life, per, month) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, at(v, 3)?, opt(v, 4, 12.0)?.trunc());
+            need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && life <= 1e5 && per > 0.0 && (1.0..=12.0).contains(&month))?;
             need(per <= life + f64::from(month < 12.0))?;
             if cost == 0.0 {
                 return Ok(0.0);
             }
             let rate = ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
             let mut total = cost * rate * month / 12.0;
-            if per == 1.0 {
+            if per <= 1.0 {
                 return Ok(total);
             }
             let mut dep = 0.0;
             for k in 2..=per as u64 {
                 dep = (cost - total) * rate;
-                if k as f64 == life + 1.0 {
+                if k as f64 > life {
                     dep = dep * (12.0 - month) / 12.0;
                 }
                 total += dep;
@@ -428,15 +460,10 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         },
         "DDB" => |v| {
             let (cost, salvage, life, per, factor) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, at(v, 3)?, opt(v, 4, 2.0)?);
-            need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && per >= 1.0 && per <= life && per <= 1e6 && factor > 0.0)?;
-            let rate = (factor / life).min(1.0);
-            let mut book = cost;
-            let mut dep = 0.0;
-            for _ in 0..per as u64 {
-                dep = (book * rate).min((book - salvage).max(0.0));
-                book -= dep;
-            }
-            Ok(dep)
+            need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && per > 0.0 && per <= life && factor > 0.0)?;
+            let (rate, per) = ((factor / life).min(1.0), per.max(1.0));
+            let old = if rate < 1.0 { cost * (1.0 - rate).powf(per - 1.0) } else { cost * f64::from(per == 1.0) };
+            Ok((old - (old * (1.0 - rate)).max(salvage)).max(0.0))
         },
         "EFFECT" => |v| {
             let (r, n) = (at(v, 0)?, at(v, 1)?.trunc());
@@ -466,6 +493,13 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
         },
         _ => return None,
     })
+}
+
+/// An angle small enough to have digits within a turn (Excel's limit of 2^27).
+fn angle(v: &[Value]) -> Num {
+    let x = at(v, 0)?;
+    need(x.abs() < 134_217_728.0)?;
+    Ok(x)
 }
 
 fn nonzero(x: f64) -> Num {
@@ -596,17 +630,15 @@ fn f_inv(p: f64, a: f64, b: f64, upper: bool) -> Num {
     Ok(if upper { invert_tail(|x| f_sf(x, a, b), p, 1.0) } else { invert(|x| f_cdf(x, a, b), p, 1.0) })
 }
 
+/// Interest or principal paid from one period to another. Excel rounds a broken start up.
 fn cumulative(v: &[Value], interest: bool) -> Num {
-    let (r, n, pv, s, e, ty) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, at(v, 3)?.trunc(), at(v, 4)?.trunc(), at(v, 5)?);
-    need(r > 0.0 && n > 0.0 && n <= 1e6 && pv > 0.0 && s >= 1.0 && e >= s && e <= n && (ty == 0.0 || ty == 1.0))?;
+    let (r, n, pv, s, e, ty) = (at(v, 0)?, at(v, 1)?, at(v, 2)?, at(v, 3)?.ceil(), at(v, 4)?.trunc(), at(v, 5)?);
+    need(r > 0.0 && n > 0.0 && pv > 0.0 && s >= 1.0 && e >= s && e <= n && e - s <= 1e6 && (ty == 0.0 || ty == 1.0))?;
     let p = functions::pmt(r, n, pv, 0.0, ty);
     let mut sum = 0.0;
     for k in s as u64..=e as u64 {
-        let mut ip = functions::fv(r, k as f64 - 1.0, p, pv, ty) * r;
-        if ty == 1.0 {
-            ip = if k == 1 { 0.0 } else { ip / (1.0 + r) };
-        }
-        sum += if interest { ip } else { p - ip };
+        let paid = functions::principal(r, k as f64, n, pv, 0.0, ty);
+        sum += if interest { p - paid } else { paid };
     }
     Ok(sum)
 }
@@ -616,6 +648,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
     if a.len() < min || a.len() > max {
         return Some(Value::err(ErrorCode::Value));
     }
+    let a = if name.starts_with("BETA.") { trimmed(a, min) } else { a };
     if let Some(f) = scalar_fn(name) {
         return Some(ev.lift(a, &|v| {
             if let Some(e) = v.iter().find_map(Value::error) {
@@ -658,8 +691,23 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             };
             ev.host.sheet_number(&sheet).map(|n| Value::int(n as i64 + 1)).ok_or(ErrorCode::NA)
         })(),
-        "SHEETS" => Ok(Value::int(ev.host.sheet_count() as i64)),
-        "HYPERLINK" => Ok(ev.scalar(a.last().unwrap_or(&a[0]))),
+        "SHEETS" => match a.first() {
+            None => Ok(Value::int(ev.host.sheet_count() as i64)),
+            Some(e) => match ev.areas(e) {
+                Some(list) => list.and_then(|l| {
+                    let mut names = std::collections::HashSet::new();
+                    for e in &l {
+                        names.insert(ev.as_ref(e).ok_or(ErrorCode::Value)??.sheet);
+                    }
+                    Ok(Value::int(names.len() as i64))
+                }),
+                None => ev.as_ref(e).unwrap_or(Err(ErrorCode::Value)).map(|_| Value::int(1)),
+            },
+        },
+        "HYPERLINK" => match ev.scalar(&a[0]) {
+            Value::Error(e) => Err(e),
+            address => Ok(a.get(1).map_or(address, |e| ev.scalar(e))),
+        },
         "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => lambda_helper(ev, name, a),
         "TEXTSPLIT" => text_split(ev, a),
         "WRAPROWS" | "WRAPCOLS" => wrap(ev, a, name == "WRAPROWS"),
@@ -668,7 +716,8 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "MODE.MULT" => mode_mult(ev, a),
         "WEEKNUM" | "ISOWEEKNUM" | "YEARFRAC" | "DAYS360" => return Some(ev.lift(a, &|v| dates(name, v))),
         "NETWORKDAYS.INTL" | "WORKDAY.INTL" => workdays(ev, a, name.starts_with('N')),
-        "CLEAN" | "FIXED" | "DOLLAR" | "NUMBERVALUE" | "LENB" | "ROMAN" | "ARABIC" => return Some(ev.lift(a, &|v| texts(name, v))),
+        "FIXED" => return Some(ev.lift(&filled(a, 1, 2), &|v| texts(name, v))),
+        "CLEAN" | "DOLLAR" | "NUMBERVALUE" | "LENB" | "ROMAN" | "ARABIC" => return Some(ev.lift(a, &|v| texts(name, v))),
         "BASE" | "DECIMAL" => return Some(ev.lift(a, &|v| base(name, v))),
         n if n.contains("2BIN") || n.contains("2OCT") || n.contains("2DEC") || n.contains("2HEX") => return Some(ev.lift(a, &|v| convert_base(name, v))),
         "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" | "PEARSON" | "COVAR" | "STEYX" => paired(ev, a, name),
@@ -677,11 +726,13 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             let c = ev.array(&a[3])?;
             let mut s = 0.0;
             for (i, v) in c.data.iter().enumerate() {
-                s += to_number(v)? * x.powf(n + i as f64 * m);
+                let power = n + i as f64 * m;
+                need(x != 0.0 || power != 0.0)?;
+                s += to_number(v)? * x.powf(power);
             }
             num(s)
         })(),
-        "MULTINOMIAL" => ev.numbers(a).and_then(|x| {
+        "MULTINOMIAL" => functions::strict_numbers(ev, a).and_then(|x| {
             need(x.iter().all(|v| *v >= 0.0))?;
             let mut total = 0.0;
             let mut r = 1.0;
@@ -694,7 +745,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "RANK.AVG" => (|| {
             let v = ev.number(&a[0])?;
             let x = ev.numbers(&a[1..2])?;
-            let asc = ev.bool_or(a, 2, false)?;
+            let asc = ev.classic_bool(a, 2, false)?;
             let same = x.iter().filter(|w| **w == v).count();
             if same == 0 {
                 return Err(ErrorCode::NA);
@@ -809,7 +860,7 @@ pub(super) fn computed_ref(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option
         })()),
         "INDIRECT" if (1..=2).contains(&a.len()) => Some((|| {
             let t = ev.text(&a[0])?;
-            let r = if ev.bool_or(a, 1, true)? {
+            let r = if ev.classic_bool(a, 1, true)? {
                 match parse_formula(t.trim()) {
                     Ok(e @ (Expr::Ref(_) | Expr::Name(_) | Expr::Struct(_) | Expr::Spill(_))) => {
                         ev.as_ref(&e).ok_or(ErrorCode::Ref)?.map_err(|_| ErrorCode::Ref)?
@@ -860,12 +911,14 @@ pub(super) fn computed_ref(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option
 }
 
 fn address(v: &[Value]) -> R {
-    let (r, c, kind) = (at(v, 0)?.trunc(), at(v, 1)?.trunc(), opt(v, 2, 1.0)?.trunc());
+    // here an argument left empty does take its default: `ADDRESS(1,3,,,"시트")`
+    let given = |i: usize| v.get(i).filter(|x| !x.is_empty());
+    let (r, c, kind) = (at(v, 0)?.trunc(), at(v, 1)?.trunc(), given(2).map_or(Ok(1.0), to_number)?.trunc());
     if r < 1.0 || r > 1e12 || !(1.0..=16_384.0).contains(&c) || !(1.0..=4.0).contains(&kind) {
         return Err(ErrorCode::Value);
     }
     let (row_abs, col_abs) = (kind == 1.0 || kind == 2.0, kind == 1.0 || kind == 3.0);
-    let body = if flag(v, 3, true)? {
+    let body = if given(3).map_or(Ok(true), Value::truthy)? {
         format!("{}{}{}{r}", if col_abs { "$" } else { "" }, col_name(c as u32 - 1), if row_abs { "$" } else { "" })
     } else {
         let part = |l: &str, n: f64, abs: bool| if abs { format!("{l}{n}") } else { format!("{l}[{n}]") };
@@ -1112,6 +1165,7 @@ fn frequency(ev: &mut Evaluator, a: &[Expr]) -> R {
 }
 
 fn mode_mult(ev: &mut Evaluator, a: &[Expr]) -> R {
+    functions::only_numbers(ev, a)?;
     let x = ev.numbers(a)?;
     let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for v in &x {
@@ -1160,24 +1214,10 @@ pub(super) fn days360(s: IsoDate, e: IsoDate, european: bool) -> i64 {
 
 pub(super) fn year_frac(s: IsoDate, e: IsoDate, basis: i64) -> Num {
     let (s, e) = if s <= e { (s, e) } else { (e, s) };
-    let days = (e.to_days() - s.to_days()) as f64;
+    let days = s.days_until(&e) as f64;
     let (y1, y2) = (i64::from(s.year), i64::from(e.year));
     Ok(match basis {
-        0 => {
-            let feb_end = |d: &IsoDate| d.month == 2 && d.day == days_in_month(i64::from(d.year), 2);
-            let (mut d1, mut d2) = (i64::from(s.day), i64::from(e.day));
-            if feb_end(&s) {
-                if feb_end(&e) {
-                    d2 = 30;
-                }
-                d1 = 30;
-            }
-            d1 = d1.min(30);
-            if d2 == 31 && d1 == 30 {
-                d2 = 30;
-            }
-            ((y2 - y1) * 360 + (i64::from(e.month) - i64::from(s.month)) * 30 + d2 - d1) as f64 / 360.0
-        }
+        0 => super::functions_finance::accrued_360(&s, &e) / 360.0,
         1 => {
             let within = y1 == y2 || (y2 == y1 + 1 && (s.month, s.day) >= (e.month, e.day));
             let year = if y1 == y2 {
@@ -1206,18 +1246,19 @@ pub(super) fn year_frac(s: IsoDate, e: IsoDate, basis: i64) -> Num {
     })
 }
 
+/// Weeks as Excel counts them, whose serial numbers before March 1900 are a day off the calendar.
 fn iso_week(d: IsoDate) -> i64 {
-    let days = d.to_days();
+    let days = d.serial();
     // the week belongs to the year of its Thursday
-    let thursday = IsoDate::from_days(days + 4 - i64::from(d.iso_weekday()));
-    (thursday.to_days() - IsoDate::ymd(thursday.year, 1, 1).to_days()) / 7 + 1
+    let thursday = days + 4 - functions::weekday_of(days) as i64;
+    match IsoDate::from_serial(thursday) {
+        Some(t) if thursday > 0 => (thursday - IsoDate::ymd(t.year, 1, 1).serial()) / 7 + 1,
+        _ => 52,
+    }
 }
 
 fn dates(name: &str, v: &[Value]) -> R {
-    let d = |i: usize| match &v[i] {
-        Value::Text(t) => super::functions::read_date(t).ok_or(ErrorCode::Value),
-        x => to_date(x),
-    };
+    let d = |i: usize| to_date(&v[i]);
     match name {
         "ISOWEEKNUM" => Ok(Value::int(iso_week(d(0)?))),
         "WEEKNUM" => {
@@ -1230,11 +1271,11 @@ fn dates(name: &str, v: &[Value]) -> R {
                 21 => return Ok(Value::int(iso_week(day))),
                 _ => return Err(ErrorCode::Num),
             };
-            let jan1 = IsoDate::ymd(day.year, 1, 1);
-            let lead = (i64::from(jan1.iso_weekday()) - start).rem_euclid(7);
-            Ok(Value::int((day.to_days() - jan1.to_days() + lead) / 7 + 1))
+            let jan1 = IsoDate::ymd(day.year, 1, 1).serial();
+            let lead = (functions::weekday_of(jan1) as i64 - start).rem_euclid(7);
+            Ok(Value::int((day.serial() - jan1 + lead) / 7 + 1))
         }
-        "YEARFRAC" => num(year_frac(d(0)?, d(1)?, opt(v, 2, 0.0)?.trunc() as i64)?),
+        "YEARFRAC" => num(year_frac(d(0)?, d(1)?, opt(v, 2, 0.0)?.floor() as i64)?),
         _ => Ok(Value::int(days360(d(0)?, d(1)?, flag(v, 2, false)?))),
     }
 }
@@ -1270,20 +1311,22 @@ fn weekend(ev: &mut Evaluator, a: &[Expr], i: usize) -> Result<[bool; 7], ErrorC
 }
 
 fn workdays(ev: &mut Evaluator, a: &[Expr], count: bool) -> R {
-    let start = to_date(&ev.scalar(&a[0]))?.to_days();
+    let first = to_date(&ev.scalar(&a[0]))?;
+    let start = first.serial();
     let off = weekend(ev, a, 2)?;
     let hol: std::collections::HashSet<i64> = functions::holidays(ev, a, 3)?.into_iter().collect();
-    let free = |d: i64| off[usize::from(IsoDate::from_days(d).iso_weekday()) - 1] || hol.contains(&d);
+    let free = |d: i64| off[functions::weekday_of(d) - 1] || hol.contains(&d);
     if count {
-        let end = to_date(&ev.scalar(&a[1]))?.to_days();
+        let end = to_date(&ev.scalar(&a[1]))?.serial();
         let (lo, hi, sign) = if start <= end { (start, end, 1) } else { (end, start, -1) };
         return Ok(Value::int(sign * (lo..=hi).filter(|d| !free(*d)).count() as i64));
     }
-    let n = ev.int_arg(&a[1])?;
+    let n = ev.number(&a[1])?.floor();
     if off.iter().all(|x| *x) {
         return Err(ErrorCode::Value);
     }
-    need(n.abs() <= 400_000)?;
+    need(n.abs() <= 400_000.0)?;
+    let n = n as i64;
     let mut d = start;
     let mut left = n.abs();
     while left > 0 {
@@ -1292,9 +1335,7 @@ fn workdays(ev: &mut Evaluator, a: &[Expr], count: bool) -> R {
             left -= 1;
         }
     }
-    let out = IsoDate::from_days(d);
-    need((1..=9999).contains(&out.year))?;
-    Ok(Value::Date(out))
+    functions::serial_day(d, &first)
 }
 
 // ---- text --------------------------------------------------------------------------------------
@@ -1306,48 +1347,68 @@ fn texts(name: &str, v: &[Value]) -> R {
         "LENB" => Ok(Value::int(text(&v[0])?.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum())),
         "FIXED" | "DOLLAR" => {
             let x = match &v[0] {
-                Value::Text(t) => text_number(t).ok_or(ErrorCode::Value)?,
+                Value::Text(t) => match text_number(t) {
+                    Some(n) => n,
+                    None => Value::num(to_number(&v[0])?),
+                },
+                Value::Empty => Value::int(0),
                 x => {
                     to_number(x)?;
                     x.clone()
                 }
             };
-            let digits = opt(v, 1, 2.0)?.trunc();
+            // the won has no smaller coin
+            let digits = opt(v, 1, if name == "FIXED" { 2.0 } else { 0.0 })?.trunc();
             need(digits.abs() <= 127.0)?;
             let digits = digits as i32;
             let x = functions::round_fn(&x, digits, "ROUND")?;
             let places = "0".repeat(digits.max(0) as usize);
             let int = if name == "FIXED" && flag(v, 2, false)? { "0" } else { "#,##0" };
             let body = if places.is_empty() { int.to_string() } else { format!("{int}.{places}") };
-            Ok(Value::text(functions::format_pattern(&x, &if name == "DOLLAR" { format!("${body};(${body})") } else { body })))
+            Ok(Value::text(functions::format_pattern(&x, &if name == "DOLLAR" { format!("₩{body};-₩{body}") } else { body })))
         }
         "NUMBERVALUE" => {
             let sep = |i: usize, d: char| -> Result<char, ErrorCode> { v.get(i).map_or(Ok(d), |s| text(s)?.chars().next().ok_or(ErrorCode::Value)) };
-            let (dec, group) = (sep(1, '.')?, sep(2, ',')?);
-            let t: String = text(&v[0])?.chars().filter(|c| !c.is_whitespace()).collect();
+            let dec = sep(1, '.')?;
+            // `NUMBERVALUE("1.234,5",",")`: the other mark then separates the groups
+            let group = sep(2, if dec == ',' { '.' } else { ',' })?;
+            let whole = match &v[0] {
+                Value::Date(d) => return Ok(Value::num(d.to_excel_serial())),
+                x => text(x)?,
+            };
+            let mut t: String = whole.chars().filter(|c| !c.is_whitespace()).collect();
             if t.is_empty() {
                 return Ok(Value::int(0));
+            }
+            // each percent sign divides by a hundred
+            let mut percent = 0;
+            while t.ends_with('%') {
+                t.pop();
+                percent += 1;
             }
             let (ip, fp) = t.split_once(dec).unwrap_or((&t, ""));
             if fp.contains(group) {
                 return Err(ErrorCode::Value);
             }
             let plain = format!("{}{}{fp}", ip.replace(group, ""), if t.contains(dec) { "." } else { "" });
-            text_number(&plain).ok_or(ErrorCode::Value)
+            match text_number(&plain) {
+                Some(n) if percent == 0 => Ok(n),
+                Some(n) => num(to_number(&n)? / 100f64.powi(percent)),
+                None => num(to_number(&Value::text(whole))?),
+            }
         }
         "ROMAN" => {
-            let mut n = to_number(&v[0])?.trunc();
-            if !(0.0..=3999.0).contains(&n) {
+            let n = to_number(&v[0])?.trunc();
+            // 0 classic to 4 simplified; TRUE and FALSE stand for the two ends
+            let form = match v.get(1) {
+                None => 0.0,
+                Some(Value::Bool(b)) => f64::from(!b) * 4.0,
+                Some(x) => to_number(x)?.trunc(),
+            };
+            if !(0.0..=3999.0).contains(&n) || !(0.0..=4.0).contains(&form) {
                 return Err(ErrorCode::Value);
             }
-            let mut out = String::new();
-            for (k, s) in ROMAN {
-                while n >= f64::from(k) {
-                    out.push_str(s);
-                    n -= f64::from(k);
-                }
-            }
-            Ok(Value::text(out))
+            Ok(Value::text(roman(n as i32, form as usize)))
         }
         _ => {
             let t = text(&v[0])?.trim().to_ascii_uppercase();
@@ -1358,6 +1419,35 @@ fn texts(name: &str, v: &[Value]) -> R {
             Ok(Value::int(if neg { -sum } else { sum }))
         }
     }
+}
+
+/// Roman numerals; a higher form lets a smaller sign stand before a much larger one (499 = ID).
+fn roman(mut n: i32, form: usize) -> String {
+    const SIGNS: [(char, i32); 7] = [('M', 1000), ('D', 500), ('C', 100), ('L', 50), ('X', 10), ('V', 5), ('I', 1)];
+    let mut out = String::new();
+    for i in (0..SIGNS.len()).step_by(2) {
+        let mut at = i;
+        let digit = n / SIGNS[at].1;
+        if digit % 5 == 4 {
+            let big = if digit == 4 { at - 1 } else { at - 2 };
+            for _ in 0..form {
+                if at + 1 >= SIGNS.len() || SIGNS[big].1 - SIGNS[at + 1].1 > n {
+                    break;
+                }
+                at += 1;
+            }
+            out.push(SIGNS[at].0);
+            out.push(SIGNS[big].0);
+            n += SIGNS[at].1 - SIGNS[big].1;
+        } else {
+            if digit > 4 {
+                out.push(SIGNS[at - 1].0);
+            }
+            out.extend((0..digit % 5).map(|_| SIGNS[at].0));
+            n %= SIGNS[at].1;
+        }
+    }
+    out
 }
 
 const ROMAN: [(u16, &str); 13] =
@@ -1377,17 +1467,25 @@ fn digits_in(mut n: u64, radix: u64) -> String {
     out.iter().rev().collect()
 }
 
+/// The digits given to a conversion; a date stands for its serial number.
+fn code_text(v: &Value) -> Result<String, ErrorCode> {
+    match v {
+        Value::Date(d) => Ok(d.serial().to_string()),
+        v => text(v),
+    }
+}
+
 fn base(name: &str, v: &[Value]) -> R {
     let radix = at(v, 1)?.trunc();
     need((2.0..=36.0).contains(&radix))?;
     if name == "BASE" {
-        let n = at(v, 0)?.trunc();
-        let width = opt(v, 2, 0.0)?.trunc();
+        let n = at(v, 0)?.floor();
+        let width = opt(v, 2, 0.0)?.floor();
         need((0.0..9_007_199_254_740_992.0).contains(&n) && (0.0..=255.0).contains(&width))?;
         return Ok(Value::text(format!("{:0>w$}", digits_in(n as u64, radix as u64), w = width as usize)));
     }
     let mut r = 0.0;
-    for c in text(&v[0])?.trim().chars() {
+    for c in code_text(&v[0])?.chars() {
         r = r * radix + f64::from(c.to_digit(radix as u32).ok_or(ErrorCode::Num)?);
     }
     num(r)
@@ -1408,10 +1506,9 @@ fn convert_base(name: &str, v: &[Value]) -> R {
         need(x.abs() <= 549_755_813_888.0)?;
         x as i64
     } else {
-        let t = text(&v[0])?;
-        let t = t.trim();
+        let t = code_text(&v[0])?;
         need(t.len() <= 10)?;
-        let raw = if t.is_empty() { 0 } else { i64::from_str_radix(t, rf as u32).ok().filter(|n| *n >= 0).ok_or(ErrorCode::Num)? };
+        let raw = if t.is_empty() { 0 } else { i64::from_str_radix(&t, rf as u32).ok().filter(|n| *n >= 0).ok_or(ErrorCode::Num)? };
         let modulus = (rf as i64).pow(10);
         if raw >= modulus / 2 {
             raw - modulus
@@ -1429,7 +1526,7 @@ fn convert_base(name: &str, v: &[Value]) -> R {
     }
     let s = digits_in(n as u64, rt);
     let width = match v.get(1) {
-        None | Some(Value::Empty) => s.len() as f64,
+        None => s.len() as f64,
         Some(w) => to_number(w)?.trunc(),
     };
     need(width >= s.len() as f64 && width <= 10.0)?;

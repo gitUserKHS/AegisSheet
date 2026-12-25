@@ -6,7 +6,7 @@
 
 use super::eval::to_number;
 use crate::date::IsoDate;
-use crate::value::Value;
+use crate::value::{general_short, Value};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
@@ -33,6 +33,8 @@ struct Section {
     parts: Vec<Part>,
     cond: Option<(String, f64)>,
     korean: bool,
+    /// `[$-411]`: years of the Japanese eras
+    japanese: bool,
     /// `[DBNum1]` to `[DBNum4]`: digits in Chinese or Korean characters; 0 = plain digits
     words: u8,
     /// only a colour, a condition or `[DBNum1]`, which stands for General
@@ -145,9 +147,26 @@ impl Section {
     fn has_at(&self) -> bool {
         self.parts.contains(&Part::At)
     }
-    fn is_elapsed(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p, Part::Elapsed(..)))
+    /// Hours, minutes or seconds in all and nothing else of a date, which may be negative.
+    fn only_elapsed(&self) -> Option<char> {
+        let mut found = None;
+        for p in &self.parts {
+            match p {
+                Part::Elapsed(c, _) if found.is_none() => found = Some(*c),
+                Part::Lit(_) => {}
+                _ => return None,
+            }
+        }
+        found
     }
+}
+
+/// The name of the Japanese era of a day and the year in it.
+fn era(d: &IsoDate) -> (&'static str, char, i32) {
+    const ERAS: [(i32, u8, u8, &str, char); 5] =
+        [(2019, 5, 1, "令和", 'R'), (1989, 1, 8, "平成", 'H'), (1926, 12, 25, "昭和", 'S'), (1912, 7, 30, "大正", 'T'), (1868, 1, 1, "明治", 'M')];
+    let e = ERAS.iter().find(|e| (d.year, d.month, d.day.max(1)) >= (e.0, e.1, e.2)).unwrap_or(&ERAS[4]);
+    (e.3, e.4, d.year - e.0 + 1)
 }
 
 fn starts_with_ci(chars: &[char], word: &str) -> bool {
@@ -227,6 +246,7 @@ fn bracket(inner: &str, sec: &mut Section) {
         if locale.to_ascii_lowercase().ends_with("412") {
             sec.korean = true;
         }
+        sec.japanese |= locale.to_ascii_lowercase().ends_with("411");
     }
 }
 
@@ -291,10 +311,11 @@ fn parse_section(c: &[char]) -> Section {
                 sec.parts.push(Part::AmPm("오전/오후".into()));
                 n = 5;
             }
-            // the year of the local calendar: the same as yyyy in Korea
-            'e' | 'E' if !c.iter().any(|x| matches!(x, '0' | '#' | '?')) => {
-                n = c[i..].iter().take_while(|x| x.eq_ignore_ascii_case(&'e')).count();
-                sec.parts.push(Part::Date('y', 4));
+            // e: the year of the local calendar, the same as yyyy in Korea; g: the era, which Korea has
+            // none of; b: the year of the Buddhist calendar
+            'e' | 'E' | 'g' | 'G' | 'b' | 'B' if !c.iter().any(|x| matches!(x, '0' | '#' | '?')) => {
+                n = c[i..].iter().take_while(|x| x.eq_ignore_ascii_case(&ch)).count();
+                sec.parts.push(Part::Date(ch.to_ascii_lowercase(), n));
             }
             'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'a' | 'A' => {
                 let low = ch.to_ascii_lowercase();
@@ -465,6 +486,7 @@ fn lay_fraction(parts: &[Part], digits: &str, words: u8) -> String {
             Part::Lit(s) => out.push_str(s),
             Part::Percent => out.push('%'),
             Part::Slash => out.push('/'),
+            Part::Point => out.push('.'),
             _ => {}
         }
     }
@@ -485,7 +507,7 @@ fn best_fraction(x: f64, max: u64) -> (u64, u64) {
     best
 }
 
-fn fraction(sec: &Section, x: f64) -> Option<String> {
+fn fraction(sec: &Section, x: f64) -> Option<(String, bool)> {
     let slash = sec.parts.iter().position(|p| *p == Part::Slash)?;
     let is_digit = |p: &Part| matches!(p, Part::Digit(_));
     let num_from = sec.parts[..slash].iter().rposition(|p| !is_digit(p)).map_or(0, |p| p + 1);
@@ -545,13 +567,13 @@ fn fraction(sec: &Section, x: f64) -> Option<String> {
             out.push_str(s);
         }
     }
-    Some(out)
+    Some((out, num != 0 || ip != 0.0))
 }
 
 /// Lays a non-negative number over a section. Also tells whether any non-zero digit is shown.
 fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
-    if let Some(s) = fraction(sec, x.abs()) {
-        return (s, true);
+    if let Some(done) = fraction(sec, x.abs()) {
+        return done;
     }
     let parts = &sec.parts;
     let percent = parts.iter().filter(|p| **p == Part::Percent).count() as i32;
@@ -563,7 +585,7 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
             let point = if places > 0 { "." } else { "" };
             format!("{}{point}{}", read_out(&d.int_digits(), sec.words), digits_in_words(&d.frac_digits(places), sec.words))
         } else {
-            digits_in_words(&Value::num(x.abs()).text_value(), sec.words)
+            digits_in_words(&general_short(x.abs()), sec.words)
         };
         let text = parts
             .iter()
@@ -621,7 +643,10 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
         digits = digits.round(places as i32);
     }
     let shown = !digits.is_zero();
-    let int_text = digits.int_digits();
+    let mut int_text = digits.int_digits();
+    if exp_at.is_some() && int_text.is_empty() {
+        int_text.push('0');
+    }
     if first.is_some() {
         out.push_str(&lay_integer(int_parts, &int_text, thousands, sec.words));
     } else {
@@ -633,13 +658,9 @@ fn number(sec: &Section, v: &Value, x: f64) -> (String, bool) {
         out.push_str(&digits_in_words(&int_text, sec.words));
     }
     if point_at.is_some() {
-        let f = lay_fraction(frac_parts, &digits.frac_digits(places), sec.words);
-        // an optional fraction that is empty takes its point with it
-        let is_digit = |c: char| c.is_ascii_digit() || c == ' ' || WORDS.iter().any(|(d, _)| sec.words > 0 && d.contains(c));
-        if places == 0 || f.starts_with(is_digit) {
-            out.push('.');
-        }
-        out.push_str(&f);
+        // the point stays when an optional fraction is empty: 5 in `0.##` is `5.`, as in Excel
+        out.push('.');
+        out.push_str(&lay_fraction(frac_parts, &digits.frac_digits(places), sec.words));
     }
     if let Some(e) = exp_at {
         let signed = parts[e] == Part::Exp(true);
@@ -672,12 +693,24 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
         .map_or(0, |p| parts[p + 2..].iter().take_while(|q| **q == Part::Digit('0')).count())
         .min(3);
     let ticks = 10i64.pow(sub as u32);
+    if !(0.0..2_958_466.0).contains(&x) {
+        // only a bare `[h]`, `[m]` or `[s]` counts below zero
+        let c = sec.only_elapsed()?;
+        let t = match c {
+            'h' => (x * 24.0).trunc(),
+            'm' => (x * 1440.0).trunc(),
+            _ => (x * 86_400.0).round(),
+        };
+        let text = parts.iter().map(|p| match p {
+            Part::Elapsed(_, n) => format!("{:0>1$}", format!("{:.0}", t.abs()), (*n).min(20)),
+            Part::Lit(s) => s.clone(),
+            _ => String::new(),
+        });
+        return Some(format!("{}{}", if x < 0.0 { "-" } else { "" }, text.collect::<String>()));
+    }
     let (day, tick) = match v {
         Value::Date(d) => (d.date_only(), d.secs.max(0) as i64 * ticks),
         _ => {
-            if !(0.0..2_958_466.0).contains(&x) && !(sec.is_elapsed() && x >= 0.0) {
-                return None;
-            }
             let mut whole = x.floor();
             let mut t = ((x - whole) * 86_400.0 * ticks as f64).round() as i64;
             if t >= 86_400 * ticks {
@@ -697,7 +730,7 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
     let total = days.saturating_mul(86_400) + secs;
     let ampm = parts.iter().any(|p| matches!(p, Part::AmPm(_)));
     let part = |n: i64, width: usize| date_number(n, width, sec.words);
-    let weekday = if day.day == 0 { 6 } else { (day.iso_weekday() - 1) as usize };
+    let weekday = (day.excel_weekday() - 1) as usize;
     let mut out = String::new();
     let mut last = ' ';
     for (i, p) in parts.iter().enumerate() {
@@ -707,6 +740,19 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
         });
         match p {
             Part::Date('y', n) => out.push_str(&if *n <= 2 { part(i64::from(day.year % 100), 2) } else { part(i64::from(day.year), 4) }),
+            Part::Date('b', n) if *n <= 2 => out.push_str(&part(i64::from((day.year + 543) % 100), 2)),
+            Part::Date('b', _) => out.push_str(&part(i64::from(day.year + 543), 4)),
+            Part::Date('g', _) if !sec.japanese => {}
+            Part::Date('g', n) => {
+                let (name, letter, _) = era(&day);
+                match n {
+                    1 => out.push(letter),
+                    2 => out.extend(name.chars().next()),
+                    _ => out.push_str(name),
+                }
+            }
+            Part::Date('e', n) if sec.japanese => out.push_str(&part(i64::from(era(&day).2), (*n).min(2))),
+            Part::Date('e', _) => out.push_str(&part(i64::from(day.year), 4)),
             Part::Date('m', n) if *n <= 2 && (last == 'h' || next == Some('s')) => out.push_str(&part(secs / 60 % 60, *n)),
             Part::Date('m', n) => {
                 let name = MONTHS[(day.month as usize).clamp(1, 12) - 1];
@@ -791,8 +837,44 @@ fn date(sec: &Section, v: &Value, x: f64) -> Option<String> {
 /// Text of a value in an Excel number format. A value the format cannot show (text without an `@`
 /// section, a date out of range) keeps its plain text.
 pub fn format_pattern(v: &Value, pattern: &str) -> String {
+    try_pattern(v, pattern).unwrap_or_else(|| v.text_value())
+}
+
+/// A pattern as the function `TEXT` takes it in Korean Excel: `\` is the won sign of the Korean keyboard
+/// and `!` lets the next character stand for itself. (In a cell's number format `\` does the latter.)
+pub fn typed_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let (mut quoted, mut bracket) = (false, false);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if !bracket => quoted = !quoted,
+            '[' if !quoted => bracket = true,
+            ']' if !quoted => bracket = false,
+            '\\' if !quoted && !bracket => {
+                out.push_str("\"₩\"");
+                continue;
+            }
+            '!' if !quoted && !bracket => {
+                out.extend(['\\', chars.next().unwrap_or('!')]);
+                continue;
+            }
+            '_' | '*' if !quoted && !bracket => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `format_pattern`, or None for a number that a date format cannot show (`TEXT` gives `#VALUE!`).
+pub fn try_pattern(v: &Value, pattern: &str) -> Option<String> {
     if pattern.is_empty() || pattern.eq_ignore_ascii_case("general") {
-        return v.text_value();
+        return Some(v.text_value());
     }
     let secs: Vec<Section> = split_sections(pattern).iter().map(|s| parse_section(s)).collect();
     let x = match v {
@@ -802,7 +884,7 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
     };
     let Some(x) = x else {
         let sec = secs.get(3).or_else(|| secs.last().filter(|s| s.has_at()));
-        return match (v, sec) {
+        return Some(match (v, sec) {
             (Value::Text(t), Some(sec)) => sec
                 .parts
                 .iter()
@@ -813,7 +895,7 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
                 })
                 .collect(),
             _ => v.text_value(),
-        };
+        });
     };
     // a trailing text section does not take part in choosing by sign
     let n = if secs.len() > 1 && secs.len() < 4 && secs.last().is_some_and(Section::has_at) { secs.len() - 1 } else { secs.len().min(3) };
@@ -830,7 +912,7 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
         match secs[..n].iter().position(|s| s.cond.as_ref().is_none_or(holds)) {
             // `[<0]` sections write their own sign
             Some(k) => (k, x < 0.0 && !secs[k].cond.as_ref().is_some_and(|(op, c)| op.starts_with('<') && *c <= 0.0)),
-            None => return "#".repeat(8),
+            None => return Some("#".repeat(8)),
         }
     } else if x < 0.0 && n > 1 {
         (1, false)
@@ -841,25 +923,14 @@ pub fn format_pattern(v: &Value, pattern: &str) -> String {
     };
     let sec = &secs[k];
     if sec.is_date() {
-        return date(sec, v, x).unwrap_or_else(|| v.text_value());
+        return date(sec, v, x);
     }
     if sec.has_at() {
-        return sec
-            .parts
-            .iter()
-            .map(|p| match p {
-                Part::At => v.text_value(),
-                Part::Lit(s) => s.clone(),
-                _ => String::new(),
-            })
-            .collect();
+        // a format for text shows a number as General does, without its other characters
+        return Some(if matches!(v, Value::Date(_)) { v.text_value() } else { general_short(x) });
     }
     let (body, shown) = number(sec, v, x);
-    if minus && shown {
-        format!("-{body}")
-    } else {
-        body
-    }
+    Some(if minus && shown { format!("-{body}") } else { body })
 }
 
 #[cfg(test)]
@@ -888,7 +959,7 @@ mod tests {
             ("0.00012", "0.0E+00", "1.2E-04"),
             ("123456", "##0.0E+0", "123.5E+3"),
             ("9.999", "0.0E+0", "1.0E+1"),
-            ("5", "0.##", "5"),
+            ("5", "0.##", "5."),
             ("5.1", "0.0#", "5.1"),
             ("0.5", "#.00", ".50"),
             ("7", "000", "007"),

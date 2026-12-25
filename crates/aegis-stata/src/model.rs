@@ -20,11 +20,15 @@ use std::sync::Arc;
 
 mod after;
 mod limited;
+mod linear;
 mod more;
+mod ordered;
 mod quantile;
 pub use after::{ereturn_display, ereturn_post, eststo, esttab, hausman, lroc, newey, outreg2, show_and_post, OutregColumn};
 pub use limited::{glm, nbreg, tobit};
+pub use linear::{anova, cnsreg, constraint, nlcom, reghdfe, testparm};
 pub use more::{mixed, pca, prais, rreg, split_bars, stepwise, sureg};
+pub use ordered::{multinomial, ordered};
 pub use quantile::qreg;
 
 const MAX_TERMS: usize = 500;
@@ -139,6 +143,33 @@ impl Estimate {
     pub fn index_of(&self, name: &str) -> Option<usize> {
         let wanted = normal_name(name.trim());
         self.terms.iter().position(|t| normal_name(&t.name) == wanted)
+    }
+
+    /// Every coefficient a name in `test` or `testparm` stands for: the one so called, else the
+    /// same one in all equations, all of `[equation]`, or all levels of a factor.
+    pub fn matching(&self, name: &str) -> Vec<usize> {
+        let name = name.trim();
+        if let Some(i) = self.index_of(name) {
+            return vec![i];
+        }
+        let all = 0..self.terms.len();
+        let bare = |i: usize| self.terms[i].name.split_once(':').map_or(self.terms[i].name.as_str(), |x| x.1);
+        if let Some(equation) = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+            return all.filter(|&i| self.terms[i].name.split_once(':').is_some_and(|x| x.0 == equation) && bare(i) != "_cons").collect();
+        }
+        let wanted = normal_name(name);
+        let same: Vec<usize> = all.clone().filter(|&i| normal_name(bare(i)) == wanted).collect();
+        if !same.is_empty() {
+            return same;
+        }
+        let parts: Vec<&str> = name.split('#').map(|p| p.rsplit_once('.').map_or(p, |x| x.1)).collect();
+        all.filter(|&i| {
+            let factors = &self.terms[i].factors;
+            factors.len() == parts.len()
+                && factors.iter().any(|f| matches!(f, Factor::Level { .. }))
+                && factors.iter().zip(&parts).all(|(f, p)| matches!(f, Factor::Cont { var, .. } | Factor::Level { var, .. } if var == p))
+        })
+        .collect()
     }
 
     pub fn stat(&self, name: &str) -> Option<f64> {
@@ -563,7 +594,7 @@ fn columns_of(data_cache: &HashMap<(String, String), Vec<f64>>, rows: &[usize], 
                 }
                 found
                     .iter()
-                    .map(|&l| (Factor::Level { var: p.var.clone(), level: l }, l == base, format!("{}.{prefix}{}", table::general(l, 16), p.var)))
+                    .map(|&l| (Factor::Level { var: p.var.clone(), level: l }, l == base, format!("{}.{prefix}{}", table::general(l, 18), p.var)))
                     .collect()
             } else {
                 let c = if spec.parts.len() > 1 { "c." } else { "" };
@@ -2106,8 +2137,11 @@ pub fn predict(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     allowed.push(("score", 2));
     allowed.extend([("response", 3), ("pearson", 1), ("deviance", 1)]);
     allowed.extend(after::INFLUENCE);
-    c.allow(&allowed)?;
     let est = current(ctx)?;
+    if matches!(est.cmd.as_str(), "ologit" | "oprobit" | "mlogit") {
+        return ordered::predict(ctx, c, &est);
+    }
+    c.allow(&allowed)?;
     if est.cmd == "pca" {
         return more::scores(ctx, c);
     }
@@ -2354,16 +2388,7 @@ pub fn test(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
         match sides.as_slice() {
             [one] => {
                 // a name: this coefficient (or every level of a factor) is zero
-                let matches: Vec<usize> = match est.index_of(one) {
-                    Some(i) => vec![i],
-                    None => (0..est.terms.len())
-                        .filter(|&i| {
-                            let factors = &est.terms[i].factors;
-                            factors.len() == 1
-                                && matches!(&factors[0], Factor::Level { var, .. } if one.strip_prefix("i.") == Some(var.as_str()) || *one == var)
-                        })
-                        .collect(),
-                };
+                let matches = est.matching(one);
                 if matches.is_empty() {
                     let (w, k) = linear_form(&est, one)?;
                     constraints.push((w, -k, format!("{one} = 0")));
@@ -2388,6 +2413,11 @@ pub fn test(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     if constraints.is_empty() {
         return Err("test needs coefficients".into());
     }
+    test_constraints(ctx, &est, constraints)
+}
+
+/// The Wald test of `weights' b = value` for all of the constraints together.
+fn test_constraints(ctx: &mut Ctx, est: &Estimate, constraints: Vec<(Vec<f64>, f64, String)>) -> Result<(), String> {
     // drop constraints that repeat others
     let vectors: Vec<&[f64]> = constraints.iter().map(|c| c.0.as_slice()).collect();
     let keep: HashSet<usize> = qr(&vectors).keep.into_iter().collect();
@@ -2445,7 +2475,7 @@ pub fn lincom(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 }
 
 pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
-    c.allow(&[("dydx", 4), ("atmeans", 6), ("level", 3)])?;
+    c.allow(&[("dydx", 4), ("atmeans", 6), ("level", 3), ("post", 4)])?;
     let est = current(ctx)?;
     if est.link == Link::None {
         return Err(format!("margins is not supported after {}", if est.cmd.is_empty() { "these results" } else { &est.cmd }));
@@ -2552,7 +2582,7 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             levels.dedup();
             for l in levels {
                 let (value, gradient) = average(&|_| Some((var.clone(), l)), &mut x);
-                effects.push((format!("{}.{var}", table::general(l, 16)), value, gradient));
+                effects.push((format!("{}.{var}", table::general(l, 18)), value, gradient));
             }
         }
     } else if wanted.is_empty() {
@@ -2578,7 +2608,7 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
                 let (value0, gradient0) = average(&|_| Some((var.clone(), reference)), &mut x);
                 for l in all.into_iter().filter(|&l| l != reference) {
                     let (value, gradient) = average(&|_| Some((var.clone(), l)), &mut x);
-                    effects.push((format!("{}.{var}", table::general(l, 16)), value - value0, gradient.iter().zip(&gradient0).map(|(a, b)| a - b).collect()));
+                    effects.push((format!("{}.{var}", table::general(l, 18)), value - value0, gradient.iter().zip(&gradient0).map(|(a, b)| a - b).collect()));
                 }
             }
             None => {
@@ -2608,11 +2638,24 @@ pub fn margins(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     ctx.print(&format!("\n{what}    Number of obs = {}\n", ctx.s.data.sample.iter().filter(|s| **s).count()));
     let level = level_of(c)?;
     let table = coefficient_table(ctx, &result, level, None);
-    ctx.clear_results();
+    ctx.s.r.clear();
     for e in &effects {
         ctx.s.r.insert(format!("b_{}", e.0), Val::Num(e.1));
     }
-    ctx.table = Some(table);
+    ctx.s.r.insert("N".into(), Val::Num(sample_rows.len() as f64));
+    let names: Vec<String> = effects.iter().map(|e| e.0.clone()).collect();
+    ctx.s.r_mat.insert("b".into(), Arc::new(Mat::from_rows(std::slice::from_ref(&result.b)).named(vec!["r1".into()], names.clone())));
+    ctx.s.r_mat.insert("V".into(), Arc::new(Mat::from_rows(&result.v).named(names.clone(), names)));
+    if c.has("post", 4) {
+        // from here on test and lincom compare the margins
+        let mut kept = Estimate::named("margins", &est.depvar, Vec::new(), result.b, result.v, est.df_r);
+        kept.terms = result.terms;
+        kept.stats = vec![("N".into(), sample_rows.len() as f64)];
+        kept.vce.clone_from(&est.vce);
+        post(ctx, kept, &sample_rows, table);
+    } else {
+        ctx.table = Some(table);
+    }
     Ok(())
 }
 
@@ -2799,6 +2842,11 @@ pub fn estat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
             let mut result = vec![vec![Value::text("variable"), Value::text("VIF")]];
             result.extend(vifs.iter().map(|(n, v)| vec![Value::text(n.clone()), number_value(*v)]));
             result.push(vec![Value::text("Mean VIF"), number_value(average)]);
+            ctx.clear_results();
+            for (k, (name, v)) in vifs.iter().enumerate() {
+                ctx.s.r.insert(format!("vif_{}", k + 1), Val::Num(*v));
+                ctx.s.r.insert(format!("name_{}", k + 1), Val::Str(name.clone()));
+            }
             ctx.table = Some(result);
             Ok(())
         }

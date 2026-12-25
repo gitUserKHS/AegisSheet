@@ -13,7 +13,9 @@ mod dataset;
 mod dates;
 mod dta_file;
 mod expr;
+mod functions;
 mod graph_cmds;
+mod look_cmds;
 mod matrix;
 mod model;
 mod more_cmds;
@@ -21,6 +23,7 @@ mod program;
 mod resample;
 mod run;
 mod script;
+mod shape_cmds;
 mod stat_cmds;
 mod table;
 
@@ -70,6 +73,8 @@ pub struct Session {
     pub(crate) rng: Rng,
     /// names handed out by `tempvar`
     pub(crate) temporary: u32,
+    /// equations defined with `constraint`
+    pub(crate) constraints: BTreeMap<u32, String>,
 }
 
 impl Default for Session {
@@ -98,6 +103,7 @@ impl Default for Session {
             preserved: None,
             rng: Rng::new(0),
             temporary: 0,
+            constraints: BTreeMap::new(),
         }
     }
 }

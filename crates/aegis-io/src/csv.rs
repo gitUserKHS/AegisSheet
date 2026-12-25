@@ -258,7 +258,8 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
 
 /// Quotes a CSV field when needed; `guard` prefixes formula-like fields with `'`.
 pub fn escape_field(s: &str, guard: bool) -> String {
-    let s = if guard && is_formula_injection(s) { format!("'{s}") } else { s.to_string() };
+    // a lone dash, as reports write for nothing, starts no formula
+    let s = if guard && is_formula_injection(s) && !s.chars().all(|c| matches!(c, '-' | '+' | ' ')) { format!("'{s}") } else { s.to_string() };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {

@@ -567,7 +567,7 @@ impl Parser<'_> {
                     let body = self.expr()?;
                     self.index_depth = saved;
                     let end = self.toks[self.i.saturating_sub(1)].end;
-                    let source = self.src.get(start..end).unwrap_or("@(...)").trim().to_string();
+                    let source = self.src.get(start..end).map_or("@(...)".to_string(), tidy);
                     Ok(Expr::Lambda(params, Box::new(body), source))
                 } else {
                     let mut name = self.ident("a function name after '@'")?;
@@ -611,4 +611,27 @@ impl Parser<'_> {
         }
         Ok(rows)
     }
+}
+
+/// The source of `@(x) x + 1` as MATLAB shows it, without the spaces that mean nothing: `@(x)x+1`.
+fn tidy(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut depth = 0usize;
+    let mut quote = None;
+    for c in source.trim().chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            // a quote behind a value is a transpose
+            (None, '\'') if out.ends_with(|p: char| p.is_alphanumeric() || matches!(p, '_' | ')' | ']' | '}' | '\'' | '.')) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') => depth = depth.saturating_sub(1),
+            // spaces separate the elements of a matrix
+            (None, ' ' | '\t') if depth == 0 => continue,
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }

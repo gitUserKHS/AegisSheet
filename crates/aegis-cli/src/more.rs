@@ -6,7 +6,7 @@ use aegis_core::history::{diff_snapshots_3way, DiffEntry, MergeChoice};
 use aegis_core::pivot::PivotPlan;
 use aegis_core::present::Area;
 use aegis_core::profile::{bloat_summary, profile_sheet, ProfileOptions};
-use aegis_core::sql::{self, SqlOptions};
+use aegis_core::sql;
 use aegis_core::tidy::{self, TidyRecipe};
 use aegis_core::wasm::WasmAbi;
 use aegis_core::{CellCoord, Workbook};
@@ -231,7 +231,7 @@ pub fn sql(o: &Opts) -> Result<String, Fail> {
     let query = arg(o, 2, "<file> \"SELECT ...\"")?;
     let mut ks = KeyStore::new();
     let (mut wb, _) = load_any(Path::new(path), &mut ks)?;
-    let opts = SqlOptions { mask_encrypted: true, ..Default::default() };
+    let opts = aegis_db::sql_options();
     let res = match o.get("bind") {
         Some(sheet) => wb.bind_query(sheet, query, &opts, "cli")?,
         None => sql::execute(&wb, query, &opts)?,

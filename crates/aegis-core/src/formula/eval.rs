@@ -1,7 +1,7 @@
 //! Tree-walking formula evaluator over a `Host` (the workbook), with argument helpers shared
 //! by the function library.
 
-use super::parser::{parse_name_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INVOKE, RANGE, UNION};
+use super::parser::{parse_name_formula, BinOp, Expr, RefExpr, RefPart, StructRef, INTERSECT, INVOKE, RANGE, UNION};
 use super::registry::FunctionRegistry;
 use super::{functions, ops};
 use crate::date::IsoDate;
@@ -30,6 +30,10 @@ pub trait Host {
     fn sheet_count(&self) -> usize {
         1
     }
+    /// Name of the sheet at a position (0-based).
+    fn sheet_name(&self, _i: usize) -> Option<String> {
+        None
+    }
     /// Formula text of a cell, with the leading `=`.
     fn formula_text(&self, _sheet: &str, _at: CellCoord) -> Option<String> {
         None
@@ -46,6 +50,14 @@ pub trait Host {
     }
     /// Formula text of a defined name (case-insensitive lookup).
     fn name_formula(&self, _name: &str) -> Option<String> {
+        None
+    }
+    /// `name_formula` as a formula of the cell `at` sees it (some names count from there).
+    fn name_formula_at(&self, name: &str, _at: Option<CellCoord>) -> Option<String> {
+        self.name_formula(name)
+    }
+    /// What a structured reference means when it reads a table; None when there is no such table.
+    fn table_ref(&self, _sheet: &str, _at: Option<CellCoord>, _s: &StructRef) -> Option<Result<RefExpr, ErrorCode>> {
         None
     }
     /// The current date and time where the person is, as in Excel (`TODAY` in Seoul must not be
@@ -240,7 +252,8 @@ impl<'h> Evaluator<'h> {
                 },
                 None => Value::err(ErrorCode::Value),
             },
-            Expr::Call(name, args) if name == RANGE => match self.computed_range(args) {
+            Expr::Call(name, args) if matches!(name.as_str(), RANGE | INTERSECT) => match self.as_ref(e).unwrap_or(Err(ErrorCode::Value)) {
+                Ok(r) if args.len() == 2 && r.rows() == 1 && r.cols() == 1 => self.host.cell(&r.sheet, CellCoord::new(r.r0, r.c0)),
                 Ok(r) => self.read_rect(&r),
                 Err(e) => Value::Error(e),
             },
@@ -282,6 +295,7 @@ impl<'h> Evaluator<'h> {
     fn is_union(&self, e: &Expr) -> bool {
         match e {
             Expr::Call(n, _) => n == UNION,
+            Expr::Ref(r) => r.sheet_span().is_some(),
             Expr::Name(n) => self.local_areas(n).is_some() || self.union_name(e).is_some(),
             _ => false,
         }
@@ -294,20 +308,30 @@ impl<'h> Evaluator<'h> {
         if self.locals.iter().any(|(k, _)| *k == up) {
             return None;
         }
-        let text = self.host.name_formula(&up).filter(|t| t.contains(','))?;
+        let text = self.host.name_formula_at(&up, self.cell).filter(|t| t.contains(',') || t.contains(':') && t.contains('!'))?;
         let list = parse_name_formula(&text).ok()?;
+        if matches!(&list, Expr::Ref(r) if r.sheet_span().is_some()) {
+            return Some(list);
+        }
         let Expr::Call(n, areas) = &list else { return None };
         // its areas are evaluated outside the name, so they must not lead back to it
         let safe = |a: &Expr| {
             let (mut known, mut calls, mut names) = (true, false, false);
             a.visit_calls(&mut |c| {
-                calls |= !matches!(c, UNION | RANGE);
-                known &= matches!(c, UNION | RANGE | "OFFSET" | "INDEX" | "MATCH" | "COUNT" | "COUNTA" | "ROWS" | "COLUMNS");
+                calls |= !matches!(c, UNION | RANGE | INTERSECT);
+                known &= matches!(c, UNION | RANGE | INTERSECT | "OFFSET" | "INDEX" | "MATCH" | "COUNT" | "COUNTA" | "ROWS" | "COLUMNS");
             });
             a.visit_names(&mut |_| names = true);
             known && !(calls && names)
         };
         (n == UNION && areas.iter().all(safe)).then_some(list)
+    }
+
+    /// `Sheet1:Sheet3!A1` as one reference for every sheet between the two, in workbook order.
+    fn on_each_sheet(&self, r: &RefExpr) -> Result<Vec<RefExpr>, ErrorCode> {
+        let (a, b) = r.sheet_span().ok_or(ErrorCode::Ref)?;
+        let (a, b) = (self.host.sheet_number(a).ok_or(ErrorCode::Ref)?, self.host.sheet_number(b).ok_or(ErrorCode::Ref)?);
+        (a.min(b)..=a.max(b)).map(|i| Ok(RefExpr { sheet: Some(self.host.sheet_name(i).ok_or(ErrorCode::Ref)?), ..r.clone() })).collect()
     }
 
     fn collect_areas(&self, e: &Expr, depth: usize, out: &mut Vec<Expr>) -> Result<(), ErrorCode> {
@@ -321,6 +345,13 @@ impl<'h> Evaluator<'h> {
         let named = self.union_name(e);
         match named.as_ref().unwrap_or(e) {
             Expr::Call(n, areas) if n == UNION => areas.iter().try_for_each(|a| self.collect_areas(a, depth + 1, out)),
+            Expr::Ref(r) if r.sheet_span().is_some() => {
+                out.extend(self.on_each_sheet(r)?.into_iter().map(Expr::Ref));
+                if out.len() > 4096 {
+                    return Err(ErrorCode::Value);
+                }
+                Ok(())
+            }
             _ if out.len() >= 4096 => Err(ErrorCode::Value),
             e => {
                 out.push(e.clone());
@@ -339,7 +370,8 @@ impl<'h> Evaluator<'h> {
         let join = match name {
             "SUM" | "AVERAGE" | "AVG" | "AVERAGEA" | "MIN" | "MAX" | "MINA" | "MAXA" | "COUNT" | "COUNTA" | "PRODUCT" | "SUMSQ" | "MEDIAN" | "MODE"
             | "MODE.SNGL" | "MODE.MULT" | "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "STDEVA" | "STDEVPA" | "VAR" | "VAR.S" | "VAR.P" | "VARP" | "VARA"
-            | "VARPA" | "DEVSQ" | "AVEDEV" | "GEOMEAN" | "HARMEAN" | "SKEW" | "SKEW.P" | "KURT" | "AND" | "OR" | "XOR" | "NPV" => false,
+            | "VARPA" | "DEVSQ" | "AVEDEV" | "GEOMEAN" | "HARMEAN" | "SKEW" | "SKEW.P" | "KURT" | "AND" | "OR" | "XOR" | "NPV" | "CONCAT" | "TEXTJOIN"
+            | "VSTACK" | "HSTACK" => false,
             "LARGE" | "SMALL" | "RANK" | "RANK.EQ" | "RANK.AVG" | "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
             | "QUARTILE.EXC" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "TRIMMEAN" | "FREQUENCY" | "IRR" => true,
             _ => return Ok(None),
@@ -371,7 +403,7 @@ impl<'h> Evaluator<'h> {
     pub fn index_area(&mut self, args: &[Expr]) -> Result<Option<Vec<Expr>>, ErrorCode> {
         let Some(first) = args.first().filter(|a| args.len() == 4 || self.is_union(a)) else { return Ok(None) };
         let areas = self.areas(first).unwrap_or_else(|| Ok(vec![first.clone()]))?;
-        let k = self.int_or(args, 3, 1)?;
+        let k = self.classic_or(args, 3, 1.0)?.trunc() as i64;
         let area = usize::try_from(k - 1).ok().and_then(|k| areas.get(k)).ok_or(if k < 1 { ErrorCode::Value } else { ErrorCode::Ref })?;
         let mut out = vec![area.clone()];
         out.extend(args.iter().skip(1).take(2).cloned());
@@ -413,7 +445,7 @@ impl<'h> Evaluator<'h> {
         if self.names_in_use.contains(&up) || self.names_in_use.len() > 32 {
             return Value::err(ErrorCode::Cycle);
         }
-        let Some(text) = self.host.name_formula(&up) else { return Value::err(ErrorCode::Name) };
+        let Some(text) = self.host.name_formula_at(&up, self.cell) else { return Value::err(ErrorCode::Name) };
         let Ok(expr) = parse_name_formula(&text) else { return Value::err(ErrorCode::Name) };
         self.names_in_use.push(up);
         let v = self.eval(&expr);
@@ -509,7 +541,7 @@ impl<'h> Evaluator<'h> {
                 if self.locals.iter().any(|(k, _)| *k == up) {
                     return None;
                 }
-                let e = parse_name_formula(&self.host.name_formula(&up)?).ok()?;
+                let e = parse_name_formula(&self.host.name_formula_at(&up, self.cell)?).ok()?;
                 matches!(&e, Expr::Call(n, _) if n == "LAMBDA").then(|| Arc::new(e))
             }
             _ => None,
@@ -564,13 +596,14 @@ impl<'h> Evaluator<'h> {
                 if self.locals.iter().any(|(k, _)| *k == up) || self.names_in_use.contains(&up) || self.names_in_use.len() > 32 {
                     return None;
                 }
-                let e = parse_name_formula(&self.host.name_formula(&up)?).ok()?;
+                let e = parse_name_formula(&self.host.name_formula_at(&up, self.cell)?).ok()?;
                 self.names_in_use.push(up);
                 let r = self.as_ref(&e);
                 self.names_in_use.pop();
                 r
             }
             Expr::Call(n, args) if n == RANGE => Some(self.computed_range(args)),
+            Expr::Call(n, args) if n == INTERSECT => Some(self.intersection(args)),
             Expr::Call(n, args) => super::functions_more::computed_ref(self, n, args),
             _ => None,
         }
@@ -586,6 +619,18 @@ impl<'h> Evaluator<'h> {
         }
         let r = Rect { r0: a.r0.min(b.r0), c0: a.c0.min(b.c0), r1: a.r1.max(b.r1), c1: a.c1.max(b.c1), sheet: a.sheet };
         self.note_dynamic(&r)?;
+        Ok(r)
+    }
+
+    /// `A1:B5 B2:C9`: the cells both have, `#NULL!` when there are none.
+    fn intersection(&mut self, sides: &[Expr]) -> Result<Rect, ErrorCode> {
+        let [a, b] = sides else { return Err(ErrorCode::Value) };
+        let a = self.as_ref(a).ok_or(ErrorCode::Value)??;
+        let b = self.as_ref(b).ok_or(ErrorCode::Value)??;
+        let r = Rect { r0: a.r0.max(b.r0), c0: a.c0.max(b.c0), r1: a.r1.min(b.r1), c1: a.c1.min(b.c1), sheet: a.sheet };
+        if !r.sheet.eq_ignore_ascii_case(&b.sheet) || r.r0 > r.r1 || r.c0 > r.c1 {
+            return Err(ErrorCode::Null);
+        }
         Ok(r)
     }
 
@@ -606,18 +651,26 @@ impl<'h> Evaluator<'h> {
         std::mem::take(&mut self.dynamic)
     }
 
-    /// The reference a structured reference stands for: the whole column, or with `@` the
-    /// formula's own row.
+    /// The reference a structured reference stands for: cells of a table, or the columns of a
+    /// sheet with those names (with `@` in the formula's own row).
     pub fn struct_ref(&self, s: &StructRef) -> Result<RefExpr, ErrorCode> {
+        if let Some(r) = self.host.table_ref(&self.sheet, self.cell, s) {
+            return r;
+        }
+        if s.headers || s.totals || s.column.is_empty() {
+            return Err(ErrorCode::Ref);
+        }
         let sheet = s.table.clone().unwrap_or_else(|| self.sheet.clone());
-        let col = self.host.column_index(&sheet, &s.column).ok_or(ErrorCode::Ref)?;
-        let part = |row: u64| RefPart { row, col, row_abs: true, col_abs: true };
+        let find = |name: &str| self.host.column_index(&sheet, name).ok_or(ErrorCode::Ref);
+        let a = find(&s.column)?;
+        let b = s.last.as_deref().map_or(Ok(a), find)?;
+        let part = |row: u64, col: u32| RefPart { row, col, row_abs: true, col_abs: true };
         let sheet = s.table.clone();
         if s.at {
             let row = self.cell.ok_or(ErrorCode::Value)?.row;
-            return Ok(RefExpr { sheet, start: part(row), end: None, whole_col: false });
+            return Ok(RefExpr { sheet, start: part(row, a.min(b)), end: (a != b).then(|| part(row, a.max(b))), whole_col: false });
         }
-        Ok(RefExpr { sheet, start: part(0), end: Some(part(0)), whole_col: true })
+        Ok(RefExpr { sheet, start: part(0, a.min(b)), end: Some(part(0, a.max(b))), whole_col: true })
     }
 
     pub fn sheet_of(&self, r: &RefExpr) -> String {
@@ -721,6 +774,26 @@ impl<'h> Evaluator<'h> {
         }
     }
 
+    /// `number_or` of the functions Excel had before dynamic arrays: an argument left empty between
+    /// commas is 0, not the default.
+    pub fn classic_or(&mut self, args: &[Expr], i: usize, default: f64) -> Result<f64, ErrorCode> {
+        args.get(i).map_or(Ok(default), |e| self.number(e))
+    }
+
+    /// `bool_or` of those functions: empty is FALSE.
+    pub fn classic_bool(&mut self, args: &[Expr], i: usize, default: bool) -> Result<bool, ErrorCode> {
+        args.get(i).map_or(Ok(default), |e| self.boolean(e))
+    }
+
+    /// The cells of a criteria range or of `COUNTBLANK`: an error in the only cell stays a value.
+    pub fn cells(&mut self, e: &Expr) -> Result<Arc<Array>, ErrorCode> {
+        match self.eval(e) {
+            Value::Array(a) => Ok(a),
+            Value::Error(x) if !matches!(self.as_ref(e), Some(Ok(_))) => Err(x),
+            v => Ok(Arc::new(Array::new(1, 1, vec![v]))),
+        }
+    }
+
     pub fn text(&mut self, e: &Expr) -> Result<String, ErrorCode> {
         match self.scalar(e) {
             Value::Error(x) => Err(x),
@@ -787,7 +860,9 @@ impl<'h> Evaluator<'h> {
         let mut out = Vec::new();
         let mut dates = 0;
         for a in args {
+            // `MIN(5,)`: an omitted argument is 0
             if matches!(a, Expr::Missing) {
+                out.push(Value::int(0));
                 continue;
             }
             match self.eval(a) {
@@ -895,15 +970,16 @@ pub fn to_number(v: &Value) -> Result<f64, ErrorCode> {
     }
 }
 
-/// Date argument: a date value or an Excel serial number.
+/// Date argument: a date value, an Excel serial number (0 is `1900-01-00`) or either as text.
 pub fn to_date(v: &Value) -> Result<IsoDate, ErrorCode> {
+    let serial = |n: f64| if (0.0..1.0).contains(&n) { IsoDate::from_serial(0) } else { IsoDate::from_excel_serial(n) }.ok_or(ErrorCode::Num);
     match v {
         Value::Date(d) => Ok(*d),
         Value::Error(e) => Err(*e),
-        Value::Text(s) => functions::read_date(s).ok_or(ErrorCode::Value),
-        v => {
-            let n = to_number(v)?;
-            IsoDate::from_excel_serial(n).ok_or(ErrorCode::Num)
-        }
+        Value::Text(s) => match functions::read_date(s) {
+            Some(d) => Ok(d),
+            None => serial(to_number(v)?),
+        },
+        v => serial(to_number(v)?),
     }
 }

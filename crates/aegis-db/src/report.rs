@@ -4,7 +4,7 @@ use crate::query::run_query;
 use aegis_core::changes::ChangeSet;
 use aegis_core::present::{Area, CellStyle};
 use aegis_core::value::{col_name, CellCoord, Value};
-use aegis_core::Workbook;
+use aegis_core::{Workbook, LOCKED_TEXT};
 
 /// Builds a report sheet over a table or saved query, grouped by `group_by`, totalling `totals`.
 pub fn grouped_report(wb: &Workbook, source: &str, group_by: &str, totals: &[String], report_sheet: &str) -> Result<ChangeSet, String> {
@@ -16,6 +16,8 @@ pub fn grouped_report(wb: &Workbook, source: &str, group_by: &str, totals: &[Str
     if result.rows.is_empty() {
         return Err(format!("'{source}' has no records"));
     }
+    // an encrypted column arrives as `****`, whose sum is no sum
+    let hidden: Vec<bool> = (0..result.columns.len()).map(|c| result.rows.iter().any(|r| matches!(&r[c], Value::Text(t) if &**t == LOCKED_TEXT))).collect();
     // the grouping column is shown in the group titles, not in every record
     let shown: Vec<usize> = (0..result.columns.len()).filter(|&c| c != group).collect();
     if shown.is_empty() {
@@ -71,7 +73,12 @@ pub fn grouped_report(wb: &Workbook, source: &str, group_by: &str, totals: &[Str
                 changes.write(&sheet, CellCoord::new(row, 0), &Value::text("소계"));
             }
             for (c, col) in shown.iter().enumerate() {
-                if sums.contains(col) {
+                if !sums.contains(col) {
+                    continue;
+                }
+                if hidden[*col] {
+                    changes.write(&sheet, CellCoord::new(row, c as u32), &Value::text(LOCKED_TEXT));
+                } else {
                     let letter = col_name(c as u32);
                     changes.write_input(&sheet, CellCoord::new(row, c as u32), format!("=SUM({letter}{}:{letter}{row})", first + 1));
                 }
@@ -92,7 +99,9 @@ pub fn grouped_report(wb: &Workbook, source: &str, group_by: &str, totals: &[Str
                 continue;
             }
             let at = CellCoord::new(row, c as u32);
-            if subtotal_rows.len() <= 200 {
+            if hidden[*col] {
+                changes.write(&sheet, at, &Value::text(LOCKED_TEXT));
+            } else if subtotal_rows.len() <= 200 {
                 let letter = col_name(c as u32);
                 let cells: Vec<String> = subtotal_rows.iter().map(|r| format!("{letter}{}", r + 1)).collect();
                 changes.write_input(&sheet, at, format!("=SUM({})", cells.join(",")));

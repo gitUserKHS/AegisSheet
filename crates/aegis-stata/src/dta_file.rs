@@ -1,11 +1,12 @@
 //! `.dta` files. Reading uses the `dta` crate (every release from 102 to 119); writing produces
 //! release 118 here, including value labels.
 
-use crate::dataset::{Column, Dataset, Variable, MAX_OBS, MAX_VARS};
+use crate::dataset::{missing, missing_letter, Column, Dataset, Variable, MAX_OBS, MAX_VARS};
 use dta::stata::dta::dta_reader::DtaReader;
 use dta::stata::dta::long_string_table::LongStringTable;
 use dta::stata::dta::value::Value as DtaValue;
 use dta::stata::dta::value_label_table::ValueLabelTable;
+use dta::stata::missing_value::MissingValue;
 use dta::stata::stata_byte::StataByte;
 use dta::stata::stata_double::StataDouble;
 use dta::stata::stata_float::StataFloat;
@@ -15,6 +16,14 @@ use std::io::Cursor;
 
 fn fail(e: impl std::fmt::Display) -> String {
     format!("cannot read the .dta file: {e}")
+}
+
+/// 0 for `.`, 1 for `.a` and so on.
+fn letter_of(m: MissingValue) -> u8 {
+    match m {
+        MissingValue::System => 0,
+        m => format!("{m:?}").bytes().next().map_or(0, |c| c.wrapping_sub(b'A') + 1),
+    }
 }
 
 pub fn read(bytes: &[u8]) -> Result<Dataset, String> {
@@ -68,7 +77,11 @@ fn read_inner(bytes: &[u8]) -> Result<Dataset, String> {
                     }
                     continue;
                 }
-                _ => f64::NAN,
+                DtaValue::Byte(StataByte::Missing(m))
+                | DtaValue::Int(StataInt::Missing(m))
+                | DtaValue::Long(StataLong::Missing(m))
+                | DtaValue::Float(StataFloat::Missing(m))
+                | DtaValue::Double(StataDouble::Missing(m)) => missing(letter_of(*m)),
             };
             if let Column::Num(v) = &mut columns[c] {
                 v.push(number);
@@ -222,10 +235,14 @@ pub fn write(data: &Dataset) -> Result<Vec<u8>, String> {
                     (Column::Num(x), kind) => {
                         let x = x[r];
                         match kind {
-                            Kind::Byte => o.push(if x.is_nan() { 101u8 } else { x as i8 as u8 }),
-                            Kind::Int => o.extend_from_slice(&(if x.is_nan() { 32_741i16 } else { x as i16 }).to_le_bytes()),
-                            Kind::Long => o.extend_from_slice(&(if x.is_nan() { 2_147_483_621i32 } else { x as i32 }).to_le_bytes()),
-                            _ => o.extend_from_slice(&(if x.is_nan() { 0x7fe0_0000_0000_0000u64 } else { x.to_bits() }).to_le_bytes()),
+                            Kind::Byte => o.push(if x.is_nan() { 101u8 + missing_letter(x) } else { x as i8 as u8 }),
+                            Kind::Int => o.extend_from_slice(&(if x.is_nan() { 32_741i16 + i16::from(missing_letter(x)) } else { x as i16 }).to_le_bytes()),
+                            Kind::Long => {
+                                o.extend_from_slice(&(if x.is_nan() { 2_147_483_621i32 + i32::from(missing_letter(x)) } else { x as i32 }).to_le_bytes())
+                            }
+                            _ => o.extend_from_slice(
+                                &(if x.is_nan() { 0x7fe0_0000_0000_0000u64 + (u64::from(missing_letter(x)) << 40) } else { x.to_bits() }).to_le_bytes(),
+                            ),
                         }
                     }
                     _ => {}
@@ -277,7 +294,7 @@ mod tests {
         let mut d = Dataset { n: 3, ..Dataset::default() };
         d.add(Variable::new("id", Column::Num(vec![1.0, 2.0, f64::NAN]))).unwrap();
         d.add(Variable::new("big", Column::Num(vec![1e6, -40_000.0, 7.0]))).unwrap();
-        d.add(Variable::new("x", Column::Num(vec![0.5, f64::NAN, -2.25]))).unwrap();
+        d.add(Variable::new("x", Column::Num(vec![0.5, missing(3), -2.25]))).unwrap();
         let mut city = Variable::new("city", Column::Str(vec!["서울".into(), String::new(), "Busan".into()]));
         city.label = "도시".into();
         d.add(city).unwrap();
@@ -290,6 +307,7 @@ mod tests {
         assert!(back.vars[0].numbers().unwrap()[2].is_nan());
         assert_eq!(back.vars[1].numbers().unwrap(), [1e6, -40_000.0, 7.0]);
         assert_eq!(back.vars[2].numbers().unwrap()[0], 0.5);
+        assert_eq!((back.display(2, 1), back.display(0, 2)), (".c".into(), ".".into()));
         assert_eq!(back.display(3, 0), "서울");
         assert_eq!(back.vars[3].label, "도시");
         assert_eq!(back.display(0, 1), "no");

@@ -29,6 +29,34 @@ fn option(args: &[MValue], from: usize, name: &str) -> Result<Option<String>, St
     Ok(None)
 }
 
+/// Refuses options that would otherwise be passed over in silence.
+fn check_options(args: &[MValue], from: usize, what: &str) -> Result<(), String> {
+    for pair in args.get(from..).unwrap_or_default().chunks(2) {
+        let word = pair[0].to_text().map_err(|_| format!("{what}: the name of an option is expected, such as 'Sheet' or 'Range'"))?;
+        // the second group changes nothing here
+        if !["sheet", "range", "variablenamingrule", "encoding", "filetype"].contains(&word.to_ascii_lowercase().as_str()) {
+            return Err(format!("{what}: the option '{word}' is not supported (Sheet and Range are)"));
+        }
+        if pair.len() < 2 {
+            return Err(format!("{what}: the option '{word}' has no value"));
+        }
+    }
+    Ok(())
+}
+
+/// `xlsread(name, range)`, `xlsread(name, sheet)` and `xlsread(name, sheet, range)` as named options.
+fn named_options(args: &[MValue]) -> Result<Vec<MValue>, String> {
+    let mut out: Vec<MValue> = args.iter().take(1).cloned().collect();
+    let words: Vec<String> = args.iter().skip(1).map(MValue::to_text).collect::<Result<_, _>>()?;
+    match &words[..] {
+        [] => {}
+        [one] => out.extend([MValue::string(if one.contains(':') { "Range" } else { "Sheet" }), MValue::string(one)]),
+        [sheet, range] => out.extend([MValue::string("Sheet"), MValue::string(sheet), MValue::string("Range"), MValue::string(range)]),
+        _ => return Err("xlsread takes a sheet and a range".into()),
+    }
+    Ok(out)
+}
+
 fn read_file(it: &mut Interp, name: &str) -> Result<Vec<u8>, String> {
     let path = it.host.files.resolve(name)?;
     let size = std::fs::metadata(&path).map_err(|e| format!("cannot open '{name}': {e}"))?.len();
@@ -49,7 +77,11 @@ fn read_table(it: &mut Interp, args: &[MValue]) -> Result<Block, String> {
         Some(a) => a.to_text()?,
         None => String::new(),
     };
+    check_options(args, 1, "reading")?;
     if is_file(&name) {
+        if option(args, 1, "Range")?.is_some() || option(args, 1, "Sheet")?.is_some() {
+            return Err("'Sheet' and 'Range' are for sheets; a text file is read whole".into());
+        }
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".xlsx") || lower.ends_with(".xls") {
             return Err("open the Excel file in AegisSheet (or import it) and read its sheet instead".into());
@@ -279,6 +311,7 @@ fn write_table(it: &mut Interp, args: &[MValue]) -> Outputs {
         None => "Output".to_string(),
     };
     let rows = table_of(value)?;
+    check_options(args, 2, "writing")?;
     if is_file(&target) {
         let lower = target.to_ascii_lowercase();
         if lower.ends_with(".mat") || lower.ends_with(".xlsx") || lower.ends_with(".xls") {
@@ -451,7 +484,7 @@ fn plot(it: &mut Interp, args: &[MValue], name: &str) -> Outputs {
         if scatter {
             // scatter(x, y, size, color): only x and y are used
             series.extend(pair(Some(first), matrix(args, i + 1)?)?);
-            i = args.iter().position(MValue::is_text).unwrap_or(args.len());
+            i = args[i..].iter().position(MValue::is_text).map_or(args.len(), |k| i + k);
         } else if next_is_data {
             series.extend(pair(Some(first), matrix(args, i + 1)?)?);
             i += 2;
@@ -543,7 +576,8 @@ fn pie(it: &mut Interp, args: &[MValue]) -> Outputs {
 pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
     Some(match name {
         // ---- sheets and files ----
-        "readmatrix" | "csvread" | "dlmread" | "xlsread" => read_table(it, args).and_then(|b| one(read_matrix(&b))),
+        "xlsread" => named_options(args).and_then(|a| read_table(it, &a)).and_then(|b| one(read_matrix(&b))),
+        "readmatrix" | "csvread" | "dlmread" => read_table(it, args).and_then(|b| one(read_matrix(&b))),
         "readcell" => read_table(it, args).map(|b| vec![read_cell(&b)]),
         "readtable" => read_table(it, args).map(|mut b| {
             add_schema_header(it, args, &mut b);

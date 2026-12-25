@@ -263,3 +263,61 @@ fn numbers_and_dates_in_text() {
         assert_eq!(aegis_core::value::parse_input(text), Value::text(text));
     }
 }
+
+/// Thousands of formulas (every function with odd arguments, text and dates read as numbers, nested
+/// formulas) keep the answers measured in Excel.
+#[test]
+fn measured_answers_stay_the_same() {
+    let mut books: Vec<(Workbook, Vec<(&str, &str)>)> = Vec::new();
+    let mut testing = false;
+    for line in include_str!("data/excel_measured.txt").lines().filter(|l| !l.starts_with("# ")) {
+        match line {
+            "[data]" => {
+                let mut wb = Workbook::new();
+                wb.add_sheet("자료").unwrap();
+                wb.add_sheet("T").unwrap();
+                books.push((wb, Vec::new()));
+                testing = false;
+            }
+            "[tests]" => testing = true,
+            _ => {
+                let (wb, tests) = books.last_mut().unwrap();
+                if testing {
+                    let (formula, want) = line.split_once('\t').unwrap();
+                    wb.set("T", CellCoord::new(tests.len() as u64 * 60, 0), formula).unwrap();
+                    tests.push((formula, want));
+                } else {
+                    let (at, input) = line.split_once(": ").unwrap();
+                    wb.set_a1("자료", at, input).unwrap();
+                }
+            }
+        }
+    }
+    let (mut count, mut bad) = (0, Vec::new());
+    for (wb, tests) in &mut books {
+        wb.recalc();
+        for (i, (formula, want)) in tests.iter().enumerate() {
+            let got = wb.value("T", CellCoord::new(i as u64 * 60, 0));
+            // the character codes of Korean Windows, which other systems do not have
+            if !cfg!(windows) && (formula.contains("CHAR(") || formula.contains("CODE(")) {
+                continue;
+            }
+            let (kind, answer) = want.split_once(':').unwrap();
+            let equal = match (&got, kind) {
+                (Value::Text(_), "t") | (Value::Bool(_), "b") | (Value::Error(_), "e") => got.raw_string() == answer,
+                (Value::Text(_) | Value::Bool(_) | Value::Error(_), _) => false,
+                _ => {
+                    let x = answer.parse::<f64>().unwrap_or(f64::NAN);
+                    let v = if let Value::Date(d) = &got { Some(d.to_excel_serial()) } else { got.as_f64() };
+                    kind == "n" && v.is_some_and(|v| (v - x).abs() <= 1e-8 * x.abs().max(1e-3))
+                }
+            };
+            count += 1;
+            if !equal {
+                bad.push(format!("{formula}\n   got {got:?} want {want}"));
+            }
+        }
+    }
+    assert!(count > 4000);
+    assert!(bad.is_empty(), "{} of {count}:\n{}", bad.len(), bad[..bad.len().min(40)].join("\n"));
+}

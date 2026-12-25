@@ -408,7 +408,7 @@ pub fn tabstat(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 }
 
 /// (correlation, observations) of two series over the rows where both exist.
-fn correlation(x: &[f64], y: &[f64], rows: &[usize]) -> (f64, usize) {
+pub fn correlation(x: &[f64], y: &[f64], rows: &[usize]) -> (f64, usize) {
     let pairs: Vec<(f64, f64)> = rows.iter().map(|&i| (x[i], y[i])).filter(|(a, b)| !a.is_nan() && !b.is_nan()).collect();
     let n = pairs.len();
     if n < 2 {
@@ -703,7 +703,7 @@ fn split_by(ctx: &mut Ctx, c: &Command, variable: &str, by: &str) -> Result<Vec<
 }
 
 /// Average ranks of the values and the sum of t^3 - t over the ties.
-fn ranks(x: &[f64]) -> (Vec<f64>, f64) {
+pub fn ranks(x: &[f64]) -> (Vec<f64>, f64) {
     let mut order: Vec<usize> = (0..x.len()).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let mut out = vec![0.0; x.len()];
@@ -947,16 +947,27 @@ pub fn dfuller(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     } else {
         TrendSpec::Constant
     };
-    let r = adf_test(&series.y, Some(lags), trend)?;
+    let mut r = adf_test(&series.y, Some(lags), trend)?;
+    let drift = c.has("drift", 5);
+    if drift {
+        if trend != TrendSpec::Constant {
+            return Err("drift may not be combined with trend or noconstant".into());
+        }
+        // with a drift the statistic follows Student's t
+        let df = (r.n_obs - lags - 2) as f64;
+        r.p_value = t_tail(-r.stat, df);
+        (r.crit_1, r.crit_5, r.crit_10) = (special::t_inv(0.01, df), special::t_inv(0.05, df), special::t_inv(0.1, df));
+    }
     crate::model::note_gaps(ctx, series.gaps);
     let title = if lags == 0 { "Dickey-Fuller test for unit root" } else { "Augmented Dickey-Fuller test for unit root" };
     ctx.print(&format!(
-        "\n{title}        Number of obs = {}\nVariable: {name}                            Lags = {lags}\n\n               Test      -------- Critical value --------\n          statistic         1%         5%        10%\n  Z(t)    {}  {}  {}  {}\n\nMacKinnon approximate p-value for Z(t) = {}",
+        "\n{title}        Number of obs = {}\nVariable: {name}                            Lags = {lags}\n\n               Test      -------- Critical value --------\n          statistic         1%         5%        10%\n  Z(t)    {}  {}  {}  {}\n\n{} for Z(t) = {}",
         r.n_obs,
         pad_left(&fixed(r.stat, 3), 9),
         pad_left(&fixed(r.crit_1, 3), 9),
         pad_left(&fixed(r.crit_5, 3), 9),
         pad_left(&fixed(r.crit_10, 3), 9),
+        if drift { "p-value" } else { "MacKinnon approximate p-value" },
         fixed(r.p_value, 4),
     ));
     ctx.clear_results();

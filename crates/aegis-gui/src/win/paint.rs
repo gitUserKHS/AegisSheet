@@ -8,7 +8,9 @@ use super::inspect::Hit;
 use super::{App, Lay, Mode, COL_HDR_H, SB};
 use crate::model::Align;
 use aegis_core::icons::{Icon, Shape};
-use aegis_core::present::{Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, HAlign, Mark, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP};
+use aegis_core::present::{
+    Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, HAlign, Mark, Stack, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP,
+};
 use aegis_core::{CellCoord, LOCKED_TEXT};
 use std::collections::HashSet;
 
@@ -826,7 +828,29 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
         draw_xy(g, p, ch, d, [left_edge, px0, py0, px1, py1]);
         return;
     }
-    let stacked = ch.kind == ChartKind::StackedColumn;
+    let stacked = ch.kind == ChartKind::StackedColumn || ch.stack != Stack::Usual;
+    let mut own;
+    let d = if stacked && (ch.stack == Stack::Percent || matches!(ch.kind, ChartKind::Line | ChartKind::Area)) {
+        own = d.clone();
+        for i in 0..n {
+            let total: f64 = d.series.iter().filter_map(|s| s.1.get(i).copied().flatten()).map(f64::abs).sum();
+            let mut below = 0.0;
+            for s in own.series.iter_mut() {
+                let Some(Some(v)) = s.1.get_mut(i) else { continue };
+                if ch.stack == Stack::Percent && total > 0.0 {
+                    *v = *v / total * 100.0;
+                }
+                if matches!(ch.kind, ChartKind::Line | ChartKind::Area) {
+                    below += *v;
+                    *v = below;
+                }
+            }
+        }
+        &own
+    } else {
+        d
+    };
+    let stacked = stacked && !matches!(ch.kind, ChartKind::Line | ChartKind::Area);
     let (mut lo, mut hi) = (0.0f64, 0.0f64);
     if stacked {
         for i in 0..n {
@@ -913,7 +937,7 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
     let s_count = d.series.len().max(1);
     let mut labels = Vec::new();
     match ch.kind {
-        ChartKind::Column | ChartKind::Bar => {
+        ChartKind::Column | ChartKind::Bar if !stacked => {
             let bw = gw * 0.7 / s_count as f32;
             for (j, s) in d.series.iter().enumerate() {
                 let color = series_color(ch, j);
@@ -938,10 +962,10 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
                 }
             }
         }
-        ChartKind::StackedColumn => {
+        ChartKind::StackedColumn | ChartKind::Column | ChartKind::Bar => {
             for i in 0..n {
                 let (mut pos, mut neg) = (0.0f64, 0.0f64);
-                let a = px0 + i as f32 * gw + gw * 0.2;
+                let a = (if horizontal { py0 } else { px0 }) + i as f32 * gw + gw * 0.2;
                 for (j, s) in d.series.iter().enumerate() {
                     let v = s.1.get(i).copied().flatten().unwrap_or(0.0);
                     let (from, to) = if v >= 0.0 {
@@ -953,6 +977,14 @@ pub fn draw_chart(g: &Gfx, p: &Palette, ch: &Chart, d: &ChartData, x: f32, y: f3
                     };
                     let (b0, b1) = (vpos(from).min(vpos(to)), vpos(from).max(vpos(to)));
                     let color = series_color(ch, j);
+                    if horizontal {
+                        g.fill(b0, a, b1, a + gw * 0.6, color, 1.0);
+                        let text = tick_label(v);
+                        if ch.labels && gw * 0.6 >= 17.0 && g.measure(&text, Font::UiBold) + 6.0 < b1 - b0 {
+                            g.text(&text, Font::UiBold, b0, a, b1, a + gw * 0.6, label_ink(color));
+                        }
+                        continue;
+                    }
                     g.fill(a, b0, a + gw * 0.6, b1, color, 1.0);
                     if ch.labels && b1 - b0 > 17.0 {
                         let text = tick_label(v);

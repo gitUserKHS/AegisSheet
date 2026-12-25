@@ -8,7 +8,7 @@ use aegis_core::{CellCoord, ColumnSchema, EncryptedBlob, StrongType, Unit, Workb
 use aegis_security::{from_hex, to_hex};
 
 /// Highest row index a file may use (2^40 - 1, as the C++ engine)
-const LAST_ROW: i64 = (1 << 40) - 1;
+const LAST_ROW: i64 = (1 << 24) - 1;
 
 fn s(v: &str) -> Json {
     Json::Str(v.to_string())

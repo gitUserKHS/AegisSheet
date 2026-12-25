@@ -50,6 +50,11 @@ impl Secrets {
     /// The columns of the sheets that `sql`, and the saved queries it uses, mention; and the SQL of
     /// those queries.
     pub fn collect(wb: &Workbook, schema: &DbSchema, sql: &str) -> Result<(Secrets, Vec<String>), String> {
+        Secrets::collect_for(wb, schema, sql, false)
+    }
+
+    /// With `common`, for the queries over sheets of `aegis_core::sql`.
+    pub fn collect_for(wb: &Workbook, schema: &DbSchema, sql: &str, common: bool) -> Result<(Secrets, Vec<String>), String> {
         let mut out = Secrets::default();
         let mut texts = vec![sql.to_string()];
         let mut pending = compat::mentioned_names(sql)?;
@@ -64,6 +69,14 @@ impl Secrets {
                 for c in engine::table_layout(sheet, None, &results).columns.iter().filter(|c| c.encrypted) {
                     columns.insert(c.name.to_lowercase());
                     columns.extend(sheet.column(c.col).map(|s| s.name.to_lowercase()));
+                }
+                if common {
+                    // titles anywhere on the sheet, and the letters of the columns
+                    let titles = aegis_core::sql::title_row(sheet, &results).map(|t| t.1).unwrap_or_default();
+                    for c in engine::table_layout(sheet, None, &results).columns.iter().filter(|c| c.encrypted) {
+                        columns.extend(titles.get(c.col as usize).map(|n| n.to_lowercase()));
+                        columns.insert(aegis_core::value::col_name(c.col).to_lowercase());
+                    }
                 }
                 out.sheets.insert(sheet.name.to_lowercase(), columns);
             } else if let Some(query) = schema.query(&name) {

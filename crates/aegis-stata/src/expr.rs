@@ -1,8 +1,9 @@
 //! Stata expressions: parsed once per command, evaluated per observation. A missing number is
-//! NaN; in comparisons it is larger than every number, as in Stata.
+//! NaN; in comparisons it is larger than every number, and `. < .a < .z`, as in Stata.
 
-use crate::dataset::{stata_days, Column, Dataset};
-use crate::dates::DAY_MS;
+use crate::dataset::{compare_numbers, missing, stata_days, Column, Dataset};
+use crate::dates::{parse_clock, parse_date, parse_period, DAY_MS};
+use crate::functions::{self, top_year};
 use crate::matrix::{Mat, SCALAR_FUNCTIONS};
 use aegis_core::date::IsoDate;
 use aegis_stem::rng::Rng;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_DEPTH: usize = 100;
-const MAX_STRING: usize = 100_000;
+pub const MAX_STRING: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -155,10 +156,12 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, String> {
         } else if c == '.' {
             // missing value: . or .a to .z
             i += 1;
+            let mut letter = 0;
             if at(i).is_ascii_lowercase() && !(at(i + 1).is_alphanumeric() || at(i + 1) == '_') {
+                letter = at(i) as u8 - b'a' + 1;
                 i += 1;
             }
-            Tok::Num(f64::NAN)
+            Tok::Num(missing(letter))
         } else if c.is_alphabetic() || c == '_' {
             let mut s = String::new();
             while at(i).is_alphanumeric() || at(i) == '_' {
@@ -215,7 +218,7 @@ fn date_literal(kind: &str, text: &str) -> Option<f64> {
             // 01jan2024, 1 Jan 2024, 01-jan-2024
             let month = text.find(|c: char| c.is_alphabetic())?;
             let after = text[month..].find(|c: char| !c.is_alphabetic())? + month;
-            let v = parse_date(&format!("{} {} {}", &text[..month], &text[month..after], &text[after..]), "DMY");
+            let v = parse_date(&format!("{} {} {}", &text[..month], &text[month..after], &text[after..]), "DMY", None);
             (!v.is_nan()).then_some(v)
         }
         "tm" => period('m', 12.0),
@@ -609,9 +612,11 @@ const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("regexs", 1, 1),
     ("regexr", 3, 3),
     ("ustrregexm", 2, 3),
-    ("ustrregexra", 3, 3),
+    ("ustrregexs", 1, 1),
+    ("ustrregexra", 3, 4),
+    ("ustrregexrf", 3, 4),
     ("mdy", 3, 3),
-    ("date", 2, 2),
+    ("date", 2, 3),
     ("td", 1, 1),
     ("year", 1, 1),
     ("month", 1, 1),
@@ -637,11 +642,11 @@ const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("dofy", 1, 1),
     ("dofc", 1, 1),
     ("cofd", 1, 1),
-    ("monthly", 2, 2),
-    ("quarterly", 2, 2),
-    ("halfyearly", 2, 2),
-    ("yearly", 2, 2),
-    ("clock", 2, 2),
+    ("monthly", 2, 3),
+    ("quarterly", 2, 3),
+    ("halfyearly", 2, 3),
+    ("yearly", 2, 3),
+    ("clock", 2, 3),
     ("mdyhms", 6, 6),
     ("hh", 1, 1),
     ("mm", 1, 1),
@@ -649,7 +654,7 @@ const FUNCTIONS: &[(&str, usize, usize)] = &[
 ];
 
 fn check_arity(name: &str, n: usize) -> Result<(), String> {
-    let Some(&(_, lo, hi)) = FUNCTIONS.iter().find(|f| f.0 == name) else {
+    let Some(&(_, lo, hi)) = FUNCTIONS.iter().chain(functions::FUNCTIONS).find(|f| f.0 == name) else {
         return Err(format!("unknown function {name}()"));
     };
     if n < lo || n > hi {
@@ -844,7 +849,10 @@ impl<'a> Env<'a> {
         let flag = |b: bool| Ok(Val::Num(f64::from(u8::from(b))));
         let whole = |x: f64| if x.is_finite() { x.trunc() } else { 0.0 };
         match name {
+            // rounding leaves .a as it is
+            "ceil" | "floor" | "int" | "trunc" | "round" if n(0)?.is_nan() => Ok(Val::Num(if a.len() > 1 && n(1)?.is_nan() { f64::NAN } else { n(0)? })),
             "abs" => num(n(0)?.abs()),
+            "reldif" if n(0)?.is_nan() && n(1)?.is_nan() && compare_numbers(n(0)?, n(1)?).is_eq() => num(0.0),
             "reldif" => num((n(0)? - n(1)?).abs() / (n(1)?.abs() + 1.0)),
             "ceil" => num(n(0)?.ceil()),
             "floor" => num(n(0)?.floor()),
@@ -852,7 +860,13 @@ impl<'a> Env<'a> {
             "round" => {
                 let unit = if a.len() > 1 { n(1)? } else { 1.0 };
                 let x = n(0)?;
-                num(if unit == 0.0 { x } else { (x / unit).round() * unit })
+                // a value in the middle goes up, also below zero: round(-4.5) is -4
+                num(if unit == 0.0 {
+                    x
+                } else {
+                    let steps = x / unit;
+                    (if (steps - steps.trunc()).abs() == 0.5 { steps.ceil() } else { steps.round() }) * unit
+                })
             }
             "sqrt" => num(n(0)?.sqrt()),
             "exp" => num(n(0)?.exp()),
@@ -891,7 +905,18 @@ impl<'a> Env<'a> {
             }
             "inlist" => {
                 let first = &a[0];
-                flag(a[1..].iter().any(|v| v == first || matches!((v, first), (Val::Num(x), Val::Num(y)) if x.is_nan() && y.is_nan())))
+                if a.iter().any(|v| matches!(v, Val::Num(_)) != matches!(first, Val::Num(_))) {
+                    return Err("type mismatch: inlist() takes only numbers or only strings".into());
+                }
+                flag(a[1..].iter().any(|v| match (v, first) {
+                    (Val::Num(x), Val::Num(y)) => compare_numbers(*x, *y).is_eq(),
+                    _ => v == first,
+                }))
+            }
+            // an empty bound is no bound
+            "inrange" if matches!(a[0], Val::Str(_)) => {
+                let (x, lo, hi) = (s(0)?, s(1)?, s(2)?);
+                flag(!x.is_empty() && (lo.is_empty() || x >= lo) && (hi.is_empty() || x <= hi))
             }
             "inrange" => {
                 let (x, lo, hi) = (n(0)?, n(1)?, n(2)?);
@@ -926,6 +951,9 @@ impl<'a> Env<'a> {
                 } else {
                     1.0
                 };
+                if !(sd > 0.0) {
+                    return num(f64::NAN);
+                }
                 num((-0.5 * ((x - mu) / sd).powi(2)).exp() / (sd * (2.0 * std::f64::consts::PI).sqrt()))
             }
             "invnormal" => num(special::norm_inv(n(0)?)),
@@ -939,6 +967,9 @@ impl<'a> Env<'a> {
             "lnfactorial" => num(special::ln_gamma(n(0)? + 1.0)),
             "comb" => {
                 let (x, k) = (n(0)?, n(1)?);
+                if !(x >= 1.0 && (0.0..=x).contains(&k)) {
+                    return num(if x >= 0.0 && k > x { 0.0 } else { f64::NAN });
+                }
                 num((special::ln_gamma(x + 1.0) - special::ln_gamma(k + 1.0) - special::ln_gamma(x - k + 1.0)).exp().round())
             }
             "logit" => num((n(0)? / (1.0 - n(0)?)).ln()),
@@ -957,6 +988,9 @@ impl<'a> Env<'a> {
                 let chars: Vec<char> = s(0)?.chars().collect();
                 let len = chars.len() as f64;
                 let start = whole(n(1)?);
+                if start == 0.0 {
+                    return text(String::new());
+                }
                 let start = if start < 0.0 { (len + start).max(0.0) } else { (start - 1.0).max(0.0) } as usize;
                 let count = if n(2)?.is_nan() { usize::MAX } else { whole(n(2)?).max(0.0) as usize };
                 text(chars.into_iter().skip(start).take(count).collect())
@@ -1007,12 +1041,7 @@ impl<'a> Env<'a> {
             "string" | "strofreal" => {
                 let x = n(0)?;
                 let format = if a.len() > 1 { s(1)? } else { "%9.0g" };
-                let out = if format.starts_with("%td") {
-                    crate::dataset::date_of(x).map_or_else(|| ".".into(), |d| d.to_string())
-                } else {
-                    crate::table::format_number(x, format)
-                };
-                text(out)
+                text(if format.starts_with('%') { crate::table::format_number(x, format) } else { String::new() })
             }
             "real" => num(s(0)?.trim().parse().unwrap_or(f64::NAN)),
             "word" => {
@@ -1023,11 +1052,12 @@ impl<'a> Env<'a> {
             }
             "wordcount" => num(s(0)?.split_whitespace().count() as f64),
             "abbrev" => {
-                let k = whole(n(1)?).max(5.0) as usize;
-                text(s(0)?.chars().take(k).collect())
+                let name = s(0)?;
+                let room = if n(1)?.is_nan() { usize::MAX } else { whole(n(1)?).max(if name.contains('.') { 8.0 } else { 5.0 }) as usize };
+                text(abbreviated(name, room))
             }
             "regexm" | "ustrregexm" => {
-                let re = pattern(s(1)?)?;
+                let re = if a.len() == 3 && n(2)? != 0.0 { pattern(&format!("(?i){}", s(1)?))? } else { pattern(s(1)?)? };
                 match re.captures(s(0)?) {
                     Some(c) => {
                         self.captures = (0..c.len()).map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string())).collect();
@@ -1039,23 +1069,23 @@ impl<'a> Env<'a> {
                     }
                 }
             }
-            "regexs" => text(self.captures.get(whole(n(0)?).max(0.0) as usize).cloned().unwrap_or_default()),
+            "regexs" | "ustrregexs" => text(self.captures.get(whole(n(0)?).max(0.0) as usize).cloned().unwrap_or_default()),
             "regexr" => text(pattern(s(1)?)?.replace(s(0)?, regex::NoExpand(s(2)?)).into_owned()),
-            "ustrregexra" => text(pattern(s(1)?)?.replace_all(s(0)?, regex::NoExpand(s(2)?)).into_owned()),
+            "ustrregexra" | "ustrregexrf" => {
+                let re = if a.len() == 4 && n(3)? != 0.0 { pattern(&format!("(?i){}", s(1)?))? } else { pattern(s(1)?)? };
+                let limit = usize::from(name == "ustrregexrf");
+                text(re.replacen(s(0)?, limit, regex::NoExpand(s(2)?)).into_owned())
+            }
             "mdy" => num(ymd(n(2)?, n(0)?, n(1)?)),
-            // a sheet or .dta file may hold real dates already
-            "date" => num(match &a[0] {
-                Val::Str(v) => parse_date(v, s(1)?),
-                Val::Num(v) => *v,
-            }),
+            "date" => text_date(a),
             "td" => num(match &a[0] {
-                Val::Str(v) => parse_date(v, "YMD"),
+                Val::Str(v) => parse_date(v, "YMD", None),
                 Val::Num(v) => *v,
             }),
             "year" | "month" | "day" | "dow" | "doy" | "quarter" | "mofd" | "qofd" | "yofd" | "hofd" | "wofd" | "week" | "halfyear" => {
                 // text such as 2026-01-31 is accepted as well as a date
                 let x = match &a[0] {
-                    Val::Str(v) => parse_date(v, "YMD"),
+                    Val::Str(v) => parse_date(v, "YMD", None),
                     Val::Num(v) => *v,
                 };
                 let Some(d) = crate::dataset::date_of(x) else { return num(f64::NAN) };
@@ -1083,10 +1113,10 @@ impl<'a> Env<'a> {
                     _ => (y - 1960.0) * 4.0 + ((m - 1.0) / 3.0).floor(),
                 })
             }
-            "ym" => num((n(0)? - 1960.0) * 12.0 + n(1)? - 1.0),
-            "yq" => num((n(0)? - 1960.0) * 4.0 + n(1)? - 1.0),
-            "yh" => num((n(0)? - 1960.0) * 2.0 + n(1)? - 1.0),
-            "yw" => num((n(0)? - 1960.0) * 52.0 + n(1)? - 1.0),
+            "ym" => num(crate::dates::period(n(0)?.floor(), n(1)?.floor(), 12.0)),
+            "yq" => num(crate::dates::period(n(0)?.floor(), n(1)?.floor(), 4.0)),
+            "yh" => num(crate::dates::period(n(0)?.floor(), n(1)?.floor(), 2.0)),
+            "yw" => num(crate::dates::period(n(0)?.floor(), n(1)?.floor(), 52.0)),
             "dofm" => num(crate::dates::day_of_month(n(0)?)),
             "dofq" => num(crate::dates::day_of_month(n(0)?.floor() * 3.0)),
             "dofh" => num(crate::dates::day_of_month(n(0)?.floor() * 6.0)),
@@ -1094,18 +1124,43 @@ impl<'a> Env<'a> {
             "dofy" => num(ymd(n(0)?, 1.0, 1.0)),
             "dofc" => num((n(0)? / DAY_MS).floor()),
             "cofd" => num(n(0)? * DAY_MS),
-            "monthly" => num(parse_period(s(0)?, s(1)?, 12.0)),
-            "quarterly" => num(parse_period(s(0)?, s(1)?, 4.0)),
-            "halfyearly" => num(parse_period(s(0)?, s(1)?, 2.0)),
-            "yearly" => num(s(0)?.trim().parse().unwrap_or(f64::NAN)),
-            "clock" => num(parse_clock(s(0)?, s(1)?)),
+            "monthly" => num(parse_period(s(0)?, s(1)?, 12.0, top_year(a)?)),
+            "quarterly" => num(parse_period(s(0)?, s(1)?, 4.0, top_year(a)?)),
+            "halfyearly" => num(parse_period(s(0)?, s(1)?, 2.0, top_year(a)?)),
+            "yearly" => num(parse_period(s(0)?, s(1)?, 1.0, top_year(a)?)),
+            "clock" => num(parse_clock(s(0)?, s(1)?, top_year(a)?)),
             "mdyhms" => num(ymd(n(2)?, n(0)?, n(1)?) * DAY_MS + 1000.0 * (3600.0 * n(3)? + 60.0 * n(4)? + n(5)?)),
             "hh" => num((n(0)?.rem_euclid(DAY_MS) / 3_600_000.0).floor()),
             "mm" => num((n(0)?.rem_euclid(3_600_000.0) / 60_000.0).floor()),
             "ss" => num(n(0)?.rem_euclid(60_000.0) / 1000.0),
-            other => Err(format!("unknown function {other}()")),
+            other => functions::call(other, a, self.rng).unwrap_or_else(|| Err(format!("unknown function {other}()"))),
         }
     }
+}
+
+/// `date(text, mask[, latest year])`; a sheet or .dta file may hold real dates already.
+pub fn text_date(a: &[Val]) -> Result<Val, String> {
+    Ok(Val::Num(match &a[0] {
+        Val::Str(v) => parse_date(v, a[1].str()?, top_year(a)?),
+        Val::Num(v) => *v,
+    }))
+}
+
+/// `displacement` in eight columns: `displa~t`.
+pub fn abbreviated(name: &str, room: usize) -> String {
+    if crate::table::width(name) <= room {
+        return name.to_string();
+    }
+    let last = name.chars().next_back().map_or(String::new(), String::from);
+    let mut out = String::new();
+    for c in name.chars() {
+        out.push(c);
+        if crate::table::width(&out) + 1 + crate::table::width(&last) > room {
+            out.pop();
+            break;
+        }
+    }
+    format!("{out}~{last}")
 }
 
 /// Upper tail of the t distribution, accurate for very small probabilities.
@@ -1145,7 +1200,7 @@ fn pattern(p: &str) -> Result<Regex, String> {
 
 /// Stata date of a year, month and day; missing if they are not a date.
 pub fn ymd(y: f64, m: f64, d: f64) -> f64 {
-    if !(y.fract() == 0.0 && m.fract() == 0.0 && d.fract() == 0.0 && (1.0..=9999.0).contains(&y) && (1.0..=12.0).contains(&m) && (1.0..=31.0).contains(&d)) {
+    if !(y.fract() == 0.0 && m.fract() == 0.0 && d.fract() == 0.0 && (100.0..=9999.0).contains(&y) && (1.0..=12.0).contains(&m) && (1.0..=31.0).contains(&d)) {
         return f64::NAN;
     }
     match IsoDate::from_ymd(y as i64, m as i64, d as i64).filter(|date| u32::from(date.day) == d as u32) {
@@ -1154,86 +1209,10 @@ pub fn ymd(y: f64, m: f64, d: f64) -> f64 {
     }
 }
 
-/// `monthly("2026m3", "YM")`, `quarterly("1/2026", "QY")`: periods since 1960.
-fn parse_period(text: &str, mask: &str, per_year: f64) -> f64 {
-    let numbers: Vec<f64> = text.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
-    let numbers = match numbers.as_slice() {
-        // 202603
-        [whole] if per_year == 12.0 && text.trim().len() == 6 => vec![(whole / 100.0).floor(), whole % 100.0],
-        other => other.to_vec(),
-    };
-    let [first, second] = numbers.as_slice() else { return f64::NAN };
-    let year_first = mask.trim().to_ascii_uppercase().starts_with('Y');
-    let (year, period) = if year_first { (*first, *second) } else { (*second, *first) };
-    if (1.0..=per_year).contains(&period) && (100.0..=9999.0).contains(&year) {
-        (year - 1960.0) * per_year + period - 1.0
-    } else {
-        f64::NAN
-    }
-}
-
-/// `clock("2026-01-31 14:30:00", "YMDhms")`: milliseconds since 1960.
-fn parse_clock(text: &str, mask: &str) -> f64 {
-    let (date_mask, time_mask): (String, String) = mask.chars().filter(|c| c.is_ascii_alphabetic()).partition(|c| c.is_ascii_uppercase());
-    let lower = text.trim().to_lowercase();
-    // the date is everything before the first number followed by a colon
-    let colon = lower.find(':');
-    let start = colon.map_or(lower.len(), |c| lower[..c].rfind(|ch: char| !ch.is_ascii_digit()).map_or(0, |i| i + 1));
-    let day = parse_date(&lower[..start], &date_mask);
-    let mut time = 0.0;
-    for (c, part) in time_mask.chars().zip(lower[start..].split(|c: char| !(c.is_ascii_digit() || c == '.')).filter(|p| !p.is_empty())) {
-        let value: f64 = part.parse().unwrap_or(f64::NAN);
-        time += match c {
-            'h' if lower.ends_with("pm") && value < 12.0 => (value + 12.0) * 3600.0,
-            'h' if lower.ends_with("am") && value == 12.0 => 0.0,
-            'h' => value * 3600.0,
-            'm' => value * 60.0,
-            _ => value,
-        };
-    }
-    if colon.is_none() && !time_mask.is_empty() {
-        return f64::NAN;
-    }
-    day * DAY_MS + time * 1000.0
-}
-
-/// `date("2026-01-31", "YMD")`
-fn parse_date(text: &str, mask: &str) -> f64 {
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    let lower = text.to_lowercase();
-    let mut parts: Vec<String> = lower.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(String::from).collect();
-    let order: Vec<char> = mask.to_ascii_uppercase().chars().filter(|c| matches!(c, 'Y' | 'M' | 'D')).collect();
-    if parts.len() == 1 && parts[0].len() == 8 && parts[0].chars().all(|c| c.is_ascii_digit()) {
-        let digits = parts[0].clone();
-        parts.clear();
-        let mut at = 0;
-        for c in &order {
-            let len = if *c == 'Y' { 4 } else { 2 };
-            parts.push(digits.get(at..at + len).unwrap_or("").to_string());
-            at += len;
-        }
-    }
-    if order.len() != 3 || parts.len() < 3 {
-        return f64::NAN;
-    }
-    let (mut y, mut m, mut d) = (f64::NAN, f64::NAN, f64::NAN);
-    for (c, p) in order.iter().zip(&parts) {
-        let number = || p.parse::<f64>().unwrap_or(f64::NAN);
-        match c {
-            'Y' => y = number(),
-            'M' => m = MONTHS.iter().position(|name| p.starts_with(name)).map_or_else(number, |i| (i + 1) as f64),
-            _ => d = number(),
-        }
-    }
-    ymd(y, m, d)
-}
-
 fn binary(op: &str, x: Val, y: Val) -> Result<Val, String> {
     let flag = |b: bool| Val::Num(f64::from(u8::from(b)));
     Ok(match (x, y) {
         (Val::Num(a), Val::Num(b)) => {
-            // missing is larger than every number
-            let order = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
             let finite = |v: f64| Val::Num(if v.is_finite() { v } else { f64::NAN });
             match op {
                 "+" => finite(a + b),
@@ -1241,12 +1220,12 @@ fn binary(op: &str, x: Val, y: Val) -> Result<Val, String> {
                 "*" => finite(a * b),
                 "/" => finite(a / b),
                 "^" => finite(if a.is_nan() || b.is_nan() { f64::NAN } else { a.powf(b) }),
-                "==" => flag(order(a) == order(b)),
-                "!=" => flag(order(a) != order(b)),
-                "<" => flag(order(a) < order(b)),
-                "<=" => flag(order(a) <= order(b)),
-                ">" => flag(order(a) > order(b)),
-                ">=" => flag(order(a) >= order(b)),
+                "==" => flag(compare_numbers(a, b).is_eq()),
+                "!=" => flag(compare_numbers(a, b).is_ne()),
+                "<" => flag(compare_numbers(a, b).is_lt()),
+                "<=" => flag(compare_numbers(a, b).is_le()),
+                ">" => flag(compare_numbers(a, b).is_gt()),
+                ">=" => flag(compare_numbers(a, b).is_ge()),
                 "&" => flag(a != 0.0 && b != 0.0),
                 "|" => flag(a != 0.0 || b != 0.0),
                 other => return Err(format!("unknown operator {other}")),

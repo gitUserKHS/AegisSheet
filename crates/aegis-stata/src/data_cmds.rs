@@ -1079,7 +1079,25 @@ pub fn statistic(name: &str, sorted: &[f64]) -> Result<f64, String> {
 }
 
 fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<(), String> {
-    c.allow(&[("by", 2), ("p", 1), ("field", 5), ("track", 5), ("unique", 6), ("missing", 7), ("punct", 5), ("decode", 6), ("label", 5)])?;
+    c.allow(&[
+        ("by", 2),
+        ("p", 1),
+        ("field", 5),
+        ("track", 5),
+        ("unique", 6),
+        ("missing", 7),
+        ("punct", 5),
+        ("decode", 6),
+        ("label", 5),
+        ("values", 1),
+        ("at", 2),
+        ("group", 1),
+        ("icodes", 2),
+        ("minmode", 4),
+        ("maxmode", 4),
+        ("prop", 4),
+        ("strok", 5),
+    ])?;
     let (kind, name, call) = assignment(&c.body)?;
     valid_name(name)?;
     if ctx.s.data.find(name).is_some() {
@@ -1119,7 +1137,64 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
             }
             Column::Num(out)
         }
-        "rowmean" | "rowtotal" | "rowmin" | "rowmax" | "rowsd" | "rowmiss" | "rownonmiss" | "rowmedian" => {
+        "rowmiss" | "rownonmiss" => {
+            // strings count, too
+            let list = ctx.varlist(argument)?;
+            for &i in &rows {
+                out[i] = list.iter().filter(|&&v| ctx.column(v).is_missing(i) == (function == "rowmiss")).count() as f64;
+            }
+            Column::Num(out)
+        }
+        "rowfirst" | "rowlast" | "anycount" | "anymatch" | "anyvalue" | "diff" => {
+            let list = ctx.numeric_list(argument)?;
+            let wanted = match (function, c.option("values", 1)) {
+                ("anycount" | "anymatch" | "anyvalue", Some(v)) => crate::run::numlist(v)?,
+                ("anycount" | "anymatch" | "anyvalue", None) => return Err(format!("egen {function}() needs values(numbers)")),
+                _ => Vec::new(),
+            };
+            for &i in &rows {
+                let mut values = Vec::with_capacity(list.len());
+                for &v in &list {
+                    values.push(ctx.s.data.vars[v].numbers()?[i]);
+                }
+                let hits = values.iter().filter(|x| wanted.contains(x)).count();
+                out[i] = match function {
+                    "rowfirst" => values.iter().copied().find(|x| !x.is_nan()).unwrap_or(f64::NAN),
+                    "rowlast" => values.iter().rev().copied().find(|x| !x.is_nan()).unwrap_or(f64::NAN),
+                    "anycount" => hits as f64,
+                    "anymatch" => f64::from(u8::from(hits > 0)),
+                    "anyvalue" => values.first().copied().filter(|x| wanted.contains(x)).unwrap_or(f64::NAN),
+                    _ => f64::from(u8::from(values.iter().any(|x| crate::dataset::compare_numbers(*x, values[0]).is_ne()))),
+                };
+            }
+            Column::Num(out)
+        }
+        "cut" => {
+            let var = ctx.s.data.index_of(argument)?;
+            let x = ctx.s.data.vars[var].numbers()?.to_vec();
+            if let Some(list) = c.option("at", 2) {
+                let at = crate::run::numlist(list)?;
+                if at.len() < 2 || at.windows(2).any(|w| !(w[0] < w[1])) {
+                    return Err("at() needs increasing numbers".into());
+                }
+                for &i in &rows {
+                    // each interval holds its lower limit; the last limit belongs to none
+                    let k = at.partition_point(|a| *a <= x[i]);
+                    if x[i] >= at[0] && k < at.len() {
+                        out[i] = if c.has("icodes", 2) { (k - 1) as f64 } else { at[k - 1] };
+                    }
+                }
+            } else {
+                let g: usize = c.option("group", 1).and_then(|g| g.parse().ok()).filter(|g| *g > 1).ok_or("egen cut() needs at(numbers) or group(#)")?;
+                let sorted = sorted_present(rows.iter().map(|&i| x[i]));
+                let limits: Vec<f64> = (1..g).map(|k| percentile(&sorted, 100.0 * k as f64 / g as f64)).collect();
+                for &i in rows.iter().filter(|&&i| !x[i].is_nan()) {
+                    out[i] = limits.iter().filter(|l| x[i] >= **l).count() as f64;
+                }
+            }
+            Column::Num(out)
+        }
+        "rowmean" | "rowtotal" | "rowmin" | "rowmax" | "rowsd" | "rowmedian" => {
             let list = ctx.numeric_list(argument)?;
             for &i in &rows {
                 let mut values = Vec::with_capacity(list.len());
@@ -1128,8 +1203,7 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
                 }
                 let present = sorted_present(values.into_iter());
                 out[i] = match function {
-                    "rowmiss" => (list.len() - present.len()) as f64,
-                    "rownonmiss" => present.len() as f64,
+                    "rowtotal" if present.is_empty() && c.has("missing", 7) => f64::NAN,
                     "rowtotal" => present.iter().sum(),
                     other => statistic(&other[3..], &present)?,
                 };
@@ -1169,6 +1243,7 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
                     _ => v.num()?,
                 });
             }
+            let mut several = false;
             let p: f64 = c.option("p", 1).map_or(Ok(50.0), |s| s.parse().map_err(|_| "p() needs a number"))?;
             for members in &sets {
                 let sorted = sorted_present(members.iter().map(|&i| x[i]));
@@ -1188,6 +1263,11 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
                             }
                         }
                     }
+                    "pc" | "prop" => {
+                        let total: f64 = sorted.iter().sum();
+                        let factor = if function == "pc" && !c.has("prop", 4) { 100.0 } else { 1.0 };
+                        members.iter().for_each(|&i| out[i] = factor * x[i] / total);
+                    }
                     "std" => {
                         let (m, s) = (mean(&sorted), sd(&sorted));
                         members.iter().for_each(|&i| out[i] = (x[i] - m) / s);
@@ -1196,16 +1276,36 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
                         let value = match function {
                             "pctile" => percentile(&sorted, p),
                             "mode" => {
-                                let mut best = (f64::NAN, 0usize);
+                                let mut best: (Vec<f64>, usize) = (Vec::new(), 0);
                                 let mut i = 0;
                                 while i < sorted.len() {
                                     let run = sorted[i..].partition_point(|v| *v == sorted[i]);
                                     if run > best.1 {
-                                        best = (sorted[i], run);
+                                        best = (vec![sorted[i]], run);
+                                    } else if run == best.1 {
+                                        best.0.push(sorted[i]);
                                     }
                                     i += run.max(1);
                                 }
-                                best.0
+                                // several modes are none, unless one of them is asked for
+                                match best.0.as_slice() {
+                                    [one] => *one,
+                                    [first, ..] if c.has("minmode", 4) => *first,
+                                    [.., last] if c.has("maxmode", 4) => *last,
+                                    _ => {
+                                        several = !best.0.is_empty();
+                                        f64::NAN
+                                    }
+                                }
+                            }
+                            "mad" | "mdev" => {
+                                let center = if function == "mad" { median(&sorted) } else { mean(&sorted) };
+                                let away = sorted_present(sorted.iter().map(|v| (v - center).abs()));
+                                if function == "mad" {
+                                    median(&away)
+                                } else {
+                                    mean(&away)
+                                }
                             }
                             "mean" | "median" | "sd" | "min" | "max" | "sum" | "total" | "count" | "iqr" | "skew" | "kurt" => statistic(
                                 match function {
@@ -1220,6 +1320,9 @@ fn egen_in(ctx: &mut Ctx, c: &Command, by: Option<Vec<Vec<usize>>>) -> Result<()
                         members.iter().for_each(|&i| out[i] = value);
                     }
                 }
+            }
+            if several {
+                ctx.print("(at least one group has multiple modes; the result is missing there. Use minmode or maxmode)");
             }
             Column::Num(out)
         }
@@ -1248,6 +1351,11 @@ pub fn drop_keep(ctx: &mut Ctx, c: &Command, keep: bool) -> Result<(), String> {
             return Err(format!("{verb} takes a variable list or if/in, not both"));
         }
         let selected: std::collections::HashSet<usize> = ctx.selection(c)?.into_iter().collect();
+        if let Some((start, len)) = ctx.group {
+            // the groups still to come are known by their observation numbers
+            ctx.doomed.extend((start..start + len).filter(|i| selected.contains(i) != keep));
+            return Ok(());
+        }
         let rows: Vec<usize> = (0..ctx.s.data.n).filter(|i| selected.contains(i) == keep).collect();
         let dropped = ctx.s.data.n - rows.len();
         ctx.s.data.take_rows(&rows);
@@ -1335,6 +1443,7 @@ pub fn sort(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
 }
 
 pub fn gsort(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
+    c.allow(&[("mfirst", 1), ("generate", 1), ("stable", 6)])?;
     let mut keys = Vec::new();
     for word in c.body.split_whitespace() {
         let (descending, name) = match word.strip_prefix('-') {
@@ -1346,7 +1455,38 @@ pub fn gsort(ctx: &mut Ctx, c: &Command) -> Result<(), String> {
     if keys.is_empty() {
         return Err("gsort needs a variable".into());
     }
-    sort_by(&mut ctx.s.data, &keys);
+    // missing values stay last in descending order, too, unless mfirst puts them first
+    let first = c.has("mfirst", 1);
+    let data = &ctx.s.data;
+    let compare = |a: usize, b: usize| {
+        keys.iter()
+            .map(|&(v, descending)| {
+                let x = &data.vars[v].data;
+                match (descending && !first, x.is_missing(a), x.is_missing(b)) {
+                    (true, true, true) => std::cmp::Ordering::Equal,
+                    (true, a, b) if a != b => a.cmp(&b),
+                    _ if descending => x.compare(b, a),
+                    _ => x.compare(a, b),
+                }
+            })
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let mut order: Vec<usize> = (0..data.n).collect();
+    order.sort_by(|&a, &b| compare(a, b));
+    let mut group = Vec::with_capacity(order.len());
+    let mut k = 0.0;
+    for (i, &row) in order.iter().enumerate() {
+        if i == 0 || compare(order[i - 1], row).is_ne() {
+            k += 1.0;
+        }
+        group.push(k);
+    }
+    ctx.s.data.take_rows(&order);
+    if let Some(name) = c.option("generate", 1) {
+        valid_name(name)?;
+        ctx.s.data.add(Variable::new(name, Column::Num(group)))?;
+    }
     Ok(())
 }
 
@@ -1918,6 +2058,14 @@ fn reshape_long(ctx: &mut Ctx, c: &Command, stubs: &[String], ids: &[usize], j: 
         Column::Num((0..data.n).flat_map(|_| suffixes.iter().map(|s| s.parse().unwrap_or(f64::NAN))).collect())
     };
     out.add(Variable::new(j, jdata))?;
+    for (i, v) in data.vars.iter().enumerate() {
+        if !ids.contains(&i) && !used.contains(&i) {
+            let mut v = v.clone();
+            v.data = v.data.take(&repeat);
+            v.column = None;
+            out.add(v)?;
+        }
+    }
     for stub in stubs {
         let sources: Vec<Option<usize>> = suffixes.iter().map(|s| data.find(&format!("{stub}{s}"))).collect();
         let string = sources.iter().flatten().any(|&i| data.vars[i].data.is_string());
@@ -1943,14 +2091,6 @@ fn reshape_long(ctx: &mut Ctx, c: &Command, stubs: &[String], ids: &[usize], j: 
         };
         valid_name(stub)?;
         out.add(Variable::new(stub, column))?;
-    }
-    for (i, v) in data.vars.iter().enumerate() {
-        if !ids.contains(&i) && !used.contains(&i) {
-            let mut v = v.clone();
-            v.data = v.data.take(&repeat);
-            v.column = None;
-            out.add(v)?;
-        }
     }
     ctx.s.data = out;
     ctx.print(&format!("reshaped to long: {n} observations"));
@@ -1993,8 +2133,8 @@ fn reshape_wide(ctx: &mut Ctx, stubs: &[String], ids: &[usize], j: &str) -> Resu
             }
         }
     }
-    for &stub in &stubs {
-        for (k, suffix) in suffixes.iter().enumerate() {
+    for (k, suffix) in suffixes.iter().enumerate() {
+        for &stub in &stubs {
             let name = format!("{}{suffix}", data.vars[stub].name);
             valid_name(&name)?;
             let column = match &data.vars[stub].data {

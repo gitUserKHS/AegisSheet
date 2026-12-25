@@ -581,10 +581,12 @@ impl Qr {
         self.rdiag.iter().all(|d| d.abs() > scale * 1e-13)
     }
 
+    /// Thin R (min(m, n) x n).
     pub fn r(&self) -> Matrix {
         let n = self.qr.cols;
-        let mut r = Matrix::zeros(n, n);
-        for i in 0..n {
+        let k = self.qr.rows.min(n);
+        let mut r = Matrix::zeros(k, n);
+        for i in 0..k {
             for j in i..n {
                 r[(i, j)] = if i == j { self.rdiag[i] } else { self.qr[(i, j)] };
             }
@@ -592,9 +594,9 @@ impl Qr {
         r
     }
 
-    /// Thin Q (m x n).
+    /// Thin Q (m x min(m, n)).
     pub fn q(&self) -> Matrix {
-        let (m, n) = (self.qr.rows, self.qr.cols);
+        let (m, n) = (self.qr.rows, self.qr.cols.min(self.qr.rows));
         let mut q = Matrix::zeros(m, n);
         for k in (0..n).rev() {
             q[(k, k)] = 1.0;
@@ -1107,6 +1109,25 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol * (1.0 + b.abs())
+    }
+
+    #[test]
+    fn qr_of_any_shape() {
+        for rows in [
+            vec![vec![1.0, 2.0, 3.0, 4.0], vec![2.0, 1.0, 0.0, 5.0]],
+            vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 7.0]],
+            vec![vec![2.0, 1.0], vec![1.0, 3.0]],
+            vec![vec![3.0, 4.0, 5.0]],
+        ] {
+            let a = Matrix::from_rows(&rows).unwrap();
+            let qr = a.qr();
+            let back = qr.q().mul(&qr.r()).unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                for (j, v) in row.iter().enumerate() {
+                    assert!(close(back[(i, j)], *v, 1e-12), "{rows:?}");
+                }
+            }
+        }
     }
 
     #[test]

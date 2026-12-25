@@ -37,6 +37,11 @@ fn write_text(v: &Sql, ty: StrongType) -> Result<String, String> {
         Sql::Integer(i) => i.to_string(),
         // 15 significant digits: no 165000.00000000003 from 150000 * 1.1
         Sql::Real(x) => aegis_core::value::format_roundtrip(format!("{x:.14e}").parse().unwrap_or(*x)),
+        Sql::Text(s) if s.is_empty() => "'".into(),
+        // '1,234.5' for a number, as Access takes it
+        Sql::Text(s) if matches!(ty, StrongType::Int64 | StrongType::Double | StrongType::Decimal128) && s.contains([',', '₩', '$']) => {
+            engine::text_number(s).map_or_else(|| s.clone(), aegis_core::value::format_roundtrip)
+        }
         Sql::Text(s) if ty == StrongType::String || s.starts_with('=') || s.starts_with('\'') => input_text(&Value::text(s.clone())),
         Sql::Text(s) => s.clone(),
         Sql::Blob(b) => engine::tagged_decimal(b).ok_or("binary values cannot be stored in cells")?.to_string(),
@@ -297,7 +302,10 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
     plan.cascade_update(table, &updated)?;
 
     if plan.overlay.is_empty() {
-        return Err("write query matched 0 rows; nothing staged".into());
+        return Err(match affected {
+            0 => "write query matched 0 rows; nothing staged".into(),
+            n => format!("write query matched {n} row(s) that already hold these values; nothing staged"),
+        });
     }
 
     // refuse changes that would add a violation (existing ones do not block the work to fix them)

@@ -212,6 +212,7 @@ fn keys_cascade_forms_and_reports() {
 fn encrypted_columns_stay_hidden() {
     let mut wb = book();
     wb.sheet_mut("Customers").unwrap().columns[1].encrypted = true;
+    wb.set_key_unlocked("", true);
     wb.set_a1("Orders", "Z2", "=Customers!B2").unwrap();
     wb.recalc();
     assert_eq!(wb.value_a1("Orders", "Z2").display(), "한빛상사");
@@ -251,6 +252,14 @@ fn encrypted_columns_stay_hidden() {
     assert!(notes.iter().any(|n| n.contains("****")) && notes.iter().any(|n| n.contains("Orders: 1 formula result")), "{notes:?}");
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes.windows("한빛상사".len()).any(|w| w == "한빛상사".as_bytes()));
+
+    // a report has no totals of what it does not show
+    wb.sheet_mut("Orders").unwrap().columns[2].encrypted = true;
+    let report = grouped_report(&wb, "Orders", "CustomerID", &["Amount".into()], "Totals").unwrap();
+    report.apply(&mut wb).unwrap();
+    let sheet = wb.sheet("Totals").unwrap();
+    let used = sheet.used_size().0;
+    assert_eq!(sheet.value(CellCoord::new(used - 1, 1)).display(), "****");
 }
 
 /// The functions take the table by name: they must still wait for the formulas in it.
@@ -460,7 +469,7 @@ fn defining_a_table_on_a_csv_import_keeps_the_first_record() {
 fn access_operators_and_date_arithmetic() {
     let wb = Workbook::new();
     let one = |sql: &str| query(&wb, sql).remove(0);
-    assert_eq!(one("SELECT 7/2, 7\\2, 7 Mod 4, -7 Mod 3, 2^3, -2^2"), ["3.5", "3", "3", "-1", "8", "-4"]);
+    assert_eq!(one("SELECT 7/2, 7\\2, 7 Mod 4, -7 Mod 3, 2^3, -2^2"), ["3.5", "3", "3", "-1", "8", "4"]);
     assert_eq!(one("SELECT 7/2*2, 1+6/4, 2*3^2, 17 \\ 5 * 1, 10 - 7 Mod 4, 5 & 7\\2, 1/0 Is Null"), ["7", "2.5", "18", "3", "7", "53", "-1"]);
     assert_eq!(one("SELECT CASE WHEN 1 THEN 9 END \\ 2, Mod(9,4), 1 - 2 - 3"), ["4", "1", "-4"]);
     assert_eq!(query(&wb, "SELECT SUM(x) OVER (ORDER BY x)/2 FROM (SELECT 1 AS x UNION ALL SELECT 2)"), [["0.5"], ["1.5"]]);
@@ -477,7 +486,7 @@ fn access_operators_and_date_arithmetic() {
     assert_eq!(query(&wb, &format!("SELECT [end] - start AS n FROM {sheet} WHERE [end] - start > 15")), [["31"]]);
     assert_eq!(query(&wb, &format!("SELECT Avg([end] - start)/2 FROM {sheet}")), [["10.25"]]);
     let headings = run_query(&wb, "SELECT 7/2, Left('abc', 1)", &[]).unwrap().columns;
-    assert_eq!(headings, ["7/2", "left('abc', 1)"]);
+    assert_eq!(headings, ["7/2", "Left('abc', 1)"]);
 }
 
 #[test]
@@ -771,4 +780,144 @@ fn nothing_is_calculated_from_encrypted_columns() {
     wb.rename_sheet("people", "pay").unwrap();
     assert_eq!(query(&wb, "SELECT pay.id, pay.pay FROM pay WHERE pay.id = 1"), [["1", "****"]]);
     assert!(run_query(&wb, "SELECT pay.id FROM pay ORDER BY pay.pay", &[]).is_err());
+}
+
+/// A sheet of its own with these rows.
+fn sheet(wb: &mut Workbook, name: &str, rows: &[&[&str]]) {
+    if wb.sheet_index(name).is_none() {
+        wb.add_sheet(name).unwrap();
+    }
+    for (r, row) in rows.iter().enumerate() {
+        for (c, text) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+            wb.set(name, CellCoord::new(r as u64, c as u32), text).unwrap();
+        }
+    }
+    wb.recalc();
+}
+
+// every expected value below comes from Access itself (the engine of Office 2016 in Korean)
+#[test]
+fn access_calculates_with_null_text_and_dates() {
+    let mut wb = Workbook::new();
+    sheet(&mut wb, "T", &[&["id", "n", "s", "d"], &["1", "1.5", "가", "2026-01-31"], &["2", "", "abc", ""]]);
+    let one = |sql: &str| query(&wb, &format!("SELECT {sql} FROM T WHERE id = 1")).remove(0);
+    assert_eq!(one("-n^2, -2^2, 2^-1, -(2^2), -1+3, 5-2*3"), ["-2.25", "4", "0.5", "-4", "2", "-1"]);
+    assert_eq!(one("'5'*2, '5'+'6', '5'+1, '1,234'*2, 'a'+1, n/0"), ["10", "56", "6", "2468", "", ""]);
+    assert_eq!(one("n Xor 1, 1 Eqv 1, 1 Imp 0, True Xor False"), ["0", "-1", "0", "-1"]);
+    assert_eq!(one("d*1, CDbl(d), CDate(46053.5), Fix(#2026-01-05 13:00#)"), ["46053", "46053", "2026-01-31 12:00", "2026-01-05"]);
+    assert_eq!(one("CInt('12.5'), CLng(3000000000), CByte(256), CDbl('(5)'), CCur(1.00005)"), ["12", "", "", "-5", "1"]);
+    assert_eq!(one("DatePart('ww',#2027-01-01#,2,2), DatePart('ww',#2026-01-01#,2,3), Format(#2026-01-05#,'ww',2,2)"), ["53", "52", "2"]);
+    assert_eq!(one("#31/1/2026#, #1/5/26#, #3/4/99#"), ["2026-01-31", "2026-01-05", "1999-03-04"]);
+    assert!(run_query(&wb, "SELECT #2/30/2026#", &[]).is_err());
+}
+
+#[test]
+fn access_formats() {
+    let wb = Workbook::new();
+    let one = |sql: &str| query(&wb, &format!("SELECT {sql}")).remove(0);
+    assert_eq!(one("Format('01012345678','@@@-@@@@-@@@@'), Format('abcdefgh','!@@@-@@@'), Format('Abc','>')"), ["010-1234-5678", "cde-fgh", "ABC"]);
+    assert_eq!(one("Format(0,'0;-0;없음;널'), Format(Null,'0;-0;없음;널'), Format(1234.5,'Currency')"), ["없음", "널", "₩1,235"]);
+    assert_eq!(one("Format(#2026-01-31 13:45:30#,'General Date'), Format(#2026-01-31#,'Long Date')"), ["2026-01-31 오후 1:45:30", "2026년 1월 31일 토요일"]);
+    assert_eq!(
+        one("FormatNumber(-1234.5,1,-1,-1), FormatCurrency(1.5), FormatPercent(1.5), FormatDateTime(#13:45:00#,4)"),
+        ["(1,234.5)", "₩2", "150.00%", "13:45"]
+    );
+    assert_eq!(one("Str(-0.005), Hex(-1), Oct(8), AscW('가'), Chr(Asc('가')), MonthName(3,True)"), ["-.005", "FFFFFFFF", "10", "-21504", "가", "3"]);
+    // the character codes of Korean Windows, which other systems do not have
+    if cfg!(windows) {
+        assert_eq!(one("Asc('가'), Chr(-20319)"), ["-20319", "가"]);
+    }
+    assert_eq!(one("Round(Pmt(0.01,12,1000),4), Round(Rate(12,-100,1000),6), SYD(1000,100,5,2), DDB(1000,100,5,2)"), ["-88.8488", "0.029229", "240", "240"]);
+    assert_eq!(one("Replace('aAa','a','b'), Replace('aAa','a','b',1,1), Replace('aAa','a','b',2), Replace('aAa','a','b',1,-1,0)"), ["bbb", "bAa", "bb", "bAb"]);
+}
+
+#[test]
+fn access_compares_texts() {
+    let mut wb = Workbook::new();
+    let rows: Vec<Vec<&str>> = ["w", "b", "나", "'2", "a-b", "Z", "가", "A", "ab", "'10", "-", "ㄱ", "あ"].iter().map(|w| vec![*w]).collect();
+    sheet(&mut wb, "T", &rows.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let list = |sql: &str| query(&wb, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>().join(" ");
+    assert_eq!(list("SELECT w FROM T ORDER BY w"), "- 10 2 ㄱ 가 나 A ab a-b b Z あ");
+    assert_eq!(list("SELECT w FROM T WHERE Left(w,1) = 'a' ORDER BY w"), "A ab a-b");
+    assert_eq!(list("SELECT w FROM T WHERE w ALike 'a%' ORDER BY w DESC"), "a-b ab A");
+    assert_eq!(list("SELECT w FROM T WHERE w Like '[!a-z]' AND w Not Like '#' ORDER BY w"), "- ㄱ 가 나 あ");
+    assert_eq!(list("SELECT w FROM T WHERE w Like 'a%'"), "a-b A ab", "the wildcards of other databases work too");
+    assert_eq!(list("SELECT Count(*) FROM T WHERE 9 Between 20 And 1"), "12");
+    // an alias in the next item, and headings as they were written
+    let r = run_query(&wb, "SELECT Left(w, 1) AS k, k & '!' FROM T WHERE w = 'b'", &[]).unwrap();
+    assert_eq!((r.columns, r.rows[0][1].display()), (vec!["k".to_string(), "k & '!'".to_string()], "b!".to_string()));
+}
+
+#[test]
+fn writes_over_joined_tables() {
+    let mut wb = Workbook::new();
+    sheet(&mut wb, "Sales", &[&["id", "item", "price"], &["1", "a", "10"], &["2", "b", "20"], &["3", "c", "30"]]);
+    sheet(&mut wb, "Items", &[&["item", "rate", "old"], &["a", "2", "TRUE"], &["b", "3", "FALSE"]]);
+    for name in ["Sales", "Items"] {
+        let columns = wb.sheet(name).unwrap().used_size().1;
+        let names = (0..columns).map(|c| wb.value(name, CellCoord::new(0, c)).display());
+        let columns = names
+            .map(|name| DbColumnDef { name, ty: aegis_core::StrongType::Any, not_null: false, unique: false, default_value: String::new(), auto_number: false })
+            .collect();
+        define_table(&mut wb, TableDef { sheet: name.into(), columns, primary_key: Vec::new(), foreign_keys: Vec::new() }).unwrap();
+    }
+    let after = |sql: &str, table: &str| {
+        let mut wb = wb.clone();
+        approve(&mut wb, sql);
+        query(&wb, &format!("SELECT * FROM {table}")).into_iter().map(|r| r.join(",")).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(after("UPDATE Sales INNER JOIN Items ON Sales.item = Items.item SET Sales.price = Sales.price * Items.rate", "Sales"), "1,a,20 2,b,60 3,c,30");
+    assert_eq!(after("UPDATE Sales AS s LEFT JOIN Items AS i ON s.item = i.item SET s.price = 0 WHERE i.item Is Null", "Sales"), "1,a,10 2,b,20 3,c,0");
+    assert_eq!(after("DELETE Sales.* FROM Sales INNER JOIN Items ON Sales.item = Items.item WHERE Items.old = True", "Sales"), "2,b,20 3,c,30");
+    assert_eq!(after("UPDATE Sales SET Sales.price = '1,234.5' WHERE Sales.id = 1", "Sales").split(' ').next(), Some("1,a,1,234.5"));
+    let same = stage_sql_write(&mut wb.clone(), "UPDATE Sales SET price = 10 WHERE id = 1", "t").unwrap_err();
+    assert!(same.contains("1 row(s) that already hold"), "{same}");
+}
+
+#[test]
+fn common_sql_reaches_past_the_plain_dialect() {
+    let mut wb = Workbook::new();
+    sheet(&mut wb, "Pay", &[&["name", "Dept", "pay"], &["Kim", "A", "300"], &["Lee", "a", "500"], &["Park", "A", ""]]);
+    let run = |wb: &Workbook, sql: &str| aegis_core::sql::execute(wb, sql, &sql_options());
+    let text = |wb: &Workbook, sql: &str| {
+        let r = run(wb, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        r.rows.iter().map(|r| r.iter().map(Value::display).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";")
+    };
+    assert_eq!(text(&wb, "SELECT name FROM Pay WHERE pay > (SELECT AVG(pay) FROM Pay)"), "Lee");
+    assert_eq!(text(&wb, "SELECT \"name\" FROM Pay WHERE Dept = 'a' UNION SELECT 'x'"), "Lee;x", "texts differ by case");
+    assert_eq!(text(&wb, "WITH t AS (SELECT Dept, SUM(pay) AS p FROM Pay GROUP BY Dept) SELECT * FROM t WHERE p > 400"), "a,500");
+    assert_eq!(text(&wb, "SELECT CASE WHEN pay > 400 THEN 'H' WHEN pay IS NULL THEN '-' ELSE 'L' END, name || '!' FROM Pay"), "L,Kim!;H,Lee!;-,Park!");
+    assert_eq!(text(&wb, "SELECT name, RANK() OVER (ORDER BY pay DESC), pay > 400 FROM Pay WHERE pay > 0 ORDER BY name"), "Kim,2,0;Lee,1,1");
+    assert_eq!(text(&wb, "SELECT A FROM Pay WHERE C IN (SELECT MAX(C) FROM Pay)"), "Lee", "columns by their letters");
+    assert_eq!(run(&wb, "SELECT name FORM Pay").unwrap_err(), "Expected FROM clause, got 'Pay'");
+    let only = aegis_core::sql::SqlOptions { allowed_sheets: vec!["Other".into()], ..sql_options() };
+    let denied = aegis_core::sql::execute(&wb, "SELECT name FROM Pay UNION SELECT 1", &only).unwrap_err();
+    assert_eq!(denied, "Access denied to sheet: Pay");
+    // encrypted columns are masked and never calculated with
+    wb.sheet_mut("Pay").unwrap().column_mut(2).encrypted = true;
+    wb.recalc();
+    assert!(!text(&wb, "SELECT name, C FROM Pay UNION SELECT 'x', 1").contains("300"));
+    for sql in ["SELECT name FROM Pay WHERE C > (SELECT AVG(C) FROM Pay)", "SELECT C || '' FROM Pay", "SELECT CASE WHEN C > 400 THEN 1 END FROM Pay"] {
+        assert!(run(&wb, sql).unwrap_err().contains("Security policy"), "{sql}");
+    }
+}
+
+/// Bytes that are not UTF-8 come out of damaged files; they are no reason to stop.
+#[test]
+fn text_that_is_not_utf8_is_read_anyway() {
+    let wb = book();
+    assert_eq!(
+        query(
+            &wb,
+            "SELECT CAST(x'41ff42' AS TEXT) AS t, LEN(CAST(x'41ff42' AS TEXT)) AS n FROM Customers WHERE CustomerID = (SELECT MIN(CustomerID) FROM Customers)"
+        ),
+        [["A\u{fffd}B", "3"]]
+    );
+    let path = temp("bytes.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE t (a TEXT); INSERT INTO t VALUES (CAST(x'41ff42' AS TEXT));").unwrap();
+    drop(db);
+    let mut back = Workbook::empty();
+    aegis_db::import_sqlite(&back, &path).unwrap().changes.apply(&mut back).unwrap();
+    assert_eq!(back.value_a1("t", "A2").display(), "A\u{fffd}B");
 }

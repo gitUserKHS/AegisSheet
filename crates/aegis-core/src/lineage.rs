@@ -426,14 +426,15 @@ impl Workbook {
         // references to sheets that do not exist are reported by name
         expr.visit_refs(&mut |r, _| {
             if let Some(n) = &r.sheet {
-                if self.sheet_index(n).is_none() {
+                let known = |n: &str| self.sheet_index(n).is_some();
+                if !r.sheet_span().map_or_else(|| known(n), |(a, b)| known(a) && known(b)) {
                     let end = r.end.map_or(r.start.col, |e| e.col);
                     reads.push((n.clone(), r.start.col.min(end), r.start.col.max(end)));
                 }
             }
         });
         if !self.sheets.is_empty() {
-            self.collect_refs(&expr, si, &mut rects, &mut spills, &mut names);
+            self.collect_refs(&expr, si, None, &mut rects, &mut spills, &mut names);
         }
         let name = |i: usize| self.sheets[i].name.clone();
         reads.extend(rects.into_iter().map(|(rs, _, c0, _, c1)| (name(rs), c0, c1)));
@@ -564,7 +565,7 @@ fn trace_expr(ev: &mut Evaluator, e: &Expr, out: &mut Vec<TraceStep>, truncated:
         Expr::Ref(r) => ("LoadCell".into(), ref_label(r)),
         Expr::Spill(r) => ("LoadSpill".into(), format!("{}#", ref_label(r))),
         Expr::Name(n) => ("LoadName".into(), n.clone()),
-        Expr::Struct(s) => (if s.at { "LoadRangeAt" } else { "LoadRange" }.into(), format!("{}[{}]", s.table.as_deref().unwrap_or(""), s.column)),
+        Expr::Struct(s) => (if s.at { "LoadRangeAt" } else { "LoadRange" }.into(), crate::formula::rewrite::struct_text(s)),
         Expr::Neg(_) => ("Neg".into(), String::new()),
         Expr::Percent(_) => ("Percent".into(), String::new()),
         Expr::Bin(op, _, _) => {

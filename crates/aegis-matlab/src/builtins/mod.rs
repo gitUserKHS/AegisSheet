@@ -6,6 +6,8 @@ mod func;
 mod io;
 mod linalg;
 mod math;
+mod more;
+mod options;
 mod text;
 
 use crate::interp::Interp;
@@ -20,6 +22,9 @@ pub type Handled = Option<Outputs>;
 /// Calls a built-in function. String arrays and dates are looked after here, so that the functions
 /// below only see them where they know what to do with them.
 pub fn call(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Handled {
+    if let Err(e) = options::check(name, args) {
+        return Some(Err(e));
+    }
     if let Some(done) = map::call(name, args).or_else(|| nd::call(it, name, args, nargout)).or_else(|| tables::call(it, name, args)) {
         return Some(done);
     }
@@ -52,6 +57,7 @@ fn dispatch(it: &mut Interp, name: &str, args: &[MValue], nargout: usize) -> Han
         .or_else(|| io::call(it, name, args, nargout))
         .or_else(|| time::call(it.clock, name, args, nargout))
         .or_else(|| extra::call(it, name, args, nargout))
+        .or_else(|| more::call(it, name, args, nargout))
 }
 
 // ---- helpers shared by the submodules ------------------------------------------------------------
@@ -110,6 +116,33 @@ fn generate(args: &[MValue], mut f: impl FnMut(usize, usize) -> f64) -> Outputs 
     one(Matrix::new(r, c, out))
 }
 
+/// What `exist` says of a name of ours: 5 for a function of single elements, 2 for another, else 0. An
+/// interpreter of its own is asked, so that nothing changes; its size stays out of the caller's frame.
+#[inline(never)]
+fn built_in(name: &str) -> f64 {
+    let mut other = Interp::new(crate::host::Host::new(None, "", aegis_core::changes::FileAccess::None));
+    match call(&mut other, name, &[], 1) {
+        Some(_) if crate::nd::by_element(name) => 5.0,
+        Some(_) => 2.0,
+        None => 0.0,
+    }
+}
+
+/// The smallest and the largest value of a class of whole numbers.
+fn whole_range(class: &str) -> Option<(f64, f64)> {
+    Some(match class {
+        "int8" => (-128.0, 127.0),
+        "uint8" => (0.0, 255.0),
+        "int16" => (-32768.0, 32767.0),
+        "uint16" => (0.0, 65535.0),
+        "int32" => (f64::from(i32::MIN), f64::from(i32::MAX)),
+        "uint32" => (0.0, f64::from(u32::MAX)),
+        "int64" => (i64::MIN as f64, i64::MAX as f64),
+        "uint64" => (0.0, u64::MAX as f64),
+        _ => return None,
+    })
+}
+
 fn core(it: &mut Interp, name: &str, args: &[MValue]) -> Handled {
     use std::f64::consts;
     let constant = |v: f64| if args.is_empty() { one(Matrix::scalar(v)) } else { generate(args, |_, _| v) };
@@ -131,8 +164,11 @@ fn core(it: &mut Interp, name: &str, args: &[MValue]) -> Handled {
         "realmax" => constant(f64::MAX),
         "realmin" => constant(f64::MIN_POSITIVE),
         "flintmax" => constant(9_007_199_254_740_992.0),
-        "intmax" => one(Matrix::scalar(f64::from(i32::MAX))),
-        "intmin" => one(Matrix::scalar(f64::from(i32::MIN))),
+        "intmax" | "intmin" => (|| {
+            let class = args.first().map_or(Ok("int32".to_string()), MValue::to_text)?;
+            let (lo, hi) = whole_range(&class).ok_or_else(|| format!("{name}: '{class}' is not a class of whole numbers"))?;
+            one(Matrix::scalar(if name == "intmax" { hi } else { lo }))
+        })(),
         "true" => generate(args, |_, _| 1.0).map(|v| v.into_iter().map(logical).collect()),
         "false" => generate(args, |_, _| 0.0).map(|v| v.into_iter().map(logical).collect()),
 
@@ -250,17 +286,7 @@ fn core(it: &mut Interp, name: &str, args: &[MValue]) -> Handled {
             other => Err(format!("cannot convert a {} to double", other.class_name())),
         }),
         "single" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" => matrix(args, 0).and_then(|m| {
-            let (lo, hi) = match name {
-                "int8" => (-128.0, 127.0),
-                "uint8" => (0.0, 255.0),
-                "int16" => (-32768.0, 32767.0),
-                "uint16" => (0.0, 65535.0),
-                "int32" => (f64::from(i32::MIN), f64::from(i32::MAX)),
-                "uint32" => (0.0, f64::from(u32::MAX)),
-                "int64" => (i64::MIN as f64, i64::MAX as f64),
-                "uint64" => (0.0, u64::MAX as f64),
-                _ => (f64::NEG_INFINITY, f64::INFINITY),
-            };
+            let (lo, hi) = whole_range(name).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
             let round = name != "single";
             // values are rounded and saturated; arithmetic afterwards is in double precision
             one(like(
@@ -297,7 +323,7 @@ fn core(it: &mut Interp, name: &str, args: &[MValue]) -> Handled {
             } else if it.is_user_function(&n) {
                 2.0
             } else {
-                0.0
+                built_in(&n)
             };
             one(Matrix::scalar(code))
         })(),

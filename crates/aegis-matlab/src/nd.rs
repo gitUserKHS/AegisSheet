@@ -118,6 +118,10 @@ pub fn seen_by(size: &[usize], n: usize) -> Vec<usize> {
 
 /// Positions in column-major order of the elements at `lists[k]` along each dimension.
 fn walk(size: &[usize], lists: &[Vec<usize>]) -> Vec<usize> {
+    // none at all, however long the other dimensions are
+    if lists.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
     let mut pos = vec![0];
     let mut stride = 1;
     for (d, list) in size.iter().zip(lists) {
@@ -356,7 +360,7 @@ pub fn binary(op: &str, a: &MValue, b: &MValue) -> Result<MValue, String> {
 // ---- built-in functions ----------------------------------------------------------------------------
 
 /// Functions of single elements.
-fn by_element(name: &str) -> bool {
+pub fn by_element(name: &str) -> bool {
     matches!(
         name,
         "sin"
@@ -555,6 +559,14 @@ fn reduce(it: &mut Interp, name: &str, args: &[MValue], nargout: usize, at: usiz
 /// `zeros(2, 3, 4)`, `zeros([2 3 4])`: the size, and whatever is not part of it (`'like', x`)
 pub fn sizes(args: &[MValue]) -> Result<Vec<usize>, String> {
     let end = args.iter().position(MValue::is_text).unwrap_or(args.len());
+    if let Some(word) = args.get(end) {
+        // the class of the result does not matter here: every number is a double
+        let word = word.to_text()?;
+        let known = matches!(word.as_str(), "like" | "double" | "single" | "logical") || word.starts_with("int") || word.starts_with("uint");
+        if !known || args.len() > end + if word == "like" { 2 } else { 1 } {
+            return Err(format!("'{word}' is not a size or an option here"));
+        }
+    }
     let one = |x: f64| -> Result<usize, String> {
         if x.fract() == 0.0 && x <= MAX_ELEMENTS as f64 {
             Ok(x.max(0.0) as usize)

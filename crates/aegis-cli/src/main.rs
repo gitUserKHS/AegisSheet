@@ -366,10 +366,11 @@ fn run_inner(o: &Opts) -> Result<String, String> {
                     let _ = writeln!(out, "  {}", f.catalog_line());
                 }
             }
-            let show_core = match which.as_deref() {
-                None | Some("EXCEL") | Some("CORE") | Some("ALL") => true,
-                Some(_) => false,
-            };
+            let show_core = matches!(which.as_deref(), None | Some("EXCEL" | "CORE" | "ALL"));
+            if !show_core && out.is_empty() {
+                let packages: Vec<&str> = reg.packages().into_iter().filter(|p| *p != "core" && reg.is_package_visible(p)).collect();
+                return Err(format!("no package '{}': use excel, all or {}", o.positional[1], packages.join(", ")));
+            }
             if show_core {
                 let core_names: Vec<&str> = visible.iter().filter(|f| f.package == "core").map(|f| f.name.as_ref()).collect();
                 let _ = writeln!(out, "\nSpreadsheet functions ({}):", core_names.len());
@@ -405,7 +406,7 @@ fn run_inner(o: &Opts) -> Result<String, String> {
                 Some(s) => {
                     let sh = wb.sheet(s).ok_or_else(|| format!("no sheet '{s}'"))?;
                     let _ = writeln!(out, "== {} ==", sh.name);
-                    out.push_str(&render_grid(&wb.grid(&sh.name), o.rows, true));
+                    out.push_str(&render_sheet(&wb, sh, o.rows));
                 }
                 None => out.push_str(&report(&wb, o)?),
             }
@@ -604,7 +605,7 @@ fn report(wb: &Workbook, o: &Opts) -> Result<String, String> {
     }
     for s in wb.sheets() {
         let _ = writeln!(out, "== {} ==", s.name);
-        out.push_str(&render_grid(&wb.grid(&s.name), o.rows, true));
+        out.push_str(&render_sheet(wb, s, o.rows));
         out.push('\n');
     }
     // explain failing STEM formulas
@@ -799,7 +800,23 @@ fn csv_of(v: &Value) -> String {
 }
 
 /// Fixed-width table; long tables show the first and last rows.
+/// A sheet as text, with the names of its columns above the first row when they are its titles.
+fn render_sheet(wb: &Workbook, sheet: &aegis_core::Sheet, max_rows: usize) -> String {
+    let grid = wb.grid(&sheet.name);
+    if !sheet.names_are_titles() {
+        return render_grid(&grid, max_rows, true);
+    }
+    let cols = grid.first().map_or(sheet.columns.len(), Vec::len) as u32;
+    let titles: Vec<String> = (0..cols).map(|c| if sheet.has_title(c) { sheet.column_title(c) } else { String::new() }).collect();
+    render_titled(&grid, max_rows, true, &titles)
+}
+
 fn render_grid(grid: &[Vec<String>], max_rows: usize, headers: bool) -> String {
+    render_titled(grid, max_rows, headers, &[])
+}
+
+/// `titles` stand between the letters of the columns and row 1.
+fn render_titled(grid: &[Vec<String>], max_rows: usize, headers: bool, titles: &[String]) -> String {
     if grid.is_empty() {
         return "(empty)\n".to_string();
     }
@@ -818,6 +835,10 @@ fn render_grid(grid: &[Vec<String>], max_rows: usize, headers: bool) -> String {
             w[c] = w[c].max(width(cell).min(40));
         }
     }
+    for (c, title) in titles.iter().enumerate().take(cols) {
+        w[c] = w[c].max(width(title).min(40));
+    }
+    let short = |s: &str| if width(s) > 40 { s.chars().take(37).collect::<String>() + "..." } else { s.to_string() };
     let mut out = String::new();
     if headers {
         let _ = write!(out, "{:label_w$} ", "");
@@ -825,6 +846,15 @@ fn render_grid(grid: &[Vec<String>], max_rows: usize, headers: bool) -> String {
             let name = aegis_core::value::col_name(c as u32);
             let _ = write!(out, " {name:<wc$}");
         }
+        out.push('\n');
+    }
+    if !titles.is_empty() {
+        let mut line = " ".repeat(label_w + 1);
+        for (wc, title) in w.iter().zip(titles) {
+            let title = short(title);
+            let _ = write!(line, " {title}{}", " ".repeat(wc.saturating_sub(width(&title))));
+        }
+        out.push_str(line.trim_end());
         out.push('\n');
     }
     let mut last = None;
@@ -840,7 +870,7 @@ fn render_grid(grid: &[Vec<String>], max_rows: usize, headers: bool) -> String {
         }
         for (c, wc) in w.iter().enumerate() {
             let cell = row.get(c).map(String::as_str).unwrap_or("");
-            let cell: String = if width(cell) > 40 { cell.chars().take(37).collect::<String>() + "..." } else { cell.to_string() };
+            let cell = short(cell);
             let pad = wc.saturating_sub(width(&cell));
             let numeric = cell.parse::<f64>().is_ok();
             if numeric {
@@ -899,5 +929,24 @@ mod tests {
         assert!(out.contains("0.5") && out.contains("0.25"), "{out}");
         let out = run(&["eval".into(), "=LINSOLVE({1,2;2,4},{1;2})".into()]).unwrap();
         assert!(out.contains("#NUM!") && out.contains("reason"), "{out}");
+    }
+
+    /// The titles of a CSV file are the names of its columns, not a row of the sheet.
+    #[test]
+    fn open_shows_the_titles_of_a_csv_file() {
+        let path = std::env::temp_dir().join(format!("aegis-cli-titles-{}.csv", std::process::id()));
+        std::fs::write(&path, "품목,수량\n연필,3\n지우개,12\n").unwrap();
+        let shown = run(&["open".into(), path.to_string_lossy().into_owned()]).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let lines: Vec<&str> = shown.lines().skip_while(|l| !l.contains(" A ")).collect();
+        assert!(lines[1].contains("품목") && lines[1].contains("수량") && !lines[1].starts_with('1'), "{shown}");
+        assert!(lines[2].starts_with("1 ") && lines[2].contains("연필"), "{shown}");
+    }
+
+    #[test]
+    fn functions_says_which_packages_there_are() {
+        let list = |name: &str| run(&["functions".into(), name.into()]);
+        assert!(list("없음").unwrap_err().contains("stem"));
+        assert!(list("econ").unwrap().contains("ECON functions") && list("excel").unwrap().contains("XLOOKUP"));
     }
 }

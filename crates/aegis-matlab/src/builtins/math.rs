@@ -286,10 +286,25 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Ha
         "ceil" => part_map(args, f64::ceil),
         "fix" => part_map(args, f64::trunc),
         "round" => (|| {
-            let digits = if args.len() > 1 { scalar(args, 1)? } else { 0.0 };
-            let f = 10f64.powi(digits.clamp(-300.0, 300.0) as i32);
+            let digits = args.get(1).filter(|a| !a.is_empty()).map_or(Ok(0.0), MValue::to_scalar)?;
+            let significant = args.get(2).map(MValue::to_text).transpose()?.is_some_and(|t| t.eq_ignore_ascii_case("significant"));
+            if digits.fract() != 0.0 || significant && digits < 1.0 {
+                return Err("round: the number of digits must be a whole number (at least 1 for 'significant')".into());
+            }
             let m = matrix(args, 0)?;
-            let round = |x: f64| if x.is_finite() { (x * f).round() / f } else { x };
+            let round = |x: f64| {
+                if !x.is_finite() || x == 0.0 {
+                    return x;
+                }
+                let places = if significant { digits - 1.0 - x.abs().log10().floor() } else { digits };
+                // a power of ten below one is not exact, so divide by its reciprocal
+                let f = 10f64.powi(places.abs().min(300.0) as i32);
+                if places >= 0.0 {
+                    (x * f).round() / f
+                } else {
+                    (x / f).round() * f
+                }
+            };
             let v = (0..m.len()).map(|i| Complex64::new(round(m.re[i]), m.im.as_ref().map_or(0.0, |im| round(im[i])))).collect();
             one(Matrix::from_complex(m.rows, m.cols, v))
         })(),
@@ -306,7 +321,12 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Ha
             }
         }),
         "rem" => real_zip(args, |a, b| if b == 0.0 { f64::NAN } else { a % b }),
-        "idivide" => real_zip(args, |a, b| (a / b).trunc()),
+        "idivide" => (|| match args.get(2).map_or(Ok("fix".to_string()), MValue::to_text)?.to_ascii_lowercase().as_str() {
+            "floor" => real_zip(args, |a, b| (a / b).floor()),
+            "ceil" => real_zip(args, |a, b| (a / b).ceil()),
+            "round" => real_zip(args, |a, b| (a / b).round()),
+            _ => real_zip(args, |a, b| (a / b).trunc()),
+        })(),
         "gcd" => real_zip(args, gcd),
         "lcm" => real_zip(args, |a, b| if a == 0.0 || b == 0.0 { 0.0 } else { (a / gcd(a, b) * b).abs() }),
         "factorial" => real_map(args, |n| {
@@ -318,6 +338,27 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Ha
                 (1..=n as u32).fold(1.0, |a, k| a * f64::from(k))
             }
         }),
+        "nchoosek" if args.first().is_some_and(|v| v.numel() > 1) => (|| {
+            // every way to take k of the elements, one in each row
+            let v = matrix(args, 0)?;
+            let (n, k) = (v.len(), arg(args, 1)?.to_count()?);
+            if k > n {
+                return one(Matrix::new(0, k, Vec::new()));
+            }
+            let count = (0..k.min(n - k)).fold(1.0, |r, i| r * (n - i) as f64 / (i + 1) as f64).round();
+            crate::value::check_size(count.min(1e12) as usize, k)?;
+            let mut pick: Vec<usize> = (0..k).collect();
+            let mut rows = Vec::with_capacity(count as usize * k);
+            loop {
+                rows.extend(pick.iter().map(|&i| v.re[i]));
+                let Some(at) = (0..k).rev().find(|&i| pick[i] != i + n - k) else { break };
+                pick[at] += 1;
+                for i in at + 1..k {
+                    pick[i] = pick[i - 1] + 1;
+                }
+            }
+            one(Matrix { class: v.class, ..Matrix::from_row_major(count as usize, k, &rows) })
+        })(),
         "nchoosek" => (|| {
             let n = scalar(args, 0)?;
             let k = scalar(args, 1)?;
@@ -356,6 +397,20 @@ pub fn call(it: &mut Interp, name: &str, args: &[MValue], _nargout: usize) -> Ha
         "gammaln" => real_map(args, special::ln_gamma),
         "erf" => real_map(args, special::erf),
         "erfc" => real_map(args, special::erfc),
+        // the other tail
+        n if n.ends_with("cdf") && args.last().is_some_and(|a| a.is_char() && !a.is_empty()) => (|| {
+            let args = &args[..args.len() - 1];
+            if n == "normcdf" {
+                // the small values of the far tail stay exact
+                let (mu, s) = (args.get(1).map_or(Ok(0.0), MValue::to_scalar)?, args.get(2).map_or(Ok(1.0), MValue::to_scalar)?);
+                if s <= 0.0 {
+                    return Err("the standard deviation must be positive".into());
+                }
+                return real_map(args, |x| special::norm_cdf((mu - x) / s));
+            }
+            let below = distribution(n, args)?;
+            one(ops::elementwise("-", &Matrix::scalar(1.0), below[0].num()?)?)
+        })(),
         "normcdf" | "normpdf" | "norminv" => (|| {
             let mu = if args.len() > 1 { scalar(args, 1)? } else { 0.0 };
             let s = if args.len() > 2 { scalar(args, 2)? } else { 1.0 };

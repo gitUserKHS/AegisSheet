@@ -7,7 +7,6 @@
 use crate::compat::{self, Translated};
 use crate::schema::{DbSchema, TableDef};
 use crate::secret::Secrets;
-use aegis_core::formula::numfmt::format_pattern;
 use aegis_core::value::{col_name, parse_input, CellCoord, Value};
 use aegis_core::workbook::{Sheet, Workbook};
 use aegis_core::{Decimal128, SecretResults, StrongType};
@@ -28,6 +27,7 @@ const DECIMAL_TEXT: &str = "AEGIS_DECIMAL_TEXT";
 /// Declared type of Yes/No columns, so that their values come back as TRUE and FALSE.
 const YES_NO: &str = "BOOLEAN";
 const DECIMAL_COLLATION: &str = "AEGIS_DECIMAL";
+const TEXT_COLUMN: &str = "TEXT COLLATE AEGIS_TEXT";
 const DECIMAL_TAG: &[u8] = b"\0AegisDecimal";
 
 #[derive(Clone, Debug)]
@@ -163,7 +163,7 @@ fn affinity(ty: StrongType, values: &mut dyn Iterator<Item = Value>) -> &'static
         StrongType::Int64 => "INTEGER",
         StrongType::Bool => YES_NO,
         StrongType::Double | StrongType::Decimal128 => "NUMERIC",
-        StrongType::String | StrongType::IsoDate => "TEXT COLLATE NOCASE",
+        StrongType::String | StrongType::IsoDate => TEXT_COLUMN,
         _ => {
             let (mut text, mut number, mut yes_no) = (false, false, false);
             for v in values {
@@ -175,11 +175,11 @@ fn affinity(ty: StrongType, values: &mut dyn Iterator<Item = Value>) -> &'static
                 }
             }
             match (text, number || yes_no) {
-                (true, false) => "TEXT COLLATE NOCASE",
+                (true, false) => TEXT_COLUMN,
                 (false, true) if !number => YES_NO,
                 (false, true) => "NUMERIC",
                 // mixed columns keep each value as it is
-                _ => "COLLATE NOCASE",
+                _ => "COLLATE AEGIS_TEXT",
             }
         }
     }
@@ -270,7 +270,12 @@ impl Total {
         let (decimal, x, real) = match v {
             ValueRef::Null => return,
             ValueRef::Integer(i) => (Some(Decimal128::from_i64(i)), i as f64, false),
-            ValueRef::Real(x) => (Decimal128::parse(&format!("{x}")), x, true),
+            ValueRef::Real(x) => {
+                // only when nine places hold all of it
+                let text = format!("{x}");
+                let fits = text.split_once('.').is_none_or(|(_, places)| places.len() <= 9);
+                (Decimal128::parse(&text).filter(|_| fits), x, true)
+            }
             ValueRef::Text(t) => {
                 let t = std::str::from_utf8(t).unwrap_or("").trim();
                 let x: f64 = t.parse().unwrap_or(0.0);
@@ -348,13 +353,25 @@ enum Collect {
     Spread { population: bool, root: bool },
 }
 
+/// A value as SQLite holds it. A damaged file (or `CAST(x'ff' AS TEXT)`) can hold text that is not
+/// UTF-8, on which rusqlite's own conversion panics.
+pub(crate) fn stored(v: ValueRef<'_>) -> Sql {
+    match v {
+        ValueRef::Null => Sql::Null,
+        ValueRef::Integer(i) => Sql::Integer(i),
+        ValueRef::Real(x) => Sql::Real(x),
+        ValueRef::Text(t) => Sql::Text(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Sql::Blob(b.to_vec()),
+    }
+}
+
 impl Aggregate<Vec<Sql>, Sql> for Collect {
     fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Vec<Sql>> {
         Ok(Vec::new())
     }
 
     fn step(&self, ctx: &mut Context<'_>, seen: &mut Vec<Sql>) -> rusqlite::Result<()> {
-        let v: Sql = ctx.get(0)?;
+        let v = stored(ctx.get_raw(0));
         match self {
             Collect::First if !seen.is_empty() => {}
             Collect::Last => {
@@ -390,11 +407,27 @@ impl Aggregate<Vec<Sql>, Sql> for Collect {
     }
 }
 
+/// The number a text holds: `12.5`, `1,234`, `₩5,000`, `(5)`.
+pub(crate) fn text_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let (t, minus) = t.strip_prefix('(').and_then(|t| t.strip_suffix(')')).map_or((t, 1.0), |t| (t.trim(), -1.0));
+    let (t, minus) = t.strip_prefix('-').map_or((t.strip_prefix('+').unwrap_or(t), minus), |t| (t, -minus));
+    let t = t.trim_start().trim_start_matches(['₩', '￦', '$']);
+    if !t.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let whole = t.find(['.', 'e', 'E']).unwrap_or(t.len());
+    if !t[..whole].contains(',') {
+        return t.parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * minus);
+    }
+    format!("{}{}", t[..whole].replace(',', ""), &t[whole..]).parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x * minus)
+}
+
 pub(crate) fn number_of(v: &Sql) -> Option<f64> {
     match v {
         Sql::Integer(i) => Some(*i as f64),
         Sql::Real(x) => Some(*x),
-        Sql::Text(t) => t.trim().parse().ok().filter(|x: &f64| x.is_finite()),
+        Sql::Text(t) => text_number(t),
         Sql::Blob(b) => tagged_decimal(b).map(|d| d.to_f64()),
         _ => None,
     }
@@ -404,55 +437,11 @@ pub(crate) fn text_of(v: &Sql) -> String {
     match v {
         Sql::Null => String::new(),
         Sql::Integer(i) => i.to_string(),
-        Sql::Real(x) => x.to_string(),
+        // 15 digits, as Access writes them
+        Sql::Real(x) => format!("{x:.14e}").parse().unwrap_or(*x).to_string(),
         Sql::Text(s) => s.clone(),
         Sql::Blob(b) => tagged_decimal(b).map_or_else(String::new, |d| d.to_string()),
     }
-}
-
-/// Access `Format(value, "pattern")`: named formats, then the patterns cells use.
-fn format_value(v: &Sql, pattern: &str) -> Sql {
-    let lower = pattern.trim().to_ascii_lowercase();
-    let date = match v {
-        Sql::Text(s) => aegis_core::date::IsoDate::parse_loose(s),
-        _ => None,
-    };
-    let named = match lower.as_str() {
-        "general number" => return number_of(v).map_or_else(|| v.clone(), |x| Sql::Text(x.to_string())),
-        "general date" => return Sql::Text(text_of(v)),
-        "yes/no" | "true/false" | "on/off" => {
-            let (yes, no) = lower.split_once('/').unwrap_or_default();
-            let word = if number_of(v).is_some_and(|x| x != 0.0) { yes } else { no };
-            return Sql::Text(word[..1].to_uppercase() + &word[1..]);
-        }
-        ">" => return Sql::Text(text_of(v).to_uppercase()),
-        "<" => return Sql::Text(text_of(v).to_lowercase()),
-        "fixed" => "0.00",
-        "percent" => "0.00%",
-        "standard" | "currency" => "#,##0.00",
-        "scientific" => "0.00E+00",
-        "short date" | "medium date" => "yyyy-mm-dd",
-        "long date" => "yyyy\"년\" m\"월\" d\"일\"",
-        "short time" | "medium time" => "hh:mm",
-        "long time" => "hh:mm:ss",
-        _ => pattern,
-    };
-    if let Some(d) = date {
-        // Access writes minutes as n and the quarter as q
-        let mut out = String::new();
-        let mut quoted = false;
-        for c in named.chars() {
-            quoted ^= c == '"';
-            match c {
-                'n' | 'N' if !quoted => out.push('m'),
-                'q' | 'Q' if !quoted => out.push_str(&format!("\"{}\"", d.month.div_ceil(3))),
-                c => out.push(c),
-            }
-        }
-        return Sql::Text(format_pattern(&Value::Date(d), &out));
-    }
-    let Some(x) = number_of(v) else { return v.clone() };
-    Sql::Text(format_pattern(&Value::num(x), named))
 }
 
 fn register_functions(c: &Connection) -> rusqlite::Result<()> {
@@ -473,7 +462,7 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
     }
     let scalar = |name: &str, args: i32, f: fn(&[Sql]) -> Sql| {
         c.create_scalar_function(name, args, flags, move |ctx| {
-            let values = (0..ctx.len()).map(|i| ctx.get::<Sql>(i)).collect::<rusqlite::Result<Vec<_>>>()?;
+            let values = (0..ctx.len()).map(|i| stored(ctx.get_raw(i))).collect::<Vec<_>>();
             Ok(f(&values))
         })
     };
@@ -504,35 +493,14 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
     })?;
     scalar("space", 1, |a| Sql::Text(" ".repeat(number_of(&a[0]).map_or(0, |n| n.clamp(0.0, 10_000.0) as usize))))?;
     scalar("cstr", 1, |a| if a[0] == Sql::Null { Sql::Null } else { Sql::Text(text_of(&a[0])) })?;
-    for name in ["cint", "clng"] {
-        scalar(name, 1, |a| number_of(&a[0]).map_or(Sql::Null, |x| Sql::Integer(x.round_ties_even() as i64)))?;
-    }
-    scalar("cdbl", 1, |a| number_of(&a[0]).map_or(Sql::Null, Sql::Real))?;
-    scalar("val", 1, |a| {
-        let s = text_of(&a[0]);
-        let t = s.trim_start();
-        let end = (0..=t.len()).rev().filter(|&i| t.is_char_boundary(i)).find(|&i| t[..i].parse::<f64>().is_ok_and(f64::is_finite));
-        Sql::Real(end.and_then(|i| t[..i].parse().ok()).unwrap_or(0.0))
-    })?;
     // Int of a date and time is the date
     scalar("access_int", 1, |a| match number_of(&a[0]) {
         Some(x) => Sql::Integer(x.floor() as i64),
         None => crate::access_fn::day_of(&a[0]).unwrap_or(Sql::Null),
     })?;
     scalar("sqr", 1, |a| number_of(&a[0]).filter(|x| *x >= 0.0).map_or(Sql::Null, |x| Sql::Real(x.sqrt())))?;
-    scalar("access_format", 2, |a| if a[0] == Sql::Null { Sql::Text(String::new()) } else { format_value(&a[0], &text_of(&a[1])) })?;
     for (name, part) in [("year", 0), ("month", 1), ("day", 2)] {
-        c.create_scalar_function(name, 1, flags, move |ctx| {
-            let v: Sql = ctx.get(0)?;
-            Ok(match parse_input(&text_of(&v)) {
-                Value::Date(d) => Sql::Integer(match part {
-                    0 => i64::from(d.year),
-                    1 => i64::from(d.month),
-                    _ => i64::from(d.day),
-                }),
-                _ => Sql::Null,
-            })
-        })?;
+        c.create_scalar_function(name, 1, flags, move |ctx| Ok(crate::access_fn::year_month_day(&stored(ctx.get_raw(0)), part)))?;
     }
     Ok(())
 }
@@ -542,8 +510,9 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
 pub struct Engine {
     conn: Connection,
     pub tables: Vec<EngineTable>,
-    /// lower-case names of the columns that hold dates
-    dates: HashSet<String>,
+    names: compat::Names,
+    /// common SQL over sheets instead of Access SQL
+    common: bool,
     /// what `DSum` and the like may not calculate with
     secrets: Secrets,
     cells: u64,
@@ -563,7 +532,12 @@ impl Engine {
             conn.set_limit(limit, value).map_err(err)?;
         }
         register_functions(&conn).map_err(err)?;
-        Ok(Engine { conn, tables: Vec::new(), dates: HashSet::new(), secrets: Secrets::default(), cells: 0 })
+        Ok(Engine { conn, tables: Vec::new(), names: compat::Names::default(), common: false, secrets: Secrets::default(), cells: 0 })
+    }
+
+    /// For common SQL, as `aegis_core::sql` runs it over the sheets.
+    pub fn common() -> Result<Engine, String> {
+        Ok(Engine { common: true, ..Engine::new()? })
     }
 
     fn charge(&mut self, rows: u64, cols: usize) -> Result<(), String> {
@@ -576,7 +550,11 @@ impl Engine {
 
     /// Loads one sheet. Encrypted cells are `****` for queries and absent for writes.
     pub fn load_sheet(&mut self, sheet: &Sheet, def: Option<&TableDef>, secret: &SecretResults, for_write: bool) -> Result<(), String> {
-        let mut layout = table_layout(sheet, def, secret);
+        self.load_table(sheet, table_layout(sheet, def, secret), def, for_write)
+    }
+
+    /// Loads a sheet whose columns and first record are known.
+    pub fn load_table(&mut self, sheet: &Sheet, mut layout: EngineTable, def: Option<&TableDef>, for_write: bool) -> Result<(), String> {
         if for_write {
             // only the declared columns of a DB table can be written
             layout.columns.retain(|c| !c.encrypted && def.is_none_or(|d| d.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name))));
@@ -584,18 +562,14 @@ impl Engine {
         if layout.columns.is_empty() {
             return Ok(());
         }
-        let (rows, _) = sheet.used_size();
+        // the cells of a locked column are not among the used ones
+        let rows = sheet.blobs().map(|(at, _)| at.row + 1).fold(sheet.used_size().0, u64::max);
         self.charge(rows, layout.columns.len())?;
         // a column holding only TRUE / FALSE stays boolean when written back
         for c in layout.columns.iter_mut().filter(|c| c.ty == StrongType::Any && !c.encrypted) {
             let mut values = (layout.first_row..rows).map(|r| sheet.value(CellCoord::new(r, c.col))).filter(|v| !v.is_empty()).peekable();
             if values.peek().is_some() && values.all(|v| matches!(v, Value::Bool(_))) {
                 c.ty = StrongType::Bool;
-            }
-        }
-        for c in layout.columns.iter().filter(|c| !c.encrypted) {
-            if c.ty == StrongType::IsoDate || (layout.first_row..rows).any(|r| matches!(sheet.value(CellCoord::new(r, c.col)), Value::Date(_))) {
-                self.dates.insert(c.name.to_lowercase());
             }
         }
         let mut declarations = Vec::new();
@@ -609,7 +583,14 @@ impl Engine {
             } else {
                 query_affinity(c.ty, values)
             };
+            let ty = match ty {
+                TEXT_COLUMN if self.common => "TEXT",
+                "COLLATE AEGIS_TEXT" if self.common => "",
+                ty => ty,
+            };
             affinities.push(ty);
+            self.names.columns.insert(c.name.to_lowercase());
+            self.names.decimals |= ty == DECIMAL_TEXT;
             // defaults apply to inserts that leave the column out
             let default = def
                 .and_then(|d| d.columns.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)))
@@ -630,10 +611,13 @@ impl Engine {
                     .map(|c| {
                         let at = CellCoord::new(r, c.col);
                         let v = sheet.value(at);
-                        if c.encrypted && !v.is_empty() {
-                            Value::text("****")
+                        if c.encrypted && (!v.is_empty() || sheet.blob(at).is_some()) {
+                            Value::text(if self.common { aegis_core::sql::REDACTED } else { "****" })
                         } else {
-                            v
+                            match v {
+                                Value::Bool(b) if self.common => Value::int(i64::from(b)),
+                                v => v,
+                            }
                         }
                     })
                     .collect();
@@ -666,6 +650,8 @@ impl Engine {
             })
             .collect();
         let affinities: Vec<_> = (0..columns.len()).map(|i| query_affinity(StrongType::Any, rows[1..].iter().map(|r| r[i].clone()))).collect();
+        self.names.columns.extend(columns.iter().map(|c| c.to_lowercase()));
+        self.names.decimals |= affinities.contains(&DECIMAL_TEXT);
         let declarations: Vec<_> = columns.iter().zip(&affinities).map(|(n, ty)| format!("{} {}", quote(n), declaration(ty))).collect();
         self.conn.execute_batch(&format!("CREATE TABLE {} ({})", quote(name), declarations.join(", "))).map_err(err)?;
         let marks = vec!["?"; columns.len()].join(", ");
@@ -679,16 +665,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Access SQL as SQLite SQL, with the knowledge of which columns hold dates.
+    /// Access SQL as SQLite SQL, with the knowledge of which names are columns.
     pub fn translate(&self, sql: &str) -> Result<Translated, String> {
-        let mut dates = self.dates.clone();
-        dates.extend(compat::date_aliases(sql, &self.dates)?);
-        compat::translate_with(sql, &dates)
+        if self.common {
+            return compat::translate_common(sql, &self.names);
+        }
+        compat::translate_with(sql, &self.names)
     }
 
     /// A saved query usable by name inside other queries.
     pub fn create_view(&mut self, name: &str, sql: &str) -> Result<(), String> {
-        self.dates.extend(compat::date_aliases(sql, &self.dates)?);
         let translated = self.translate(sql)?;
         let body = translated.sql.trim().trim_end_matches(';').to_string();
         self.conn.execute_batch(&format!("CREATE VIEW {} AS {body}", quote(name))).map_err(err)
@@ -706,7 +692,7 @@ impl Engine {
                 if !(2..=3).contains(&ctx.len()) {
                     return Err(fail("needs an expression, a table and an optional condition".into()));
                 }
-                let texts = (0..ctx.len()).map(|i| ctx.get::<Sql>(i).map(|v| text_of(&v))).collect::<rusqlite::Result<Vec<_>>>()?;
+                let texts = (0..ctx.len()).map(|i| text_of(&stored(ctx.get_raw(i)))).collect::<Vec<_>>();
                 let mut source = source.lock().map_err(|_| fail("an earlier call failed".into()))?;
                 let key = format!("{aggregate}\x1f{}", texts.join("\x1f"));
                 if let Some(known) = source.1.get(&key) {
@@ -770,8 +756,9 @@ impl Engine {
         if !statement.readonly() {
             return Err("this query changes data: run it as an action query".into());
         }
-        let (columns, declared): (Vec<_>, Vec<_>) =
+        let (mut columns, declared): (Vec<_>, Vec<_>) =
             statement.columns().iter().map(|c| (compat::heading(c.name()), (c.decl_type() == Some(DECIMAL_TEXT), c.decl_type() == Some(YES_NO)))).unzip();
+        translated.name_columns(&mut columns);
         Engine::bind(&mut statement, parameters, true)?;
         let mut rows = Vec::new();
         let mut found = statement.raw_query();
@@ -780,8 +767,8 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .map(|(i, &(decimal, yes_no))| {
-                    let v: Sql = row.get(i)?;
-                    if let (true, Sql::Integer(n @ -1..=0)) = (yes_no, &v) {
+                    let v = stored(row.get_ref(i)?);
+                    if let (true, Sql::Integer(n @ -1..=1)) = (yes_no, &v) {
                         return Ok(Value::Bool(*n != 0));
                     }
                     if let Sql::Text(text) = &v {
@@ -818,7 +805,7 @@ impl Engine {
         let mut out = BTreeMap::new();
         while let Some(row) = rows.next().map_err(err)? {
             let id: i64 = row.get(0).map_err(err)?;
-            let values = (1..=table.columns.len()).map(|i| row.get::<_, Sql>(i)).collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+            let values = (1..=table.columns.len()).map(|i| row.get_ref(i).map(stored)).collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
             out.insert(id, values);
         }
         Ok(out)

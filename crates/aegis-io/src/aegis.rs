@@ -29,8 +29,9 @@ pub const V3_MIME: &str = "application/vnd.aegissheet+zip";
 pub const MAX_PART_BYTES: u64 = 2 * 1024 * 1024 * 1024 - 1;
 /// Largest total of a v3 file's unpacked parts
 pub const MAX_UNPACKED: u64 = 16 * 1024 * 1024 * 1024;
-/// Highest row index a file may use (2^40 - 1, as the C++ engine)
-const LAST_ROW: i64 = (1 << 40) - 1;
+/// Highest row index a file may use, 16 times Excel's last row. Rows beyond it come from a
+/// damaged file; taking them made every scan over the used rows endless.
+const LAST_ROW: i64 = (1 << 24) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Version {
@@ -168,6 +169,8 @@ fn encode_cached_cell(v: &Value, ty: StrongType, unit: Option<&aegis_core::Unit>
 
 /// Builds a workbook from the v2 root object using an explicit [`FunctionRegistry`].
 pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: FunctionRegistry) -> Result<(Workbook, LoadReport), String> {
+    // cells in rows no sheet has
+    let misplaced = std::cell::Cell::new(0u64);
     if root.str_of("format") != Some(FORMAT) {
         return Err("unsupported .aegis format".into());
     }
@@ -214,7 +217,14 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
             let cs = history_json::column_from_json(cv, ci);
             let (ty, unit) = (cs.ty, cs.unit.clone());
             *sh.column_mut(ci) = cs;
-            let row_of = |e: &[Json]| e.first().and_then(Json::as_i64).filter(|r| (0..=LAST_ROW).contains(r)).map(|r| CellCoord::new(r as u64, ci));
+            let row_of = |e: &[Json]| {
+                let row = e.first().and_then(Json::as_i64)?;
+                if !(0..=LAST_ROW).contains(&row) {
+                    misplaced.set(misplaced.get() + 1);
+                    return None;
+                }
+                Some(CellCoord::new(row as u64, ci))
+            };
             for e in cv.get("values").and_then(Json::as_arr).unwrap_or(&[]) {
                 let Some(e) = e.as_arr() else { continue };
                 let (Some(at), Some(text)) = (row_of(e), e.get(1).and_then(Json::as_str)) else { continue };
@@ -290,6 +300,8 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
         if f.len() > 64 * 1024 || wb.load_name(name, f, n.str_of("comment").unwrap_or("")).is_err() {
             rep.warnings.push(format!("defined name '{name}' skipped"));
         }
+        let on = |k: &str| n.get(k).and_then(Json::as_bool).unwrap_or(false);
+        wb.set_name_kind(name, on("relative"), on("hidden"));
     }
     if let Some(reqs) = root.get("requires").and_then(Json::as_arr) {
         for r in reqs {
@@ -334,6 +346,9 @@ pub fn from_json_with_registry(root: &Json, ks: &mut KeyStore, registry: Functio
                 rep.cached_formula_cells += 1;
             }
         }
+    }
+    if misplaced.get() > 0 {
+        rep.warnings.push(format!("the file is damaged: {} entries stood in rows that do not exist and were left out", misplaced.get()));
     }
     rep.missing_packages = wb.missing_packages();
     for req in &rep.missing_packages {
@@ -557,6 +572,9 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
             if !d.comment.is_empty() {
                 o.set("comment", s(&d.comment));
             }
+            for (k, _) in [("relative", d.relative), ("hidden", d.hidden)].iter().filter(|p| p.1) {
+                o.set(k, Json::Bool(true));
+            }
             o
         })
         .collect();
@@ -620,6 +638,21 @@ pub fn save(wb: &Workbook, ks: &KeyStore, path: &Path, version: Version) -> Resu
 mod tests {
     use super::*;
     use aegis_core::LOCKED_TEXT;
+
+    #[test]
+    fn rows_no_sheet_has_are_left_out_with_a_warning() {
+        let mut wb = Workbook::new();
+        wb.set_a1("Sheet1", "A1", "kept").unwrap();
+        wb.set_a1("Sheet1", "A3", "lost").unwrap();
+        wb.set_a1("Sheet1", "B1", "=COUNTA(A:A)").unwrap();
+        let text = to_json(&wb, &KeyStore::new()).unwrap().dump();
+        assert!(text.contains("[2,\"lost\"]"), "{text}");
+        let damaged = text.replace("[2,\"lost\"]", "[1099511627775,\"lost\"]");
+        let (back, rep) = load_bytes(damaged.as_bytes(), &mut KeyStore::new()).unwrap();
+        assert_eq!(back.value_a1("Sheet1", "B1").display(), "1");
+        assert_eq!(back.sheets()[0].used_size().0, 1);
+        assert!(rep.warnings.iter().any(|w| w.contains("damaged")), "{:?}", rep.warnings);
+    }
 
     fn sample() -> Workbook {
         let mut wb = Workbook::new();

@@ -131,7 +131,11 @@ pub(crate) fn column(name: &str, ty: StrongType) -> DbColumnDef {
     DbColumnDef { name: name.to_string(), ty, not_null: false, unique: false, default_value: String::new(), auto_number: false }
 }
 
+/// The input of a text field. An empty text is not Null: it is stored as an empty text cell.
 pub(crate) fn text_input(s: &str) -> String {
+    if s.is_empty() {
+        return "'".into();
+    }
     input_text(&Value::text(s))
 }
 
