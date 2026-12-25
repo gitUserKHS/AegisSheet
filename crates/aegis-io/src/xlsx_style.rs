@@ -6,8 +6,8 @@ use crate::xml::{attr, escape, Event, Reader};
 use aegis_core::json::Json;
 use aegis_core::keep::{Node, Run};
 use aegis_core::present::{
-    Area, AutoFilter, CellStyle, HAlign, Pen, StyleMore, Validation, ValidationKind, ALIGN_ACROSS, ALIGN_DOWN, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT,
-    BORDER_TOP, PATTERNS, UNDERLINES, VALIDATION_NOTES,
+    Area, CellStyle, HAlign, Pen, StyleMore, Validation, ValidationKind, ALIGN_ACROSS, ALIGN_DOWN, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP,
+    PATTERNS, UNDERLINES, VALIDATION_NOTES,
 };
 use aegis_core::CellCoord;
 use std::collections::HashMap;
@@ -814,6 +814,12 @@ impl StyleSheet {
         Self::intern(&mut self.dxfs, &key)
     }
 
+    /// Index of the differential format that stands for a colour (None: no fill) in a filter.
+    pub(crate) fn filter_dxf(&mut self, colour: Option<u32>) -> usize {
+        let more = StyleMore { pattern: SOLID, pattern_front: colour, ..Default::default() }.boxed();
+        Self::intern(&mut self.dxfs, &CellStyle { more, ..Default::default() })
+    }
+
     pub(crate) fn xml(&self) -> String {
         let rgb = |c: u32| format!("FF{c:06X}");
         let mut x = String::from(
@@ -932,6 +938,14 @@ impl StyleSheet {
                     }
                     x.push_str("</font>");
                 }
+                if d.more().pattern == SOLID {
+                    x.push_str(&match d.more().pattern_front {
+                        Some(c) => {
+                            format!(r#"<fill><patternFill patternType="solid"><fgColor rgb="{}"/><bgColor rgb="FFFFFFFF"/></patternFill></fill>"#, rgb(c))
+                        }
+                        None => r#"<fill><patternFill patternType="none"><fgColor indexed="64"/><bgColor indexed="65"/></patternFill></fill>"#.to_string(),
+                    });
+                }
                 if let Some(c) = d.fill_color {
                     x.push_str(&format!(r#"<fill><patternFill patternType="solid"><bgColor rgb="{}"/></patternFill></fill>"#, rgb(c)));
                 }
@@ -977,12 +991,6 @@ pub(crate) fn validations_xml(list: &[Validation], kept: &[(String, &Node)]) -> 
     }
     x.push_str("</dataValidations>");
     x
-}
-
-/// `<autoFilter ref=...>` for a sheet's filter range.
-pub(crate) fn filter_xml(f: &AutoFilter, last_row: u64) -> String {
-    let a = Area { r0: f.header_row, c0: f.c0, r1: last_row.max(f.header_row), c1: f.c1 };
-    format!(r#"<autoFilter ref="{}"/>"#, a.label())
 }
 
 #[cfg(test)]

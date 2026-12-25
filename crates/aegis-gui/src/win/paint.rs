@@ -461,7 +461,7 @@ impl App {
     /// The button that opens the filter of a column; filled while the column is filtered.
     fn filter_mark(&self, f: &AutoFilter, col: u32, b: [f32; 4]) {
         let (g, p) = (&self.gfx, self.pal);
-        let active = f.criteria.contains_key(&col) || f.values.contains_key(&col);
+        let active = f.filters(col);
         g.rounded(b, 4.0, if active { p.accent } else { p.header });
         if !active {
             g.rounded_frame(b, 4.0, if self.hover == Some(Hit::Filter(col)) { p.accent } else { p.strong }, 1.0);

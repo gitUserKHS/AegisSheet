@@ -6,12 +6,14 @@
 //! `hidden_cols`, `notes`, `links`, `cond_rules`, `validations`, `filter`, `charts`), plus
 //! `icon_rules` and `page`.
 
+pub use crate::autofilter::{AutoFilter, FilterClause};
 use crate::formula::functions::{format_pattern, Criterion};
 use crate::formula::rewrite::{shift_line, shift_span, Axis, LAST_COL, LAST_ROW};
 use crate::icons::{Icon, IconRule};
 use crate::json::Json;
 use crate::keep::Kept;
 use crate::page::Page;
+use crate::table::Table;
 use crate::value::{CellCoord, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -654,59 +656,6 @@ impl Validation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct FilterClause {
-    pub criterion: String,
-    /// true: both clauses must match (AND); false: either (OR)
-    pub and: bool,
-}
-
-/// AutoFilter over columns c0..=c1 with titles in `header_row`.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct AutoFilter {
-    pub header_row: u64,
-    /// The titles are the names of the columns, so no row holds them and row 0 is a record like
-    /// any other (`header_row` stays 0, which is all that older versions read)
-    pub names_as_titles: bool,
-    pub c0: u32,
-    pub c1: u32,
-    /// column -> COUNTIF criterion
-    pub criteria: BTreeMap<u32, String>,
-    pub second: BTreeMap<u32, FilterClause>,
-    /// column -> displayed values to keep
-    pub values: BTreeMap<u32, BTreeSet<String>>,
-}
-
-impl AutoFilter {
-    /// The first row the filter can hide.
-    pub fn first_row(&self) -> u64 {
-        self.header_row + u64::from(!self.names_as_titles)
-    }
-
-    pub(crate) fn hides_row(&self, row: u64, value: &dyn Fn(CellCoord) -> Value) -> bool {
-        row >= self.first_row() && self.criteria.keys().chain(self.values.keys()).any(|&c| !self.keeps(c, &value(CellCoord::new(row, c))))
-    }
-
-    fn keeps(&self, col: u32, v: &Value) -> bool {
-        if let Some(set) = self.values.get(&col) {
-            return set.contains(&v.display());
-        }
-        let Some(c) = self.criteria.get(&col) else { return true };
-        let first = Criterion::new(&Value::text(c)).matches(v);
-        match self.second.get(&col) {
-            Some(s) => {
-                let second = Criterion::new(&Value::text(&s.criterion)).matches(v);
-                if s.and {
-                    first && second
-                } else {
-                    first || second
-                }
-            }
-            None => first,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChartKind {
     #[default]
@@ -1034,21 +983,6 @@ impl Look {
         n != self.merges.len()
     }
 
-    /// Rows the AutoFilter hides, given a value lookup for the sheet.
-    pub fn filtered_rows(&self, last_row: u64, value: &dyn Fn(CellCoord) -> Value) -> BTreeSet<u64> {
-        let mut out = BTreeSet::new();
-        let Some(f) = &self.filter else { return out };
-        if f.criteria.is_empty() && f.values.is_empty() {
-            return out;
-        }
-        for r in f.first_row()..=last_row {
-            if f.hides_row(r, value) {
-                out.insert(r);
-            }
-        }
-        out
-    }
-
     /// What conditional formats add to a cell, given the sheet's values. Where rules disagree the
     /// last one in the list wins.
     /// `formula(criterion, rule origin, cell)` evaluates a Formula rule's criterion moved to the cell.
@@ -1222,7 +1156,19 @@ impl Look {
         self.styles.remap(sc);
         self.page.shift(axis, at, count);
         self.kept.shift(axis, at, count);
-        self.tables = self.tables.iter().filter_map(|t| t.shifted(axis, at, count)).collect();
+        // rows whose held condition goes with its column or table are shown again
+        let mut freed = Vec::new();
+        let moved = |t: &Table| {
+            let new = t.shifted(axis, at, count);
+            if !t.held.is_empty() && new.as_ref().is_none_or(|n| n.held.is_empty()) {
+                freed.extend(match axis {
+                    Axis::Rows => shift_span(t.body_top(), t.body_end(), at, count, LAST_ROW),
+                    Axis::Cols => Some((t.body_top(), t.body_end())),
+                });
+            }
+            new
+        };
+        self.tables = self.tables.iter().filter_map(moved).collect();
         self.merges = self.merges.iter().filter_map(|m| m.shifted(axis, at, count)).filter(|m| m.cell_count() > 1).collect();
         for map in [&mut self.notes, &mut self.links] {
             *map = std::mem::take(map).into_iter().filter_map(|(k, v)| Some((sc(k)?, v))).collect();
@@ -1260,33 +1206,9 @@ impl Look {
             }
             !ch.sheet.is_empty() || ch.shift_data(axis, at, count)
         });
-        if let Some(f) = &mut self.filter {
-            let keep = match axis {
-                // no row holds the titles: rows come and go below them
-                Axis::Rows if f.names_as_titles => true,
-                Axis::Rows => match shift_line(f.header_row, at, count, LAST_ROW) {
-                    Some(h) => {
-                        f.header_row = h;
-                        true
-                    }
-                    None => false,
-                },
-                Axis::Cols => match shift_span(f.c0 as u64, f.c1 as u64, at, count, LAST_COL as u64) {
-                    Some((a, b)) => {
-                        let mv = |c: u32| shift_line(c as u64, at, count, LAST_COL as u64).map(|c| c as u32);
-                        f.criteria = std::mem::take(&mut f.criteria).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
-                        f.second = std::mem::take(&mut f.second).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
-                        f.values = std::mem::take(&mut f.values).into_iter().filter_map(|(c, v)| Some((mv(c)?, v))).collect();
-                        f.c0 = a as u32;
-                        f.c1 = b as u32;
-                        true
-                    }
-                    None => false,
-                },
-            };
-            if !keep {
-                self.filter = None;
-            }
+        self.shift_filter(axis, at, count);
+        for (first, last) in freed {
+            self.hidden_rows.retain(|r| *r < first || *r > last);
         }
     }
 
@@ -1416,34 +1338,7 @@ impl Look {
                     }
                 }
             }
-            "filter" => {
-                let num = |k: &str| v.get(k).and_then(Json::as_i64).unwrap_or(0).max(0);
-                let mut f = AutoFilter {
-                    header_row: num("header_row") as u64,
-                    names_as_titles: v.get("names_as_titles").and_then(Json::as_bool).unwrap_or(false),
-                    c0: num("c0").min(LAST_COL as i64) as u32,
-                    c1: num("c1").min(LAST_COL as i64) as u32,
-                    ..Default::default()
-                };
-                if f.c1 < f.c0 {
-                    std::mem::swap(&mut f.c0, &mut f.c1);
-                }
-                for e in v.get("criteria").and_then(Json::as_arr).unwrap_or(&[]) {
-                    let a = e.as_arr().unwrap_or(&[]);
-                    let (Some(c), Some(t)) = (a.first().and_then(Json::as_i64), a.get(1).and_then(Json::as_str)) else { continue };
-                    let c = c.clamp(0, LAST_COL as i64) as u32;
-                    if !t.is_empty() {
-                        f.criteria.insert(c, t.to_string());
-                    }
-                    if let (Some(s), Some(and)) = (a.get(2).and_then(Json::as_str), a.get(3).and_then(Json::as_bool)) {
-                        f.second.insert(c, FilterClause { criterion: s.to_string(), and });
-                    }
-                    if let Some(vals) = a.last().and_then(Json::as_arr).filter(|_| a.len() > 2) {
-                        f.values.insert(c, vals.iter().filter_map(Json::as_str).map(str::to_string).collect());
-                    }
-                }
-                self.filter = Some(f);
-            }
+            "filter" => self.filter = Some(AutoFilter::from_json(v)),
             "page" => self.page = Page::from_json(v),
             "kept" => self.kept = Kept::from_json(v),
             "tables" => self.tables = arr.iter().filter_map(crate::table::Table::from_json).collect(),
@@ -1594,30 +1489,7 @@ impl Look {
             .collect();
         out.push(("validations", Json::Arr(vals)));
         if let Some(f) = &self.filter {
-            let mut o = Json::obj();
-            o.set("header_row", Json::Int(f.header_row as i64));
-            if f.names_as_titles {
-                o.set("names_as_titles", Json::Bool(true));
-            }
-            o.set("c0", Json::Int(f.c0 as i64));
-            o.set("c1", Json::Int(f.c1 as i64));
-            let cols: BTreeSet<u32> = f.criteria.keys().chain(f.values.keys()).copied().collect();
-            let crit = cols
-                .iter()
-                .map(|c| {
-                    let mut e = vec![Json::Int(*c as i64), Json::str(f.criteria.get(c).cloned().unwrap_or_default())];
-                    if let Some(s) = f.second.get(c) {
-                        e.push(Json::str(&s.criterion));
-                        e.push(Json::Bool(s.and));
-                    }
-                    if let Some(vals) = f.values.get(c) {
-                        e.push(Json::Arr(vals.iter().map(Json::str).collect()));
-                    }
-                    Json::Arr(e)
-                })
-                .collect();
-            o.set("criteria", Json::Arr(crit));
-            out.push(("filter", o));
+            out.push(("filter", f.to_json()));
         }
         let charts = self
             .charts

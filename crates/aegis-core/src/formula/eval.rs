@@ -44,9 +44,9 @@ pub trait Host {
     fn pivot_table(&self, _sheet: &str, _at: CellCoord) -> Option<crate::pivot::PivotTable> {
         None
     }
-    /// the filter hides the row, or with `_include_manual` a person did
-    fn row_hidden(&self, _sheet: &str, _row: u64, _include_manual: bool) -> bool {
-        false
+    /// The rows from `_r0` to `_r1` a filter hides, or with `_include_manual` also a person
+    fn rows_hidden(&self, _sheet: &str, _r0: u64, _r1: u64, _include_manual: bool) -> std::collections::BTreeSet<u64> {
+        Default::default()
     }
     /// Formula text of a defined name (case-insensitive lookup).
     fn name_formula(&self, _name: &str) -> Option<String> {

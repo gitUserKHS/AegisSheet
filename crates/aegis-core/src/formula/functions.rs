@@ -2412,8 +2412,9 @@ fn subtotal(ev: &mut Evaluator, a: &[Expr], aggregate: bool) -> R {
                 return Err(ErrorCode::Num);
             }
             let mut values = Vec::new();
+            let hidden = ev.host.rows_hidden(&rect.sheet, rect.r0, rect.r1, skip_hidden);
             for row in rect.r0..=rect.r1 {
-                if ev.host.row_hidden(&rect.sheet, row, skip_hidden) {
+                if hidden.contains(&row) {
                     continue;
                 }
                 for col in rect.c0..=rect.c1 {
@@ -2555,7 +2556,7 @@ const COMPARISONS: [&str; 6] = ["<=", ">=", "<>", "<", ">", "="];
 
 /// The number, date, logical value or error that the text after the operator of a criterion stands
 /// for: `1,000`, `₩1,000`, `(5)`, `1/31`, `12:00`.
-fn criterion_operand(rest: &str) -> Value {
+pub(crate) fn criterion_operand(rest: &str) -> Value {
     match crate::value::parse_input(rest.trim()) {
         Value::Text(_) | Value::Empty => {}
         v => return v,
@@ -2578,6 +2579,8 @@ impl Criterion {
         for p in parts {
             let (op, rest) = COMPARISONS.iter().find_map(|o| p.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("=", p));
             let operand = match crate::value::parse_input(rest) {
+                // `>=2026-3-1`, `<1,000`: only a comparison by size is about a number for sure
+                Value::Text(_) | Value::Empty if matches!(op, "<" | ">" | "<=" | ">=") => criterion_operand(rest),
                 Value::Text(_) | Value::Empty => Value::text(rest),
                 other => other,
             };

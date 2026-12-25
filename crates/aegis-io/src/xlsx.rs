@@ -18,6 +18,7 @@
 //! Zero-trust: ZIP bomb / zip-slip pre-check, bounded DEFLATE, DOCTYPE/ENTITY rejection.
 
 use crate::xlsx_extra::{self, PivotParts, SCHEMA_HEADER};
+use crate::xlsx_filter;
 use crate::xlsx_fx;
 use crate::xlsx_style::{self, Defaults, StyleSheet};
 use crate::xlsx_table::{range_names, read_node, read_table, rename_own, OwnNames, Tables};
@@ -30,7 +31,7 @@ use aegis_core::json::Json;
 use aegis_core::keep::{Kept, KeptItem, KeptKind, Node, Run};
 use aegis_core::page::{Page, SheetState, HEADER_TEXTS};
 use aegis_core::pivot;
-use aegis_core::present::{link_allowed, Area, AutoFilter, CellStyle, Chart, CondRule};
+use aegis_core::present::{link_allowed, Area, CellStyle, Chart, CondRule};
 use aegis_core::table::Table;
 use aegis_core::value::{col_name, format_roundtrip, input_text, percent_value};
 use aegis_core::{Array, CellCoord, Decimal128, ErrorCode, IsoDate, SecretResults, Sheet, Unit, Value, Workbook, LOCKED_TEXT};
@@ -839,11 +840,13 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut xf_styles: Vec<NumStyle> = Vec::new();
     let mut xf_looks: Vec<CellStyle> = Vec::new();
     let mut dxfs: Vec<CellStyle> = Vec::new();
+    let mut colours: Vec<String> = Vec::new();
     let mut defaults = Defaults::default();
     let styles_part = wb_rels.values().find(|t| t.to_ascii_lowercase().ends_with("styles.xml")).cloned().unwrap_or_else(|| format!("{wb_dir}/styles.xml"));
     if let Some(t) = x.text(&styles_part)? {
         (xf_looks, defaults) = xlsx_style::parse_styles(&t, &|c| !plain_date_format(c) && unit_from_format(c).is_none())?;
         dxfs = xlsx_style::parse_dxfs(&t)?;
+        colours = xlsx_filter::filter_colours(&t)?;
         let mut fmts: HashMap<u32, String> = HashMap::new();
         let mut r = Reader::new(&t);
         let mut in_xfs = false;
@@ -880,7 +883,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     let mut file_tables: Vec<(usize, Table)> = Vec::new();
     for (k, (_, part)) in sheets.iter().enumerate() {
         for rel in xlsx_extra::rels_of(&x, part)?.iter().filter(|r| !r.external && r.ty.ends_with("/table")) {
-            file_tables.extend(x.text(&rel.target)?.map(|t| read_table(&t)).transpose()?.flatten().map(|t| (k, t)));
+            file_tables.extend(x.text(&rel.target)?.map(|t| read_table(&t, &colours)).transpose()?.flatten().map(|t| (k, t)));
         }
     }
     // every name belongs to the workbook here: one of a sheet gets a name of its own when it is taken
@@ -930,6 +933,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         let mut hyperlinks: Vec<(CellCoord, String)> = Vec::new();
         let mut kept = Kept::default();
         let mut rules: Vec<(i64, CondRule)> = Vec::new();
+        let mut own_filter = None;
         // versions to 2.4 wrote formulas over ranges as ordinary ones
         let mut older_export = false;
         let own_tables: Vec<&Table> = file_tables.iter().filter(|t| t.0 == k).map(|t| &t.1).collect();
@@ -1076,10 +1080,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     }
                     cf_newer = false;
                 }
-                Event::Start("autoFilter", a, _) => {
-                    if let Some(f) = attr(&a, "ref").and_then(xlsx_style::area_ref) {
-                        sh.look.filter = Some(AutoFilter { header_row: f.r0, c0: f.c0, c1: f.c1, ..Default::default() });
-                    }
+                Event::Start("autoFilter", a, empty) => {
+                    let node = read_node(&mut r, "autoFilter", &a, empty)?;
+                    own_filter = node.attr("ref").and_then(xlsx_style::area_ref).map(|f| (f, xlsx_filter::conditions(&node, f.c0, &colours)));
                 }
                 Event::Start("dataValidation", a, empty) => {
                     let mut node = read_node(&mut r, "dataValidation", &a, empty)?;
@@ -1239,11 +1242,25 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
         if kept.of(KeptKind::Sparklines).next().is_some() {
             rep.warnings.push(format!("{sname}: sparklines are not shown here; they are kept for Excel"));
         }
-        for t in own_tables {
+        let below = |sh: &Sheet, a: &Area| (a.c0..=a.c1).any(|c| sh.cell(CellCoord::new(a.r1 + 1, c)).is_some());
+        // the sheet has one filter here: its own, or that of a table, best one with a condition
+        let of_table = match own_filter {
+            Some((area, columns)) => {
+                let closed = below(sh, &area);
+                sh.take_filter(area, closed, columns);
+                None
+            }
+            None => {
+                let with = |held: bool| own_tables.iter().position(move |t| t.header && t.filter && !(held && t.held.is_empty()));
+                with(true).or_else(|| with(false))
+            }
+        };
+        for (i, t) in own_tables.into_iter().enumerate() {
             let mut t = t.clone();
-            t.closed = (t.area.c0..=t.area.c1).any(|c| sh.cell(CellCoord::new(t.area.r1 + 1, c)).is_some());
-            if t.filter && !t.totals && !t.closed && sh.look.filter.is_none() {
-                sh.look.filter = Some(AutoFilter { header_row: t.area.r0, c0: t.area.c0, c1: t.area.c1, ..Default::default() });
+            t.closed = below(sh, &t.area);
+            if of_table == Some(i) {
+                let area = Area { r1: t.body_end(), ..t.area };
+                sh.take_filter(area, t.totals || t.closed, std::mem::take(&mut t.held));
             }
             tables.push((t.name.clone(), sname.clone(), t.area));
             sh.look.tables.push(t);
@@ -1644,6 +1661,8 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     // formulas over those columns: Excel gets the formula, but not the result
     let secret = if opts.include_decrypted { SecretResults::default() } else { wb.secret_results() };
     let tables = Tables::new(wb, &withheld, &mut rep.warnings);
+    // (sheet, cells of its filter)
+    let mut filter_names: Vec<(String, String)> = Vec::new();
     for (si, sh) in wb.sheets().iter().enumerate() {
         let mut cells: BTreeMap<(u64, u32), String> = BTreeMap::new();
         let mut masked = 0u64;
@@ -1767,14 +1786,34 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             rep.warnings.push(format!("{}: the result of {masked} formula(s) that read encrypted columns was written as {LOCKED_TEXT}", sh.name));
         }
         let look = &sh.look;
+        // the filter as the file has it: without what it says about encrypted columns
+        let mut filter = look.filter.clone();
+        for f in filter.iter_mut() {
+            (f.c0..=f.c1)
+                .filter(|c| sh.is_encrypted(*c) && withheld(sh, CellCoord::new(f.first_row(), *c)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .for_each(|c| f.clear(c));
+        }
+        let of_table = filter.as_ref().is_some_and(|f| tables.on(si).any(|t| xlsx_filter::is_of(f, t)));
+        // a table brings the buttons of its titles itself
+        let of_sheet = !of_table && filter.as_ref().is_some_and(|f| !tables.on(si).any(|t| t.area.overlaps(&xlsx_filter::area_of(sh, f))));
+        if filter.as_ref().is_some_and(|f| f.is_active()) && !of_table && !of_sheet {
+            rep.warnings.push(format!("{}: the conditions of the filter were not written, it overlaps a table", sh.name));
+        }
+        let hidden = match &filter {
+            Some(f) if of_table || of_sheet => &look.hidden_rows | &sh.rows_filtered_by(f),
+            _ => look.hidden_rows.clone(),
+        };
         let mut x = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
         );
         let page = &look.page;
         let about = part_xml(page, "tabColor") + &part_xml(page, "outlinePr") + &part_xml(page, "pageSetUpPr");
         let code = extra_str(&sh.extras, "code_name").map_or(String::new(), |cn| format!(r#" codeName="{}""#, escape(&cn, true)));
-        if !about.is_empty() || !code.is_empty() {
-            x.push_str(&format!("<sheetPr{code}>{about}</sheetPr>"));
+        let mode = if of_sheet && filter.as_ref().is_some_and(|f| f.is_active()) { r#" filterMode="1""# } else { "" };
+        if !about.is_empty() || !code.is_empty() || !mode.is_empty() {
+            x.push_str(&format!("<sheetPr{code}{mode}>{about}</sheetPr>"));
         }
         let view = page.parts.get("sheetView").map_or(String::new(), attrs_xml);
         if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
@@ -1833,7 +1872,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             if let Some(h) = look.row_heights.get(&r) {
                 a.push_str(&format!(r#" ht="{:.2}" customHeight="1""#, *h as f64 * 72.0 / 96.0));
             }
-            if look.hidden_rows.contains(&r) {
+            if hidden.contains(&r) {
                 a.push_str(r#" hidden="1""#);
             }
             a + &outline_xml(kept.row_levels.get(&r))
@@ -1842,7 +1881,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         for ((r, _), c) in &cells {
             rows.entry(*r).or_default().push(c);
         }
-        for r in look.row_heights.keys().chain(look.hidden_rows.iter()).chain(kept.row_levels.keys()) {
+        for r in look.row_heights.keys().chain(hidden.iter()).chain(kept.row_levels.keys()) {
             rows.entry(*r).or_default();
         }
         for (r, list) in &rows {
@@ -1858,10 +1897,10 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
         }
         x.push_str("</sheetData>");
         x.push_str(&part_xml(page, "sheetProtection"));
-        let filtered = |f: &AutoFilter| Area { r0: f.header_row, c0: f.c0, r1: sh.used_size().0.max(f.header_row + 1) - 1, c1: f.c1 };
-        // a table brings the buttons of its titles itself
-        if let Some(f) = look.filter.as_ref().filter(|f| !tables.on(si).any(|t| t.area.overlaps(&filtered(f)))) {
-            x.push_str(&xlsx_style::filter_xml(f, sh.used_size().0.saturating_sub(1)));
+        if let Some(f) = filter.as_ref().filter(|_| of_sheet) {
+            x.push_str(&xlsx_filter::sheet_filter(sh, f, &mut styles));
+            let a = xlsx_filter::area_of(sh, f);
+            filter_names.push((sh.name.clone(), xlsx_extra::sheet_ref(&sh.name, a.start(), a.end())));
         }
         if !look.merges.is_empty() {
             x.push_str(&format!(r#"<mergeCells count="{}">"#, look.merges.len()));
@@ -1948,7 +1987,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 let n = k + 1;
                 x.push_str(&format!(r#"<tablePart r:id="rIdT{n}"/>"#));
                 rel.push_str(&xlsx_extra::rel(&format!("rIdT{n}"), "table", &format!("../tables/table{n}.xml")));
-                extra_files.push((format!("xl/tables/table{n}.xml"), tables.part(wb, k)));
+                extra_files.push((format!("xl/tables/table{n}.xml"), tables.part(wb, k, filter.as_ref(), &mut styles)));
                 extra_types.push_str(&format!(
                     r#"<Override PartName="/xl/tables/table{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#
                 ));
@@ -2047,6 +2086,11 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             r#"<definedName name="{SCHEMA_HEADER}" localSheetId="{i}" hidden="1">{}</definedName>"#,
             escape(&xlsx_extra::sheet_ref(&sh.name, CellCoord::new(0, 0), last), false)
         ));
+    }
+    for (sheet, cells) in &filter_names {
+        if let Some(i) = sheet_meta.iter().position(|m| m.0 == *sheet) {
+            names.push(format!(r#"<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">{}</definedName>"#, escape(cells, false)));
+        }
     }
     for (i, sh) in wb.sheets().iter().filter_map(|sh| Some((place(sh)?, sh))) {
         let at = sheet_prefix(&sh.name);
@@ -2159,6 +2203,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_core::present::AutoFilter;
 
     #[test]
     fn formula_text_conversions() {
@@ -2330,7 +2375,7 @@ mod tests {
         let mut wb = Workbook::new();
         crate::csv::import(&mut wb, "Sheet1", "지역,매출\n서울,3\n부산,5\n".as_bytes(), &Default::default()).unwrap();
         let name = wb.sheets()[0].name.clone();
-        let filter = AutoFilter { names_as_titles: true, c1: 1, ..Default::default() };
+        let filter = AutoFilter { names_as_titles: true, c1: 1, last_row: Some(1), ..Default::default() };
         wb.sheet_mut(&name).unwrap().look.filter = Some(filter.clone());
         let (bytes, _) = export(&wb, &ExportOptions::default()).unwrap();
         // Excel sees the names as a title row with the buttons on it
@@ -2340,6 +2385,82 @@ mod tests {
         let (back, _) = import(&bytes, &ImportOptions::default()).unwrap();
         let sh = back.sheet(&name).unwrap();
         assert_eq!((sh.look.filter.as_ref(), sh.used_size().0), (Some(&filter), 2));
+    }
+
+    /// Four records and a total right below them; the file hides the rows `hidden` (counted from 1).
+    fn filtered_file(filter: &str, hidden: &[u32]) -> Vec<u8> {
+        let rels = |ty: &str, to: &str| {
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{ty}" Target="{to}"/></Relationships>"#
+            )
+        };
+        let text = |a: &str, v: &str| format!(r#"<c r="{a}" t="inlineStr"><is><t>{v}</t></is></c>"#);
+        let mut rows = format!(r#"<row r="1">{}{}<c r="D1"><f>SUBTOTAL(9,B2:B5)</f><v>0</v></c></row>"#, text("A1", "부서"), text("B1", "금액"));
+        for (i, dept) in ["영업", "관리", "영업", "총무"].iter().enumerate() {
+            let r = i as u32 + 2;
+            let h = if hidden.contains(&r) { r#" hidden="1""# } else { "" };
+            rows.push_str(&format!(r#"<row r="{r}"{h}>{}<c r="B{r}"><v>{}</v></c></row>"#, text(&format!("A{r}"), dept), (i + 1) * 100));
+        }
+        rows.push_str(&format!(r#"<row r="6">{}<c r="B6"><v>1000</v></c></row>"#, text("A6", "합계")));
+        const NS: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+        let parts = [
+            ("_rels/.rels", rels("officeDocument", "xl/workbook.xml")),
+            ("xl/workbook.xml", format!(r#"<workbook {NS}><sheets><sheet name="표" sheetId="1" r:id="rId1"/></sheets></workbook>"#)),
+            ("xl/_rels/workbook.xml.rels", rels("worksheet", "worksheets/sheet1.xml")),
+            ("xl/worksheets/sheet1.xml", format!(r#"<worksheet {NS}><sheetData>{rows}</sheetData><autoFilter ref="A1:B5">{filter}</autoFilter></worksheet>"#)),
+        ];
+        let entries: Vec<(&str, &[u8])> = parts.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+        crate::zip::pack(&entries, &[]).unwrap()
+    }
+
+    fn part_of(bytes: &[u8], name: &str) -> String {
+        let parts = crate::zip::unpack(bytes, &Default::default()).unwrap();
+        String::from_utf8(crate::zip::find(&parts, name).unwrap().data.clone()).unwrap()
+    }
+
+    #[test]
+    fn conditions_of_a_filter_round_trip() {
+        let list = r#"<filterColumn colId="0"><filters><filter val="영업"/></filters></filterColumn>"#;
+        let top = r#"<filterColumn colId="1"><top10 val="2"/></filterColumn>"#;
+        for (filter, hidden, total, held) in [(list, [3, 5], "400", false), (top, [2, 3], "700", true)] {
+            let (mut wb, rep) = import(&filtered_file(filter, &hidden), &ImportOptions::default()).unwrap();
+            assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+            for _ in 0..2 {
+                wb.recalc();
+                let sh = wb.sheet("표").unwrap();
+                let f = sh.look.filter.as_ref().unwrap();
+                assert_eq!((sh.filter_end(f), f.closed, !f.held.is_empty()), (4, true, held), "the total stays out");
+                assert_eq!(wb.value_a1("표", "D1").display(), total);
+                let (bytes, _) = export(&wb, &ExportOptions::default()).unwrap();
+                let xml = part_of(&bytes, "xl/worksheets/sheet1.xml");
+                assert!(xml.contains(&format!(r#"<autoFilter ref="A1:B5">{filter}</autoFilter>"#)) && xml.contains(r#"filterMode="1""#), "{xml}");
+                let rows: Vec<bool> =
+                    (1..=6).map(|r| xml.split(&format!(r#"<row r="{r}""#)).nth(1).unwrap().split('>').next().unwrap().contains(r#"hidden="1""#)).collect();
+                assert_eq!(rows, (1..=6).map(|r| hidden.contains(&r)).collect::<Vec<_>>());
+                assert!(part_of(&bytes, "xl/workbook.xml").contains(r#"name="_xlnm._FilterDatabase" localSheetId="0" hidden="1""#));
+                wb = import(&bytes, &ImportOptions::default()).unwrap().0;
+            }
+            wb.sheet_mut("표").unwrap().look.clear_filters();
+            wb.recalc();
+            assert_eq!(wb.value_a1("표", "D1").display(), "1000", "every row is back");
+        }
+        // a filter without a condition keeps its rows and its range too
+        let (wb, _) = import(&filtered_file("", &[3]), &ImportOptions::default()).unwrap();
+        let sh = wb.sheet("표").unwrap();
+        assert_eq!((sh.look.hidden_rows.len(), sh.look.is_filtered()), (1, false));
+        let xml = part_of(&export(&wb, &ExportOptions::default()).unwrap().0, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains(r#"<autoFilter ref="A1:B5"/>"#) && !xml.contains("filterMode"), "{xml}");
+    }
+
+    #[test]
+    fn colours_of_a_filter_round_trip() {
+        let styles = r#"<styleSheet><dxfs count="3"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor rgb="FFFFFFFF"/></patternFill></fill></dxf><dxf><fill><patternFill patternType="none"><fgColor indexed="64"/><bgColor indexed="65"/></patternFill></fill></dxf><dxf><fill><patternFill><bgColor rgb="FFFF0000"/></patternFill></fill></dxf></dxfs></styleSheet>"#;
+        let colours = xlsx_filter::filter_colours(styles).unwrap();
+        assert_eq!(colours, ["FFFF00", "none", "FF0000"]);
+        let mut sheet = StyleSheet::new(Defaults::default());
+        let ids: Vec<usize> = [Some(0xFFFF00), None, Some(0xFFFF00)].into_iter().map(|c| sheet.filter_dxf(c)).collect();
+        assert_eq!(ids, [0, 1, 0]);
+        assert_eq!(xlsx_filter::filter_colours(&sheet.xml()).unwrap(), ["FFFF00", "none"]);
     }
 
     #[test]
