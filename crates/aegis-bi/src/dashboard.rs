@@ -308,6 +308,7 @@ fn release_slicer(wb: &mut Workbook, sheet: &str, sl: &Slicer) {
         return;
     }
     filter.values.remove(&sl.source_col);
+    filter.periods.remove(&sl.source_col);
     if !filter.is_active() {
         source.look.filter = None;
     }
@@ -452,6 +453,7 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
                 af.c0 = af.c0.min(col);
                 af.c1 = af.c1.max(col);
                 af.values.insert(col, labels);
+                af.periods.remove(&col);
             }
             sh.look.filter = af.is_active().then_some(af);
         }

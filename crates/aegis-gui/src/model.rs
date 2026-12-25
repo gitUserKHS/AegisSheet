@@ -2053,11 +2053,14 @@ impl View {
 
     /// Filters a column by a COUNTIF criterion (None clears the column's filter).
     pub fn filter_column(&mut self, col: u32, criterion: Option<&str>, values: Option<BTreeSet<String>>) -> Result<(), String> {
-        let new = match (criterion, values) {
+        let mut new = match (criterion, values) {
             (_, Some(v)) => Some(Condition { values: Some(v), ..Default::default() }),
             (Some(c), None) if !c.is_empty() => Some(Condition { criterion: c.to_string(), ..Default::default() }),
             _ => None,
         };
+        if let (Some(n), Some(old)) = (&mut new, self.sheet().condition(col)) {
+            n.keep_periods(&old, &self.filter_values(col));
+        }
         // the other conditions of a file are worked out again as well, as Excel does
         let others = self.sheet().held_conditions(col);
         self.change_look(&format!("Filter column {}", aegis_core::value::col_name(col)), |look| {
@@ -2859,6 +2862,8 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
                             field.push('"');
                         }
                         Some('"') | None => break,
+                        // the line break of a cell is one line feed
+                        Some('\r') if chars.peek() == Some(&'\n') => {}
                         Some(c) => field.push(c),
                     }
                 }
@@ -3205,6 +3210,7 @@ mod tests {
         v.undo().unwrap();
         assert!(!v.style(at("C2")).bold && v.input(at("C3")).is_empty(), "one undo step");
         v.set_cursor(at("D1"), false);
+        assert_eq!(parse_tsv("\"a\r\nb\"\tc\r\n"), [["a\nb", "c"]]);
         v.paste("x\t\"a\tb\"\r\n\"say \"\"hi\"\"\"\t2\r\n").unwrap();
         assert_eq!((v.input(at("E1")), v.input(at("D2"))), ("a\tb".into(), "say \"hi\"".into()));
         // one value fills the selection

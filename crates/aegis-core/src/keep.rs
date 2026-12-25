@@ -17,6 +17,49 @@ pub struct Node {
     pub items: Vec<Node>,
 }
 
+/// The character a `_xHHHH_` at the start of `s` stands for in the strings of an .xlsx file.
+fn escaped_char(s: &str) -> Option<char> {
+    let hex = s.strip_prefix("_x")?.get(..5)?.strip_suffix('_')?;
+    let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+    u32::from_str_radix(hex, 16).ok().filter(|_| digits).and_then(char::from_u32)
+}
+
+/// What a string of an .xlsx file says: `_x000a_` is a line break, `_x005F_` an underscore.
+pub fn from_file_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find("_x") {
+        out.push_str(&rest[..p]);
+        rest = &rest[p..];
+        match escaped_char(rest) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[7..];
+            }
+            None => {
+                out.push('_');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// `s` as a string of an .xlsx file; an attribute (`attr`) has no line breaks or tabs of its own.
+pub fn to_file_text(s: &str, attr: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        match c {
+            '_' if escaped_char(&s[i..]).is_some() => out.push_str("_x005F_"),
+            '\r' => out.push_str("_x000D_"),
+            '\n' if attr => out.push_str("_x000a_"),
+            '\t' if attr => out.push_str("_x0009_"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 60 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }

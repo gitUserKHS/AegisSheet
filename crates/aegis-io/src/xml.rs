@@ -3,6 +3,9 @@
 //! DOCTYPE and entity declarations are rejected up front (`aegis_security::guard::validate_xml`),
 //! so only the five predefined entities and character references are expanded.
 
+pub use aegis_core::keep::{from_file_text, to_file_text};
+use std::borrow::Cow;
+
 #[derive(Debug, PartialEq)]
 pub enum Event<'a> {
     /// local name (prefix removed), attributes (local name, unescaped value), self-closing
@@ -84,27 +87,23 @@ pub fn escape(s: &str, attr: bool) -> String {
     out
 }
 
-/// Decodes OOXML `_xHHHH_` escapes (control characters in strings).
-pub fn ooxml_unescape(s: &str) -> String {
-    if !s.contains("_x") {
-        return s.to_string();
+/// Text of an element whose type is `ST_Xstring`: cells, notes, titles, formulas.
+pub fn escape_text(s: &str) -> String {
+    escape(&to_file_text(s, false), false)
+}
+
+/// An attribute whose type is `ST_Xstring`.
+pub fn escape_attr(s: &str) -> String {
+    escape(&to_file_text(s, true), true)
+}
+
+/// Every line end of a file is one line feed to its reader (XML 1.0, 2.11). Excel writes CR LF.
+fn line_ends(s: &str) -> Cow<'_, str> {
+    if s.contains('\r') {
+        Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(s)
     }
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if b[i] == b'_' && i + 7 <= s.len() && b[i + 1] == b'x' && b[i + 6] == b'_' {
-            if let Some(c) = std::str::from_utf8(&b[i + 2..i + 6]).ok().and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32) {
-                out.push(c);
-                i += 7;
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 impl<'a> Reader<'a> {
@@ -123,7 +122,7 @@ impl<'a> Reader<'a> {
             if !rest.starts_with('<') {
                 let end = rest.find('<').unwrap_or(rest.len());
                 self.i += end;
-                return Some(Ok(Event::Text(unescape(&rest[..end]))));
+                return Some(Ok(Event::Text(unescape(&line_ends(&rest[..end])))));
             }
             if rest.starts_with("<?") {
                 match rest.find("?>") {
@@ -143,7 +142,7 @@ impl<'a> Reader<'a> {
                 return match cd.find("]]>") {
                     Some(e) => {
                         self.i += 9 + e + 3;
-                        Some(Ok(Event::Text(cd[..e].to_string())))
+                        Some(Ok(Event::Text(line_ends(&cd[..e]).into_owned())))
                     }
                     None => Some(Err("unterminated CDATA".into())),
                 };
@@ -194,7 +193,7 @@ impl<'a> Reader<'a> {
                 let v = a[eq + 1..].trim_start();
                 let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else { return Some(Err(format!("unquoted attribute in <{name}>"))) };
                 let Some(close) = v[1..].find(q) else { return Some(Err(format!("unterminated attribute in <{name}>"))) };
-                attrs.push((key, unescape(&v[1..1 + close])));
+                attrs.push((key, unescape(&line_ends(&v[1..1 + close]))));
                 a = &v[close + 2..];
             }
             return Some(Ok(Event::Start(name, attrs, empty)));
@@ -249,6 +248,23 @@ mod tests {
         assert_eq!(evs[7], Event::Text("<raw>".into()));
         assert!(Reader::new("<a b=1>").next().unwrap().is_err());
         assert_eq!(escape("a<b & \"c\"", true), "a&lt;b &amp; &quot;c&quot;");
-        assert_eq!(ooxml_unescape("a_x000D_b_x41"), "a\rb_x41");
+        assert_eq!(from_file_text("a_x000D_b_x41"), "a\rb_x41");
+    }
+
+    #[test]
+    fn line_ends_are_line_feeds() {
+        let mut r = Reader::new("<t a='1\r\n2'>a\r\nb\rc&#13;\nd<![CDATA[e\r\nf]]></t>");
+        assert_eq!(r.next().unwrap().unwrap(), Event::Start("t", vec![("a", "1\n2".into())], false));
+        assert_eq!(r.text_until_end("t").unwrap(), "a\nb\nc\r\nde\nf", "a CR written as a reference stays");
+    }
+
+    #[test]
+    fn strings_that_look_like_escapes_come_back() {
+        for s in ["a\r\nb", "_x0041_", "_x005F_x0041_", "__x000a__", "_x41_", "한_x가나_", "_x+041_", "\t_", "_x"] {
+            assert_eq!(from_file_text(&to_file_text(s, false)), s);
+            assert_eq!(from_file_text(&to_file_text(s, true)), s);
+        }
+        assert_eq!((escape_attr("a\nb"), escape_text("a\nb<")), ("a_x000a_b".into(), "a\nb&lt;".into()));
+        assert_eq!(escape_text("t_x0041_"), "t_x005F_x0041_");
     }
 }

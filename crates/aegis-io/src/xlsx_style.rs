@@ -2,7 +2,7 @@
 //! alignment) to and from `CellStyle`, plus the worksheet-level presentation parts (merged
 //! cells, row heights, hidden rows and columns, hyperlinks, notes, data validation, AutoFilter).
 
-use crate::xml::{attr, escape, Event, Reader};
+use crate::xml::{attr, escape, escape_attr, escape_text, from_file_text, Event, Reader};
 use aegis_core::json::Json;
 use aegis_core::keep::{Node, Run};
 use aegis_core::present::{
@@ -267,7 +267,7 @@ pub(crate) fn read_run(r: &mut Reader) -> Result<(Run, String), String> {
     loop {
         match r.next().ok_or("unterminated <r>")?? {
             Event::Start("rPr", _, empty) => font = (!empty).then(Font::default),
-            Event::Start("t", _, false) => text.push_str(&crate::xml::ooxml_unescape(&r.text_until_end("t")?)),
+            Event::Start("t", _, false) => text.push_str(&from_file_text(&r.text_until_end("t")?)),
             Event::Start(tag, a, _) => {
                 if let Some(f) = font.as_mut() {
                     f.read(tag, &a);
@@ -300,7 +300,7 @@ pub(crate) fn runs_xml(runs: &[Run], text: &str) -> String {
             let font = FontKey::of(st, &Defaults::default());
             x.push_str(&format!("<rPr>{}</rPr>", font.xml("rFont", st.font_name.is_empty(), st.font_tenths == 0)));
         }
-        x.push_str(&format!(r#"<t xml:space="preserve">{}</t></r>"#, escape(&rest.by_ref().take(run.len).collect::<String>(), false)));
+        x.push_str(&format!(r#"<t xml:space="preserve">{}</t></r>"#, escape_text(&rest.by_ref().take(run.len).collect::<String>())));
     }
     x
 }
@@ -327,7 +327,7 @@ pub(crate) fn parse_styles(text: &str, keep_format: &dyn Fn(&str) -> bool) -> Re
         match ev? {
             Event::Start("numFmt", a, _) => {
                 if let (Some(id), Some(code)) = (attr(&a, "numFmtId").and_then(|v| v.parse().ok()), attr(&a, "formatCode")) {
-                    fmts.insert(id, code.to_string());
+                    fmts.insert(id, from_file_text(code));
                 }
             }
             Event::Start(s @ ("fonts" | "fills" | "borders" | "cellXfs" | "cellStyleXfs" | "dxfs"), _, empty) => section = if empty { "" } else { s },
@@ -575,7 +575,7 @@ pub(crate) fn parse_comments(text: &str) -> Result<Vec<(CellCoord, String)>, Str
             Event::Start("t", _, false) => {
                 let t = r.text_until_end("t")?;
                 if let Some(c) = cur.as_mut() {
-                    c.1.push_str(&crate::xml::ooxml_unescape(&t));
+                    c.1.push_str(&from_file_text(&t));
                 }
             }
             Event::End("comment") => {
@@ -609,7 +609,7 @@ pub(crate) fn validation_from(node: &Node, area: Area) -> Option<Validation> {
     let mut v = match node.attr("type")? {
         "list" => {
             let list = f1.strip_prefix('"')?.strip_suffix('"')?.replace("\"\"", "\"");
-            Validation::parse(&list, area).filter(|v| v.kind == ValidationKind::List)
+            Validation::parse(&from_file_text(&list), area).filter(|v| v.kind == ValidationKind::List)
         }
         kind @ ("whole" | "decimal") if node.attr("operator").unwrap_or("between") == "between" => {
             let (lo, hi) = (f1.parse::<f64>().ok()?, f2.parse::<f64>().ok()?);
@@ -828,7 +828,7 @@ impl StyleSheet {
         if !self.fmts.is_empty() {
             x.push_str(&format!(r#"<numFmts count="{}">"#, self.fmts.len()));
             for (i, f) in self.fmts.iter().enumerate() {
-                x.push_str(&format!(r#"<numFmt numFmtId="{}" formatCode="{}"/>"#, 164 + i, escape(f, true)));
+                x.push_str(&format!(r#"<numFmt numFmtId="{}" formatCode="{}"/>"#, 164 + i, escape_attr(f)));
             }
             x.push_str("</numFmts>");
         }
@@ -969,7 +969,7 @@ pub(crate) fn validations_xml(list: &[Validation], kept: &[(String, &Node)]) -> 
     for v in list {
         let sq = v.area.label();
         let (kind, inside) = match v.kind {
-            ValidationKind::List => ("list", format!(r#"<formula1>"{}"</formula1>"#, escape(&v.items.join(",").replace('"', "\"\""), false))),
+            ValidationKind::List => ("list", format!(r#"<formula1>"{}"</formula1>"#, escape_text(&v.items.join(",").replace('"', "\"\"")))),
             ValidationKind::Whole => ("whole", format!("<formula1>{}</formula1><formula2>{}</formula2>", v.min, v.max)),
             ValidationKind::Decimal => ("decimal", format!("<formula1>{}</formula1><formula2>{}</formula2>", v.min, v.max)),
         };

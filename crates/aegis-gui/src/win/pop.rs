@@ -610,8 +610,8 @@ pub fn open(a: &mut App, kind: Kind, opener: usize) {
         Kind::Filter(col) => {
             p.values = a.view.filter_values(col);
             p.cut = p.values.len() >= crate::model::FILTER_VALUES;
-            let kept = a.view.sheet().condition(col).and_then(|c| c.values);
-            p.kept = p.values.iter().map(|v| kept.as_ref().is_none_or(|k| k.contains(v))).collect();
+            let kept = a.view.sheet().condition(col);
+            p.kept = p.values.iter().map(|v| kept.as_ref().is_none_or(|k| k.lists(v))).collect();
         }
         Kind::Colors { .. } => p.swatches = swatches(&a.recent_colors),
     }

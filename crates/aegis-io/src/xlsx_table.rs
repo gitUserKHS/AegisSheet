@@ -4,7 +4,7 @@
 use crate::xlsx::formula_to_ooxml;
 use crate::xlsx_filter::{conditions, table_filter};
 use crate::xlsx_style::{area_ref, StyleSheet};
-use crate::xml::{escape, ooxml_unescape, Event, Reader};
+use crate::xml::{escape, escape_attr, from_file_text, Event, Reader};
 use aegis_core::formula::eval::Evaluator;
 use aegis_core::formula::legacy::{for_file, is_range_text, Form};
 use aegis_core::formula::parser::StructRef;
@@ -76,7 +76,7 @@ pub(crate) fn read_table(text: &str, colours: &[String]) -> Result<Option<Table>
         header: node.attr("headerRowCount") != Some("0"),
         totals: node.attr("totalsRowCount").is_some_and(|v| v != "0"),
         filter: node.item("autoFilter").is_some(),
-        columns: columns.iter().map(|c| ooxml_unescape(c.attr("name").unwrap_or(""))).collect(),
+        columns: columns.iter().map(|c| from_file_text(c.attr("name").unwrap_or(""))).collect(),
         style: style.iter().filter(|(k, _)| style_word(k)).cloned().collect(),
         closed: false,
         held: node.item("autoFilter").map(|f| conditions(f, area.c0, colours)).unwrap_or_default(),
@@ -233,7 +233,7 @@ impl Tables {
         x.push_str(&format!(r#"<tableColumns count="{}">"#, t.columns.len()));
         for (i, title) in t.columns.iter().enumerate() {
             let col = t.area.c0 + i as u32;
-            x.push_str(&format!(r#"<tableColumn id="{}" name="{}""#, i + 1, escape(title, true).replace("&#10;", "_x000a_")));
+            x.push_str(&format!(r#"<tableColumn id="{}" name="{}""#, i + 1, escape_attr(title)));
             let mut inside = String::new();
             // a formula every record has
             let first = sh.cell(CellCoord::new(t.body_top(), col)).map_or("", |c| c.input.as_str());
@@ -262,7 +262,7 @@ impl Tables {
                     }
                     Some(c) => {
                         if let Value::Text(s) = &c.value {
-                            x.push_str(&format!(r#" totalsRowLabel="{}""#, escape(s, true)));
+                            x.push_str(&format!(r#" totalsRowLabel="{}""#, escape_attr(s)));
                         }
                     }
                     None => {}

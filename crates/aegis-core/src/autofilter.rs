@@ -5,7 +5,7 @@ use crate::date::IsoDate;
 use crate::formula::functions::{criterion_operand, Criterion};
 use crate::formula::rewrite::{shift_line, shift_span, Axis, LAST_COL, LAST_ROW};
 use crate::json::Json;
-use crate::keep::Node;
+use crate::keep::{from_file_text, to_file_text, Node};
 use crate::present::{Area, Look};
 use crate::table::Table;
 use crate::value::{CellCoord, Value};
@@ -42,6 +42,9 @@ pub struct AutoFilter {
     pub second: BTreeMap<u32, FilterClause>,
     /// column -> displayed values to keep
     pub values: BTreeMap<u32, BTreeSet<String>>,
+    /// column with `values` -> years, months, days or shorter periods to keep, as a date begins:
+    /// `2026`, `2026-03`. `values` has the dates that were in them, for versions to 2.5.2
+    pub periods: BTreeMap<u32, BTreeSet<String>>,
     /// Conditions this app does not work out (colours, the top ten), and those of a filter whose
     /// hidden rows are not the ones its conditions hide now
     pub held: Held,
@@ -53,6 +56,25 @@ pub struct Condition {
     pub criterion: String,
     pub second: Option<FilterClause>,
     pub values: Option<BTreeSet<String>>,
+    pub periods: BTreeSet<String>,
+}
+
+impl Condition {
+    /// Whether the list of the condition, if it has one, shows a value displayed as `text`.
+    pub fn lists(&self, text: &str) -> bool {
+        self.values.as_ref().is_none_or(|v| v.contains(text)) || in_periods(&self.periods, text)
+    }
+
+    /// Takes over the periods of `old` that a new choice from the values `all` leaves whole.
+    pub fn keep_periods(&mut self, old: &Condition, all: &[String]) {
+        let Some(chosen) = &self.values else { return };
+        let whole = |p: &String| {
+            let one = BTreeSet::from([p.clone()]);
+            let mut dates = all.iter().filter(|v| in_periods(&one, v)).peekable();
+            dates.peek().is_some() && dates.all(|v| chosen.contains(v))
+        };
+        self.periods = old.periods.iter().filter(|p| whole(p)).cloned().collect();
+    }
 }
 
 const OPERATORS: [(&str, &str); 6] =
@@ -91,7 +113,7 @@ impl AutoFilter {
 
     fn keeps(&self, col: u32, v: &Value) -> bool {
         if let Some(set) = self.values.get(&col) {
-            return set.contains(&v.display());
+            return set.contains(&v.display()) || self.in_period(col, v);
         }
         let Some(c) = self.criteria.get(&col) else { return true };
         let first = Criterion::new(&Value::text(c)).matches(v);
@@ -108,11 +130,16 @@ impl AutoFilter {
         }
     }
 
+    fn in_period(&self, col: u32, v: &Value) -> bool {
+        matches!(v, Value::Date(_)) && self.periods.get(&col).is_some_and(|p| in_periods(p, &v.display()))
+    }
+
     /// Takes the condition off a column.
     pub fn clear(&mut self, col: u32) {
         self.criteria.remove(&col);
         self.second.remove(&col);
         self.values.remove(&col);
+        self.periods.remove(&col);
         self.held.remove(&col);
     }
 
@@ -120,6 +147,7 @@ impl AutoFilter {
         self.criteria.clear();
         self.second.clear();
         self.values.clear();
+        self.periods.clear();
         self.held.clear();
     }
 
@@ -128,6 +156,9 @@ impl AutoFilter {
         self.clear(col);
         self.criteria.insert(col, cond.criterion);
         self.second.extend(cond.second.map(|s| (col, s)));
+        if cond.values.is_some() && !cond.periods.is_empty() {
+            self.periods.insert(col, cond.periods);
+        }
         self.values.extend(cond.values.map(|v| (col, v)));
     }
 
@@ -159,6 +190,7 @@ impl AutoFilter {
                 shift_columns(&mut self.criteria, at, count);
                 shift_columns(&mut self.second, at, count);
                 shift_columns(&mut self.values, at, count);
+                shift_columns(&mut self.periods, at, count);
                 shift_columns(&mut self.held, at, count);
                 (self.c0, self.c1) = (a as u32, b as u32);
                 true
@@ -196,6 +228,10 @@ impl AutoFilter {
             })
             .collect();
         o.set("criteria", Json::Arr(crit));
+        if !self.periods.is_empty() {
+            let one = |(c, p): (&u32, &BTreeSet<String>)| Json::Arr(vec![Json::Int(i64::from(*c)), Json::Arr(p.iter().map(Json::str).collect())]);
+            o.set("periods", Json::Arr(self.periods.iter().map(one).collect()));
+        }
         if !self.held.is_empty() {
             o.set("held", held_json(&self.held));
         }
@@ -231,6 +267,16 @@ impl AutoFilter {
             }
             if let Some(vals) = a.last().and_then(Json::as_arr).filter(|_| a.len() > 2) {
                 f.values.insert(c, vals.iter().filter_map(Json::as_str).map(str::to_string).collect());
+            }
+        }
+        for e in v.get("periods").and_then(Json::as_arr).unwrap_or(&[]) {
+            let a = e.as_arr().unwrap_or(&[]);
+            let (Some(c), Some(list)) = (a.first().and_then(Json::as_i64).and_then(|c| u32::try_from(c).ok()), a.get(1).and_then(Json::as_arr)) else {
+                continue;
+            };
+            let list: BTreeSet<String> = list.iter().filter_map(Json::as_str).filter(|p| period_node(p).is_some()).map(str::to_string).collect();
+            if f.values.contains_key(&c) && !list.is_empty() {
+                f.periods.insert(c, list);
             }
         }
         f
@@ -333,26 +379,44 @@ impl Look {
     }
 }
 
-/// Whether a date is in the year, month, day... of a `dateGroupItem`.
-fn in_group(d: IsoDate, g: &Node) -> Option<bool> {
-    let secs = i64::from(d.secs.max(0));
-    let have = [i64::from(d.year), i64::from(d.month), i64::from(d.day), secs / 3600, secs / 60 % 60, secs % 60];
-    let depth = DATE_PARTS.iter().position(|p| g.attr("dateTimeGrouping") == Some(p))?;
-    for (name, have) in DATE_PARTS.iter().zip(have).take(depth + 1) {
-        if g.attr(name)?.parse::<i64>().ok()? != have {
-            return Some(false);
-        }
-    }
-    Some(true)
+/// Where a date written `2026-03-05 14:30:00` ends as a year, a month... a second.
+const PERIOD_ENDS: [usize; 6] = [4, 7, 10, 13, 16, 19];
+
+/// Whether a displayed date is in one of `periods`. A day without a time is its midnight.
+fn in_periods(periods: &BTreeSet<String>, date: &str) -> bool {
+    let midnight = "0000-00-00 00:00:00";
+    let full = || date.bytes().chain(midnight.bytes().skip(date.len()));
+    let is_date = || date.len() >= 10 && IsoDate::parse(date).is_some();
+    !periods.is_empty() && is_date() && periods.iter().any(|p| full().take(p.len()).eq(p.bytes()))
 }
 
-fn day_node(d: IsoDate) -> Node {
-    let secs = d.secs.max(0);
-    let have = [d.year, i32::from(d.month), i32::from(d.day), secs / 3600, secs / 60 % 60, secs % 60].map(|n| n.to_string());
-    let depth = if d.secs >= 0 { 6 } else { 3 };
-    let mut attrs: Vec<(&str, &str)> = DATE_PARTS.into_iter().zip(have.iter().map(String::as_str)).take(depth).collect();
-    attrs.push(("dateTimeGrouping", DATE_PARTS[depth - 1]));
-    leaf("dateGroupItem", &attrs)
+/// The period of a `dateGroupItem`.
+fn period(g: &Node) -> Option<String> {
+    let depth = DATE_PARTS.iter().position(|p| g.attr("dateTimeGrouping") == Some(p))?;
+    let mut out = String::new();
+    for (i, name) in DATE_PARTS.iter().enumerate().take(depth + 1) {
+        let n = g.attr(name)?.parse::<u16>().ok()?;
+        out.push_str(&match i {
+            0 => format!("{n:04}"),
+            _ => format!("{}{n:02}", ["-", "-", " ", ":", ":"][i - 1]),
+        });
+    }
+    (out.len() == PERIOD_ENDS[depth]).then_some(out)
+}
+
+/// The `dateGroupItem` of a period; None for a text that is none.
+fn period_node(p: &str) -> Option<Node> {
+    let depth = PERIOD_ENDS.iter().position(|e| *e == p.len())?;
+    let parts: Vec<String> = p.split(['-', ' ', ':']).map(|n| n.parse::<u16>().map(|n| n.to_string())).collect::<Result<_, _>>().ok()?;
+    let mut attrs: Vec<(&str, &str)> = DATE_PARTS.into_iter().zip(parts.iter().map(String::as_str)).collect();
+    attrs.push(("dateTimeGrouping", DATE_PARTS[depth]));
+    let node = leaf("dateGroupItem", &attrs);
+    (period(&node).as_deref() == Some(p)).then_some(node)
+}
+
+fn day_node(d: IsoDate) -> Option<Node> {
+    let day = Value::Date(d).display();
+    period_node(&if day.len() == PERIOD_ENDS[4] { format!("{day}:00") } else { day })
 }
 
 fn leaf(name: &str, attrs: &[(&str, &str)]) -> Node {
@@ -438,9 +502,10 @@ impl Sheet {
         let on = |n: &Node, k: &str| matches!(n.attr(k), Some("1" | "true"));
         match part.name.as_str() {
             "filters" => {
-                let mut wanted: BTreeMap<String, bool> =
-                    part.items.iter().filter(|n| n.name == "filter").map(|n| (n.attr("val").unwrap_or("").to_lowercase(), false)).collect();
-                let groups: Vec<&Node> = part.items.iter().filter(|n| n.name == "dateGroupItem").collect();
+                let texts = part.items.iter().filter(|n| n.name == "filter").map(|n| from_file_text(n.attr("val").unwrap_or("")));
+                let mut unseen: BTreeMap<String, String> = texts.map(|t| (t.to_lowercase(), t)).collect();
+                let wanted: BTreeSet<String> = unseen.keys().cloned().collect();
+                let periods = part.items.iter().filter(|n| n.name == "dateGroupItem").map(period).collect::<Option<BTreeSet<String>>>()?;
                 let mut values = BTreeSet::new();
                 if on(part, "blank") {
                     values.insert(String::new());
@@ -451,27 +516,23 @@ impl Sheet {
                     if is_blank(&v) {
                         continue;
                     }
-                    let listed = wanted.get_mut(&self.listed(at, &v).to_lowercase()).map(|seen| *seen = true).is_some();
-                    let mut dated = false;
-                    if let Value::Date(d) = v {
-                        for g in &groups {
-                            dated |= in_group(d, g)?;
-                        }
-                    }
-                    if listed || dated {
-                        values.insert(v.display());
+                    let text = self.listed(at, &v).to_lowercase();
+                    let listed = wanted.contains(&text);
+                    unseen.remove(&text);
+                    let shown = v.display();
+                    if listed || (matches!(v, Value::Date(_)) && in_periods(&periods, &shown)) {
+                        values.insert(shown);
                     }
                 }
-                let unseen = part.items.iter().filter_map(|n| n.attr("val")).filter(|t| wanted.get(&t.to_lowercase()) == Some(&false));
-                values.extend(unseen.map(str::to_string));
-                Some(Condition { values: Some(values), ..Default::default() })
+                values.extend(unseen.into_values());
+                Some(Condition { values: Some(values), periods, ..Default::default() })
             }
             "customFilters" => {
                 let clause = |n: &Node| {
                     let name = n.attr("operator").unwrap_or("equal");
                     let op = OPERATORS.iter().find(|o| o.1 == name)?.0;
-                    let val = n.attr("val").unwrap_or("");
-                    let val = if val == " " { "" } else { val };
+                    let val = from_file_text(n.attr("val").unwrap_or(""));
+                    let val = if val == " " { "" } else { &val };
                     // `|` separates alternatives in a criterion
                     if val.contains('|') {
                         return None;
@@ -510,6 +571,7 @@ impl Sheet {
             criterion: f.criteria.get(&col).cloned().unwrap_or_default(),
             second: f.second.get(&col).cloned(),
             values: f.values.get(&col).cloned(),
+            periods: f.periods.get(&col).cloned().unwrap_or_default(),
         })
     }
 
@@ -587,6 +649,7 @@ impl Sheet {
             left.remove(&v.display());
             match v {
                 _ if is_blank(&v) => blank = true,
+                _ if f.in_period(col, &v) => {}
                 Value::Date(d) => {
                     days.insert(d);
                 }
@@ -596,12 +659,16 @@ impl Sheet {
             }
         }
         blank |= left.remove("");
+        let periods = f.periods.get(&col).cloned().unwrap_or_default();
+        // dates the periods had when they were read
+        left.retain(|t| !in_periods(&periods, t));
         texts.extend(left);
-        if texts.is_empty() && days.is_empty() && !blank {
+        if texts.is_empty() && days.is_empty() && periods.is_empty() && !blank {
             texts.insert(first.trim_start_matches('=').to_string());
         }
-        let mut items: Vec<Node> = texts.iter().map(|t| leaf("filter", &[("val", t)])).collect();
-        items.extend(days.into_iter().map(day_node));
+        let mut items: Vec<Node> = texts.iter().map(|t| leaf("filter", &[("val", &to_file_text(t, true))])).collect();
+        items.extend(periods.iter().filter_map(|p| period_node(p)));
+        items.extend(days.into_iter().filter_map(day_node));
         Node { items, ..leaf("filters", if blank { &[("blank", "1")] } else { &[] }) }
     }
 
@@ -624,6 +691,7 @@ impl Sheet {
             _ if rest.is_empty() => " ".to_string(),
             _ => rest.to_string(),
         };
+        let val = to_file_text(&val, true);
         match op.filter(|o| o.0 != "=") {
             Some(o) => leaf("customFilter", &[("operator", o.1), ("val", &val)]),
             None => leaf("customFilter", &[("val", &val)]),
@@ -693,13 +761,81 @@ mod tests {
         assert_eq!(sh.filtered_rows(), [1, 3, 5].into(), "the total is not a record");
         assert_eq!(shown_total(&wb), "600");
         let march = Node { items: vec![leaf("dateGroupItem", &[("year", "2026"), ("month", "3"), ("dateTimeGrouping", "month")])], ..leaf("filters", &[]) };
-        take(&mut wb, &[1, 4, 5], vec![(2, column("2", march))]);
+        take(&mut wb, &[1, 4, 5], vec![(2, column("2", march.clone()))]);
         assert_eq!(wb.sheet("Sheet1").unwrap().condition(2).unwrap().values, Some(["2026-03-10".to_string(), "2026-03-15".to_string()].into()));
+        let f = wb.sheet("Sheet1").unwrap().look.filter.clone().unwrap();
+        let saved = AutoFilter::from_json(&f.to_json());
+        assert_eq!((saved.values, saved.periods), (f.values.clone(), f.periods.clone()));
+        assert_eq!(wb.sheet("Sheet1").unwrap().filter_nodes(&f, 0), vec![column("2", march)], "the month, not its days");
+        // a record that comes into the month later, one that leaves it
+        wb.set("Sheet1", at("C2"), "2026-03-02").unwrap();
+        wb.set("Sheet1", at("C3"), "2026-05-10").unwrap();
+        wb.recalc();
+        assert_eq!(wb.sheet("Sheet1").unwrap().filtered_rows(), [2, 4, 5].into());
+        assert_eq!(wb.sheet("Sheet1").unwrap().filter_nodes(&f, 0).len(), 1);
         let over = Node { items: vec![leaf("customFilter", &[("operator", "greaterThan"), ("val", "300")])], ..leaf("customFilters", &[]) };
         take(&mut wb, &[1, 2, 3], vec![(1, column("1", over.clone()))]);
         let sh = wb.sheet("Sheet1").unwrap();
         assert_eq!(sh.condition(1).unwrap().criterion, ">300");
         assert_eq!(sh.filter_nodes(sh.look.filter.as_ref().unwrap(), 0), vec![column("1", over)]);
+    }
+
+    #[test]
+    fn periods_of_every_length() {
+        let has = |p: &str, d: &str| in_periods(&[p.to_string()].into(), d);
+        assert!(has("2026", "2026-12-31 23:59") && !has("2026", "2027-01-01") && has("2026-03", "2026-03-31"));
+        assert!(has("2026-03-05", "2026-03-05 14:30") && !has("2026-03-05", "2026-03-06"));
+        assert!(has("2026-03-05 14", "2026-03-05 14:30") && has("2026-03-05 00", "2026-03-05") && !has("2026-03-05 01", "2026-03-05"));
+        assert!(has("2026-03-05 14:30", "2026-03-05 14:30:59") && has("2026-03-05 14:30:00", "2026-03-05 14:30"));
+        assert!(!has("2026", "2026") && !has("2026", "2026년") && !has("2026", "2026000000"));
+        for p in ["2026", "2026-03", "2026-03-05", "2026-03-05 14", "2026-03-05 14:30", "2026-03-05 14:30:07"] {
+            assert_eq!(period_node(p).and_then(|n| period(&n)).as_deref(), Some(p));
+        }
+        for p in ["", "26", "2026-3-", "2026/03", "abcd", "+026", "2026-03-5 "] {
+            assert!(period_node(p).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_number_may_be_written_with_commas() {
+        let keeps = |c: &str, v: Value| {
+            let mut f = AutoFilter::default();
+            f.criteria.insert(0, c.into());
+            f.keeps(0, &v)
+        };
+        let (n, t) = (Value::int(1500), Value::text("1,500"));
+        assert!(keeps("1,500", n.clone()) && keeps("=1,500", n.clone()) && keeps("1,500", t.clone()) && keeps("₩1,500", n.clone()));
+        assert!(!keeps("1,500", Value::int(1501)) && !keeps("<>1,500", n.clone()) && keeps("<>1,500", Value::int(1)) && keeps("<>1,500", t));
+        // as Excel: what is stored as text is no number that could be "not 1500"
+        assert!(keeps("1500", Value::text("1500")) && keeps("<>1500", Value::text("1500")) && !keeps("<>15%", Value::num(0.15)));
+        let day = crate::value::parse_input("2026-01-02");
+        assert!(keeps("2026/1/2", day.clone()) && !keeps("<>2026/1/2", day) && keeps("2026/1/2", Value::text("2026/1/2")));
+        assert!(["1-2", "00123", "TRUE", "12:00"].into_iter().all(|t| keeps(t, Value::text(t)) && keeps(&format!("<>{t}"), Value::text(t))));
+        assert!(keeps("TRUE", Value::Bool(true)) && !keeps("<>TRUE", Value::Bool(true)) && !keeps("<>가-1", Value::text("가-1")));
+        assert!(!keeps("1,50", n) && keeps("1/1", Value::text("1/1")) && keeps("00123", Value::text("00123")));
+    }
+
+    #[test]
+    fn a_new_choice_keeps_whole_periods() {
+        let old = Condition { values: Some(BTreeSet::new()), periods: ["2026-03".to_string(), "2026-04".to_string()].into(), ..Default::default() };
+        let all = ["2026-03-01", "2026-03-02", "2026-04-01", "2026-04-02"].map(String::from);
+        let mut new = Condition { values: Some(all[..3].iter().cloned().collect()), ..Default::default() };
+        new.keep_periods(&old, &all);
+        assert_eq!(new.periods, ["2026-03".to_string()].into());
+        assert!(new.lists("2026-03-20") && new.lists("2026-04-01") && !new.lists("2026-04-02"));
+    }
+
+    #[test]
+    fn texts_with_line_breaks_are_listed() {
+        let mut wb = ledger();
+        wb.set("Sheet1", at("A3"), "영업\n1팀").unwrap();
+        wb.set("Sheet1", at("A4"), "t_x0041_").unwrap();
+        let list = column("0", listed(&["t_x005f_x0041_", "영업_x000a_1팀"]));
+        take(&mut wb, &[1, 4, 5], vec![(0, list)]);
+        let sh = wb.sheet("Sheet1").unwrap();
+        let f = sh.look.filter.as_ref().unwrap();
+        assert_eq!((f.held.len(), sh.filtered_rows()), (0, [1, 4, 5].into()));
+        assert_eq!(sh.filter_nodes(f, 0), vec![column("0", listed(&["t_x005F_x0041_", "영업_x000a_1팀"]))]);
     }
 
     #[test]
