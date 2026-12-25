@@ -3,7 +3,7 @@
 //! (`build_smart_outline`, `compute_kpi_summary`). Encrypted columns are never read.
 
 use crate::decimal::Decimal128;
-use crate::profile::profile_column;
+use crate::profile::ColumnProfile;
 use crate::value::{col_name, CellCoord, StrongType};
 use crate::workbook::Workbook;
 
@@ -171,9 +171,15 @@ pub struct Kpi {
 
 /// KPI of the selection `r0..=r1, c0..=c1`; a single cell means its whole column. `hidden`
 /// tells which rows a filter or an outline hides (they are left out).
-pub fn kpi(wb: &Workbook, sheet: &str, (r0, c0, r1, c1): (u64, u32, u64, u32), hidden: &dyn Fn(u64) -> bool) -> Kpi {
+pub fn kpi(
+    wb: &Workbook,
+    sheet: &str,
+    (r0, c0, r1, c1): (u64, u32, u64, u32),
+    (rows, cols): (u64, u32),
+    hidden: &dyn Fn(u64) -> bool,
+    profile: &dyn Fn(u32) -> ColumnProfile,
+) -> Kpi {
     let Some(sh) = wb.sheet(sheet) else { return Kpi::default() };
-    let (rows, _) = sh.used_size();
     let single = r0 == r1 && c0 == c1;
     let mut k = Kpi::default();
     if single {
@@ -187,7 +193,7 @@ pub fn kpi(wb: &Workbook, sheet: &str, (r0, c0, r1, c1): (u64, u32, u64, u32), h
         k.scope = format!("{}:{}", CellCoord::new(r0, c0).to_a1(), CellCoord::new(r1, c1).to_a1());
     }
     let (r0, r1) = if single { (0, rows.saturating_sub(1)) } else { (r0, r1.min(rows.saturating_sub(1))) };
-    let c1 = c1.min(sh.used_size().1.saturating_sub(1).max(c0));
+    let c1 = c1.min(cols.saturating_sub(1).max(c0));
     if rows == 0 || r1 < r0 {
         return k;
     }
@@ -196,7 +202,7 @@ pub fn kpi(wb: &Workbook, sheet: &str, (r0, c0, r1, c1): (u64, u32, u64, u32), h
         k.rows = (r0..=r1).filter(|r| !hidden(*r)).count() as u64;
         return k;
     }
-    let profiles: Vec<_> = (c0..=c1).map(|c| profile_column(sh, c)).collect();
+    let profiles: Vec<_> = (c0..=c1).map(profile).collect();
     let mut nums = Vec::new();
     let mut sum = Some(Decimal128::default());
     let mut cells = 0u64;
@@ -276,12 +282,14 @@ mod tests {
     #[test]
     fn kpi_of_column_and_range() {
         let wb = book();
-        let k = kpi(&wb, "Sheet1", (3, 1, 3, 1), &|_| false);
+        let size = wb.sheet("Sheet1").unwrap().used_size();
+        let profile = |c| crate::profile::profile_column(wb.sheet("Sheet1").unwrap(), c);
+        let k = kpi(&wb, "Sheet1", (3, 1, 3, 1), size, &|_| false, &profile);
         assert_eq!(k.scope, "열 B");
         assert_eq!((k.rows, k.numeric, k.missing), (7, 5, 0));
         assert_eq!(k.sum.as_deref(), Some("38"));
         assert_eq!(k.median, Some(5.0));
-        let k = kpi(&wb, "Sheet1", (1, 0, 3, 1), &|r| r == 2);
+        let k = kpi(&wb, "Sheet1", (1, 0, 3, 1), size, &|r| r == 2, &profile);
         assert_eq!(k.scope, "A2:B4");
         assert_eq!((k.rows, k.numeric, k.sum.as_deref()), (2, 2, Some("15")));
     }

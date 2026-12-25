@@ -424,7 +424,7 @@ impl App {
         self.scroll(vertical, to - b.pos);
     }
 
-    fn scroll(&mut self, vertical: bool, by: i64) {
+    pub(super) fn scroll(&mut self, vertical: bool, by: i64) {
         if by != 0 {
             let (rows, cols) = if vertical { (by, 0) } else { (0, by) };
             self.view.scroll_by(rows, cols);

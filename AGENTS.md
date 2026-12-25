@@ -75,7 +75,8 @@ GUI checks never open a visible window and never take focus (someone may be usin
 target/release/aegis-gui --smoke-test          # hidden window; exit code 0 = pass
 target/release/aegis-gui --snapshot out.png    # renders the screen to a PNG without a window
 target/release/aegis-gui --snapshot out.png book.xlsx --dark --width=700 --tab=3 --select=A1:C9
-target/release/aegis-gui --snapshot out.png --show=palette --type=정렬   # also filter, find, start, edit, fill, ...
+target/release/aegis-gui --snapshot out.png --show=palette --type=정렬   # also filter, find, start, edit, fill, panel, numbers, ...
+target/release/aegis-gui --paint-times book.xlsx   # ms per frame while scrolling, moving and selecting (hidden window)
 ```
 
 Do not use SendKeys, SetForegroundWindow or anything else that moves focus or the mouse.

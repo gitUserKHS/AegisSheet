@@ -686,7 +686,7 @@ impl Workbook {
         sh.ghosts.clear();
         sh.blobs.clear();
         sh.columns = cols;
-        self.dirty = true;
+        self.changed();
         Ok(si)
     }
 

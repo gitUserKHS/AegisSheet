@@ -146,7 +146,25 @@ fn column_name(sh: &Sheet, c: u32) -> String {
 
 /// Profiles one column. The row of titles is not counted.
 pub fn profile_column(sh: &Sheet, col: u32) -> ColumnProfile {
-    profile_rows(sh, col, extent(sh).0, titles(sh).as_ref())
+    Records::of(sh).profile(sh, col)
+}
+
+/// Where the records of a sheet are: found once for all of its columns.
+#[derive(Clone, Debug, Default)]
+pub struct Records {
+    end: u64,
+    titles: Option<(u64, Vec<String>)>,
+}
+
+impl Records {
+    pub fn of(sh: &Sheet) -> Records {
+        Records { end: extent(sh).0, titles: titles(sh) }
+    }
+
+    /// [`profile_column`] of the same sheet.
+    pub fn profile(&self, sh: &Sheet, col: u32) -> ColumnProfile {
+        profile_rows(sh, col, self.end, self.titles.as_ref())
+    }
 }
 
 fn profile_rows(sh: &Sheet, col: u32, end: u64, titles: Option<&(u64, Vec<String>)>) -> ColumnProfile {

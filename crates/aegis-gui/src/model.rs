@@ -5,11 +5,13 @@
 //! replace, sorting, pivot summaries, charts and the status-bar totals. Unit tests run on every OS.
 
 use crate::nav::{Nav, Place};
+use crate::recent::Recent;
 use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
 use aegis_core::changes::ChangeSet;
 use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
 use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
+use aegis_core::lineage::FormulaGraph;
 use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
 use aegis_core::packages::ExtensionMap;
@@ -23,6 +25,7 @@ use aegis_core::value::{col_index, col_name};
 use aegis_core::{CellCoord, Decimal128, Sheet, StrongType, Value, Workbook, LOCKED_TEXT};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_ROWS: u64 = 1_048_576;
@@ -166,6 +169,42 @@ pub enum PasteMode {
     Transpose,
 }
 
+/// Turns of a wheel in whole lines. A touch pad and a fine wheel send many small turns: what is less
+/// than a line is kept for the next one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Turns(f32);
+
+impl Turns {
+    pub fn lines(&mut self, turned: f32) -> i64 {
+        // turning back starts anew
+        if self.0 * turned < 0.0 {
+            self.0 = 0.0;
+        }
+        self.0 += turned;
+        // 40 / 120 three times over is a line
+        let whole = (self.0 + 0.001 * self.0.signum()).trunc();
+        self.0 -= whole;
+        whole as i64
+    }
+}
+
+/// What painting works out from the active sheet, kept while nothing changes.
+#[derive(Default)]
+struct Painted {
+    /// revisions of the view and of the workbook, and the sheet
+    key: (u64, u64, usize),
+    /// points of the scales and icon sets
+    extents: Extents,
+    /// what the conditional formats add to the cells shown lately
+    looks: Recent<CellCoord, CondLook>,
+    charts: Vec<(Chart, Rc<ChartData>)>,
+}
+
+type KeptGraph = ((u64, u64), Rc<FormulaGraph>);
+
+/// Cells whose conditional formats are kept before the older ones go
+const KEPT_LOOKS: usize = 10_000;
+
 pub struct View {
     pub wb: Workbook,
     pub sheet: usize,
@@ -195,6 +234,10 @@ pub struct View {
     used: std::cell::Cell<Option<UsedSize>>,
     /// whether the names of a sheet's columns are its titles at a revision, for painting charts
     named: std::cell::Cell<Option<(u64, usize, bool)>>,
+    /// what painting worked out from the sheet
+    painted: std::cell::RefCell<Painted>,
+    /// the formula graph at a revision of the view and of the workbook
+    graph: std::cell::RefCell<Option<KeptGraph>>,
     /// Smart Outline (runs of one column folded into summary rows) of one sheet
     pub outline: Option<SmartOutline>,
     /// Colour new borders get (None = automatic)
@@ -329,6 +372,8 @@ impl View {
             rev: next_rev(),
             used: Default::default(),
             named: Default::default(),
+            painted: Default::default(),
+            graph: Default::default(),
             outline: None,
             border_rgb: None,
             nav: Nav::default(),
@@ -596,6 +641,50 @@ impl View {
         let size = self.sheet().used_size();
         self.used.set(Some((self.rev, self.sheet, size)));
         size
+    }
+
+    /// What painting worked out before, emptied if anything changed since.
+    fn painted(&self) -> std::cell::RefMut<'_, Painted> {
+        let mut p = self.painted.borrow_mut();
+        let key = (self.rev, self.wb.revision(), self.sheet);
+        if p.key != key {
+            *p = Painted { key, ..Default::default() };
+        }
+        p
+    }
+
+    /// The graph of the formulas as they are now.
+    pub fn graph(&self) -> Rc<FormulaGraph> {
+        let key = (self.rev, self.wb.revision());
+        let mut kept = self.graph.borrow_mut();
+        match kept.as_ref() {
+            Some((k, g)) if *k == key => g.clone(),
+            _ => {
+                let g = Rc::new(self.wb.formula_graph());
+                *kept = Some((key, g.clone()));
+                g
+            }
+        }
+    }
+
+    /// Painting works everything out again, after a change that is not in the workbook.
+    pub fn forget_painted(&self) {
+        *self.painted.borrow_mut() = Painted::default();
+    }
+
+    /// What a chart of the sheet plots, for painting.
+    pub fn plotted(&self, chart: &Chart) -> Rc<ChartData> {
+        if let Some((_, d)) = self.painted().charts.iter().find(|(c, _)| c == chart) {
+            return d.clone();
+        }
+        let d = Rc::new(self.chart_data(chart));
+        let mut p = self.painted();
+        // a chart being changed leaves its earlier forms behind
+        if p.charts.len() > 100 {
+            p.charts.clear();
+        }
+        p.charts.push((chart.clone(), d.clone()));
+        d
     }
 
     /// What a chart of the sheet plots.
@@ -970,21 +1059,23 @@ impl View {
     }
 
     /// The style a cell is drawn with, its own plus what conditional formats add, and the data bar
-    /// and icon they ask for. `extents` caches the points of the scales for one paint.
-    pub fn paint_style(&self, at: CellCoord, extents: &mut Extents) -> (CellStyle, CondLook) {
+    /// and icon they ask for.
+    pub fn paint_style(&self, at: CellCoord) -> (CellStyle, CondLook) {
         let s = self.sheet();
         let mut st = s.look.style(at).cloned().unwrap_or_default();
         if s.look.cond_rules.is_empty() {
             return (st, CondLook::default());
         }
-        let v = s.value(at);
-        let name = s.name.clone();
+        let mut painted = self.painted();
+        let Painted { extents, looks, .. } = &mut *painted;
+        looks.turn(KEPT_LOOKS);
         let formula = |crit: &str, origin: CellCoord, cell: CellCoord| {
             let src = if crit.starts_with('=') { crit.to_string() } else { format!("={crit}") };
             let moved = translate(&src, cell.row as i64 - origin.row as i64, cell.col as i64 - origin.col as i64);
-            self.wb.evaluate(&name, &moved).is_ok_and(|v| truthy(&v))
+            self.wb.evaluate(&s.name, &moved).is_ok_and(|v| truthy(&v))
         };
-        let look = s.look.cond_style(at, &v, &|c| s.value(c), &formula, extents);
+        let make = || Some(s.look.cond_style(at, &s.value(at), &|c| s.value(c), &formula, extents));
+        let look = looks.get_or(at, |_| true, make).cloned().unwrap_or_default();
         if let Some(c) = &look.style {
             st.bold |= c.bold;
             st.italic |= c.italic;
@@ -2647,14 +2738,21 @@ impl View {
         let (mut count, mut nums) = (0u64, 0u64);
         let mut sum = Decimal128::default();
         let mut exact = true;
-        let (mut least, mut most): (Option<Value>, Option<Value>) = (None, None);
-        let number = |v: &Option<Value>| v.as_ref().and_then(Value::as_f64);
-        for (at, _) in s.cells().filter(|(at, _)| sel.contains(**at) && !self.row_hidden(at.row)) {
+        let mut least: Option<(f64, &Value)> = None;
+        let mut most: Option<(f64, &Value)> = None;
+        let mut row = (u64::MAX, false);
+        for (at, cell) in s.cells_in(&sel.area()) {
+            if row.0 != at.row {
+                row = (at.row, self.row_hidden(at.row));
+            }
+            if row.1 {
+                continue;
+            }
             if s.is_encrypted(at.col) && self.input(*at) == LOCKED_TEXT {
                 count += 1;
                 continue;
             }
-            let v = s.value(*at);
+            let v = cell.spill.as_ref().map_or(&cell.value, |a| a.at(0, 0));
             if v.is_empty() {
                 continue;
             }
@@ -2666,11 +2764,11 @@ impl View {
                     None => exact = false,
                 }
                 let x = v.as_f64().unwrap_or(0.0);
-                if number(&least).is_none_or(|l| x < l) {
-                    least = Some(v.clone());
+                if least.is_none_or(|l| x < l.0) {
+                    least = Some((x, v));
                 }
-                if number(&most).is_none_or(|m| x > m) {
-                    most = Some(v);
+                if most.is_none_or(|m| x > m.0) {
+                    most = Some((x, v));
                 }
             }
         }
@@ -2682,7 +2780,7 @@ impl View {
             return vec![counted];
         }
         let avg = sum.checked_div(&Decimal128::from_i64(nums as i64)).map_or_else(|| format!("{}", sum.to_f64() / nums as f64), |d| d.to_string());
-        let shown = |v: Option<Value>| v.map(|v| v.display()).unwrap_or_default();
+        let shown = |v: Option<(f64, &Value)>| v.map(|v| v.1.display()).unwrap_or_default();
         vec![("평균", avg), counted, ("합계", sum.to_string()), ("최소", shown(least)), ("최대", shown(most))]
     }
 
@@ -3051,6 +3149,49 @@ mod tests {
     }
 
     #[test]
+    fn small_turns_of_the_wheel_add_up() {
+        let turn = |t: &mut Turns, delta: i32| t.lines(delta as f32 / 40.0);
+        let mut t = Turns::default();
+        assert_eq!((turn(&mut t, 120), turn(&mut t, -240)), (3, -6), "a notch is three lines");
+        for delta in [1, 7, 15, 30, -10] {
+            let moved: i64 = (0..240).map(|_| turn(&mut t, delta)).sum();
+            assert_eq!(moved, delta as i64 * 6, "{delta}");
+        }
+        assert_eq!((turn(&mut t, 30), turn(&mut t, -30), turn(&mut t, -10)), (0, 0, -1), "the other way at once");
+    }
+
+    #[test]
+    fn what_painting_keeps_follows_every_change() {
+        let mut v = view();
+        v.apply((0..4).map(|r| (CellCoord::new(r, 5), (r * 10).to_string())).collect(), "values").unwrap();
+        v.select(at("F1"), at("F4"));
+        let bar = CondRule::highlight(v.selection().area(), "", CellStyle::default());
+        v.add_cond_rule(CondRule { kind: aegis_core::present::CondKind::DataBar, ..bar }).unwrap();
+        v.change_look("chart", |l| {
+            l.charts.push(Chart::new(ChartKind::Column, Area::new(at("F1"), at("F4")), at("H1")));
+            Ok(())
+        })
+        .unwrap();
+        let bar = |v: &View| v.paint_style(at("F3")).1.bar.unwrap().fraction;
+        let last = |v: &View| v.plotted(&v.look().charts[0]).series[0].1[3];
+        assert!((bar(&v) - 2.0 / 3.0).abs() < 1e-9, "{}", bar(&v));
+        assert_eq!((last(&v), last(&v)), (Some(30.0), Some(30.0)));
+        // another cell changes the scale; also without the steps of the view, and by a calculation
+        v.apply(vec![(at("F4"), "40".into())], "edit").unwrap();
+        assert_eq!((bar(&v), last(&v)), (0.5, Some(40.0)));
+        v.wb.set("Sheet1", at("F4"), "=A100+80").unwrap();
+        v.wb.recalc();
+        assert_eq!((bar(&v), last(&v)), (0.25, Some(80.0)));
+        v.undo().unwrap();
+        assert!((bar(&v) - 2.0 / 3.0).abs() < 1e-9);
+        // a sheet of its own
+        v.add_sheet().unwrap();
+        assert_eq!(v.paint_style(at("F3")).1.bar, None);
+        v.select_sheet(0);
+        assert!(v.paint_style(at("F3")).1.bar.is_some());
+    }
+
+    #[test]
     fn navigation_and_geometry() {
         let mut v = view();
         v.set_cursor(at("A1"), false);
@@ -3341,16 +3482,15 @@ mod tests {
 
         v.select(at("A1"), at("A3"));
         v.add_cond_rule(CondRule::highlight(Area::cell(at("A1")), ">=2", CellStyle { bold: true, ..Default::default() })).unwrap();
-        let mut ext = HashMap::new();
-        assert!(!v.paint_style(at("A1"), &mut ext).0.bold);
-        assert!(v.paint_style(at("A3"), &mut ext).0.bold, "the rule covers the selection");
+        assert!(!v.paint_style(at("A1")).0.bold);
+        assert!(v.paint_style(at("A3")).0.bold, "the rule covers the selection");
         let rule = CondRule {
             kind: aegis_core::present::CondKind::Formula,
             criterion: "=A1>1".into(),
             ..CondRule::highlight(Area::cell(at("A1")), "", CellStyle { italic: true, ..Default::default() })
         };
         v.add_cond_rule(rule).unwrap();
-        assert!(v.paint_style(at("A2"), &mut ext).0.italic && !v.paint_style(at("A1"), &mut ext).0.italic, "formulas move with the cell");
+        assert!(v.paint_style(at("A2")).0.italic && !v.paint_style(at("A1")).0.italic, "formulas move with the cell");
         assert_eq!(v.clear_cond_rules().unwrap(), 2);
 
         v.define_name("rate", "0.5").unwrap();

@@ -430,7 +430,7 @@ fn apply(wb: &mut Workbook, opts: &OptimizeOptions, rep: &mut OptimizeReport) {
             }
         }
     }
-    wb.dirty = true;
+    wb.changed();
 }
 
 /// Volatile formula cells and every formula that reads one (directly or through others).

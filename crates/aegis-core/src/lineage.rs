@@ -9,6 +9,7 @@ use crate::history::{key_label, CellKey};
 use crate::value::{col_name, CellCoord, Value};
 use crate::workbook::Workbook;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 /// provider -> consumer; `range` names the range argument the edge comes through
 #[derive(Clone, Debug, PartialEq)]
@@ -103,43 +104,110 @@ pub const MAX_TRACE_STEPS: usize = 2000;
 type Node = (usize, CellCoord);
 type Rect = (usize, u64, u32, u64, u32);
 
-/// The formula graph of a workbook as of its last recalculation.
-struct Graph<'w> {
-    wb: &'w Workbook,
+/// The formula graph of a workbook as of its last recalculation. Good for as long as
+/// [`Workbook::revision`] stays the same.
+pub struct FormulaGraph {
     formulas: Vec<Node>,
     index: HashMap<Node, usize>,
     inputs: Vec<Vec<Rect>>,
     /// per sheet: column -> sorted rows of formula cells
     by_col: Vec<BTreeMap<u32, Vec<u64>>>,
-    /// provider formula -> consumer formulas
-    succ: Vec<Vec<usize>>,
+    /// per sheet: anchor, rows and columns of the results that spill
+    spills: Vec<Vec<(CellCoord, u64, u32)>>,
+    /// the formulas that read a cell by itself
+    cell_readers: HashMap<Node, Vec<usize>>,
+    /// per sheet, for areas in the same columns: first and last row and the formula that reads
+    /// them, by first row
+    area_readers: Vec<Vec<((u32, u32), Vec<(u64, u64, usize)>)>>,
+    /// formulas on a cycle or behind one, once asked for
+    cyclic: OnceLock<HashSet<usize>>,
 }
 
-impl<'w> Graph<'w> {
-    fn new(wb: &'w Workbook) -> Graph<'w> {
-        let formulas: Vec<Node> =
-            wb.sheets.iter().enumerate().flat_map(|(si, s)| s.cells.iter().filter(|(_, c)| c.formula.is_some()).map(move |(at, _)| (si, *at))).collect();
-        let index: HashMap<Node, usize> = formulas.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-        let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); wb.sheets.len()];
-        for &(si, at) in &formulas {
-            by_col[si].entry(at.col).or_default().push(at.row);
-        }
-        by_col.iter_mut().flat_map(|m| m.values_mut()).for_each(|rows| rows.sort_unstable());
-        let inputs: Vec<Vec<Rect>> = formulas.iter().map(|&(si, at)| wb.formula_inputs(si, at)).collect();
-        let mut g = Graph { wb, formulas, index, inputs, by_col, succ: Vec::new() };
-        let mut succ = vec![Vec::new(); g.formulas.len()];
-        for i in 0..g.formulas.len() {
-            let mut providers: Vec<usize> = g.inputs[i].iter().flat_map(|r| g.formulas_in(*r)).filter_map(|n| g.index.get(&n).copied()).collect();
-            providers.sort_unstable();
-            providers.dedup();
-            for p in providers {
-                succ[p].push(i);
+impl FormulaGraph {
+    fn new(wb: &Workbook) -> FormulaGraph {
+        let n = wb.sheets.len();
+        let (mut formulas, mut by_col, mut spills) = (Vec::new(), vec![BTreeMap::<u32, Vec<u64>>::new(); n], vec![Vec::new(); n]);
+        for (si, s) in wb.sheets.iter().enumerate() {
+            for (at, c) in &s.cells {
+                if c.formula.is_some() {
+                    formulas.push((si, *at));
+                    by_col[si].entry(at.col).or_default().push(at.row);
+                }
+                if let Some(a) = &c.spill {
+                    spills[si].push((*at, a.rows as u64, a.cols as u32));
+                }
             }
         }
-        g.succ = succ;
-        g
+        let index: HashMap<Node, usize> = formulas.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        let inputs: Vec<Vec<Rect>> = formulas.iter().map(|&(si, at)| wb.formula_inputs(si, at)).collect();
+        let mut cell_readers: HashMap<Node, Vec<usize>> = HashMap::new();
+        let mut areas: Vec<BTreeMap<(u32, u32), Vec<(u64, u64, usize)>>> = vec![BTreeMap::new(); n];
+        for (i, rects) in inputs.iter().enumerate() {
+            for &(rs, r0, c0, r1, c1) in rects {
+                if (r0, c0) == (r1, c1) {
+                    cell_readers.entry((rs, CellCoord::new(r0, c0))).or_default().push(i);
+                } else {
+                    areas[rs].entry((c0, c1)).or_default().push((r0, r1, i));
+                }
+            }
+        }
+        areas.iter_mut().flat_map(|a| a.values_mut()).for_each(|rows| rows.sort_unstable());
+        let area_readers = areas.into_iter().map(|a| a.into_iter().collect()).collect();
+        FormulaGraph { formulas, index, inputs, by_col, spills, cell_readers, area_readers, cyclic: OnceLock::new() }
     }
 
+    /// The formulas that read any cell of a rectangle, in the order of the formulas.
+    fn readers(&self, (rs, r0, c0, r1, c1): Rect) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        if (r1 - r0).saturating_mul((c1 - c0) as u64 + 1) < 1000 {
+            let cells = (r0..=r1).flat_map(|r| (c0..=c1).map(move |c| (rs, CellCoord::new(r, c))));
+            cells.filter_map(|n| self.cell_readers.get(&n)).for_each(|f| out.extend(f));
+        } else {
+            let inside = |n: &Node| n.0 == rs && (r0..=r1).contains(&n.1.row) && (c0..=c1).contains(&n.1.col);
+            self.cell_readers.iter().filter(|(n, _)| inside(n)).for_each(|(_, f)| out.extend(f));
+        }
+        for (cols, rows) in &self.area_readers[rs] {
+            if cols.0 <= c1 && c0 <= cols.1 {
+                out.extend(rows.iter().take_while(|a| a.0 <= r1).filter(|a| r0 <= a.1).map(|a| a.2));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Formula cells inside a rectangle, plus spill anchors whose spill overlaps it.
+    fn formulas_in(&self, (rs, r0, c0, r1, c1): Rect) -> Vec<Node> {
+        let mut out = Vec::new();
+        for (col, rows) in self.by_col[rs].range(c0..=c1) {
+            let lo = rows.partition_point(|r| *r < r0);
+            out.extend(rows[lo..].iter().take_while(|r| **r <= r1).map(|r| (rs, CellCoord::new(*r, *col))));
+        }
+        for &(at, h, w) in &self.spills[rs] {
+            let inside = (r0..=r1).contains(&at.row) && (c0..=c1).contains(&at.col);
+            if at.row <= r1 && at.row + h > r0 && at.col <= c1 && at.col + w > c0 && !(inside && self.index.contains_key(&(rs, at))) {
+                out.push((rs, at));
+            }
+        }
+        out
+    }
+}
+
+/// The graph with the workbook it belongs to.
+struct Graph<'w> {
+    wb: &'w Workbook,
+    parts: &'w FormulaGraph,
+}
+
+impl std::ops::Deref for Graph<'_> {
+    type Target = FormulaGraph;
+
+    fn deref(&self) -> &FormulaGraph {
+        self.parts
+    }
+}
+
+impl Graph<'_> {
     fn key(&self, n: Node) -> CellKey {
         (self.wb.sheets[n.0].name.clone(), n.1)
     }
@@ -152,24 +220,6 @@ impl<'w> Graph<'w> {
         self.wb.eval_us.get(&n).copied()
     }
 
-    /// Formula cells inside a rectangle, plus spill anchors whose spill overlaps it.
-    fn formulas_in(&self, (rs, r0, c0, r1, c1): Rect) -> Vec<Node> {
-        let mut out = Vec::new();
-        for (col, rows) in self.by_col[rs].range(c0..=c1) {
-            let lo = rows.partition_point(|r| *r < r0);
-            out.extend(rows[lo..].iter().take_while(|r| **r <= r1).map(|r| (rs, CellCoord::new(*r, *col))));
-        }
-        for (at, c) in &self.wb.sheets[rs].cells {
-            if let Some(a) = &c.spill {
-                let (h, w) = (a.rows as u64, a.cols as u32);
-                if at.row <= r1 && at.row + h > r0 && at.col <= c1 && at.col + w > c0 && !out.contains(&(rs, *at)) {
-                    out.push((rs, *at));
-                }
-            }
-        }
-        out
-    }
-
     fn rect_label(&self, (rs, r0, c0, r1, c1): Rect) -> String {
         let sheet = &self.wb.sheets[rs].name;
         if r1 == u64::MAX {
@@ -179,27 +229,31 @@ impl<'w> Graph<'w> {
         }
     }
 
-    /// Formulas that read the cell (or, for a spilling formula, any cell of its spill).
+    /// Formulas that read the cell or, for a spilling formula, any cell of its spill.
+    fn successors(&self, (si, at): Node) -> Vec<usize> {
+        let spill = self.wb.sheets[si].cells.get(&at).filter(|c| c.formula.is_some()).and_then(|c| c.spill.as_ref());
+        let (h, w) = spill.map_or((1, 1), |a| (a.rows.max(1) as u64, a.cols.max(1) as u32));
+        self.readers((si, at.row, at.col, at.row + h - 1, at.col + w - 1))
+    }
+
     fn direct_dependents(&self, n: Node) -> Vec<Node> {
-        if let Some(&i) = self.index.get(&n) {
-            return self.succ[i].iter().map(|&j| self.formulas[j]).collect();
-        }
-        let (si, at) = n;
-        let mut out: Vec<Node> = (0..self.formulas.len())
-            .filter(|&i| self.inputs[i].iter().any(|&(rs, r0, c0, r1, c1)| rs == si && r0 <= at.row && at.row <= r1 && c0 <= at.col && at.col <= c1))
-            .map(|i| self.formulas[i])
-            .collect();
-        out.sort();
-        out
+        self.successors(n).into_iter().map(|j| self.formulas[j]).collect()
+    }
+
+    fn cyclic(&self) -> &HashSet<usize> {
+        self.cyclic.get_or_init(|| self.wb.order(&self.formulas).1.iter().filter_map(|n| self.index.get(n).copied()).collect())
     }
 
     /// A closed path from formula `i` back to itself, if `i` lies on a cycle.
     fn cycle_through(&self, i: usize) -> Vec<usize> {
+        if !self.cyclic().contains(&i) {
+            return Vec::new();
+        }
         let mut prev: HashMap<usize, usize> = HashMap::new();
         let mut q = VecDeque::from([i]);
         let mut seen = HashSet::from([i]);
         while let Some(cur) = q.pop_front() {
-            for &nx in &self.succ[cur] {
+            for nx in self.successors(self.formulas[cur]) {
                 if nx == i {
                     let mut path = vec![i, cur];
                     let mut at = cur;
@@ -221,6 +275,9 @@ impl<'w> Graph<'w> {
 
     /// The cycle through `n`, else the first cycle downstream of it.
     fn cycle_from(&self, n: Node) -> (bool, Vec<CellKey>) {
+        if self.cyclic().is_empty() {
+            return (false, Vec::new());
+        }
         let to_keys = |p: Vec<usize>| p.into_iter().map(|j| self.key(self.formulas[j])).collect::<Vec<_>>();
         let start: Vec<usize> = match self.index.get(&n) {
             Some(&i) => {
@@ -242,7 +299,7 @@ impl<'w> Graph<'w> {
                     return (false, to_keys(p));
                 }
             }
-            for &nx in &self.succ[cur] {
+            for nx in self.successors(self.formulas[cur]) {
                 if seen.insert(nx) {
                     q.push_back(nx);
                 }
@@ -253,10 +310,20 @@ impl<'w> Graph<'w> {
 }
 
 impl Workbook {
+    /// The graph of all formulas, for several questions about one state of the workbook.
+    pub fn formula_graph(&self) -> FormulaGraph {
+        FormulaGraph::new(self)
+    }
+
     /// Precedents and dependents of a cell up to `max_depth` levels each way.
     pub fn inspect_dag(&self, sheet: &str, at: CellCoord, max_depth: usize) -> Option<DagInspection> {
+        self.inspect_dag_in(&self.formula_graph(), sheet, at, max_depth)
+    }
+
+    /// [`Workbook::inspect_dag`] with the graph this workbook has now.
+    pub fn inspect_dag_in(&self, graph: &FormulaGraph, sheet: &str, at: CellCoord, max_depth: usize) -> Option<DagInspection> {
         let si = self.sheet_index(sheet)?;
-        let g = Graph::new(self);
+        let g = Graph { wb: self, parts: graph };
         let center = (si, at);
         let mut insp = DagInspection { center: g.key(center), ..Default::default() };
         let mut nodes: BTreeSet<CellKey> = BTreeSet::from([g.key(center)]);
@@ -307,9 +374,14 @@ impl Workbook {
     /// Formula X-Ray: precedent and dependent trees with range arguments expanded to the
     /// formulas inside them, timings and the cycle path (`max_nodes` caps both trees).
     pub fn formula_lineage(&self, sheet: &str, at: CellCoord, max_depth: usize, max_nodes: usize) -> Option<FormulaLineage> {
+        self.formula_lineage_in(&self.formula_graph(), sheet, at, max_depth, max_nodes)
+    }
+
+    /// [`Workbook::formula_lineage`] with the graph this workbook has now.
+    pub fn formula_lineage_in(&self, graph: &FormulaGraph, sheet: &str, at: CellCoord, max_depth: usize, max_nodes: usize) -> Option<FormulaLineage> {
         let si = self.sheet_index(sheet)?;
         let (max_depth, max_nodes) = (max_depth.clamp(1, 64), max_nodes.clamp(1, 20_000));
-        let g = Graph::new(self);
+        let g = Graph { wb: self, parts: graph };
         let center = (si, at);
         let mut out =
             FormulaLineage { center: g.key(center), center_has_formula: g.is_formula(center), center_eval_us: g.eval_us(center), ..Default::default() };
@@ -489,7 +561,7 @@ impl Workbook {
 
     /// Formula count and precedent edge count of the whole graph (for schema summaries).
     pub fn dag_stats(&self) -> (usize, usize) {
-        let g = Graph::new(self);
+        let g = self.formula_graph();
         (g.formulas.len(), g.inputs.iter().map(Vec::len).sum())
     }
 
@@ -645,6 +717,41 @@ mod tests {
         assert!(!e.has_cycle);
         let d = wb.formula_lineage("Sheet1", c("D1"), 6, 100).unwrap();
         assert!(!d.in_cycle && d.precedents.iter().any(|n| n.label == "Sheet1!C1"));
+    }
+
+    /// The graph against the plain definition: who reads whom, cell by cell.
+    #[test]
+    fn the_graph_finds_every_reader() {
+        let mut cells: Vec<(String, String)> = (1..=40).map(|r| (format!("A{r}"), r.to_string())).collect();
+        for r in 1..=40 {
+            cells.push((format!("B{r}"), format!("=A{r}*2")));
+            cells.push((format!("C{r}"), format!("=SUM(B$1:B{r})+$A$1")));
+            cells.push((format!("D{r}"), format!("=SUM(A{r}:C{r})-SUM(B:B)")));
+        }
+        cells.push(("F1".into(), "=SEQUENCE(5,2)".into()));
+        cells.push(("H1".into(), "=SUM(F1#)+G4".into()));
+        cells.push(("H2".into(), "=F3".into()));
+        cells.push(("I1".into(), "=I3".into()));
+        cells.push(("I2".into(), "=SUM(I1:I1)".into()));
+        cells.push(("I3".into(), "=I2+D1".into()));
+        let wb = book(&cells.iter().map(|(a, t)| (a.as_str(), t.as_str())).collect::<Vec<_>>());
+        let parts = wb.formula_graph();
+        let g = Graph { wb: &wb, parts: &parts };
+        let at = |a: &str| (0, c(a));
+        for (i, &n) in parts.formulas.iter().enumerate() {
+            let direct: Vec<Node> =
+                (0..parts.formulas.len()).filter(|&k| parts.inputs[k].iter().any(|r| parts.formulas_in(*r).contains(&n))).map(|k| parts.formulas[k]).collect();
+            assert_eq!(g.direct_dependents(n), direct, "{i}: {}", n.1.to_a1());
+        }
+        assert_eq!(g.direct_dependents(at("G4")), [at("H1")], "a spilled cell read by itself and with its spill");
+        assert_eq!(g.direct_dependents(at("F1")), [at("H1"), at("H2")]);
+        assert_eq!(g.direct_dependents(at("A40")), [at("B40"), at("D40")]);
+        assert_eq!(g.direct_dependents(at("K9")), []);
+        for a in ["D1", "I1", "I2", "I3", "A1", "B40", "H1"] {
+            let l = wb.formula_lineage("Sheet1", c(a), 3, 50).unwrap();
+            assert_eq!(l.in_cycle, a.starts_with('I'), "{a}");
+            assert_eq!(l.cycle_path.is_empty(), matches!(a, "B40" | "H1") && !l.dependents.iter().any(|d| d.label == "Sheet1!I3"), "{a}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Direct2D / DirectWrite drawing in device-independent pixels.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::recent::Recent;
+use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
@@ -44,11 +45,49 @@ pub struct Gfx {
     brush: Option<ID2D1SolidColorBrush>,
     formats: Vec<IDWriteTextFormat>,
     dpi: f32,
+    /// colour of the brush now
+    ink: Cell<Option<(u32, f32)>>,
     /// text formats of styled cells, by (family, size x 10, bold, italic, align, wrap)
-    styled: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    styled: RefCell<Vec<(FormatKey, IDWriteTextFormat)>>,
+    /// texts laid out lately: finding the glyphs and their places takes most of the time of a frame
+    texts: RefCell<Recent<u64, Laid>>,
     /// dashed and dotted pens
     strokes: Vec<ID2D1StrokeStyle>,
     icon_font: &'static str,
+    /// frames are shown without waiting for the screen (to measure how long they take)
+    pub immediate: bool,
+    /// ms the last frame took to finish once everything was handed over
+    pub finish_ms: f64,
+}
+
+/// Texts kept between frames before the older ones go
+const KEPT_TEXTS: usize = 6000;
+
+/// A text laid out in a box.
+struct Laid {
+    text: Box<str>,
+    /// format (see [`Gfx::styled_format`]) and whether it is underlined
+    look: (usize, bool),
+    layout: IDWriteTextLayout,
+    /// width and height of the box it is laid out in now
+    room: Cell<(f32, f32)>,
+    /// width of the text, once asked for
+    width: Cell<Option<f32>>,
+}
+
+impl Laid {
+    /// Lays the text out in a box of another size.
+    fn fit(&self, size: (f32, f32)) {
+        let was = self.room.replace(size);
+        unsafe {
+            if was.0 != size.0 {
+                let _ = self.layout.SetMaxWidth(size.0);
+            }
+            if was.1 != size.1 {
+                let _ = self.layout.SetMaxHeight(size.1);
+            }
+        }
+    }
 }
 
 /// A part of a text in its own colour: start and length in UTF-16 units.
@@ -118,9 +157,13 @@ impl Gfx {
                 brush: None,
                 formats: Vec::new(),
                 dpi,
-                styled: RefCell::new(HashMap::new()),
+                ink: Cell::new(None),
+                styled: RefCell::new(Vec::new()),
+                texts: RefCell::default(),
                 strokes,
                 icon_font,
+                immediate: false,
+                finish_ms: 0.0,
             };
             g.make_formats(zoom)?;
             Ok(g)
@@ -173,6 +216,7 @@ impl Gfx {
             }
         }
         self.formats = out;
+        self.texts.borrow_mut().clear();
         Ok(())
     }
 
@@ -197,13 +241,19 @@ impl Gfx {
 
     /// Starts a frame; creates the render target on first use or after a device loss.
     pub fn begin(&mut self, hwnd: HWND) -> Result<()> {
+        self.ink.set(None);
+        self.texts.borrow_mut().turn(KEPT_TEXTS);
         unsafe {
             if self.rt.is_none() && self.offscreen.is_none() {
                 let mut rc = RECT::default();
                 GetClientRect(hwnd, &mut rc)?;
                 let size = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
                 let props = D2D1_RENDER_TARGET_PROPERTIES::default();
-                let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
+                let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd,
+                    pixelSize: size,
+                    presentOptions: if self.immediate { D2D1_PRESENT_OPTIONS_IMMEDIATELY } else { D2D1_PRESENT_OPTIONS_NONE },
+                };
                 let rt = self.d2d.CreateHwndRenderTarget(&props, &hprops)?;
                 rt.SetDpi(self.dpi, self.dpi);
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
@@ -218,7 +268,10 @@ impl Gfx {
 
     pub fn end(&mut self) -> Result<()> {
         let Some(rt) = &self.rt else { return Ok(()) };
-        match unsafe { rt.EndDraw(None, None) } {
+        let t = std::time::Instant::now();
+        let shown = unsafe { rt.EndDraw(None, None) };
+        self.finish_ms = t.elapsed().as_secs_f64() * 1000.0;
+        match shown {
             Err(e) if e.code().0 == D2DERR_RECREATE_TARGET => {
                 self.rt = None;
                 self.hwnd_rt = None;
@@ -235,7 +288,9 @@ impl Gfx {
 
     fn brush(&self, rgb: u32, a: f32) -> &ID2D1SolidColorBrush {
         let b = self.brush.as_ref().expect("begin() first");
-        unsafe { b.SetColor(&color(rgb, a)) };
+        if self.ink.replace(Some((rgb, a))) != Some((rgb, a)) {
+            unsafe { b.SetColor(&color(rgb, a)) };
+        }
         b
     }
 
@@ -335,10 +390,55 @@ impl Gfx {
         if s.is_empty() || x1 <= x0 {
             return;
         }
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            self.rt().DrawText(&w, self.format(font), &rect(x0, y0, x1, y1), self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
+        self.draw_laid(s, font as usize, self.format(font), [x0, y0, x1, y1], false, rgb);
+    }
+
+    /// Drops the texts kept between frames.
+    pub fn forget_texts(&self) {
+        self.texts.borrow_mut().clear();
+    }
+
+    /// A text laid out in a format (`id` stands for it), from the cache if it was drawn lately.
+    /// A new one is laid out in a box of `size`.
+    fn laid<R>(&self, s: &str, id: usize, format: &IDWriteTextFormat, size: (f32, f32), underline: bool, f: impl FnOnce(&Laid) -> R) -> Option<R> {
+        let look = (id, underline);
+        let mut h = DefaultHasher::new();
+        (s, look).hash(&mut h);
+        let make = || {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let layout = unsafe {
+                let layout = self.dw.CreateTextLayout(&w, format, size.0, size.1).ok()?;
+                if underline {
+                    let _ = layout.SetUnderline(true, DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
+                }
+                layout
+            };
+            Some(Laid { text: s.into(), look, layout, room: Cell::new(size), width: Cell::new(None) })
+        };
+        self.texts.borrow_mut().get_or(h.finish(), |l| l.look == look && *l.text == *s, make).map(f)
+    }
+
+    fn draw_laid(&self, s: &str, id: usize, format: &IDWriteTextFormat, [x0, y0, x1, y1]: [f32; 4], underline: bool, rgb: u32) {
+        let size = (x1 - x0, (y1 - y0).max(0.0));
+        self.laid(s, id, format, size, underline, |l| unsafe {
+            l.fit(size);
+            self.rt().DrawTextLayout(D2D_POINT_2F { x: x0, y: y0 }, &l.layout, self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        });
+    }
+
+    /// Width of a single line of text in a format.
+    fn width_of(&self, s: &str, id: usize, format: &IDWriteTextFormat) -> f32 {
+        const ANY: (f32, f32) = (100_000.0, 1000.0);
+        let width = |l: &Laid| {
+            l.width.get().unwrap_or_else(|| {
+                l.fit(ANY);
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let w = if unsafe { l.layout.GetMetrics(&mut m) }.is_ok() { m.widthIncludingTrailingWhitespace } else { 0.0 };
+                l.width.set(Some(w));
+                w
+            })
+        };
+        self.laid(s, id, format, ANY, false, width).unwrap_or(0.0)
     }
 
     pub fn push_clip(&self, x0: f32, y0: f32, x1: f32, y1: f32) {
@@ -351,17 +451,9 @@ impl Gfx {
 
     /// Width of a single line of text.
     pub fn measure(&self, s: &str, font: Font) -> f32 {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&w, self.format(font), 100_000.0, 1000.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut m).is_ok() {
-                m.widthIncludingTrailingWhitespace
-            } else {
-                0.0
-            }
-        }
+        self.width_of(s, font as usize, self.format(font))
     }
+
     /// DirectWrite wraps long words, Korean and explicit newlines with the
     /// same layout used for measuring the inspector's scroll extent.
     pub fn paragraph(&self, s: &str, x: f32, y: f32, width: f32, rgb: u32) -> f32 {
@@ -469,10 +561,13 @@ impl Gfx {
         Ok(())
     }
 
-    fn styled_format(&self, t: &TextSpec) -> Option<IDWriteTextFormat> {
-        let key = (t.family.to_string(), (t.size * 10.0).round() as u32, t.bold, t.italic, t.align, t.wrap);
-        if let Some(f) = self.styled.borrow().get(&key) {
-            return Some(f.clone());
+    /// The format of a styled text and its number: those of [`Font`] come first.
+    fn styled_format(&self, t: &TextSpec) -> Option<(usize, IDWriteTextFormat)> {
+        let key = ((t.size * 10.0).round() as u32, t.bold, t.italic, t.align, t.wrap);
+        let same = |(k, _): &(FormatKey, IDWriteTextFormat)| (k.1, k.2, k.3, k.4, k.5) == key && k.0 == t.family;
+        let first = self.formats.len();
+        if let Some((i, f)) = self.styled.borrow().iter().enumerate().find(|(_, f)| same(f)) {
+            return Some((first + i, f.1.clone()));
         }
         let family: Vec<u16> = if t.family.is_empty() { "Segoe UI" } else { t.family }.encode_utf16().chain([0]).collect();
         let f = unsafe {
@@ -500,9 +595,10 @@ impl Gfx {
         let mut cache = self.styled.borrow_mut();
         if cache.len() > 256 {
             cache.clear();
+            self.texts.borrow_mut().clear();
         }
-        cache.insert(key, f.clone());
-        Some(f)
+        cache.push(((t.family.to_string(), key.0, key.1, key.2, key.3, key.4), f.clone()));
+        Some((first + cache.len() - 1, f))
     }
 
     /// Text of a formatted cell, clipped to its box.
@@ -511,24 +607,19 @@ impl Gfx {
         if s.is_empty() || x1 <= x0 || y1 <= y0 {
             return;
         }
-        let Some(format) = self.styled_format(t) else { return };
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            if t.underline {
-                let Ok(layout) = self.dw.CreateTextLayout(&w, &format, x1 - x0, y1 - y0) else { return };
-                let _ = layout.SetUnderline(true, DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
-                self.push_clip(x0, y0, x1, y1);
-                self.rt().DrawTextLayout(D2D_POINT_2F { x: x0, y: y0 }, &layout, self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                self.pop_clip();
-            } else {
-                self.rt().DrawText(&w, &format, &rect(x0, y0, x1, y1), self.brush(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            }
+        let Some((id, format)) = self.styled_format(t) else { return };
+        if t.underline {
+            self.push_clip(x0, y0, x1, y1);
+        }
+        self.draw_laid(s, id, &format, [x0, y0, x1, y1], t.underline, rgb);
+        if t.underline {
+            self.pop_clip();
         }
     }
 
     /// Height of formatted cell contents including hard and soft line breaks.
     pub fn text_height(&self, s: &str, t: &TextSpec, width: f32) -> f32 {
-        let Some(format) = self.styled_format(t) else { return 0.0 };
+        let Some((_, format)) = self.styled_format(t) else { return 0.0 };
         let text: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let Ok(layout) = self.dw.CreateTextLayout(&text, &format, width.max(1.0), 100_000.0) else { return 0.0 };
@@ -540,17 +631,8 @@ impl Gfx {
 
     /// Width of a line of text in a styled font.
     pub fn measure_styled(&self, s: &str, t: &TextSpec) -> f32 {
-        let Some(format) = self.styled_format(t) else { return 0.0 };
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&w, &format, 100_000.0, 1000.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut m).is_ok() {
-                m.widthIncludingTrailingWhitespace
-            } else {
-                0.0
-            }
-        }
+        let Some((id, format)) = self.styled_format(t) else { return 0.0 };
+        self.width_of(s, id, &format)
     }
 
     /// Draws the following frames into a `w` x `h` pixel bitmap instead of the window.

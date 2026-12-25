@@ -1393,7 +1393,7 @@ fn find_titles(sh: &Sheet, secret: &SecretResults) -> Option<(u64, Vec<String>, 
     if cols.iter().all(|c| c.encrypted) || (named && sh.names_are_titles()) {
         return None;
     }
-    let row = sh.cells.keys().map(|a| a.row).min()?;
+    let row = sh.cells.first_key_value()?.0.row;
     if named && row != 0 {
         return None;
     }
@@ -1909,7 +1909,7 @@ impl Workbook {
                 }
             }
         }
-        self.dirty = true;
+        self.changed();
         let msg = format!("Materialized SQL query into sheet '{target}' ({} rows)", res.rows.len());
         self.history.record_commit("main", author, "sql_materialize", msg, Vec::new(), AuditMeta::default());
         self.recalc();
