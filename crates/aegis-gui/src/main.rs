@@ -8,6 +8,7 @@ mod about;
 mod files;
 mod model;
 mod nav;
+mod recent;
 mod refs;
 mod reports;
 mod search;

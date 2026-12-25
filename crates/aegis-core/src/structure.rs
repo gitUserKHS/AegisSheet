@@ -37,7 +37,7 @@ impl Workbook {
         self.sheets = l.sheets;
         self.names = l.names;
         self.eval_us.clear();
-        self.dirty = true;
+        self.changed();
         self.recalc();
     }
 
@@ -187,7 +187,7 @@ impl Workbook {
             }
         }
         self.rewrite_formulas(|text, host| rewrite::shift_formula(text, host, &target, axis, at, count));
-        self.dirty = true;
+        self.changed();
         self.recalc();
         Ok(())
     }
@@ -278,7 +278,7 @@ impl Workbook {
         if !old.eq_ignore_ascii_case(new) {
             self.rewrite_formulas(|text, host| rewrite::rename_column(text, host, &target, &old, new));
         }
-        self.dirty = true;
+        self.changed();
         self.recalc();
         Ok(())
     }
@@ -320,7 +320,7 @@ impl Workbook {
         }
         self.rewrite_formulas(|text, _| rewrite::rename_sheet(text, &old_exact, new));
         self.history.rename_sheet_refs(&old_exact, new);
-        self.dirty = true;
+        self.changed();
         self.recalc();
         Ok(())
     }
@@ -335,7 +335,7 @@ impl Workbook {
         let exact = self.sheets.remove(si).name;
         self.eval_us.clear();
         self.rewrite_formulas(|text, _| rewrite::delete_sheet(text, &exact, &order));
-        self.dirty = true;
+        self.changed();
         self.recalc();
         Ok(())
     }
@@ -348,7 +348,7 @@ impl Workbook {
         let sh = self.sheets.remove(from);
         self.sheets.insert(to, sh);
         self.eval_us.clear();
-        self.dirty = true;
+        self.changed();
         self.recalc();
         Ok(())
     }

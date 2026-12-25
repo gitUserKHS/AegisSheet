@@ -11,7 +11,7 @@ use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, S
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
 use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
-use crate::present::{Chart, ChartData, Look};
+use crate::present::{self, Chart, ChartData, Look};
 use crate::unit::Unit;
 use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -348,6 +348,29 @@ impl Sheet {
         self.cells.iter()
     }
 
+    /// The cells inside an area in row order, without a look at those outside it.
+    pub fn cells_in(&self, area: &present::Area) -> impl Iterator<Item = (&CellCoord, &Cell)> {
+        let (from, to) = (CellCoord::new(area.r0, area.c0), CellCoord::new(area.r1, area.c1));
+        let empty = area.r1 < area.r0 || area.c1 < area.c0;
+        let (c0, c1) = (area.c0, area.c1);
+        let mut next = (!empty).then(|| self.cells.range(from..=to));
+        let mut outside = 0;
+        std::iter::from_fn(move || loop {
+            let (at, cell) = next.as_mut()?.next()?;
+            if (c0..=c1).contains(&at.col) {
+                outside = 0;
+                return Some((at, cell));
+            }
+            // a few cells beside the area are passed one by one; many are jumped over
+            outside += 1;
+            if outside > 8 {
+                outside = 0;
+                let start = CellCoord::new(if at.col > c1 { at.row + 1 } else { at.row }, c0);
+                next = (start <= to).then(|| self.cells.range(start..=to));
+            }
+        })
+    }
+
     /// Displayed value at a coordinate (inputs, formula results and spilled values).
     pub fn value(&self, at: CellCoord) -> Value {
         if let Some(c) = self.cells.get(&at) {
@@ -430,6 +453,8 @@ pub struct Workbook {
     /// UPPERCASE name -> definition
     pub(crate) names: BTreeMap<String, DefinedName>,
     pub(crate) dirty: bool,
+    /// see [`Workbook::revision`]
+    pub(crate) revision: u64,
     /// Key ids whose encrypted columns are open for editing
     pub(crate) unlocked: HashSet<String>,
     /// Workbook data this engine does not model yet (VBA, WASM modules ...) as raw JSON
@@ -712,12 +737,12 @@ impl Workbook {
 
     pub fn sheet_mut(&mut self, name: &str) -> Option<&mut Sheet> {
         let i = self.sheet_index(name)?;
-        self.dirty = true;
+        self.changed();
         Some(&mut self.sheets[i])
     }
 
     pub fn sheets_mut(&mut self) -> &mut [Sheet] {
-        self.dirty = true;
+        self.changed();
         &mut self.sheets
     }
 
@@ -728,6 +753,7 @@ impl Workbook {
 
     /// Marks the columns encrypted with `key_id` as editable (the key store calls this).
     pub fn set_key_unlocked(&mut self, key_id: &str, unlocked: bool) {
+        self.revision += 1;
         if unlocked {
             self.unlocked.insert(key_id.to_string());
         } else {
@@ -749,7 +775,7 @@ impl Workbook {
             Some(i) => {
                 let n = self.sheets[i].name.clone();
                 self.sheets[i] = Sheet::new(&n);
-                self.dirty = true;
+                self.changed();
                 Ok(i)
             }
             None => self.add_sheet(name),
@@ -784,7 +810,7 @@ impl Workbook {
                 sheet.name = self.sheets[i].name.clone();
                 let name = sheet.name.clone();
                 self.sheets[i] = sheet;
-                self.dirty = true;
+                self.changed();
                 return name;
             }
             let base: String = sheet.name.chars().take(26).collect();
@@ -796,7 +822,7 @@ impl Workbook {
         }
         let name = sheet.name.clone();
         self.sheets.push(sheet);
-        self.dirty = true;
+        self.changed();
         name
     }
 
@@ -842,7 +868,7 @@ impl Workbook {
             };
             self.names.insert(up, def);
         }
-        self.dirty = true;
+        self.changed();
         Ok(())
     }
 
@@ -886,7 +912,7 @@ impl Workbook {
                 return Err(format!("column '{}' is encrypted: formulas cannot be stored in it", cs.name));
             }
         }
-        self.dirty = true;
+        (self.dirty, self.revision) = (true, self.revision + 1);
         if text.is_empty() {
             s.remove(at);
             return Ok(());
@@ -933,6 +959,17 @@ impl Workbook {
 
     pub fn input(&self, sheet: &str, at: CellCoord) -> Option<&str> {
         self.sheet(sheet).and_then(|s| s.cell(at)).map(|c| c.input.as_str())
+    }
+
+    pub(crate) fn changed(&mut self) {
+        self.dirty = true;
+        self.revision += 1;
+    }
+
+    /// Goes up whenever values, formats or keys may have changed, also by a recalculation. What is
+    /// worked out from this workbook stays right while it is the same.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -985,6 +1022,7 @@ impl Workbook {
 
     /// Recalculates every formula. Returns the number of formula evaluations.
     pub fn recalc(&mut self) -> usize {
+        self.revision += 1;
         let nodes: Vec<Node> =
             self.sheets.iter().enumerate().flat_map(|(si, s)| s.cells.iter().filter(|(_, c)| c.formula.is_some()).map(move |(at, _)| (si, *at))).collect();
         let mut evaluations = 0;
@@ -1156,7 +1194,7 @@ impl Workbook {
     }
 
     /// Topological order of formula cells, plus the cells that are part of (or wait on) a cycle.
-    fn order(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
+    pub(crate) fn order(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
         let index: HashMap<Node, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
         // spills are those of the previous pass
         let map = FormulaMap::new(&self.sheets, nodes);
@@ -1786,6 +1824,23 @@ mod tests {
         wb.set_a1("Sheet1", "C1", "=1000*(1+rate)^2").unwrap();
         wb.recalc();
         assert_eq!(v(&wb, "C1"), "1102.5");
+    }
+
+    #[test]
+    fn the_cells_of_an_area() {
+        let mut s = Sheet::new("S");
+        for i in 0..4000u64 {
+            // full rows, short rows, gaps and one very wide row
+            let (row, col) = (i * 7 % 97, (i * i % if i % 97 == 5 { 300 } else { 23 }) as u32);
+            s.put_value(CellCoord::new(row, col), i.to_string(), Value::int(i as i64));
+        }
+        let last = (u64::MAX, u32::MAX);
+        for (r0, c0, r1, c1) in [(0, 0, last.0, last.1), (3, 2, 90, 2), (0, 22, 96, 40), (5, 0, 5, 9), (0, 0, 96, 0), (10, 250, 60, last.1), (200, 0, 300, 9)] {
+            let a = present::Area { r0, c0, r1, c1 };
+            let all: Vec<CellCoord> = s.cells().map(|c| *c.0).filter(|at| a.contains(*at)).collect();
+            assert_eq!(s.cells_in(&a).map(|c| *c.0).collect::<Vec<_>>(), all, "{a:?}");
+        }
+        assert_eq!(s.cells_in(&present::Area { r0: 5, c0: 5, r1: 4, c1: 9 }).count(), 0);
     }
 
     #[test]

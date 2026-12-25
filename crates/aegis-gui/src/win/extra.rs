@@ -434,8 +434,9 @@ pub fn command(hwnd: HWND, id: usize, at: CellCoord) -> bool {
                 a.ks.lock(&mut a.view.wb, k)?;
             }
             a.view.wb.recalc();
-            // the undo steps may hold the plaintext
+            // the undo steps and the texts drawn lately may hold the plaintext
             a.view.forget_undo();
+            a.gfx.forget_texts();
             Ok(format!("키를 잠갔습니다: {}", ids.join(", ")))
         }),
         ID_SAMPLE_DEMO => {

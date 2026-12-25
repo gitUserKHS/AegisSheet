@@ -9,6 +9,7 @@
 //! go of the app (see `command`).
 
 mod assist;
+mod bench;
 mod console;
 mod database_ui;
 mod extra;
@@ -201,6 +202,8 @@ struct App {
     drag: Drag,
     /// pointer movement of the chart being dragged
     drag_delta: (f32, f32),
+    /// turns of the wheel down, sideways and to zoom that are not a whole step yet
+    turns: [crate::model::Turns; 3],
     pal: Palette,
     settings: Settings,
     smoke: bool,
@@ -1225,16 +1228,18 @@ impl App {
         }
         let steps = delta as f32 / 120.0;
         if key_down(VK_CONTROL) {
-            self.set_zoom(self.view.zoom + steps * 0.1);
+            let tenths = self.turns[2].lines(steps);
+            if tenths != 0 {
+                self.set_zoom(self.view.zoom + tenths as f32 * 0.1);
+            }
             return;
         }
-        if key_down(VK_SHIFT) {
-            self.view.scroll_by(0, -(steps * 3.0).round() as i64);
-        } else {
-            self.view.scroll_by(-(steps * 3.0).round() as i64, 0);
-        }
-        self.place_editor();
-        self.invalidate();
+        self.wheel_lines(!key_down(VK_SHIFT), -steps * 3.0);
+    }
+
+    fn wheel_lines(&mut self, vertical: bool, lines: f32) {
+        let n = self.turns[usize::from(!vertical)].lines(lines);
+        self.scroll(vertical, n);
     }
 
     /// Right-click: selects what is under the pointer and says which menu to show.
@@ -1932,6 +1937,7 @@ impl App {
         let vis = Some(self.settings.packages.to_visible_set(extra));
         self.view.wb.registry.set_visible_packages(vis.clone());
         aegis_core::formula::registry::set_default_visible_packages(vis);
+        self.view.forget_painted();
         self.invalidate();
     }
 
@@ -3042,9 +3048,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEHWHEEL => {
             with(|a| {
                 if a.pop.is_none() && a.start.is_none() {
-                    a.view.scroll_by(0, (hi(wp.0 as isize) as f32 / 40.0).round() as i64);
-                    a.place_editor();
-                    a.invalidate();
+                    a.wheel_lines(false, hi(wp.0 as isize) as f32 / 40.0);
                 }
             });
             return LRESULT(1);
@@ -3719,6 +3723,11 @@ fn show_part(a: &mut App, part: &str, text: Option<&str>) -> Result<(), String> 
             a.hover_at((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
             a.show_tip();
         }
+        "panel" | "xray" => {
+            (a.ui.inspector, a.ui.tab) = (true, inspect::Tab::Dag);
+            a.ui.xray = part == "xray";
+        }
+        "numbers" => (a.ui.kpi, a.ui.profile) = (true, true),
         _ => return Err(format!("unknown part '{part}'")),
     }
     Ok(())
@@ -3731,7 +3740,9 @@ fn run_app() -> i32 {
     let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let snap_sheet = args.iter().position(|a| a == "--sheet").and_then(|i| args.get(i + 1)).cloned();
     let snap_dark = args.iter().any(|a| a == "--dark");
-    let smoke = snapshot.is_some() || args.iter().any(|a| a == "--smoke-test");
+    // --paint-times <workbook> [--sheet <name>]: how long frames take, in a hidden window
+    let times = args.iter().any(|a| a == "--paint-times");
+    let smoke = snapshot.is_some() || times || args.iter().any(|a| a == "--smoke-test");
     let file = args
         .iter()
         .find(|a| !a.starts_with("--") && Some(PathBuf::from(a.as_str())) != snapshot && snap_sheet.as_deref() != Some(a.as_str()))
@@ -3797,6 +3808,9 @@ fn run_app() -> i32 {
                         }
                         return a.gfx.save_png(png).map_err(|e| e.to_string());
                     }
+                    if let (true, Some(f)) = (times, &file) {
+                        return bench::run(a, f, snap_sheet.as_deref());
+                    }
                     smoke_workspace(a)?;
                     smoke_scene(a)?;
                     pop::smoke(a)?;
@@ -3804,7 +3818,7 @@ fn run_app() -> i32 {
                     frame::smoke(a)
                 });
                 let r = match r {
-                    Some(Ok(())) if snapshot.is_none() => Some(notice::smoke(hwnd).and_then(|()| extra::smoke_live(hwnd))),
+                    Some(Ok(())) if snapshot.is_none() && !times => Some(notice::smoke(hwnd).and_then(|()| extra::smoke_live(hwnd))),
                     r => r,
                 };
                 unsafe {
@@ -3949,6 +3963,7 @@ fn create(smoke: bool) -> windows::core::Result<HWND> {
             editor_font: HFONT::default(),
             drag: Drag::None,
             drag_delta: (0.0, 0.0),
+            turns: Default::default(),
             pal: theme::palette(settings.dark),
             settings,
             smoke,

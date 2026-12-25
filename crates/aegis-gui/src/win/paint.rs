@@ -184,8 +184,6 @@ fn nice_step(range: f64) -> f64 {
 /// What `draw_cell` keeps for the whole sheet.
 #[derive(Default)]
 struct Pass {
-    /// points of the scales and icon sets
-    extents: aegis_core::present::Extents,
     /// long texts that run over empty cells beside them; drawn after all cells
     long: Vec<Long>,
 }
@@ -293,7 +291,7 @@ impl App {
         let v = &self.view;
         let p = &self.pal;
         let look = v.look();
-        let (st, extra) = v.paint_style(at, &mut pass.extents);
+        let (st, extra) = v.paint_style(at);
         if let Some(f) = st.fill_color {
             g.fill(x0, y0, x0 + w, y0 + h, f, 1.0);
         } else if merged {
@@ -333,7 +331,12 @@ impl App {
                 }
                 let plain = is_plain(&st) && !link;
                 let spec = cell_spec(&st, align, link, v.zoom);
-                let measure = |g: &Gfx, t: &str| if plain { g.measure(t, Font::CellLeft) } else { g.measure_styled(t, &spec) };
+                let font = match align {
+                    Align::Left => Font::CellLeft,
+                    Align::Center => Font::CellCenter,
+                    Align::Right => Font::CellRight,
+                };
+                let measure = |g: &Gfx, t: &str| if plain { g.measure(t, font) } else { g.measure_styled(t, &spec) };
                 let value = v.sheet().value(at);
                 if (value.is_numeric() || matches!(value, aegis_core::Value::Date(_))) && !st.wrap {
                     if too_wide(g, &text, spec.size, right - left, |g| measure(g, &text)) {
@@ -360,11 +363,6 @@ impl App {
                     }
                 }
                 if plain {
-                    let font = match align {
-                        Align::Left => Font::CellLeft,
-                        Align::Center => Font::CellCenter,
-                        Align::Right => Font::CellRight,
-                    };
                     g.text(&text, font, left, y0, right, y0 + h, color);
                 } else {
                     g.styled_text(&text, &spec, left, y0 + 1.0, right, y0 + h - 1.0, color);
@@ -721,7 +719,7 @@ impl App {
                 if x > cx1 || y > cy1 || x + w < l.cells_x || y + h < l.cells_y {
                     continue;
                 }
-                let data = v.chart_data(ch);
+                let data = v.plotted(ch);
                 draw_chart(g, &p, ch, &data, x, y, w, h, self.chart_sel == Some(i));
             }
         }

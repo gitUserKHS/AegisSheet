@@ -9,10 +9,10 @@ use super::{post_command, App, Drag, Lay, COL_HDR_H, STATUS_H};
 use aegis_core::history::{key_label, CellKey};
 use aegis_core::lineage::FormulaLineage;
 use aegis_core::outline::Kpi;
-use aegis_core::profile::{profile_column, ColumnProfile};
+use aegis_core::profile::{ColumnProfile, Records};
 use aegis_core::sql::SqlResult;
 use aegis_core::CellCoord;
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const KPI_H: f32 = 32.0;
@@ -105,6 +105,17 @@ pub struct PiiCol {
 }
 
 type XrayCache = ((u64, String, CellCoord), FormulaLineage, Vec<(CellKey, f64)>);
+/// What the formula tab shows about a cell.
+struct DagData {
+    /// revisions of the view and of the workbook, sheet and cell
+    key: (u64, u64, usize, CellCoord),
+    /// the cells it reads and the ones that read it
+    up: Vec<CellKey>,
+    down: Vec<CellKey>,
+    has_cycle: bool,
+    dbg: aegis_core::lineage::FormulaDebug,
+}
+
 type KpiCache = ((u64, String, (u64, u32, u64, u32)), Kpi);
 
 #[derive(Default)]
@@ -126,9 +137,10 @@ pub struct Ui {
     pub focus: Option<Focus>,
     /// the graph nodes of the last paint: cell and whether it is a precedent
     dag_keys: RefCell<Vec<(CellKey, bool)>>,
-    profiles: RefCell<(u64, String, HashMap<u32, ColumnProfile>)>,
+    profiles: RefCell<(u64, String, Records, HashMap<u32, ColumnProfile>)>,
     kpi_cache: RefCell<Option<KpiCache>>,
     xray_cache: RefCell<Option<XrayCache>>,
+    dag: RefCell<Option<DagData>>,
     pub(super) xray_summary: RefCell<Vec<String>>,
 }
 
@@ -215,13 +227,14 @@ impl App {
         let v = &self.view;
         let mut c = self.ui.profiles.borrow_mut();
         if c.0 != v.rev || c.1 != v.sheet().name {
-            *c = (v.rev, v.sheet().name.clone(), HashMap::new());
+            *c = (v.rev, v.sheet().name.clone(), Records::of(v.sheet()), HashMap::new());
         }
         let (rows, cols) = v.used_size();
         if rows == 0 || col >= cols.max(v.sheet().columns.len() as u32) {
             return None;
         }
-        Some(c.2.entry(col).or_insert_with(|| profile_column(v.sheet(), col)).clone())
+        let (_, _, records, kept) = &mut *c;
+        Some(kept.entry(col).or_insert_with(|| records.profile(v.sheet(), col)).clone())
     }
 
     fn kpi_now(&self) -> Kpi {
@@ -233,7 +246,14 @@ impl App {
                 return kpi.clone();
             }
         }
-        let k = aegis_core::outline::kpi(&v.wb, &v.sheet().name, (s.r0, s.c0, s.r1.min(s.r0 + 2_000_000), s.c1.min(s.c0 + 200)), &|r| v.row_hidden(r));
+        let k = aegis_core::outline::kpi(
+            &v.wb,
+            &v.sheet().name,
+            (s.r0, s.c0, s.r1.min(s.r0 + 2_000_000), s.c1.min(s.c0 + 200)),
+            v.used_size(),
+            &|r| v.row_hidden(r),
+            &|c| self.column_profile(c).unwrap_or_default(),
+        );
         *self.ui.kpi_cache.borrow_mut() = Some((key, k.clone()));
         k
     }
@@ -425,8 +445,10 @@ impl App {
         let key = (v.rev, v.sheet().name.clone(), v.cursor);
         let stale = self.ui.xray_cache.borrow().as_ref().is_none_or(|c| c.0 != key);
         if stale {
-            let lin = v.wb.formula_lineage(&key.1, key.2, 3, 300)?;
-            let slow = v.wb.slowest_formulas(0.05);
+            let lin = v.wb.formula_lineage_in(&v.graph(), &key.1, key.2, 3, 300)?;
+            // the slowest formulas are the same for every cell
+            let kept = self.ui.xray_cache.borrow_mut().take().filter(|c| c.0 .0 == v.rev);
+            let slow = kept.map_or_else(|| v.wb.slowest_formulas(0.05), |c| c.2);
             *self.ui.xray_cache.borrow_mut() = Some((key, lin, slow));
         }
         Some(self.ui.xray_cache.borrow())
@@ -454,7 +476,9 @@ impl App {
         let here = self.view.sheet().name.clone();
         let on_sheet = |k: &CellKey| k.0.eq_ignore_ascii_case(&here);
         let threshold = slow.last().map(|s| s.1);
-        for (k, _) in slow.iter().filter(|(k, _)| on_sheet(k)) {
+        let (rows, cols) = (self.view.visible_rows(l.cells_h), self.view.visible_cols(l.cells_w));
+        let shown = |at: CellCoord| rows.binary_search_by_key(&at.row, |r| r.0).is_ok() && cols.binary_search_by_key(&at.col, |c| c.0).is_ok();
+        for (k, _) in slow.iter().filter(|(k, _)| shown(k.1) && on_sheet(k)) {
             if let Some((x0, y0, x1, y1)) = self.any_cell_box(l, k.1, k.1) {
                 g.fill(x0, y0, x1, y1, p.red, 0.18);
                 g.frame(x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, p.red, 1.5);
@@ -604,18 +628,33 @@ impl App {
         g.pop_clip();
     }
 
+    /// What the formula tab shows about the active cell, kept until the cell or the workbook changes.
+    fn dag_data(&self) -> Option<Ref<'_, Option<DagData>>> {
+        let v = &self.view;
+        let key = (v.rev, v.wb.revision(), v.sheet, v.cursor);
+        if self.ui.dag.borrow().as_ref().is_none_or(|d| d.key != key) {
+            let sheet = &v.sheet().name;
+            let insp = v.wb.inspect_dag_in(&v.graph(), sheet, v.cursor, 2)?;
+            let beside = |up: bool| {
+                let ends = insp.edges.iter().map(|e| if up { (&e.to, &e.from) } else { (&e.from, &e.to) });
+                let mut keys: Vec<CellKey> = ends.filter(|e| *e.0 == insp.center).map(|e| e.1.clone()).collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            };
+            let dbg = v.wb.debug_formula(sheet, v.cursor)?;
+            *self.ui.dag.borrow_mut() = Some(DagData { key, up: beside(true), down: beside(false), has_cycle: insp.has_cycle, dbg });
+        }
+        Some(self.ui.dag.borrow())
+    }
+
     fn panel_dag(&self, w: &mut Writer) {
         let (g, p, v) = (&self.gfx, self.pal, &self.view);
         let sheet = v.sheet().name.clone();
         let at = v.cursor;
         w.title(&format!("수식 의존성 · {sheet}!{}", at.to_a1()));
-        let Some(insp) = v.wb.inspect_dag(&sheet, at, 2) else { return };
-        let mut up: Vec<CellKey> = insp.edges.iter().filter(|e| e.to == insp.center).map(|e| e.from.clone()).collect();
-        let mut down: Vec<CellKey> = insp.edges.iter().filter(|e| e.from == insp.center).map(|e| e.to.clone()).collect();
-        for list in [&mut up, &mut down] {
-            list.sort();
-            list.dedup();
-        }
+        let Some(data) = self.dag_data() else { return };
+        let Some(DagData { up, down, has_cycle, dbg, .. }) = data.as_ref() else { return };
         let more = |n: usize| if n > 4 { format!(" 외 {}", n - 4) } else { String::new() };
         let (bx0, bx1) = (w.x0, w.x1);
         let gh = up.len().max(down.len()).clamp(1, 4) as f32 * 36.0 + 34.0;
@@ -652,7 +691,7 @@ impl App {
             keys.push((k.clone(), false));
         }
         drop(keys);
-        node(cx, cy, &at.to_a1(), if insp.has_cycle { p.red } else { p.sel_border }, false);
+        node(cx, cy, &at.to_a1(), if *has_cycle { p.red } else { p.sel_border }, false);
         if !up.is_empty() || !down.is_empty() {
             g.text("셀을 누르면 강조·미리 보기, 두 번 누르면 이동", Font::UiRight, bx0, gy1 - 18.0, bx1 - 6.0, gy1 - 2.0, p.muted);
         }
@@ -663,7 +702,7 @@ impl App {
             more(up.len()),
             down.len().min(4),
             more(down.len()),
-            if insp.has_cycle { " · 순환 참조" } else { "" }
+            if *has_cycle { " · 순환 참조" } else { "" }
         ));
         w.gap();
         self.panel_preview(w);
@@ -675,7 +714,6 @@ impl App {
             }
             w.gap();
         }
-        let Some(dbg) = v.wb.debug_formula(&sheet, at) else { return };
         w.line(&format!("계산 결과: {}", dbg.value.display()), p.text);
         if dbg.trace.is_empty() {
             w.muted("('='로 시작하는 수식 셀을 고르면 계산 과정을 단계별로 보여 줍니다)");
