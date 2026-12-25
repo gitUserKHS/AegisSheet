@@ -308,7 +308,7 @@ fn release_slicer(wb: &mut Workbook, sheet: &str, sl: &Slicer) {
         return;
     }
     filter.values.remove(&sl.source_col);
-    if filter.values.is_empty() && filter.criteria.is_empty() && filter.second.is_empty() {
+    if !filter.is_active() {
         source.look.filter = None;
     }
 }
@@ -439,11 +439,11 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
             // hidden_rows makes them indistinguishable from manual user choices.
             let mut af = sh.look.filter.take().unwrap_or_else(|| AutoFilter { c1: used_c - 1, ..Default::default() });
             // a filter made here (the user's own have criteria) follows where the titles are
-            if af.header_row == 0 && af.criteria.is_empty() {
+            if af.header_row == 0 && af.criteria.is_empty() && af.held.is_empty() {
                 af.names_as_titles = sh.names_are_titles();
             }
             for (col, set) in col_sets {
-                if sh.is_encrypted(col) || col >= used_c || af.criteria.get(&col).is_some_and(String::is_empty) {
+                if sh.is_encrypted(col) || col >= used_c || af.criteria.get(&col).is_some_and(String::is_empty) || af.held.contains_key(&col) {
                     continue;
                 }
                 // AutoFilter compares exact display strings, BI selections ignore ASCII case.
@@ -453,7 +453,7 @@ pub fn refresh_dashboard(wb: &mut Workbook, dash_sheet: &str) -> Result<RefreshR
                 af.c1 = af.c1.max(col);
                 af.values.insert(col, labels);
             }
-            sh.look.filter = (!af.values.is_empty() || !af.criteria.is_empty()).then_some(af);
+            sh.look.filter = af.is_active().then_some(af);
         }
     }
 

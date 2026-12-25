@@ -9,6 +9,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::excessive_precision, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains)]
 
 pub mod autofill;
+pub mod autofilter;
 pub mod changes;
 pub mod codepage;
 pub mod contract;

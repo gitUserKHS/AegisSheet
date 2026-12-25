@@ -549,7 +549,16 @@ pub fn to_json(wb: &Workbook, ks: &KeyStore) -> Result<Json, String> {
         if !sh.extensions.is_empty() {
             o.set("extensions", extensions_to_json(&sh.extensions));
         }
-        for (k, v) in sh.look.to_json_keys() {
+        // a condition of an encrypted column says what is in it
+        let told = |c: u32| sh.is_encrypted(c) && sh.look.has_condition(c);
+        let look = if (0..sh.columns.len() as u32).any(told) {
+            let mut look = sh.look.clone();
+            look.drop_conditions(&told);
+            std::borrow::Cow::Owned(look)
+        } else {
+            std::borrow::Cow::Borrowed(&sh.look)
+        };
+        for (k, v) in look.to_json_keys() {
             o.set(k, v);
         }
         for (k, v) in &sh.extras {
@@ -766,6 +775,37 @@ mod tests {
         assert_eq!(open.reveal(&mut wb3).unwrap(), 2);
         wb3.recalc();
         assert_eq!(wb3.value_a1("Sheet1", "A1").display(), "00101");
+    }
+
+    #[test]
+    fn filters_do_not_tell_what_is_in_encrypted_columns() {
+        if !aegis_security::sys::available() {
+            return;
+        }
+        use aegis_core::autofilter::Condition;
+        let mut wb = Workbook::new();
+        for (a, v) in [("A1", "주민번호"), ("B1", "부서"), ("A2", "비밀값"), ("B2", "공개값"), ("A3", "x"), ("B3", "y")] {
+            wb.set_a1("Sheet1", a, v).unwrap();
+        }
+        let mut f = aegis_core::present::AutoFilter { c1: 1, last_row: Some(2), ..Default::default() };
+        f.put(0, Condition { values: Some(["비밀값".to_string()].into()), ..Default::default() });
+        f.put(1, Condition { values: Some(["공개값".to_string()].into()), ..Default::default() });
+        wb.sheet_mut("Sheet1").unwrap().look.filter = Some(f);
+        let mut ks = KeyStore::new();
+        ks.create_key("pii", "long passphrase", MIN_KDF_ITERATIONS).unwrap();
+        ks.encrypt_column(&mut wb, "Sheet1", 0, "pii").unwrap();
+        let bytes = to_bytes(&wb, &ks, Version::V2).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("비밀값") && text.contains("공개값"));
+        assert!(wb.sheet("Sheet1").unwrap().look.has_condition(0), "the open workbook keeps it");
+        let (back, _) = load_bytes(&bytes, &mut KeyStore::new()).unwrap();
+        let look = &back.sheet("Sheet1").unwrap().look;
+        assert!(!look.has_condition(0) && look.has_condition(1));
+        // nor in a file for Excel
+        let (x, _) = crate::xlsx::export(&wb, &Default::default()).unwrap();
+        for part in crate::zip::unpack(&x, &Default::default()).unwrap() {
+            assert!(!String::from_utf8_lossy(&part.data).contains("비밀값"), "{}", part.name);
+        }
     }
 
     #[test]

@@ -2,14 +2,15 @@
 //! becomes in a file, and the names that belong to one sheet.
 
 use crate::xlsx::formula_to_ooxml;
-use crate::xlsx_style::area_ref;
+use crate::xlsx_filter::{conditions, table_filter};
+use crate::xlsx_style::{area_ref, StyleSheet};
 use crate::xml::{escape, ooxml_unescape, Event, Reader};
 use aegis_core::formula::eval::Evaluator;
 use aegis_core::formula::legacy::{for_file, is_range_text, Form};
 use aegis_core::formula::parser::StructRef;
 use aegis_core::formula::rewrite::{map_refs, map_structs, ref_text, rename_table, struct_file_text, Edit};
 use aegis_core::keep::Node;
-use aegis_core::present::Area;
+use aegis_core::present::{Area, AutoFilter};
 use aegis_core::table::{reference, style_word, Table};
 use aegis_core::{CellCoord, Sheet, Value, Workbook};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +55,7 @@ pub(crate) fn read_node(r: &mut Reader, name: &str, attrs: &[(&str, String)], em
 }
 
 /// The table of a table part.
-pub(crate) fn read_table(text: &str) -> Result<Option<Table>, String> {
+pub(crate) fn read_table(text: &str, colours: &[String]) -> Result<Option<Table>, String> {
     let mut r = Reader::new(text);
     let node = loop {
         match r.next() {
@@ -78,6 +79,7 @@ pub(crate) fn read_table(text: &str) -> Result<Option<Table>, String> {
         columns: columns.iter().map(|c| ooxml_unescape(c.attr("name").unwrap_or(""))).collect(),
         style: style.iter().filter(|(k, _)| style_word(k)).cloned().collect(),
         closed: false,
+        held: node.item("autoFilter").map(|f| conditions(f, area.c0, colours)).unwrap_or_default(),
     }))
 }
 
@@ -213,8 +215,8 @@ impl Tables {
         })
     }
 
-    /// The part of table `k` (counted from 0 over the whole file).
-    pub(crate) fn part(&self, wb: &Workbook, k: usize) -> String {
+    /// The part of table `k` (counted from 0 over the whole file); `filter` is the one of its sheet.
+    pub(crate) fn part(&self, wb: &Workbook, k: usize, filter: Option<&AutoFilter>, styles: &mut StyleSheet) -> String {
         let (si, t) = &self.list[k];
         let sh = &wb.sheets()[*si];
         let name = escape(&t.name, true);
@@ -226,7 +228,7 @@ impl Tables {
         x.push_str(if t.header { "" } else { r#" headerRowCount="0""# });
         x.push_str(if t.totals { r#" totalsRowCount="1">"# } else { r#" totalsRowShown="0">"# });
         if t.header && t.filter {
-            x.push_str(&format!(r#"<autoFilter ref="{}"/>"#, Area { r1: t.body_end(), ..t.area }.label()));
+            x.push_str(&table_filter(sh, t, filter, styles));
         }
         x.push_str(&format!(r#"<tableColumns count="{}">"#, t.columns.len()));
         for (i, title) in t.columns.iter().enumerate() {

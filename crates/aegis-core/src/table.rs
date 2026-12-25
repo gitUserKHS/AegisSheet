@@ -1,6 +1,7 @@
 //! Tables of a sheet (Excel's Insert > Table): a named block with a row of titles, which formulas
 //! read by column name (`판매[금액]`, `[@수량]`), and an optional row of totals.
 
+use crate::autofilter::{held_from, held_json, shift_columns, Held};
 use crate::formula::parser::{RefExpr, RefPart, StructRef};
 use crate::formula::rewrite::{shift_line, Axis, LAST_COL, LAST_ROW};
 use crate::json::Json;
@@ -25,6 +26,9 @@ pub struct Table {
     pub style: Vec<(String, String)>,
     /// there was something right below the table when it was read, which is not part of it
     pub closed: bool,
+    /// The conditions of its filter while the sheet's filter is another one; the rows they hide are
+    /// `Look::hidden_rows`
+    pub held: Held,
 }
 
 /// What Excel accepts as the name of a table.
@@ -150,7 +154,11 @@ impl Table {
                     }
                 }
                 t.columns = columns;
+                shift_columns(&mut t.held, at, count);
             }
+        }
+        if !t.header {
+            t.held.clear();
         }
         Some(t)
     }
@@ -167,6 +175,9 @@ impl Table {
         let mut style = Json::obj();
         self.style.iter().for_each(|(k, v)| style.set(k, Json::str(v)));
         o.set("style", style);
+        if !self.held.is_empty() {
+            o.set("held", held_json(&self.held));
+        }
         o
     }
 
@@ -180,7 +191,17 @@ impl Table {
             _ => Vec::new(),
         };
         let area = Area::new(cell("from")?, cell("to")?);
-        Some(Table { name, area, header: on("header"), totals: on("totals"), filter: on("filter"), columns, style, closed: on("closed") })
+        Some(Table {
+            name,
+            area,
+            header: on("header"),
+            totals: on("totals"),
+            filter: on("filter"),
+            columns,
+            style,
+            closed: on("closed"),
+            held: held_from(o.get("held")),
+        })
     }
 }
 

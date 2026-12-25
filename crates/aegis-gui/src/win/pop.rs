@@ -610,7 +610,7 @@ pub fn open(a: &mut App, kind: Kind, opener: usize) {
         Kind::Filter(col) => {
             p.values = a.view.filter_values(col);
             p.cut = p.values.len() >= crate::model::FILTER_VALUES;
-            let kept = a.view.look().filter.as_ref().and_then(|f| f.values.get(&col).cloned());
+            let kept = a.view.sheet().condition(col).and_then(|c| c.values);
             p.kept = p.values.iter().map(|v| kept.as_ref().is_none_or(|k| k.contains(v))).collect();
         }
         Kind::Colors { .. } => p.swatches = swatches(&a.recent_colors),
@@ -741,7 +741,7 @@ fn post_filter_condition(a: &App, col: u32) {
 
 /// Asks for a condition such as `>=100` (run without holding the app).
 pub fn ask_condition(hwnd: HWND, col: u32) {
-    let now = with(|a| a.view.look().filter.as_ref().and_then(|f| f.criteria.get(&col).cloned())).flatten().unwrap_or_default();
+    let now = with(|a| a.view.sheet().condition(col).map(|c| c.criterion)).flatten().unwrap_or_default();
     if let Some(c) = ask(hwnd, "조건으로 필터", "조건 (예: >=100, <0, 서울, *역*)", &now) {
         super::act(|a| a.view.filter_column(col, Some(c.trim()), None).map(|_| String::new()));
     }

@@ -672,7 +672,7 @@ pub(super) fn state(a: &super::App, id: usize) -> (bool, Option<bool>) {
         ID_SHOW_SHEETS => (v.wb.sheets().iter().any(|s| s.look.page.hidden()), None),
         ID_SHEET_LEFT => (v.shown_sheets().first().is_some_and(|i| *i < v.sheet), None),
         ID_SHEET_RIGHT => (v.shown_sheets().last().is_some_and(|i| *i > v.sheet), None),
-        ID_FILTER_CLEAR => (v.look().filter.as_ref().is_some_and(|f| !f.criteria.is_empty() || !f.values.is_empty() || !f.second.is_empty()), None),
+        ID_FILTER_CLEAR => (v.look().is_filtered(), None),
         ID_FILTER => switch(v.look().filter.is_some()),
         ID_DARK => switch(a.settings.dark),
         ID_AUTO_UPDATE => switch(a.settings.auto_update),

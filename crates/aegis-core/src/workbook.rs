@@ -1029,6 +1029,7 @@ impl Workbook {
         self.eval_us.clear();
         self.dynamic_refs.clear();
         let mut layout = self.spill_layout();
+        let mut filtered: Vec<Vec<CellCoord>> = self.sheets.iter().map(Sheet::formulas_filtered).collect();
         for _ in 0..MAX_PASSES {
             // formulas whose computed references are new, with their place in this pass
             let mut moved: Vec<(usize, Node)> = Vec::new();
@@ -1091,10 +1092,11 @@ impl Workbook {
                 self.store(si, at, v);
             }
             let next = self.spill_layout();
-            if next == layout && !self.read_too_early(&nodes, &order, &moved) {
+            let hides: Vec<Vec<CellCoord>> = self.sheets.iter().map(Sheet::formulas_filtered).collect();
+            if next == layout && hides == filtered && !self.read_too_early(&nodes, &order, &moved) {
                 break;
             }
-            layout = next;
+            (layout, filtered) = (next, hides);
         }
         // a sum over `****` would be 0, and read as a real result
         if self.has_locked_columns() {
@@ -1586,10 +1588,8 @@ impl Host for Workbook {
         crate::pivot::pivots(self.sheet(sheet)?).into_iter().find(|p| p.output.contains(at))
     }
 
-    fn row_hidden(&self, sheet: &str, row: u64, include_manual: bool) -> bool {
-        self.sheet(sheet).is_some_and(|s| {
-            (include_manual && s.look.hidden_rows.contains(&row)) || s.look.filter.as_ref().is_some_and(|f| f.hides_row(row, &|at| s.value(at)))
-        })
+    fn rows_hidden(&self, sheet: &str, r0: u64, r1: u64, include_manual: bool) -> std::collections::BTreeSet<u64> {
+        self.sheet(sheet).map(|s| s.rows_hidden(r0, r1, include_manual)).unwrap_or_default()
     }
 
     fn name_formula(&self, name: &str) -> Option<String> {

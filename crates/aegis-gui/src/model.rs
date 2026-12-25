@@ -7,6 +7,7 @@
 use crate::nav::{Nav, Place};
 use crate::recent::Recent;
 use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
+use aegis_core::autofilter::Condition;
 use aegis_core::changes::ChangeSet;
 use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
@@ -1130,7 +1131,11 @@ impl View {
                 sh.look = before;
                 return Err(e);
             }
-            look = Some(Box::new((before, sh.look.clone())));
+            let after = sh.look.clone();
+            if before.filter != after.filter || before.hidden_rows != after.hidden_rows {
+                self.wb.recalc();
+            }
+            look = Some(Box::new((before, after)));
         }
         if cells.is_empty() && look.is_none() {
             return Ok(0);
@@ -1969,6 +1974,13 @@ impl View {
             edits,
             &label,
             Some(&move |look: &mut Look| {
+                // the rows a condition of the file hides stay hidden where they are now
+                for (a, b) in look.held_spans() {
+                    let hides = |r: &u64| (a..=b).contains(r) && look.hidden_rows.contains(r);
+                    let new: Vec<u64> = rows.iter().enumerate().filter(|(_, from)| hides(from)).map(|(i, _)| r0 + i as u64).collect();
+                    look.hidden_rows.retain(|r| !((a..=b).contains(r) && (r0..r0 + rows.len() as u64).contains(r)));
+                    look.hidden_rows.extend(new);
+                }
                 for (at, st) in &styles {
                     match st {
                         Some(s) => look.styles.set(*at, s.clone()),
@@ -1994,14 +2006,7 @@ impl View {
 
     /// Recomputes the rows the AutoFilter hides.
     pub fn refilter(&mut self) {
-        let s = self.sheet();
-        self.filtered = match &s.look.filter {
-            Some(_) if s.cells().next().is_some() => {
-                let last = s.used_size().0.saturating_sub(1);
-                s.look.filtered_rows(last, &|c| s.value(c))
-            }
-            _ => BTreeSet::new(),
-        };
+        self.filtered = self.sheet().filtered_rows();
     }
 
     pub fn filtered_count(&self) -> usize {
@@ -2013,7 +2018,7 @@ impl View {
     pub fn toggle_filter(&mut self) -> Result<bool, String> {
         if self.look().filter.is_some() {
             self.change_look("Turn off filter", |look| {
-                look.filter = None;
+                look.change_filters(|f, _| *f = None);
                 Ok(())
             })?;
             return Ok(false);
@@ -2022,7 +2027,14 @@ impl View {
         let s = self.sheet();
         let names_as_titles = s.titled_by_names(r.r0, r.c0, r.c1);
         self.change_look("Turn on filter", |look| {
-            look.filter = Some(AutoFilter { header_row: if names_as_titles { 0 } else { r.r0 }, names_as_titles, c0: r.c0, c1: r.c1, ..Default::default() });
+            look.filter = Some(AutoFilter {
+                header_row: if names_as_titles { 0 } else { r.r0 },
+                names_as_titles,
+                c0: r.c0,
+                c1: r.c1,
+                last_row: Some(r.r1),
+                ..Default::default()
+            });
             Ok(())
         })?;
         Ok(true)
@@ -2030,42 +2042,34 @@ impl View {
 
     /// Clear every criterion in a single undo step, keeping the filter buttons.
     pub fn clear_filters(&mut self) -> Result<(), String> {
-        if self.look().filter.as_ref().is_none_or(|f| f.criteria.is_empty() && f.values.is_empty() && f.second.is_empty()) {
+        if !self.look().is_filtered() {
             return Ok(());
         }
         self.change_look("모든 필터 해제", |look| {
-            if let Some(f) = &mut look.filter {
-                f.criteria.clear();
-                f.second.clear();
-                f.values.clear();
-            }
+            look.clear_filters();
             Ok(())
         })
     }
 
     /// Filters a column by a COUNTIF criterion (None clears the column's filter).
     pub fn filter_column(&mut self, col: u32, criterion: Option<&str>, values: Option<BTreeSet<String>>) -> Result<(), String> {
-        let crit = criterion.map(str::to_string);
+        let new = match (criterion, values) {
+            (_, Some(v)) => Some(Condition { values: Some(v), ..Default::default() }),
+            (Some(c), None) if !c.is_empty() => Some(Condition { criterion: c.to_string(), ..Default::default() }),
+            _ => None,
+        };
+        // the other conditions of a file are worked out again as well, as Excel does
+        let others = self.sheet().held_conditions(col);
         self.change_look(&format!("Filter column {}", aegis_core::value::col_name(col)), |look| {
-            let f = look.filter.as_mut().ok_or("Turn on the filter first")?;
-            if col < f.c0 || col > f.c1 {
-                return Err("The column is outside the filter".into());
-            }
-            f.second.remove(&col);
-            f.values.remove(&col);
-            match (crit, values) {
-                (_, Some(v)) => {
-                    f.criteria.insert(col, String::new());
-                    f.values.insert(col, v);
+            look.change_filters(|f, _| {
+                let f = f.as_mut().ok_or("Turn on the filter first")?;
+                if col < f.c0 || col > f.c1 {
+                    return Err("The column is outside the filter".to_string());
                 }
-                (Some(c), None) if !c.is_empty() => {
-                    f.criteria.insert(col, c);
-                }
-                _ => {
-                    f.criteria.remove(&col);
-                }
-            }
-            Ok(())
+                f.clear(col);
+                others.into_iter().chain(new.map(|n| (col, n))).for_each(|(c, cond)| f.put(c, cond));
+                Ok(())
+            })
         })?;
         // the active cell stays in sight
         let mut at = self.cursor;
@@ -2088,9 +2092,9 @@ impl View {
     pub fn filter_values(&self, col: u32) -> Vec<String> {
         let Some(f) = &self.look().filter else { return Vec::new() };
         let s = self.sheet();
-        let last = s.used_size().0;
+        let last = s.filter_end(f).min(s.used_size().0.max(1) - 1);
         let mut set = BTreeSet::new();
-        for r in f.first_row()..last {
+        for r in f.first_row()..=last {
             set.insert(s.value(CellCoord::new(r, col)).display());
             if set.len() >= FILTER_VALUES {
                 break;
@@ -2893,6 +2897,71 @@ mod tests {
 
     fn at(a: &str) -> CellCoord {
         CellCoord::from_a1(a).unwrap()
+    }
+
+    #[test]
+    fn filters_of_a_file_can_be_changed() {
+        use aegis_core::keep::Node;
+        use aegis_core::present::Area;
+        let node = |name: &str, attrs: &[(&str, &str)], items: Vec<Node>| Node {
+            name: name.into(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            items,
+            ..Default::default()
+        };
+        let mut v = filled_view(&[
+            ("A1", "부서"),
+            ("A2", "나"),
+            ("A3", "가"),
+            ("A4", "나"),
+            ("A5", "다"),
+            ("A6", "합계"),
+            ("B1", "금액"),
+            ("B2", "100"),
+            ("B3", "200"),
+            ("B4", "300"),
+            ("B5", "400"),
+            ("B6", "1000"),
+        ]);
+        let file = |v: &mut View, hidden: &[u64], col: u32, inside: Node| {
+            let sh = v.wb.sheet_mut("Sheet1").unwrap();
+            sh.look.hidden_rows = hidden.iter().copied().collect();
+            let column = node("filterColumn", &[("colId", &col.to_string())], vec![inside]);
+            sh.take_filter(Area::new(at("A1"), at("B5")), true, [(col, column)].into());
+            v.refilter();
+        };
+        let hidden = |v: &View| (0..7).filter(|r| v.row_hidden(*r)).collect::<Vec<u64>>();
+        file(&mut v, &[1, 2], 1, node("top10", &[("val", "2")], vec![]));
+        assert_eq!((hidden(&v), v.filter_values(0)), (vec![1, 2], vec!["가".to_string(), "나".into(), "다".into()]));
+        // another column is filtered as well, then the one of the file is let go
+        v.filter_column(0, Some("나"), None).unwrap();
+        assert_eq!(hidden(&v), [1, 2, 4]);
+        v.filter_column(1, None, None).unwrap();
+        assert_eq!(hidden(&v), [2, 4]);
+        v.undo().unwrap();
+        assert_eq!(hidden(&v), [1, 2, 4]);
+        v.clear_filters().unwrap();
+        assert!(hidden(&v).is_empty() && v.look().filter.is_some());
+        v.undo().unwrap();
+        v.toggle_filter().unwrap();
+        assert!(hidden(&v).is_empty() && v.look().filter.is_none());
+        // a filter turned on here has an end too
+        v.set_cursor(at("A1"), false);
+        v.toggle_filter().unwrap();
+        assert_eq!(v.look().filter.as_ref().unwrap().last_row, Some(5));
+        // records that move take their being hidden along
+        let mut v = filled_view(&[("A1", "값"), ("A2", "3"), ("A3", "1"), ("A4", "2"), ("C1", "=SUBTOTAL(9,A2:A4)")]);
+        let sh = v.wb.sheet_mut("Sheet1").unwrap();
+        sh.look.hidden_rows.insert(1);
+        sh.take_filter(
+            Area::new(at("A1"), at("A4")),
+            false,
+            [(0, node("filterColumn", &[("colId", "0")], vec![node("top10", &[("top", "0")], vec![])]))].into(),
+        );
+        v.refilter();
+        v.set_cursor(at("A2"), false);
+        v.sort(true).unwrap();
+        assert_eq!((v.input(at("A4")), hidden(&v), v.wb.value_a1("Sheet1", "C1").display()), ("3".into(), vec![3], "3".into()));
     }
 
     #[test]

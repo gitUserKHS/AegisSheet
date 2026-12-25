@@ -82,7 +82,7 @@ aegis-core + aegis-stem ──► aegis-stem-fns (STEM 함수 패키지)
     "validations": [{ "from": "D2", "to": "D40", "spec": "서울,부산,인천" }],
     "row_heights": [[row, px]],
     "merges": [["A1", "C1"]],
-    "filter": { "header_row": 0, "c0": 0, "c1": 4, "criteria": [[col, "조건"]] },
+    "filter": { "header_row": 0, "c0": 0, "c1": 4, "last_row": 9, "closed": true, "criteria": [[col, "조건"]], "held": [[col, { }]] },
     "charts": [{ "type": 0, "title": "", "from": "A1", "to": "B9", "anchor": "D2", "w": 480, "h": 300 }],
     "pivots": [ ], "cell_macros": [ ]
   }],
@@ -192,6 +192,7 @@ GUI는 같은 `Workbook` API를 사용하며 추가 권한이 없습니다. 열 
 - **WASM UDF**: `.aegis`에 모듈 바이너리와 SHA-256, UDF 바인딩을 저장하고, 읽을 때 해시가 하나라도 맞지 않으면 파일을 열지 않습니다.
 - **시나리오 브랜치·3-way 병합**: 같은 셀을 다르게 고친 충돌은 해결안이 주어지기 전까지 원본을 바꾸지 않습니다. 암호화 열은 양쪽의 키 ID·열 고유 ID가 같을 때만 병합합니다.
 - **필터와 피벗의 제목**: 제목이 열 이름에만 있는 시트(CSV·JSONL 가져오기)의 자동 필터는 `filter`에 `names_as_titles: true`를 저장하고 1행부터 거릅니다. `header_row`는 0으로 남으므로 이 키를 모르는 이전 버전은 예전처럼 1행을 제목으로 봅니다. xlsx로 내보내면 필터가 머리글 행에 붙고, 다시 가져오면 돌아옵니다. 피벗도 `pivots` 항목에 같은 키를 쓰며, 원본 범위(`from`)가 데이터 행에서 시작합니다. 차트는 저장하지 않고 그릴 때 판단합니다. 이 키가 없는 예전 파일은 열 때 `Workbook::adopt_column_titles`가 채웁니다.
+- **필터의 범위와 조건** (`aegis-core/src/autofilter.rs`): `filter.last_row`는 마지막 기록의 행입니다. 바로 아래에 합계처럼 기록이 아닌 것이 있으면 `closed: true`이고, 없으면 아래에 이어 쓴 행까지 필터가 늘어납니다. `last_row`가 없는 예전 파일(2.5.1까지)은 예전처럼 제목 아래 모든 행을 거릅니다. xlsx의 `filterColumn`은 목록과 비교 조건이면 `criteria`로 옮기되, 그 조건이 숨기는 행이 파일이 숨긴 행과 같을 때만 그렇게 합니다. 색·상위 10처럼 계산하지 않는 조건과 결과가 다른 조건은 Excel이 쓴 요소 그대로 `held`에 두고, 파일이 숨긴 행은 `hidden_rows`에 남깁니다(이전 버전도 같은 행을 숨깁니다). 조건을 지우면 그 행이 다시 보입니다. 시트에 필터가 여럿이면(표마다 하나) 하나만 시트의 필터가 되고 나머지 조건은 `tables[].held`에 있습니다. 조건이 걸린 필터가 시트에 있으면 Excel처럼 SUBTOTAL(1–11)이 숨긴 행을 모두 뺍니다. 암호화한 열의 조건은 값을 드러내므로 저장하지 않습니다.
 - **시트 상태·보호·인쇄 설정** (`aegis-core/src/page.rs`): `Look.page`에 탭 숨김 상태, 인쇄 영역, 반복할 행·열, 페이지 나누기를 두고, `sheetProtection`·`pageSetup`·`headerFooter` 같은 xlsx 요소는 속성 그대로 보관합니다. `.aegis`에는 값이 있을 때만 `page` 키로 저장하므로 이 키를 모르는 이전 버전도 파일을 엽니다. 보호는 보존만 하고 강제하지 않습니다.
 - **현지 시각**: `NOW()`·`TODAY()`와 스크립트의 현재 시각은 `date::local_now()`(운영체제의 시간대)를 씁니다. 감사 기록의 시각은 계속 UTC입니다.
 - **CSV 숫자 열**: 소수 9자리 이하는 Decimal, 더 길거나 지수(`-7.2e-05`)가 있으면 유효숫자 17자리까지 배정밀도로 읽습니다. `12E3`처럼 소수점도 부호도 없는 지수 모양은 품목 코드일 수 있어 글자로 둡니다.
