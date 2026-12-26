@@ -1,7 +1,7 @@
 //! Auto fill: what the cell `n` steps past the first seed gets when a block is dragged out.
 //!
 //! Numbers, decimals with a unit suffix, dates (by day or by month), Korean weekday and month
-//! names, "2026년 1분기" quarters and text ending in digits continue as series; formulas move
+//! names and the other lists of Excel, times by the hour, "2026년 1분기" quarters and text ending in digits continue as series; formulas move
 //! along with their relative references.
 
 use crate::date::{days_in_month, IsoDate};

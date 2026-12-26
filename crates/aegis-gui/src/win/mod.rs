@@ -1874,7 +1874,7 @@ impl App {
         }
     }
 
-    /// Today's date or the time now, as text that stays as it is.
+    /// Today's date or the time now, as a value that stays as it is: no formula.
     fn insert_now(&mut self, date: bool) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let text = if date { format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) };
