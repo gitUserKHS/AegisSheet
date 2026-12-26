@@ -1311,6 +1311,7 @@ impl Gatekeeper {
             ("cells", int(rep.cells)),
             ("formulas", int(rep.formulas)),
             ("formulas_as_values", int(rep.formulas_as_values)),
+            ("formulas_not_calculated", int(rep.formulas_not_calculated)),
             ("warnings", strs(&rep.warnings)),
         ]);
         (out, false, true)

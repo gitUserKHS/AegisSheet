@@ -507,12 +507,28 @@ fn register_functions(c: &Connection) -> rusqlite::Result<()> {
 
 // ---- the session --------------------------------------------------------------------------------
 
+/// The function that stands for a parameter inside a saved query.
+const PARAMETER: &str = "aegis_parameter";
+
+/// Tables with fewer records are read through as fast as an index is made.
+const INDEXED_ROWS: i64 = 500;
+
+fn parameter(given: &[(String, Value)], name: &str, for_query: bool) -> Result<Sql, String> {
+    let value = given.iter().find(|p| p.0.eq_ignore_ascii_case(name)).ok_or_else(|| format!("the query needs a value for the parameter '{name}'"))?;
+    Ok(match &value.1 {
+        Value::Decimal(d, _) if for_query && !decimal_round_trips(d) => Sql::Text(d.to_string()),
+        v => sql_value(v),
+    })
+}
+
 pub struct Engine {
     conn: Connection,
     pub tables: Vec<EngineTable>,
     names: compat::Names,
     /// common SQL over sheets instead of Access SQL
     common: bool,
+    /// values for the parameters of the saved queries it reads
+    given: std::sync::Arc<Vec<(String, Value)>>,
     /// what `DSum` and the like may not calculate with
     secrets: Secrets,
     cells: u64,
@@ -532,7 +548,7 @@ impl Engine {
             conn.set_limit(limit, value).map_err(err)?;
         }
         register_functions(&conn).map_err(err)?;
-        Ok(Engine { conn, tables: Vec::new(), names: compat::Names::default(), common: false, secrets: Secrets::default(), cells: 0 })
+        Ok(Engine { conn, tables: Vec::new(), names: compat::Names::default(), common: false, given: Default::default(), secrets: Secrets::default(), cells: 0 })
     }
 
     /// For common SQL, as `aegis_core::sql` runs it over the sheets.
@@ -676,8 +692,46 @@ impl Engine {
     /// A saved query usable by name inside other queries.
     pub fn create_view(&mut self, name: &str, sql: &str) -> Result<(), String> {
         let translated = self.translate(sql)?;
-        let body = translated.sql.trim().trim_end_matches(';').to_string();
+        let body = compat::parameters_as_calls(translated.sql.trim().trim_end_matches(';'), PARAMETER)?;
         self.conn.execute_batch(&format!("CREATE VIEW {} AS {body}", quote(name))).map_err(err)
+    }
+
+    /// The values of the parameters that saved queries ask for. SQLite binds none inside a view.
+    fn give(&mut self, parameters: &[(String, Value)]) -> Result<(), String> {
+        self.given = std::sync::Arc::new(parameters.to_vec());
+        let given = std::panic::AssertUnwindSafe(self.given.clone());
+        let call = move |ctx: &Context<'_>| {
+            let name = text_of(&stored(ctx.get_raw(0)));
+            parameter(&given, &name, true).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
+        };
+        self.conn.create_scalar_function(PARAMETER, 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, call).map_err(err)
+    }
+
+    /// Indexes for a query that runs another one for each of its records, where SQLite makes none
+    /// of its own: on the keys and the columns compared with `=`.
+    fn index_keys(&mut self, schema: &DbSchema, statements: &[&str]) -> Result<(), String> {
+        let mut selects = 0;
+        let mut compared: HashSet<String> = HashSet::new();
+        for sql in statements {
+            selects += compat::compared_columns(sql, &mut compared)?;
+        }
+        if selects < 2 {
+            return Ok(());
+        }
+        let mut made = Vec::new();
+        for t in &self.tables {
+            let count: i64 = self.conn.query_row(&format!("SELECT COUNT(*) FROM {}", quote(&t.name)), [], |r| r.get(0)).map_err(err)?;
+            if count < INDEXED_ROWS {
+                continue;
+            }
+            let def = schema.table(&t.name);
+            let keys = def.into_iter().flat_map(|d| d.primary_key.iter().chain(d.foreign_keys.iter().flat_map(|k| &k.columns)));
+            compared.extend(keys.map(|k| k.to_lowercase()));
+            for c in t.columns.iter().filter(|c| !c.encrypted && compared.contains(&c.name.to_lowercase())) {
+                made.push(format!("CREATE INDEX {} ON {} ({});", quote(&format!("aegis index {}", made.len())), quote(&t.name), quote(&c.name)));
+            }
+        }
+        self.conn.execute_batch(&made.concat()).map_err(err)
     }
 
     /// Gives this engine `DLookup`, `DCount`, `DSum`... over the tables and queries of `source`.
@@ -738,13 +792,7 @@ impl Engine {
     fn bind(statement: &mut rusqlite::Statement<'_>, parameters: &[(String, Value)], for_query: bool) -> Result<(), String> {
         for i in 1..=statement.parameter_count() {
             let name = statement.parameter_name(i).map(|n| n[1..].to_string()).unwrap_or_else(|| i.to_string());
-            let value =
-                parameters.iter().find(|p| p.0.eq_ignore_ascii_case(&name)).ok_or_else(|| format!("the query needs a value for the parameter '{name}'"))?;
-            let bound = match &value.1 {
-                Value::Decimal(d, _) if for_query && !decimal_round_trips(d) => Sql::Text(d.to_string()),
-                v => sql_value(v),
-            };
-            statement.raw_bind_parameter(i, bound).map_err(err)?;
+            statement.raw_bind_parameter(i, parameter(parameters, &name, for_query)?).map_err(err)?;
         }
         Ok(())
     }
@@ -813,12 +861,13 @@ impl Engine {
 }
 
 /// An engine holding every sheet and saved query the SQL mentions.
-pub fn load_for(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool) -> Result<Engine, String> {
-    load_nested(wb, schema, sql, for_write, 0)
+pub fn load_for(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, parameters: &[(String, Value)]) -> Result<Engine, String> {
+    load_nested(wb, schema, sql, for_write, parameters, 0)
 }
 
-fn load_nested(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, depth: usize) -> Result<Engine, String> {
+fn load_nested(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, parameters: &[(String, Value)], depth: usize) -> Result<Engine, String> {
     let mut engine = Engine::new()?;
+    engine.give(parameters)?;
     let mut pending = compat::mentioned_names(sql)?;
     let mut seen = HashSet::new();
     let mut views = Vec::new();
@@ -848,15 +897,17 @@ fn load_nested(wb: &Workbook, schema: &DbSchema, sql: &str, for_write: bool, dep
         if depth == 3 {
             return Err("DLookup and the other D functions are nested too deeply".into());
         }
-        let mut source = load_nested(wb, schema, sql, for_write, depth + 1)?;
+        let mut source = load_nested(wb, schema, sql, for_write, parameters, depth + 1)?;
         source.secrets = Secrets::collect(wb, schema, sql)?.0;
         engine.attach_domains(source)?;
     }
+    let statements: Vec<&str> = std::iter::once(sql).chain(views.iter().map(|q| q.sql.as_str())).collect();
+    engine.index_keys(schema, &statements)?;
     // inner queries first
     for query in views.iter().rev() {
         let added = if compat::statement_kind(&query.sql)? == "TRANSFORM" {
             // a view cannot hold a crosstab: its result becomes a table
-            crate::query::run_on(&engine, &query.sql, &[]).and_then(|r| engine.load_values(&query.name, &r.to_table()))
+            crate::query::run_on(&engine, &query.sql, parameters).and_then(|r| engine.load_values(&query.name, &r.to_table()))
         } else {
             engine.create_view(&query.name, &query.sql)
         };

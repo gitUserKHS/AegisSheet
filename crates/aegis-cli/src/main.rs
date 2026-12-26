@@ -418,6 +418,10 @@ fn run_inner(o: &Opts) -> Result<String, String> {
             if o.get("fail-on-formula-loss").is_some() && matches!(ext(Path::new(src)).as_str(), "xlsx" | "xlsm") {
                 let bytes = aegis_security::fs::read_limited(Path::new(src), 1 << 30)?;
                 let (_, rep) = xlsx::import(&bytes, &xlsx::ImportOptions::default())?;
+                if rep.formulas_not_calculated > 0 {
+                    let which = rep.warnings.iter().find(|w| w.contains("does not have")).cloned().unwrap_or_default();
+                    return Err(format!("conversion stopped: {which}; the output was not written"));
+                }
                 if rep.formulas_as_values > 0 {
                     return Err(format!(
                         "conversion stopped: {} formula(s) would be replaced by cached values; the output was not written",

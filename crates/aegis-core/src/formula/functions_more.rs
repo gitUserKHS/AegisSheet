@@ -22,6 +22,7 @@ pub const SPECS: &[(&str, usize, usize)] = &[
     ("SINGLE", 1, 1),
     ("ISREF", 1, 1),
     ("AREAS", 1, 1),
+    ("DATATABLE", 1, 5),
     ("ISFORMULA", 1, 1),
     ("FORMULATEXT", 1, 1),
     ("SHEET", 0, 1),
@@ -213,7 +214,7 @@ pub(super) fn fewest(name: &str) -> usize {
     match name {
         // a second limit is required once there is a comma for it
         "ERF" => 2,
-        _ => SPECS.iter().chain(super::functions_finance::SPECS).find(|s| s.0 == name).map_or(0, |s| s.1),
+        _ => SPECS.iter().chain(super::functions_finance::SPECS).chain(super::functions_eng::SPECS).find(|s| s.0 == name).map_or(0, |s| s.1),
     }
 }
 
@@ -664,6 +665,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }),
         "ADDRESS" => return Some(ev.lift(a, &address)),
         "XMATCH" => xmatch(ev, a),
+        "DATATABLE" => crate::data_table::call(ev, a),
         "LOOKUP" => lookup(ev, a),
         "SINGLE" => Ok(single(ev, &a[0])),
         "AREAS" => match ev.areas(&a[0]) {

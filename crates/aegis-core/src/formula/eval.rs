@@ -87,6 +87,10 @@ pub trait Host {
     fn cell_look(&self, _sheet: &str, _at: CellCoord, _what: &str) -> Option<Value> {
         None
     }
+    /// The results of a what-if data table (`DATATABLE`).
+    fn data_table(&self, _t: &crate::data_table::DataTable) -> R {
+        Err(ErrorCode::NA)
+    }
     /// Whether `col` on `sheet` is an encrypted column (formula providers that scan sheets must refuse it).
     fn is_encrypted(&self, _sheet: &str, _col: u32) -> bool {
         false

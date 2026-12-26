@@ -127,7 +127,7 @@ pub fn run_query(wb: &Workbook, sql_or_name: &str, parameters: &[(String, Value)
     }
     let (secrets, texts) = Secrets::collect(wb, &schema, sql)?;
     texts.iter().try_for_each(|text| secrets.check(text))?;
-    let db = engine::load_for(wb, &schema, sql, false)?;
+    let db = engine::load_for(wb, &schema, sql, false, parameters)?;
     db.lock(false);
     run_on(&db, sql, parameters)
 }
@@ -140,15 +140,28 @@ pub fn run_read_query(wb: &Workbook, sql_or_name: &str) -> Result<SqlResult, Str
     Ok(SqlResult { columns, rows_scanned: result.rows.len() as u64, rows: result.rows, elapsed_ms: started.elapsed().as_secs_f64() * 1000.0 })
 }
 
-/// The parameter names a query asks for, in order of appearance.
+/// The parameter names a query asks for, in order of appearance, and then those of the saved
+/// queries it reads.
 pub fn query_parameters(wb: &Workbook, sql_or_name: &str) -> Result<Vec<String>, String> {
     let schema = load_schema(wb);
     let sql = resolve_sql(&schema, sql_or_name);
-    let translated = compat::translate(&compat::translate_parameters(sql)?)?;
     let mut names: Vec<String> = Vec::new();
-    for t in compat::tokenize(&translated.sql)?.windows(2) {
-        if t[0].text == ":" && t[1].kind == Kind::Word && !names.iter().any(|n| n.eq_ignore_ascii_case(&t[1].text)) {
-            names.push(t[1].text.clone());
+    let mut pending = std::collections::VecDeque::from([sql]);
+    let mut seen: Vec<&str> = Vec::new();
+    while let Some(sql) = pending.pop_front() {
+        let translated = compat::translate(&compat::translate_parameters(sql)?)?;
+        for t in compat::tokenize(&translated.sql)?.windows(2) {
+            if t[0].text == ":" && t[1].kind == Kind::Word && !names.iter().any(|n| n.eq_ignore_ascii_case(&t[1].text)) {
+                names.push(t[1].text.clone());
+            }
+        }
+        for name in compat::mentioned_names(sql)? {
+            // a sheet hides a query of the same name (`engine::load_for`)
+            let hidden = wb.sheet_index(&name).is_some();
+            if let Some(q) = schema.query(&name).filter(|q| !hidden && !seen.contains(&q.name.as_str())) {
+                seen.push(&q.name);
+                pending.push_back(&q.sql);
+            }
         }
     }
     Ok(names)

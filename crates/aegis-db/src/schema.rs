@@ -329,12 +329,14 @@ pub struct IntegrityReport {
 /// Maps a column name to its 0-based index in `table` (checking row 0 headers first, then schema order).
 pub fn table_col_index(wb: &Workbook, table: &TableDef, col_name: &str) -> Option<u32> {
     if let Some(sh) = wb.sheet(&table.sheet) {
-        let (_, used_c) = sh.used_size();
-        for c in 0..used_c.max(sh.columns.len() as u32) {
-            let hdr = sh.value(CellCoord::new(0, c)).display();
-            if hdr.eq_ignore_ascii_case(col_name) {
-                return Some(c);
+        let mut found: Option<u32> = None;
+        sh.for_values_in(0, 0, 0, u32::MAX, &mut |at, v| {
+            if found.is_none_or(|c| at.col < c) && v.display().eq_ignore_ascii_case(col_name) {
+                found = Some(at.col);
             }
+        });
+        if found.is_some() {
+            return found;
         }
         for (i, cs) in sh.columns.iter().enumerate() {
             if cs.name.eq_ignore_ascii_case(col_name) {

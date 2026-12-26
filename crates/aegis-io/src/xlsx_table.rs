@@ -7,7 +7,7 @@ use crate::xlsx_style::{area_ref, StyleSheet};
 use crate::xml::{escape, escape_attr, from_file_text, Event, Reader};
 use aegis_core::formula::eval::Evaluator;
 use aegis_core::formula::legacy::{for_file, is_range_text, Form};
-use aegis_core::formula::parser::StructRef;
+use aegis_core::formula::parser::{Expr, StructRef};
 use aegis_core::formula::rewrite::{map_refs, map_structs, ref_text, rename_table, struct_file_text, Edit};
 use aegis_core::keep::Node;
 use aegis_core::present::{Area, AutoFilter};
@@ -339,6 +339,68 @@ pub(crate) fn rename_own(f: &str, own: Option<usize>, sheets: &[String], names: 
         out.push('!');
     }
     out
+}
+
+// ---- what-if data tables ---------------------------------------------------------------------------
+
+/// The formula of `<f t="dataTable" ref="B3:C4" .../>`: the values stand in the row above and the
+/// column to the left of the results, the formulas in the corner or in the other of the two.
+pub(crate) fn data_table_text(area: Area, attrs: &[(String, String)]) -> Option<String> {
+    let attr = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let on = |k: &str| matches!(attr(k), Some("1" | "true"));
+    let input = |k: &str| attr(k).and_then(CellCoord::from_a1).map(|c| c.to_a1());
+    if area.r0 == 0 || area.c0 == 0 || on("del1") || on("dt2D") && on("del2") {
+        return None;
+    }
+    let row = Area::new(CellCoord::new(area.r0 - 1, area.c0), CellCoord::new(area.r0 - 1, area.c1)).label();
+    let column = Area::new(CellCoord::new(area.r0, area.c0 - 1), CellCoord::new(area.r1, area.c0 - 1)).label();
+    let first = input("r1")?;
+    Some(if on("dt2D") {
+        let corner = CellCoord::new(area.r0 - 1, area.c0 - 1).to_a1();
+        format!("DATATABLE({corner},{row},{first},{column},{})", input("r2")?)
+    } else if on("dtr") {
+        format!("DATATABLE({column},{row},{first})")
+    } else {
+        format!("DATATABLE({row},,,{column},{first})")
+    })
+}
+
+/// The other way round; None when the values are elsewhere, where Excel cannot have them.
+pub(crate) fn data_table_xml(sh: &Sheet, at: CellCoord, expr: &Expr) -> Option<String> {
+    let Expr::Call(name, args) = expr else { return None };
+    if name != "DATATABLE" || at.row == 0 || at.col == 0 {
+        return None;
+    }
+    let area = |i: usize| match args.get(i) {
+        Some(Expr::Ref(r)) if !r.whole_col && r.sheet.as_ref().is_none_or(|s| s.eq_ignore_ascii_case(&sh.name)) => {
+            let end = r.end.as_ref().unwrap_or(&r.start);
+            Some(Area::new(CellCoord::new(r.start.row, r.start.col), CellCoord::new(end.row, end.col)))
+        }
+        _ => None,
+    };
+    let given = |i: usize| args.get(i).is_some_and(|a| !matches!(a, Expr::Missing));
+    let (rows, cols) = sh.cell(at)?.spill.as_ref().map_or((1, 1), |a| (a.rows as u64, a.cols as u32));
+    let whole = Area::new(at, CellCoord::new(at.row + rows - 1, at.col + cols - 1));
+    let above = Area::new(CellCoord::new(at.row - 1, at.col), CellCoord::new(at.row - 1, whole.c1));
+    let left = Area::new(CellCoord::new(at.row, at.col - 1), CellCoord::new(whole.r1, at.col - 1));
+    let corner = CellCoord::new(at.row - 1, at.col - 1);
+    let (across, down) = (given(1), given(3));
+    let fits = match (across, down) {
+        (true, true) => area(0)? == Area::new(corner, corner) && area(1)? == above && area(3)? == left,
+        (true, false) => area(0)? == left && area(1)? == above,
+        (false, true) => area(0)? == above && area(3)? == left,
+        _ => false,
+    };
+    if !fits {
+        return None;
+    }
+    let input = |i: usize| area(i).map(|a| a.start().to_a1());
+    let inputs = match (across, down) {
+        (true, true) => format!(r#"dt2D="1" dtr="1" r1="{}" r2="{}""#, input(2)?, input(4)?),
+        (true, false) => format!(r#"dt2D="0" dtr="1" r1="{}""#, input(2)?),
+        _ => format!(r#"dt2D="0" dtr="0" r1="{}""#, input(4)?),
+    };
+    Some(format!(r#"<f t="dataTable" ref="{}" {inputs}/>"#, whole.label()))
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@
 | 되돌리기 | `Ctrl+Z` / `Ctrl+Y`로 편집, 서식, 정렬, 행·열·시트 편집, 피벗, 가져오기, BI·DB 지정과 해제를 되돌리거나 다시 실행합니다. 암호화·키 잠금 뒤에는 평문이 남지 않도록 되돌리기 기록을 비웁니다. |
 | 자동 저장 | 저장하지 않은 문서를 5분마다 복구용으로 저장하고, 비정상 종료 뒤 다음 실행에서 복구를 묻습니다. |
 
-### 지원 함수 (스프레드시트 함수 447개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
+### 지원 함수 (스프레드시트 함수 491개 + STEM 62개 + 계량경제 11개 + DB 7개 + BI 6개 + Stata·MATLAB 각 1개)
 
 - **동적 배열**: SORT, SORTBY, FILTER, UNIQUE, SEQUENCE, TRANSPOSE, VSTACK/HSTACK, TAKE/DROP, WRAPROWS/WRAPCOLS, EXPAND, 그리고 `=A1:A5*2`, `=SUMPRODUCT((B2:B9="서울")*C2:C9)` 같은 배열 계산. 결과는 옆 셀로 자동으로 펼쳐지고(spill), 자리가 막히면 `#SPILL!`. `=SUM(B2#)`는 현재 펼쳐진 범위 전체를 참조합니다. `=IF(B2#>10,B2#*2,0)`는 각 원소별로 조건을 계산합니다.
 
@@ -88,6 +88,7 @@
 - **논리/정보**: IF, IFS, IFERROR, IFNA, SWITCH, AND, OR, NOT, XOR, ISBLANK, ISNUMBER, ISTEXT, ISERROR, ISNA
 - **텍스트**: LEN, LEFT, RIGHT, MID (한글을 글자 단위로 계산), TRIM, UPPER, LOWER, PROPER, CONCAT, TEXTJOIN, SUBSTITUTE, REPLACE, FIND, SEARCH, REPT, EXACT, VALUE, NUMBERVALUE, TEXTSPLIT, TEXTBEFORE, TEXTAFTER, CLEAN, FIXED, DOLLAR, TEXT (`"#,##0"`, `"0.0%"`, `"yyyy년 m월 d일 (aaa)"` 등)
 - **수학**: ROUND/ROUNDUP/ROUNDDOWN (엑셀과 같은 십진 반올림: `ROUND(2.675,2)=2.68`), INT, TRUNC, MOD, POWER, SQRT, EXP, LN, LOG, LOG10, ABS, SIGN, CEILING, FLOOR, PI, FACT, COMBIN, GCD, LCM, SUMX2MY2, SERIESSUM, 비트 연산(BITAND …), 진법 변환(DEC2BIN, BASE …)
+- **공학**: CONVERT(엑셀 단위 이름과 k·M·m 같은 접두어), COMPLEX와 복소수 함수(IMSUM, IMPRODUCT, IMEXP, IMSQRT, IMARGUMENT …), 베셀 함수(BESSELJ/Y/I/K), ERF
 - **통계 분포·검정**: NORM, T, CHISQ, F, BINOM, POISSON, GAMMA, BETA, LOGNORM, WEIBULL 등의 `.DIST`/`.INV`, T.TEST, F.TEST, CHISQ.TEST, Z.TEST, LINEST, LOGEST, TREND, GROWTH, FREQUENCY, PERCENTRANK, TRIMMEAN, SKEW.P, 글자를 0으로 세는 STDEVA·VARA 계열
 - **여러 범위 묶음**: `=SUM((A1:A4,D1:D4))`, `=LARGE((A1:A4,D1:D4),2)`, `=INDEX((A1:B4,D1:E4),1,2,2)`, AREAS — `=A1:A4,D1:D4`처럼 정의한 이름과 `=LET(r,(A1:A4,D1:D4),SUM(r))`, LAMBDA 인수도 됩니다
 - **날짜·시간**: TODAY, NOW(이 컴퓨터의 현지 시각), DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, TIMEVALUE, DATEVALUE, WEEKDAY, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS(.INTL), WORKDAY(.INTL), WEEKNUM, ISOWEEKNUM, YEARFRAC, DAYS360. `2026-03-15 18:30`처럼 입력하면 날짜+시간 값이 되고, 날짜 ± 소수(0.25 = 6시간), 날짜−날짜(시간 차이는 소수)를 계산합니다. 수식 안에서는 `YEAR("November 2026")`, `DATEVALUE("2026년 11월 5일")`처럼 Excel이 읽는 날짜 텍스트도 날짜로 계산합니다(셀에 저장된 텍스트는 그대로 텍스트입니다)

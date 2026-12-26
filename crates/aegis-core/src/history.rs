@@ -1202,6 +1202,12 @@ impl Workbook {
             unlocked: self.unlocked.clone(),
             history: History::bare(),
             wasm: self.wasm.clone(),
+            fx: self.fx.clone(),
+            registry: self.registry.clone(),
+            // the setting of iterative calculation, and what it has done
+            extras: self.extras.clone(),
+            settled: self.settled.clone(),
+            dynamic_refs: self.dynamic_refs.clone(),
             ..Default::default()
         }
     }

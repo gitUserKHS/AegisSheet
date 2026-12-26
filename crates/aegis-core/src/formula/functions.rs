@@ -61,9 +61,16 @@ pub const NAMES: &[&str] = &[
     "AVERAGEIF",
     "AVERAGEIFS",
     "AVG",
+    "BAHTTEXT",
     "BASE",
+    "BESSELI",
+    "BESSELJ",
+    "BESSELK",
+    "BESSELY",
     "BETA.DIST",
     "BETA.INV",
+    "BETADIST",
+    "BETAINV",
     "BIN2DEC",
     "BIN2HEX",
     "BIN2OCT",
@@ -100,11 +107,13 @@ pub const NAMES: &[&str] = &[
     "COLUMNS",
     "COMBIN",
     "COMBINA",
+    "COMPLEX",
     "CONCAT",
     "CONCATENATE",
     "CONFIDENCE",
     "CONFIDENCE.NORM",
     "CONFIDENCE.T",
+    "CONVERT",
     "CONVERT_FX",
     "CONVERT_UNIT",
     "CORREL",
@@ -126,10 +135,12 @@ pub const NAMES: &[&str] = &[
     "COVAR",
     "COVARIANCE.P",
     "COVARIANCE.S",
+    "CRITBINOM",
     "CSC",
     "CSCH",
     "CUMIPMT",
     "CUMPRINC",
+    "DATATABLE",
     "DATE",
     "DATEDIF",
     "DATESTRING",
@@ -167,6 +178,7 @@ pub const NAMES: &[&str] = &[
     "DVARP",
     "EDATE",
     "EFFECT",
+    "ENCODEURL",
     "EOMONTH",
     "ERF",
     "ERF.PRECISE",
@@ -208,13 +220,15 @@ pub const NAMES: &[&str] = &[
     "GAMMA",
     "GAMMA.DIST",
     "GAMMA.INV",
+    "GAMMADIST",
+    "GAMMAINV",
     "GAMMALN",
     "GAMMALN.PRECISE",
     "GAUSS",
     "GCD",
-    "GETPIVOTDATA",
     "GEOMEAN",
     "GESTEP",
+    "GETPIVOTDATA",
     "GROWTH",
     "HARMEAN",
     "HEX2BIN",
@@ -225,10 +239,36 @@ pub const NAMES: &[&str] = &[
     "HSTACK",
     "HYPERLINK",
     "HYPGEOM.DIST",
+    "HYPGEOMDIST",
     "IF",
     "IFERROR",
     "IFNA",
     "IFS",
+    "IMABS",
+    "IMAGINARY",
+    "IMARGUMENT",
+    "IMCONJUGATE",
+    "IMCOS",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMDIV",
+    "IMEXP",
+    "IMLN",
+    "IMLOG10",
+    "IMLOG2",
+    "IMPOWER",
+    "IMPRODUCT",
+    "IMREAL",
+    "IMSEC",
+    "IMSECH",
+    "IMSIN",
+    "IMSINH",
+    "IMSQRT",
+    "IMSUB",
+    "IMSUM",
+    "IMTAN",
     "INDEX",
     "INDIRECT",
     "INT",
@@ -264,8 +304,10 @@ pub const NAMES: &[&str] = &[
     "LOG",
     "LOG10",
     "LOGEST",
+    "LOGINV",
     "LOGNORM.DIST",
     "LOGNORM.INV",
+    "LOGNORMDIST",
     "LOOKUP",
     "LOWER",
     "MAKEARRAY",
@@ -293,6 +335,7 @@ pub const NAMES: &[&str] = &[
     "N",
     "NA",
     "NEGBINOM.DIST",
+    "NEGBINOMDIST",
     "NETWORKDAYS",
     "NETWORKDAYS.INTL",
     "NOMINAL",
@@ -465,6 +508,7 @@ pub const NAMES: &[&str] = &[
     "VSTACK",
     "WEEKDAY",
     "WEEKNUM",
+    "WEIBULL",
     "WEIBULL.DIST",
     "WORKDAY",
     "WORKDAY.INTL",
@@ -513,6 +557,7 @@ pub fn is_core(name: &str) -> bool {
 /// left empty is `#N/A`.
 fn is_analysis(name: &str) -> bool {
     super::functions_finance::is_analysis(name)
+        || super::functions_eng::is_analysis(name)
         || matches!(
             name,
             "ISEVEN"
@@ -540,17 +585,11 @@ fn is_analysis(name: &str) -> bool {
                 | "SQRTPI"
                 | "SERIESSUM"
                 | "MULTINOMIAL"
-                | "COMPLEX"
                 | "CUMIPMT"
                 | "CUMPRINC"
                 | "FVSCHEDULE"
                 | "XNPV"
                 | "XIRR"
-                | "CONVERT"
-                | "BESSELI"
-                | "BESSELJ"
-                | "BESSELK"
-                | "BESSELY"
                 | "BIN2DEC"
                 | "BIN2HEX"
                 | "BIN2OCT"
@@ -1415,6 +1454,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             return super::functions_more::call(ev, name, a)
                 .or_else(|| super::functions_finance::call(ev, name, a))
                 .or_else(|| super::functions_db::call(ev, name, a))
+                .or_else(|| super::functions_eng::call(ev, name, a))
         }
     })
 }
