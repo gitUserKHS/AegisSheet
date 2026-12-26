@@ -8,6 +8,7 @@
 
 use crate::date::IsoDate;
 use crate::formula::eval::{Evaluator, Host, R};
+use crate::formula::functions::read_typed;
 use crate::formula::numfmt::is_date_format;
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, StructRef, INTERSECT, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
@@ -394,10 +395,22 @@ impl Sheet {
     /// Text as a person or an agent types it into a cell: a plain number in a cell that shows a date
     /// is the serial number of a date, as in Excel. A small number over a date without a format is
     /// left alone: nothing on the sheet says that it would become a day in 1900.
-    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> Cow<'t, str> {
-        let any = self.column(at.col).is_none_or(|c| matches!(c.ty, StrongType::Any | StrongType::IsoDate) && !c.encrypted);
-        let Some(serial) = plain_number(text).filter(|n| any && *n >= 0.0) else { return Cow::Borrowed(text) };
+    ///
+    /// Text that Excel reads as a number (`1,000`, `12:30`, `2026-1-5`) is that number. The second
+    /// part is the number format it brings along when the cell has none.
+    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> (Cow<'t, str>, Option<String>) {
+        let ty = self.column(at.col).map_or(StrongType::Any, |c| if c.encrypted { StrongType::String } else { c.ty });
         let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
+        if ty == StrongType::Any && format != "@" {
+            if let Some((number, own)) = read_typed(text) {
+                return (Cow::Owned(number), Some(own).filter(|f| !f.is_empty() && matches!(format, "" | "General")));
+            }
+        }
+        (self.over_date(at, text, format, matches!(ty, StrongType::Any | StrongType::IsoDate)), None)
+    }
+
+    fn over_date<'t>(&self, at: CellCoord, text: &'t str, format: &str, any: bool) -> Cow<'t, str> {
+        let Some(serial) = plain_number(text).filter(|n| any && *n >= 0.0) else { return Cow::Borrowed(text) };
         let dated = is_date_format(format) || (format.is_empty() && serial >= 10_000.0 && matches!(self.value(at), Value::Date(_)));
         match IsoDate::from_excel_serial(serial).filter(|_| dated) {
             Some(d) => Cow::Owned(d.to_string()),
@@ -1980,12 +1993,72 @@ mod tests {
         let sheet = wb.sheet_mut("S").unwrap();
         sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "m/d".into(), ..Default::default() });
         let sheet = wb.sheet("S").unwrap();
-        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).to_string();
+        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).0.to_string();
         assert_eq!(typed(0, "46112"), "2026-03-31");
         assert_eq!(typed(0, "5"), "5", "nothing says that it is a date");
         assert_eq!(typed(1, "5"), "1900-01-05");
         assert_eq!(typed(1, "46112.5"), "2026-03-31 12:00");
         assert_eq!((typed(2, "46112"), typed(1, "'46112"), typed(1, "=1+1")), ("46112".into(), "'46112".into(), "=1+1".into()));
         assert_eq!(wb.validate_patch("S", CellCoord::new(0, 0), "46112").unwrap().raw_input, "2026-03-31");
+    }
+
+    /// Answers of Excel 2016 (Korean), without the readings it only guesses at.
+    #[test]
+    fn numbers_typed_the_way_people_write_them() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let sheet = wb.sheet_mut("S").unwrap();
+        sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "@".into(), ..Default::default() });
+        let sheet = wb.sheet("S").unwrap();
+        for (text, input, format) in [
+            ("1,000", "1000", "#,##0"),
+            ("-1,234.5", "-1234.5", "#,##0.00"),
+            ("₩1,000", "1000", "₩#,##0"),
+            ("-₩1,000", "-1000", "₩#,##0"),
+            ("$5", "5", "$#,##0"),
+            ("(100)", "-100", ""),
+            ("1e3", "1000", "0.00E+00"),
+            ("1E-12", "0.000000000001", "0.00E+00"),
+            ("1 1/2", "1.5", "# ?/?"),
+            ("0 1/16", "0.0625", "# ??/??"),
+            ("12:00", "0.5", "h:mm"),
+            ("1:30 PM", "0.5625", "h:mm AM/PM"),
+            ("36:00", "1.5", "[h]:mm:ss"),
+            ("2026-1-5", "2026-01-05", ""),
+            ("2026/1/5", "2026-01-05", ""),
+            ("2026년 3월 5일", "2026-03-05", "yyyy\"년\" m\"월\" d\"일\""),
+            ("2026-1-5 12:00", "2026-01-05 12:00", ""),
+            ("１２", "12", ""),
+        ] {
+            let (value, own) = sheet.as_typed(CellCoord::new(0, 0), text);
+            assert_eq!((&*value, own.as_deref().unwrap_or("")), (input, format), "{text}");
+            assert_eq!(sheet.as_typed(CellCoord::new(0, 1), text).0, text, "a cell formatted as text");
+        }
+        for text in [
+            "007",
+            "00,123",
+            "1-5",
+            "1/3",
+            "13/1",
+            "1:2",
+            "60:75",
+            "1,00",
+            "12,34,567",
+            "5원",
+            "2026.1.5",
+            "2026-13-1",
+            "2026-02-30",
+            "2026-03",
+            "'1,000",
+            "@1,000",
+            "5-",
+            "3월 5일",
+            "010-1234-5678",
+            "A1,000",
+            "No. 1,000",
+            "1,000 x",
+        ] {
+            assert_eq!(sheet.as_typed(CellCoord::new(0, 0), text), (text.into(), None), "{text}");
+        }
     }
 }

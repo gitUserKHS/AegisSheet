@@ -3081,6 +3081,68 @@ fn textjoin(ev: &mut Evaluator, a: &[Expr]) -> R {
     Ok(Value::text(parts.join(&delim)))
 }
 
+/// What Excel makes of text typed into a cell that is no number as it stands: the number behind
+/// `1,000`, `₩1,000`, `(1,000)`, `1e-5`, `1 1/2`, `12:30` or `2026-1-5`, and the number format that
+/// shows it as it was typed. `None` when it stays text, as codes (`007`), days without a year (`1-5`,
+/// `1/3`) and ratios (`1:2`) do.
+pub fn read_typed(text: &str) -> Option<(String, String)> {
+    let half = crate::date::half_width(text);
+    let t = half.trim();
+    if !t.contains(|c: char| c.is_ascii_digit()) || t.starts_with(['=', '\'', '@']) || !matches!(crate::value::parse_input(text), Value::Text(_)) {
+        return None;
+    }
+    let mut pieces = t.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    let first = pieces.next()?;
+    if first.len() == 4 && pieces.clone().count() >= 2 && t.starts_with(first) {
+        let korean = t.contains('년');
+        if let Some(Value::Date(d)) = text_date(t).filter(|_| korean || t[4..].starts_with(['-', '/'])) {
+            let clock = if d.has_time() { " h:mm" } else { "" };
+            return Some((d.to_string(), if korean { format!("yyyy\"년\" m\"월\" d\"일\"{clock}") } else { String::new() }));
+        }
+    }
+    if let Some((hour, rest)) = t.split_once(':') {
+        let minutes = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if minutes != 2 || hour.is_empty() || !hour.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let v = text_date(t)?;
+        let share = v.as_f64().filter(|_| !matches!(v, Value::Date(_)))?;
+        let half_day = t.ends_with(['m', 'M']);
+        let format = match (rest.contains(':'), rest.contains('.')) {
+            _ if share >= 1.0 => "[h]:mm:ss",
+            (true, true) => "mm:ss.0",
+            (true, false) if half_day => "h:mm:ss AM/PM",
+            (true, false) => "h:mm:ss",
+            _ if half_day => "h:mm AM/PM",
+            _ => "h:mm",
+        };
+        return Some((format!("{share}"), format.into()));
+    }
+    if (first.len() > 1 && first.starts_with('0')) || t.ends_with('원') {
+        return None;
+    }
+    let v = text_number(t)?;
+    let decimals = if t.contains('.') { ".00" } else { "" };
+    let format = if let Some(symbol) = t.chars().find(|c| "₩￦$€£¥".contains(*c)) {
+        format!("{}#,##0{decimals}", if symbol == '￦' { '₩' } else { symbol })
+    } else if t.contains('%') {
+        format!("0{decimals}%")
+    } else if t.contains(['e', 'E']) {
+        "0.00E+00".into()
+    } else if let Some((_, below)) = t.split_once('/') {
+        if below.trim().len() > 1 { "# ??/??" } else { "# ?/?" }.into()
+    } else if t.contains(',') {
+        format!("#,##0{decimals}")
+    } else {
+        String::new()
+    };
+    let raw = match v {
+        Value::Double(d, _) => format!("{d}"),
+        v => v.storage_string(),
+    };
+    crate::value::parse_input(&raw).is_numeric().then_some((raw, format))
+}
+
 /// A date, or a time of day as its share of a day, written as text.
 pub(super) fn text_date(s: &str) -> Option<Value> {
     let m = Moment::parse(s)?;
