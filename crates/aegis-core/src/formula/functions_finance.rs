@@ -377,8 +377,8 @@ fn accrint(v: &[Value]) -> Num {
     }
     let share = if !whole {
         // Excel counts from the last but one of the coupon dates between issue and first interest,
-        // reckoned from the issue
-        let (mut n, issued_last) = (0, last_day(&issue) && issue.month != 2);
+        // reckoned from the issue; 30E/360 knows no last day of February
+        let (mut n, issued_last) = (0, last_day(&issue) && (b != 4 || issue.month != 2));
         while months(&issue, (n + 1) * step, issued_last) <= first {
             n += 1;
         }

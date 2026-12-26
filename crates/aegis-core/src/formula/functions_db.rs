@@ -55,6 +55,8 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "CELL" => cell(ev, a),
         "GETPIVOTDATA" => pivot_data(ev, a),
         "PROB" => prob(ev, a),
+        // the last argument left empty is as if it were not there, a blank cell is 0
+        "BINOM.DIST.RANGE" if matches!(a.get(3), Some(Expr::Missing)) => return call(ev, name, &a[..3]),
         _ => {
             return Some(ev.lift(a, &|v| match v.iter().find_map(Value::error) {
                 Some(e) => Err(e),
@@ -451,7 +453,7 @@ fn scalar(name: &str, v: &[Value]) -> R {
         }
         "BINOM.DIST.RANGE" => {
             let (n, p, from) = (at(v, 0)?.floor(), at(v, 1)?, at(v, 2)?.floor());
-            let to = if v.get(3).is_some_and(Value::is_empty) { from } else { opt(v, 3, from)?.trunc() };
+            let to = if v.len() > 3 { at(v, 3)?.trunc() } else { from };
             need((0.0..=1e6).contains(&n) && (0.0..=1.0).contains(&p) && from >= 0.0 && from <= to && to <= n)?;
             let term = |k: f64| {
                 if p == 0.0 || p == 1.0 {
