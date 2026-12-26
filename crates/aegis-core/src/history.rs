@@ -1186,6 +1186,7 @@ impl Workbook {
             return Ok(RawCellState { exists: true, is_formula: true, raw_input: t.to_string(), value });
         }
         let (ty, unit) = s.column(at.col).map_or((StrongType::Any, None), |c| (c.ty, c.unit.as_ref()));
+        let text = &*s.as_typed(at, text);
         let value = match parse_typed(text, ty, unit) {
             Ok(v) => v,
             Err(e) if ty != StrongType::Any => return Err(e),
@@ -1202,6 +1203,12 @@ impl Workbook {
             unlocked: self.unlocked.clone(),
             history: History::bare(),
             wasm: self.wasm.clone(),
+            fx: self.fx.clone(),
+            registry: self.registry.clone(),
+            // the setting of iterative calculation, and what it has done
+            extras: self.extras.clone(),
+            settled: self.settled.clone(),
+            dynamic_refs: self.dynamic_refs.clone(),
             ..Default::default()
         }
     }

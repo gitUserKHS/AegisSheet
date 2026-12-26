@@ -60,6 +60,9 @@ fn access_concat_obeys_precedence_and_null_rules() {
     assert_eq!(query(&wb, "SELECT UCase('école'), LCase('ÄBC'), IsNull(UCase(NULL))"), [["ÉCOLE", "äbc", "-1"]]);
     assert_eq!(query(&wb, "SELECT TOP 1 UCase('a' & (1+2)) & '-' & (3*2) WHERE 'a' & 2 = 'a2'"), [["A3-6"]]);
     assert_eq!(query(&wb, "SELECT CASE WHEN 'a' & 2 = 'a2' THEN 'Y' & 1 ELSE 'Z' END & '!'"), [["Y1!"]]);
+    // halves go to the even digit, as Access rounds
+    let rounded = query(&wb, "SELECT Round(2.5), Round(3.5), Round(37/8,2), Round(2.675,2), Round(-4.625,2), Round(Sum(Amount),0), Round(NULL,1) FROM Orders");
+    assert_eq!(rounded, [["2", "4", "4.62", "2.68", "-4.62", "485000", ""]]);
     let r = run_query(&wb, "SELECT 'sum=' & :x + 2", &[("x".into(), Value::int(3))]).unwrap();
     assert_eq!(grid(&r), [["sum=5"]]);
 }
@@ -85,6 +88,42 @@ fn access_syntax_and_saved_queries() {
     assert_eq!(grid(&run_query(&wb, sql, &[("least".into(), Value::int(150000))]).unwrap()), [["101"], ["102"]]);
     assert!(run_query(&wb, sql, &[]).unwrap_err().contains("parameter"));
     assert_eq!(query_parameters(&wb, "SELECT :a + :b").unwrap(), ["a", "b"]);
+
+    // a query over one with parameters, a crosstab and a lookup among them, asks for the same ones
+    let mut save = |name: &str, sql: &str| save_query(&mut wb, SavedQuery { name: name.into(), sql: sql.into(), description: String::new() }).unwrap();
+    save("Above", sql);
+    save("AboveCount", "SELECT Count(*) AS n, DMax('OrderID', 'Above') AS top FROM Above");
+    save("AboveCross", "PARAMETERS [Least] Currency; TRANSFORM Sum(Amount) SELECT 'all' AS k FROM Orders WHERE Amount >= [Least] GROUP BY 'all' PIVOT OrderID");
+    save("OverCross", "PARAMETERS k2 Text; SELECT k & k2 FROM AboveCross");
+    assert_eq!(query_parameters(&wb, "AboveCount").unwrap(), ["Least"]);
+    assert_eq!(query_parameters(&wb, "OverCross").unwrap(), ["k2", "Least"]);
+    let least = |n: i64| ("Least".to_string(), Value::int(n));
+    assert_eq!(grid(&run_query(&wb, "AboveCount", &[least(150_000)]).unwrap()), [["2", "102"]]);
+    assert_eq!(grid(&run_query(&wb, "AboveCount", &[least(200_000)]).unwrap()), [["1", "102"]]);
+    assert!(run_query(&wb, "AboveCount", &[]).unwrap_err().contains("the parameter 'Least'"));
+    assert_eq!(grid(&run_query(&wb, "OverCross", &[least(1), ("k2".into(), Value::text("!"))]).unwrap()), [["all!"]]);
+}
+
+/// The indexes made for a query inside another change nothing but the time.
+#[test]
+fn correlated_queries_over_many_records() {
+    let mut wb = Workbook::empty();
+    wb.add_sheet("readings").unwrap();
+    let sheet = wb.sheet_mut("readings").unwrap();
+    for (c, name) in ["tag", "at", "value"].into_iter().enumerate() {
+        sheet.put_value(CellCoord::new(0, c as u32), name.into(), Value::text(name));
+    }
+    for r in 1..=6000u64 {
+        // tags in both cases are the same to Access
+        let tag = format!("{}{}", if r % 2 == 0 { "T" } else { "t" }, r % 300);
+        for (c, v) in [Value::text(tag), Value::int(r as i64), Value::num((r * 7 % 1000) as f64 / 10.0)].into_iter().enumerate() {
+            sheet.put_value(CellCoord::new(r, c as u32), v.display(), v);
+        }
+    }
+    let started = std::time::Instant::now();
+    let last = "SELECT Count(*), Sum(at) FROM readings AS a WHERE a.at = (SELECT Max(b.at) FROM readings AS b WHERE b.tag = a.tag)";
+    assert_eq!(query(&wb, last), [["300".to_string(), (5701..=6000).sum::<i64>().to_string()]]);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
 
 #[test]

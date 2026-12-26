@@ -298,6 +298,19 @@ impl Decimal128 {
         self.div_exact(rhs).is_some()
     }
 
+    /// `round_dp` with halves going to the even digit.
+    pub fn round_even(&self, digits: i32) -> Option<Decimal128> {
+        let up = self.round_dp(digits)?;
+        let shift = FRACTION_DIGITS as i32 - digits;
+        if !(1..=38).contains(&shift) {
+            return Some(up);
+        }
+        let unit = 10u128.pow(shift as u32);
+        let odd = up.mag / unit % 2 == 1;
+        let half = self.mag % unit * 2 == unit;
+        Some(if odd && half { Decimal128::from_raw(up.mag - unit, up.neg) } else { up })
+    }
+
     /// Rounds half away from zero to `digits` fraction digits (negative digits round to tens...).
     pub fn round_dp(&self, digits: i32) -> Option<Decimal128> {
         if digits >= FRACTION_DIGITS as i32 {

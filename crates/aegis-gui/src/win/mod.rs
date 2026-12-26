@@ -1630,6 +1630,7 @@ impl App {
             }
             ID_NEW_SHEET => v.add_sheet().map(|_| ()),
             ID_RECALC => {
+                v.wb.restart_iterations();
                 let n = v.wb.recalc();
                 self.say(format!("수식 {n}개를 다시 계산했습니다"), false);
                 self.refresh(false);
@@ -1873,7 +1874,7 @@ impl App {
         }
     }
 
-    /// Today's date or the time now, as text that stays as it is.
+    /// Today's date or the time now, as a value that stays as it is: no formula.
     fn insert_now(&mut self, date: bool) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let text = if date { format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) };
@@ -2585,6 +2586,14 @@ fn run_command(hwnd: HWND, id: usize) {
             let init = if fill { style.fill_color.unwrap_or(0xFFFF00) } else { style.font_color.unwrap_or(0) };
             if let Some(c) = sys::choose_color(hwnd, init) {
                 with(|a| pop::apply_color(a, fill, Some(c)));
+            }
+        }
+        ID_ITERATE => {
+            let it = with(|a| a.view.wb.iteration()).unwrap_or_default();
+            let shown = format!("{}, {}", it.count, it.delta);
+            let label = format!("최대 횟수, 변화 한도 (예: 100, 0.001. 비우면 끕니다. 지금은 {})", if it.on { "켜짐" } else { "꺼짐" });
+            if let Some(s) = ask(hwnd, "반복 계산 (순환 참조)", &label, &shown) {
+                act(|a| a.view.set_iteration(&s));
             }
         }
         ID_NUMFMT_CUSTOM => {

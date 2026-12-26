@@ -10,8 +10,10 @@ use aegis_core::autofill::{cycle_index, fill_value, FillMode, Seed};
 use aegis_core::autofilter::Condition;
 use aegis_core::changes::ChangeSet;
 use aegis_core::contract::{Contract, ContractReport};
-use aegis_core::formula::rewrite::translate;
+use aegis_core::formula::ops;
+use aegis_core::formula::rewrite::{translate, transpose};
 use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
+use aegis_core::iterate::Iteration;
 use aegis_core::lineage::FormulaGraph;
 use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
@@ -1166,6 +1168,21 @@ impl View {
         Ok(())
     }
 
+    /// Turns the calculation of circular references on with `count, change`, or off with nothing.
+    pub fn set_iteration(&mut self, text: &str) -> Result<String, String> {
+        let old = self.wb.iteration();
+        let it = Iteration::parse(text, old)?;
+        self.wb.set_iteration(it);
+        self.wb.restart_iterations();
+        self.wb.recalc();
+        self.touch();
+        Ok(if it.on {
+            format!("순환 참조를 최대 {}번, 변화가 {} 미만일 때까지 계산합니다", it.count, it.delta)
+        } else {
+            "반복 계산을 껐습니다. 순환 참조는 #CYCLE!로 보입니다".into()
+        })
+    }
+
     /// A structural edit (rows, columns, sheets) as one undoable step.
     pub fn change_layout(&mut self, label: &str, f: impl FnOnce(&mut Workbook) -> Result<(), String>) -> Result<(), String> {
         let before = self.wb.capture_layout();
@@ -1231,7 +1248,30 @@ impl View {
 
     pub fn set_input(&mut self, at: CellCoord, text: &str) -> Result<usize, String> {
         let text = if text.trim_start().starts_with('=') { text.trim() } else { text };
-        self.apply(vec![(at, text.to_string())], &format!("Edit {}", at.to_a1()))
+        self.apply_typed(vec![(at, text.to_string())], &format!("Edit {}", at.to_a1()))
+    }
+
+    /// `apply` for text as people type it: `1,000` is a number, and is shown that way.
+    fn apply_typed(&mut self, mut edits: Vec<(CellCoord, String)>, label: &str) -> Result<usize, String> {
+        let mut formats = Vec::new();
+        for (at, text) in &mut edits {
+            let (typed, format) = self.sheet().as_entered(*at, text);
+            formats.extend(format.map(|f| (*at, f)));
+            *text = typed.into_owned();
+        }
+        if formats.is_empty() {
+            return self.apply(edits, label);
+        }
+        self.apply_full(
+            edits,
+            label,
+            Some(&move |look: &mut Look| {
+                for (at, f) in &formats {
+                    look.styles.set(*at, CellStyle { num_format: f.clone(), ..look.style(*at).cloned().unwrap_or_default() });
+                }
+                Ok(())
+            }),
+        )
     }
 
     pub fn clear_selection(&mut self) -> Result<usize, String> {
@@ -1709,7 +1749,9 @@ impl View {
             }
         }
         let label = format!("Paste into {}", CellCoord::new(sel.r0, sel.c0).to_a1());
-        let changed = if styles.is_empty() {
+        let changed = if own.is_none() {
+            self.apply_typed(edits, &label)?
+        } else if styles.is_empty() {
             self.apply(edits, &label)?
         } else {
             self.apply_full(
@@ -1756,7 +1798,7 @@ impl View {
         let mut edits = Vec::new();
         let mut styles = Vec::new();
         for x in x0..=x1 {
-            let seeds: Vec<Seed> = (s0..=s1).map(|p| Seed { origin: coord(p, x), raw: self.input(coord(p, x)) }).collect();
+            let seeds: Vec<Seed> = (s0..=s1).map(|p| Seed { origin: coord(p, x), raw: self.input(coord(p, x)), clock: self.is_clock(coord(p, x)) }).collect();
             for p in d0..=d1 {
                 if (s0..=s1).contains(&p) {
                     continue;
@@ -1788,6 +1830,13 @@ impl View {
         )?;
         self.select(CellCoord::new(dst.r0, dst.c0), CellCoord::new(dst.r1, dst.c1));
         Ok(n)
+    }
+
+    /// True for a number shown as a time of day.
+    fn is_clock(&self, at: CellCoord) -> bool {
+        let f = self.look().style(at).map_or("", |s| s.num_format.as_str());
+        let f = f.to_ascii_lowercase();
+        (f.contains("h:") || f.contains("h]:") || f.contains("m:s")) && !f.contains(['y', 'd'])
     }
 
     /// Ctrl+D / Ctrl+R: copies the first row (column) of the selection over the rest.
@@ -1945,13 +1994,16 @@ impl View {
         rows.sort_by(|a, b| {
             let (va, vb) = (s.value(CellCoord::new(*a, key)), s.value(CellCoord::new(*b, key)));
             let (ra, rb) = (rank(&va), rank(&vb));
-            if ra == 4 || rb == 4 || ra != rb {
+            // blank cells come last either way
+            if ra == 4 || rb == 4 {
                 return ra.cmp(&rb);
             }
-            let o = match (&va, &vb) {
-                (Value::Text(x), Value::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
-                _ => va.as_f64().unwrap_or(0.0).total_cmp(&vb.as_f64().unwrap_or(0.0)),
-            };
+            // errors keep their order, amounts of units that do not mix go by their numbers
+            let o = ra.cmp(&rb).then_with(|| match ops::compare(&va, &vb) {
+                Ok(o) => o,
+                Err(_) if ra == 3 => std::cmp::Ordering::Equal,
+                Err(_) => va.as_f64().unwrap_or(0.0).total_cmp(&vb.as_f64().unwrap_or(0.0)),
+            });
             if ascending {
                 o
             } else {
@@ -1969,6 +2021,12 @@ impl View {
                 styles.push((dst, self.look().style(src).cloned()));
             }
         }
+        // notes and links go along with their cells
+        let to_row: HashMap<u64, u64> = rows.iter().enumerate().map(|(i, from)| (*from, r0 + i as u64)).collect();
+        let moved = move |at: &CellCoord| match to_row.get(&at.row) {
+            Some(r) if (region.c0..=region.c1).contains(&at.col) => CellCoord::new(*r, at.col),
+            _ => *at,
+        };
         let label = format!("Sort by column {}", aegis_core::value::col_name(key));
         self.apply_full(
             edits,
@@ -1987,6 +2045,8 @@ impl View {
                         None => look.styles.remove(*at),
                     }
                 }
+                look.notes = std::mem::take(&mut look.notes).into_iter().map(|(at, v)| (moved(&at), v)).collect();
+                look.links = std::mem::take(&mut look.links).into_iter().map(|(at, v)| (moved(&at), v)).collect();
                 Ok(())
             }),
         )
@@ -2001,7 +2061,29 @@ impl View {
             return false;
         }
         let filter = s.look.filter.as_ref();
-        filter.is_some_and(|f| !f.names_as_titles && f.header_row == r.r0 && f.c0 <= r.c1 && r.c0 <= f.c1) || s.looks_like_titles(r.r0, r.c0, r.c1)
+        filter.is_some_and(|f| !f.names_as_titles && f.header_row == r.r0 && f.c0 <= r.c1 && r.c0 <= f.c1)
+            || s.looks_like_titles(r.r0, r.c0, r.c1)
+            || self.stands_out(r)
+    }
+
+    /// True for a first row of texts over a column that mostly holds something else, or in bold or
+    /// filled cells over plain ones: the titles of a table whose first line happens to be all text.
+    fn stands_out(&self, r: &Rect) -> bool {
+        const LOOK_AT: u64 = 50;
+        let kind = |row: u64, c: u32| match self.sheet().value(CellCoord::new(row, c)) {
+            Value::Empty => 0,
+            Value::Text(_) => 1,
+            _ => 2,
+        };
+        if r.r1 <= r.r0 || (r.c0..=r.c1).any(|c| kind(r.r0, c) != 1) {
+            return false;
+        }
+        let marked = |row: u64| (r.c0..=r.c1).all(|c| self.look().style(CellCoord::new(row, c)).is_some_and(|s| s.bold || s.fill_color.is_some()));
+        (marked(r.r0) && !marked(r.r0 + 1))
+            || (r.c0..=r.c1).any(|c| {
+                let below: Vec<i32> = (r.r0 + 1..=r.r1.min(r.r0 + LOOK_AT)).map(|row| kind(row, c)).filter(|k| *k > 0).collect();
+                below.iter().filter(|k| **k == 2).count() * 2 > below.len()
+            })
     }
 
     /// Recomputes the rows the AutoFilter hides.
@@ -2234,7 +2316,7 @@ impl View {
                     PasteMode::Formulas => edits.push((at, moved())),
                     PasteMode::Formats => styles.push((at, c.styles[dr][dc].clone())),
                     PasteMode::Transpose => {
-                        edits.push((at, moved()));
+                        edits.push((at, if input.starts_with('=') { transpose(input, src, at) } else { input.clone() }));
                         styles.push((at, c.styles[dr][dc].clone()));
                     }
                 }
@@ -2902,6 +2984,82 @@ mod tests {
 
     fn at(a: &str) -> CellCoord {
         CellCoord::from_a1(a).unwrap()
+    }
+
+    /// The order of Excel: dates among the numbers, everything but blanks turned round when descending.
+    #[test]
+    fn sorting_mixed_columns() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let mut v = View::new(wb);
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let rows = ["값", "2026-05-01", "가", "TRUE", "=1/0", "", "3", "2026-01-31", "b", "FALSE", "-", "50000"];
+        for (r, t) in rows.iter().enumerate() {
+            v.set_input(CellCoord::new(r as u64, 0), t).unwrap();
+            v.set_input(CellCoord::new(r as u64, 1), if r == 0 { "번호" } else { "1" }).unwrap();
+        }
+        v.set_note(at("A8"), "월말").unwrap();
+        v.set_cursor(at("A2"), false);
+        let shown = |v: &View| (1..12).map(|r| v.shown(CellCoord::new(r, 0)).0).collect::<Vec<_>>().join(" ");
+        v.sort(true).unwrap();
+        assert_eq!(shown(&v), "3 2026-01-31 2026-05-01 50000 - b 가 FALSE TRUE #DIV/0! ");
+        assert_eq!(v.look().notes.keys().copied().collect::<Vec<_>>(), [at("A3")], "the note goes along");
+        v.sort(false).unwrap();
+        assert_eq!(shown(&v), "#DIV/0! TRUE FALSE 가 b - 50000 2026-05-01 2026-01-31 3 ");
+        v.undo().unwrap();
+        v.undo().unwrap();
+        assert_eq!((shown(&v), v.look().notes.contains_key(&at("A8"))), (rows[1..].join(" ").replace("=1/0", "#DIV/0!"), true));
+    }
+
+    /// The first line of data has no amount yet, or the table is all text under bold titles.
+    #[test]
+    fn titles_over_a_line_of_texts_stay_on_top() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let mut v = View::new(wb);
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let column = |v: &View| (1..5).map(|r| v.shown(CellCoord::new(r, 1)).0).collect::<Vec<_>>().join(" ");
+        v.set_cursor(at("B2"), false);
+        v.paste("이름\t점수\n하나\t\n둘\t90\n가\t80\n").unwrap();
+        v.set_cursor(at("B3"), false);
+        v.sort(true).unwrap();
+        assert_eq!(column(&v), "이름 가 둘 하나");
+        v.set_cursor(at("B2"), false);
+        v.paste("이름\t부서\n하나\t총무\n둘\t영업\n가\t개발\n").unwrap();
+        v.select(at("B2"), at("C2"));
+        v.toggle("굵게", |s| s.bold, |s, b| s.bold = b).unwrap();
+        v.set_cursor(at("B3"), false);
+        v.sort(false).unwrap();
+        assert_eq!(column(&v), "이름 하나 둘 가");
+    }
+
+    #[test]
+    fn typed_and_pasted_amounts_are_numbers() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let mut v = View::new(wb);
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        v.set_input(at("A1"), "1,000").unwrap();
+        assert_eq!((v.input(at("A1")), v.shown(at("A1")).0), ("1000".into(), "1,000".into()));
+        v.undo().unwrap();
+        assert_eq!((v.input(at("A1")), v.style(at("A1")).num_format), (String::new(), String::new()));
+        // what Excel puts on the clipboard
+        v.set_cursor(at("A1"), false);
+        v.paste("₩2,500\t2026-1-5\t12:30\n(300)\t007\t5원\n").unwrap();
+        v.set_input(at("A3"), "=SUM(A1:A2)").unwrap();
+        let shown = |a: &str| v.shown(at(a)).0;
+        assert_eq!((shown("A1"), shown("B1"), shown("C1"), shown("A3")), ("₩2,500".into(), "2026-01-05".into(), "12:30".into(), "2200".into()));
+        assert_eq!((shown("B2"), shown("C2")), ("007".into(), "5원".into()));
+        // a time goes on by the hour, a transposed formula follows its cells
+        let c = Rect::of(at("C1"), at("C1"));
+        v.fill(c, Rect::of(at("C1"), at("E1"))).unwrap();
+        assert_eq!((v.shown(at("D1")).0, v.shown(at("E1")).0), ("13:30".into(), "14:30".into()));
+        v.set_input(at("B5"), "=A5+$A$1").unwrap();
+        v.select(at("B5"), at("B5"));
+        v.copy().unwrap();
+        v.set_cursor(at("D8"), false);
+        v.paste_special(PasteMode::Transpose).unwrap();
+        assert_eq!(v.input(at("D8")), "=D7+$A$1");
     }
 
     #[test]

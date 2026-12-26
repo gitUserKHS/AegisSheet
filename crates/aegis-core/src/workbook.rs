@@ -6,14 +6,19 @@
 //! evaluates each formula once. Cells left in a cycle show `#CYCLE!`. Spill ranges are only
 //! known after evaluation, so the pass repeats until the spill layout is stable.
 
-use crate::formula::eval::{Evaluator, Host};
+use crate::date::IsoDate;
+use crate::formula::eval::{Evaluator, Host, R};
+use crate::formula::functions::read_typed;
+use crate::formula::numfmt::is_date_format;
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, StructRef, INTERSECT, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
+use crate::iterate::Group;
 use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::present::{self, Chart, ChartData, Look};
 use crate::unit::Unit;
-use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
+use crate::value::{col_name, parse_typed, plain_number, Array, CellCoord, ErrorCode, StrongType, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -387,6 +392,45 @@ impl Sheet {
         Value::Empty
     }
 
+    /// Text written into a cell by a person, an agent or a query: a plain number in a cell that shows a date
+    /// is the serial number of a date, as in Excel. A small number over a date without a format is
+    /// left alone: nothing on the sheet says that it would become a day in 1900.
+    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> Cow<'t, str> {
+        let any = self.column(at.col).is_none_or(|c| matches!(c.ty, StrongType::Any | StrongType::IsoDate) && !c.encrypted);
+        let Some(serial) = plain_number(text).filter(|n| any && *n >= 0.0) else { return Cow::Borrowed(text) };
+        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
+        let dated = is_date_format(format) || (format.is_empty() && serial >= 10_000.0 && matches!(self.value(at), Value::Date(_)));
+        match IsoDate::from_excel_serial(serial).filter(|_| dated) {
+            Some(d) => Cow::Owned(d.to_string()),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    /// `as_typed` for what a person types or pastes from another program. Text that Excel reads as a
+    /// number (`1,000`, `12:30`, `2026-1-5`) is that number; the second part is the number format it
+    /// brings along when the cell has none. Queries and saved drafts keep such text as it is.
+    pub fn as_entered<'t>(&self, at: CellCoord, text: &'t str) -> (Cow<'t, str>, Option<String>) {
+        let any = self.column(at.col).is_none_or(|c| c.ty == StrongType::Any && !c.encrypted);
+        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
+        if any && format != "@" {
+            if let Some((number, own)) = read_typed(text) {
+                return (Cow::Owned(number), Some(own).filter(|f| !f.is_empty() && matches!(format, "" | "General")));
+            }
+        }
+        (self.as_typed(at, text), None)
+    }
+
+    /// Every value of an area, those a formula spills there included; blank cells are left out.
+    pub fn for_values_in(&self, r0: u64, c0: u32, r1: u64, c1: u32, f: &mut dyn FnMut(CellCoord, &Value)) {
+        let inside = |at: &CellCoord| (r0..=r1).contains(&at.row) && (c0..=c1).contains(&at.col);
+        for (at, c) in self.cells.range(CellCoord::new(r0, 0)..=CellCoord::new(r1, u32::MAX)).filter(|(at, _)| inside(at)) {
+            f(*at, c.spill.as_ref().map_or(&c.value, |a| a.at(0, 0)));
+        }
+        let mut spilled: Vec<CellCoord> = self.ghosts.keys().filter(|at| inside(at)).copied().collect();
+        spilled.sort_unstable();
+        spilled.into_iter().for_each(|at| f(at, &self.value(at)));
+    }
+
     /// True when a row has only text and the row below it does not, or when it names years over
     /// amounts (`구분 | 2024 | 2025`).
     pub fn looks_like_titles(&self, row: u64, c0: u32, c1: u32) -> bool {
@@ -468,6 +512,10 @@ pub struct Workbook {
     /// Areas formulas read through computed references (OFFSET, INDIRECT ...) in the last
     /// recalculation, as (sheet index, r0, c0, r1, c1)
     pub(crate) dynamic_refs: HashMap<(usize, CellCoord), Vec<Area>>,
+    /// What the circles of the last recalculation read (`iterate`), by their first cell
+    pub(crate) settled: HashMap<(usize, CellCoord), u64>,
+    /// How many data tables this copy is calculated for, one inside the other
+    pub(crate) nested: u8,
     /// Exchange rates `CONVERT_FX` uses
     pub fx: crate::fx::FxTable,
     /// Extensible function provider registry (core + optional packages)
@@ -484,14 +532,14 @@ pub struct Workbook {
 pub(crate) type Area = (usize, u64, u32, u64, u32);
 
 /// Formula node identity in the dependency graph.
-type Node = (usize, CellCoord);
+pub(crate) type Node = (usize, CellCoord);
 
 /// An area with more formulas than this is one node of the dependency graph for everyone who reads
 /// it: 10,000 lookups in a table of 10,000 formulas would be 100 million edges otherwise.
 const SHARED_AREA: usize = 16;
 
 /// Where the formulas are and how far their results spill.
-struct FormulaMap {
+pub(crate) struct FormulaMap {
     /// per sheet: column -> sorted rows of formula cells
     by_col: Vec<BTreeMap<u32, Vec<u64>>>,
     /// per sheet: anchor, rows, columns
@@ -499,7 +547,7 @@ struct FormulaMap {
 }
 
 impl FormulaMap {
-    fn new(sheets: &[Sheet], nodes: &[Node]) -> FormulaMap {
+    pub(crate) fn new(sheets: &[Sheet], nodes: &[Node]) -> FormulaMap {
         let mut by_col: Vec<BTreeMap<u32, Vec<u64>>> = vec![BTreeMap::new(); sheets.len()];
         for &(si, at) in nodes {
             by_col[si].entry(at.col).or_default().push(at.row);
@@ -511,7 +559,7 @@ impl FormulaMap {
     }
 
     /// The formulas whose results an area shows; one can come twice.
-    fn read_by(&self, (rs, r0, c0, r1, c1): Area, f: &mut dyn FnMut(Node)) {
+    pub(crate) fn read_by(&self, (rs, r0, c0, r1, c1): Area, f: &mut dyn FnMut(Node)) {
         for (col, rows) in self.by_col[rs].range(c0..=c1) {
             let from = rows.partition_point(|r| *r < r0);
             rows[from..].iter().take_while(|r| **r <= r1).for_each(|row| f((rs, CellCoord::new(*row, *col))));
@@ -1030,10 +1078,21 @@ impl Workbook {
         self.dynamic_refs.clear();
         let mut layout = self.spill_layout();
         let mut filtered: Vec<Vec<CellCoord>> = self.sheets.iter().map(Sheet::formulas_filtered).collect();
+        let iteration = self.iteration();
         for _ in 0..MAX_PASSES {
             // formulas whose computed references are new, with their place in this pass
             let mut moved: Vec<(usize, Node)> = Vec::new();
-            let (order, cyclic) = self.order(&nodes);
+            let (mut order, mut groups) = self.plan(&nodes);
+            if iteration.on {
+                self.note_saved_circles(&groups);
+            }
+            // results over several cells of circles that may stay as they are
+            let mut held: HashMap<Node, Arc<Array>> = groups
+                .iter()
+                .filter(|g| g.circular && iteration.on)
+                .flat_map(|g| &g.nodes)
+                .filter_map(|&(si, at)| Some(((si, at), self.sheets[si].cells.get(&at)?.spill.clone()?)))
+                .collect();
             // clear previous results, keeping cached spills for cells awaiting an uninstalled package
             for s in &mut self.sheets {
                 s.ghosts.clear();
@@ -1043,54 +1102,33 @@ impl Workbook {
                     }
                 }
             }
-            for &(si, at) in &cyclic {
-                if let Some(c) = self.sheets[si].cells.get_mut(&at) {
-                    if !c.cached_preserved {
+            if !iteration.on {
+                for (si, at) in groups.drain(..).flat_map(|g| g.nodes) {
+                    let Some(c) = self.sheets[si].cells.get(&at) else { continue };
+                    let missing = c.formula.as_ref().map_or_else(Vec::new, |f| self.unknown_functions_in(f));
+                    let Some(c) = self.sheets[si].cells.get_mut(&at) else { continue };
+                    // what an unknown function has saved is all there is of it
+                    if missing.is_empty() || !c.cached_preserved {
                         c.value = Value::err(ErrorCode::Cycle);
+                        (c.spill, c.cached_preserved) = (None, false);
                     }
-                }
-            }
-            for (place, &(si, at)) in order.iter().enumerate() {
-                let Some(expr) = self.sheets[si].cells.get(&at).and_then(|c| c.formula.clone()) else { continue };
-                let missing = self.unknown_functions_in(&expr);
-                let preserved = self.sheets[si].cells.get(&at).is_some_and(|c| c.cached_preserved);
-                if !missing.is_empty() && preserved {
-                    // Keep the cached value & spilled array from file instead of clobbering with #NAME?
-                    let cached_val = self.sheets[si].cells.get(&at).map(|c| c.value.clone()).unwrap_or(Value::Empty);
-                    let cached_spill = self.sheets[si].cells.get(&at).and_then(|c| c.spill.clone());
-                    if let Some(c) = self.sheets[si].cells.get_mut(&at) {
-                        c.missing_functions = missing;
-                        c.cached_preserved = true;
-                        c.spill = None;
-                    }
-                    match cached_spill {
-                        Some(arr) => self.store(si, at, Value::Array(arr)),
-                        None => self.store(si, at, cached_val),
-                    }
-                    continue;
-                }
-                if let Some(c) = self.sheets[si].cells.get_mut(&at) {
-                    c.cached_preserved = false;
                     c.missing_functions = missing;
-                    c.spill = None;
                 }
-                let name = self.sheets[si].name.clone();
-                let started = std::time::Instant::now();
-                let (v, dynamic) = {
-                    let mut ev = Evaluator::new(&*self, &name, Some(at));
-                    let v = ev.eval(&expr);
-                    let v = if self.keeps_blanks(&expr) { v } else { blank_as_zero(v) };
-                    let areas: Vec<Area> = ev.take_dynamic().iter().filter_map(|r| Some((self.sheet_index(&r.sheet)?, r.r0, r.c0, r.r1, r.c1))).collect();
-                    (v, areas)
-                };
-                if self.dynamic_refs.get(&(si, at)).map_or(&[][..], |d| d) != dynamic {
-                    moved.push((place, (si, at)));
-                    self.dynamic_refs.insert((si, at), dynamic);
-                }
-                self.eval_us.insert((si, at), started.elapsed().as_secs_f64() * 1e6);
-                evaluations += 1;
-                self.store(si, at, v);
             }
+            for (place, &node) in order.iter().enumerate() {
+                evaluations += usize::from(self.calculate_in(node, place, &mut moved));
+            }
+            let mut place = order.len();
+            for g in &groups {
+                if g.circular {
+                    self.iterate(g, iteration, &mut |wb, node| evaluations += usize::from(wb.calculate_in(node, place, &mut moved)));
+                    self.show_spills(&g.nodes, &mut held);
+                } else {
+                    evaluations += usize::from(self.calculate_in(g.nodes[0], place, &mut moved));
+                }
+                place += g.nodes.len();
+            }
+            order.extend(groups.iter().flat_map(|g| &g.nodes));
             let next = self.spill_layout();
             let hides: Vec<Vec<CellCoord>> = self.sheets.iter().map(Sheet::formulas_filtered).collect();
             if next == layout && hides == filtered && !self.read_too_early(&nodes, &order, &moved) {
@@ -1105,6 +1143,67 @@ impl Workbook {
         }
         self.dirty = false;
         evaluations
+    }
+
+    /// Calculates one formula; false when it keeps the saved result of a function this computer
+    /// does not have. A formula whose computed references are new goes to `moved`.
+    fn calculate_in(&mut self, node: Node, place: usize, moved: &mut Vec<(usize, Node)>) -> bool {
+        let (si, at) = node;
+        let Some((expr, preserved)) = self.sheets[si].cells.get(&at).and_then(|c| Some((c.formula.clone()?, c.cached_preserved))) else { return false };
+        let missing = self.unknown_functions_in(&expr);
+        if !missing.is_empty() && preserved {
+            // Keep the cached value & spilled array from file instead of clobbering with #NAME?
+            let Some(c) = self.sheets[si].cells.get_mut(&at) else { return false };
+            c.missing_functions = missing;
+            let saved = c.spill.take().map_or_else(|| c.value.clone(), Value::Array);
+            self.store(si, at, saved);
+            return false;
+        }
+        if let Some(c) = self.sheets[si].cells.get_mut(&at) {
+            c.cached_preserved = false;
+            c.missing_functions = missing;
+            c.spill = None;
+        }
+        let name = self.sheets[si].name.clone();
+        let started = std::time::Instant::now();
+        let (v, dynamic) = {
+            let mut ev = Evaluator::new(&*self, &name, Some(at));
+            let v = ev.eval(&expr);
+            let v = if self.keeps_blanks(&expr) { v } else { blank_as_zero(v) };
+            let areas: Vec<Area> = ev.take_dynamic().iter().filter_map(|r| Some((self.sheet_index(&r.sheet)?, r.r0, r.c0, r.r1, r.c1))).collect();
+            (v, areas)
+        };
+        if self.dynamic_refs.get(&node).map_or(&[][..], |d| d) != dynamic {
+            moved.push((place, node));
+            self.dynamic_refs.insert(node, dynamic);
+        }
+        self.eval_us.insert(node, started.elapsed().as_secs_f64() * 1e6);
+        self.clear_ghosts(si, at);
+        self.store(si, at, v);
+        true
+    }
+
+    /// Calculates one formula of a copy (`data_table`).
+    pub(crate) fn calculate(&mut self, node: Node) {
+        self.calculate_in(node, 0, &mut Vec::new());
+    }
+
+    /// Takes back the cells an earlier result of the same formula covered.
+    fn clear_ghosts(&mut self, si: usize, at: CellCoord) {
+        let s = &mut self.sheets[si];
+        if s.ghosts.get(&CellCoord::new(at.row, at.col + 1)) == Some(&at) || s.ghosts.get(&CellCoord::new(at.row + 1, at.col)) == Some(&at) {
+            s.ghosts.retain(|_, anchor| *anchor != at);
+        }
+    }
+
+    /// Shows the results over several cells again that a circle did not calculate anew.
+    fn show_spills(&mut self, nodes: &[Node], held: &mut HashMap<Node, Arc<Array>>) {
+        for &(si, at) in nodes {
+            let bare = self.sheets[si].cells.get(&at).is_some_and(|c| c.spill.is_none() && c.formula.is_some());
+            if let Some(a) = held.remove(&(si, at)).filter(|a| bare && self.sheets[si].value(at) == a.at(0, 0).clone()) {
+                self.store(si, at, Value::Array(a));
+            }
+        }
     }
 
     /// True when a computed reference of `moved` read a formula that was not calculated before it.
@@ -1197,6 +1296,12 @@ impl Workbook {
 
     /// Topological order of formula cells, plus the cells that are part of (or wait on) a cycle.
     pub(crate) fn order(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
+        let (order, groups) = self.plan(nodes);
+        (order, groups.into_iter().flat_map(|g| g.nodes).collect())
+    }
+
+    /// The same, with those cells in the groups that are calculated together.
+    fn plan(&self, nodes: &[Node]) -> (Vec<Node>, Vec<Group>) {
         let index: HashMap<Node, usize> = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
         // spills are those of the previous pass
         let map = FormulaMap::new(&self.sheets, nodes);
@@ -1253,8 +1358,8 @@ impl Workbook {
                 }
             }
         }
-        let cyclic = (0..nodes.len()).filter(|&i| indeg[i] > 0).map(|i| nodes[i]).collect();
-        (order, cyclic)
+        let groups = if order.len() == nodes.len() { Vec::new() } else { crate::iterate::groups(nodes, &succ, &|i| indeg[i] > 0) };
+        (order, groups)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1649,6 +1754,10 @@ impl Host for Workbook {
         self.sheet(sheet).is_some_and(|s| s.columns.iter().take(c1 as usize + 1).skip(c0 as usize).any(|c| c.encrypted))
     }
 
+    fn data_table(&self, t: &crate::data_table::DataTable) -> R {
+        self.run_data_table(t)
+    }
+
     fn registry(&self) -> Option<&FunctionRegistry> {
         Some(&self.registry)
     }
@@ -1876,5 +1985,82 @@ mod tests {
         assert_eq!(v(&wb, "C10"), "서울-부산");
         let pmt: f64 = v(&wb, "C11").parse().unwrap();
         assert!((pmt + 1610.46).abs() < 0.01, "{pmt}");
+    }
+
+    #[test]
+    fn numbers_typed_over_dates() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        wb.set_a1("S", "A1", "2026-03-01").unwrap();
+        let sheet = wb.sheet_mut("S").unwrap();
+        sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "m/d".into(), ..Default::default() });
+        let sheet = wb.sheet("S").unwrap();
+        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).to_string();
+        assert_eq!(typed(0, "46112"), "2026-03-31");
+        assert_eq!(typed(0, "5"), "5", "nothing says that it is a date");
+        assert_eq!(typed(1, "5"), "1900-01-05");
+        assert_eq!(typed(1, "46112.5"), "2026-03-31 12:00");
+        assert_eq!((typed(2, "46112"), typed(1, "'46112"), typed(1, "=1+1")), ("46112".into(), "'46112".into(), "=1+1".into()));
+        assert_eq!(wb.validate_patch("S", CellCoord::new(0, 0), "46112").unwrap().raw_input, "2026-03-31");
+    }
+
+    /// Answers of Excel 2016 (Korean), without the readings it only guesses at.
+    #[test]
+    fn numbers_typed_the_way_people_write_them() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let sheet = wb.sheet_mut("S").unwrap();
+        sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "@".into(), ..Default::default() });
+        let sheet = wb.sheet("S").unwrap();
+        for (text, input, format) in [
+            ("1,000", "1000", "#,##0"),
+            ("-1,234.5", "-1234.5", "#,##0.00"),
+            ("₩1,000", "1000", "₩#,##0"),
+            ("-₩1,000", "-1000", "₩#,##0"),
+            ("$5", "5", "$#,##0"),
+            ("(100)", "-100", ""),
+            ("1e3", "1000", "0.00E+00"),
+            ("1E-12", "0.000000000001", "0.00E+00"),
+            ("1 1/2", "1.5", "# ?/?"),
+            ("0 1/16", "0.0625", "# ??/??"),
+            ("12:00", "0.5", "h:mm"),
+            ("1:30 PM", "0.5625", "h:mm AM/PM"),
+            ("36:00", "1.5", "[h]:mm:ss"),
+            ("2026-1-5", "2026-01-05", ""),
+            ("2026/1/5", "2026-01-05", ""),
+            ("2026년 3월 5일", "2026-03-05", "yyyy\"년\" m\"월\" d\"일\""),
+            ("2026-1-5 12:00", "2026-01-05 12:00", ""),
+            ("１２", "12", ""),
+        ] {
+            let (value, own) = sheet.as_entered(CellCoord::new(0, 0), text);
+            assert_eq!((&*value, own.as_deref().unwrap_or("")), (input, format), "{text}");
+            assert_eq!(sheet.as_entered(CellCoord::new(0, 1), text).0, text, "a cell formatted as text");
+        }
+        for text in [
+            "007",
+            "00,123",
+            "1-5",
+            "1/3",
+            "13/1",
+            "1:2",
+            "60:75",
+            "1,00",
+            "12,34,567",
+            "5원",
+            "2026.1.5",
+            "2026-13-1",
+            "2026-02-30",
+            "2026-03",
+            "'1,000",
+            "@1,000",
+            "5-",
+            "3월 5일",
+            "010-1234-5678",
+            "A1,000",
+            "No. 1,000",
+            "1,000 x",
+        ] {
+            assert_eq!(sheet.as_entered(CellCoord::new(0, 0), text), (text.into(), None), "{text}");
+        }
     }
 }

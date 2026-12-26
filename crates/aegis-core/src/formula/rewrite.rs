@@ -3,7 +3,7 @@
 //! copied or filled. Only reference tokens change; the rest of the text stays as written.
 
 use super::parser::{lex, RefExpr, RefPart, StructRef, Tok};
-use crate::value::col_name;
+use crate::value::{col_name, CellCoord};
 
 /// Highest row index (Excel's 1,048,576 rows).
 pub const LAST_ROW: u64 = 1_048_575;
@@ -30,12 +30,19 @@ pub fn sheet_prefix(name: &str) -> String {
     let plain = !name.is_empty()
         && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || (c as u32) >= 0x80)
         && !name.starts_with(|c: char| c.is_ascii_digit())
-        && super::parser::parse_cell_part(name).is_none();
+        && super::parser::parse_cell_part(name).is_none()
+        && !row_column_style(name);
     if plain {
         format!("{name}!")
     } else {
         format!("'{}'!", name.replace('\'', "''"))
     }
+}
+
+/// `R1C1`, `RC` and names that start like one: Excel reads them as references without quotes.
+fn row_column_style(name: &str) -> bool {
+    let rest = name.trim_start_matches(['R', 'r', 'C', 'c']);
+    rest.len() < name.len() && (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn part_text(p: &RefPart, whole_col: bool) -> String {
@@ -180,6 +187,10 @@ pub fn shift_formula(src: &str, host: &str, target: &str, axis: Axis, at: u64, c
             Axis::Cols => {
                 let end = r.end.unwrap_or(r.start);
                 let (lo, hi) = (r.start.col.min(end.col) as u64, r.start.col.max(end.col) as u64);
+                // `3:5` stays the whole rows
+                if (lo, hi) == (0, u64::from(LAST_COL)) {
+                    return Edit::Keep;
+                }
                 match shift_span(lo, hi, at, count, LAST_COL as u64) {
                     Some((a, b)) if r.end.is_some() => {
                         n.start.col = a as u32;
@@ -200,6 +211,66 @@ pub fn shift_formula(src: &str, host: &str, target: &str, axis: Axis, at: u64, c
         } else {
             Edit::Replace(n)
         }
+    })
+}
+
+/// Puts the upper left corner of a range first again, after `A3:$C4` has moved past its fixed column.
+fn in_order(r: &mut RefExpr) {
+    let RefExpr { start, end: Some(end), .. } = r else { return };
+    if start.col > end.col {
+        std::mem::swap(&mut start.col, &mut end.col);
+        std::mem::swap(&mut start.col_abs, &mut end.col_abs);
+    }
+    if start.row > end.row {
+        std::mem::swap(&mut start.row, &mut end.row);
+        std::mem::swap(&mut start.row_abs, &mut end.row_abs);
+    }
+}
+
+/// A formula copied from `from` to `to` with rows and columns changed over, as Excel does it: what was
+/// three rows below is then three columns to the right. A reference whose corners all hold on to a row
+/// or a column (`$A2`, `A$1:A$9`) stays as it is.
+pub fn transpose(src: &str, from: CellCoord, to: CellCoord) -> String {
+    let turn = |row: u64, col: u32| -> Option<(u64, u32)> {
+        let c = i64::from(to.col) + row as i64 - from.row as i64;
+        let r = to.row as i64 + i64::from(col) - i64::from(from.col);
+        ((0..=i64::from(LAST_COL)).contains(&c) && (0..=LAST_ROW as i64).contains(&r)).then_some((r as u64, c as u32))
+    };
+    map_refs(src, &mut |r| {
+        let mut n = r.clone();
+        if let Some(e) = r.end.filter(|e| r.whole_col || (r.start.col == 0 && e.col == LAST_COL)) {
+            // whole columns become whole rows, and those whole columns
+            if if r.whole_col { r.start.col_abs && e.col_abs } else { r.start.row_abs && e.row_abs } {
+                return Edit::Keep;
+            }
+            let line = |p: &RefPart| {
+                if r.whole_col {
+                    turn(from.row, p.col).map(|(row, _)| (row, p.col_abs))
+                } else {
+                    turn(p.row, from.col).map(|(_, col)| (u64::from(col), p.row_abs))
+                }
+            };
+            let (Some((a, a_abs)), Some((b, b_abs))) = (line(&r.start), line(&e)) else { return Edit::Invalid };
+            let part = |at: u64, abs: bool, col: u32| {
+                if r.whole_col {
+                    RefPart { row: at, col, row_abs: abs, col_abs: true }
+                } else {
+                    RefPart { row: 0, col: at as u32, row_abs: false, col_abs: abs }
+                }
+            };
+            n = RefExpr { sheet: r.sheet.clone(), start: part(a, a_abs, 0), end: Some(part(b, b_abs, LAST_COL)), whole_col: !r.whole_col };
+        } else {
+            let holds = |p: &RefPart| p.row_abs || p.col_abs;
+            if holds(&r.start) && r.end.as_ref().is_none_or(holds) {
+                return Edit::Keep;
+            }
+            for p in std::iter::once(&mut n.start).chain(n.end.as_mut()) {
+                let Some((row, col)) = turn(p.row, p.col) else { return Edit::Invalid };
+                *p = RefPart { row, col, row_abs: p.col_abs, col_abs: p.row_abs };
+            }
+        }
+        in_order(&mut n);
+        Edit::Replace(n)
     })
 }
 
@@ -235,6 +306,7 @@ pub fn translate(src: &str, dr: i64, dc: i64) -> String {
             if !mv(e, r.whole_col) {
                 return Edit::Invalid;
             }
+            in_order(&mut n);
         }
         if n == *r {
             Edit::Keep
@@ -433,6 +505,28 @@ pub fn delete_sheet(src: &str, name: &str, sheets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers of Excel 2016.
+    #[test]
+    fn transposed_and_copied_ranges() {
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        for (f, from, to, want) in [
+            ("=A2", "B3", "H3", "=G2"),
+            ("=A3", "B5", "H3", "=F2"),
+            ("=$A2+A$2+$A$2", "D6", "J3", "=$A2+A$2+$A$2"),
+            ("=SUM($A2:$B2,A$2:$B3)", "D6", "J3", "=SUM($A2:$B2,A$2:$B3)"),
+            ("=SUM(A3:$C5)", "B3", "H3", "=SUM(H2:J$4)"),
+            ("=Sheet1!B1", "D6", "J3", "=Sheet1!E1"),
+            ("=B1", "H9", "D5", "=#REF!"),
+            ("=SUM($A:$B)+SUM($2:$3)", "D6", "J3", "=SUM($A:$B)+SUM($2:$3)"),
+            ("=SUM(A:B)", "B1", "B5", "=SUM(4:5)"),
+            ("=SUM(2:3)", "D1", "D5", "=SUM(E:F)"),
+        ] {
+            assert_eq!(transpose(f, at(from), at(to)), want, "{f}");
+        }
+        assert_eq!(translate("=SUM(A3:$C4)", -1, 4), "=SUM($C2:E3)");
+        assert_eq!(translate("=SUM(3:5)", 1, 1), "=SUM(4:6)");
+    }
 
     #[test]
     fn structured_reference_renames() {

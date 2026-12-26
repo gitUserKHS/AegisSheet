@@ -933,6 +933,57 @@ pub fn try_pattern(v: &Value, pattern: &str) -> Option<String> {
     Some(if minus && shown { format!("-{body}") } else { body })
 }
 
+/// Whether a number format shows a date: a `y` or `d` outside quotes and brackets.
+pub fn is_date_format(code: &str) -> bool {
+    let b = code.as_bytes();
+    let (mut q, mut br) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i].to_ascii_lowercase();
+        if q {
+            q = c != b'"';
+        } else if br {
+            br = c != b']';
+        } else if c == b'"' {
+            q = true;
+        } else if c == b'[' {
+            br = true;
+        } else if matches!(c, b'\\' | b'_' | b'*') {
+            i += 1;
+        } else if c == b'y' || c == b'd' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A number in the General format cut to fit a cell, as Excel does: fewer decimals first, then an
+/// exponent. `fits` tells whether a text has room. None when nothing short enough is the number.
+pub fn shorter_number(text: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let (number, unit) = text.split_at(text.find(' ').unwrap_or(text.len()));
+    let v: f64 = number.parse().ok()?;
+    let decimals = number.split_once('.').map_or(0, |(_, d)| d.len()).min(15);
+    let sign = |t: String| if t.trim_start_matches(['-', '0', '.']).is_empty() { "0".to_string() } else { t };
+    if v == 0.0 || v.abs() >= 1e-4 {
+        for places in (0..decimals).rev() {
+            let t = format!("{v:.places$}");
+            let t = sign(if places > 0 { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t }) + unit;
+            if fits(&t) {
+                return Some(t);
+            }
+        }
+    }
+    (0..=5usize).rev().find_map(|places| {
+        let t = format!("{v:.places$e}");
+        let (m, exp) = t.split_once('e')?;
+        let exp: i32 = exp.parse().ok()?;
+        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+        let t = format!("{m}E{}{:02}{unit}", if exp < 0 { '-' } else { '+' }, exp.abs());
+        fits(&t).then_some(t)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1066,19 @@ mod tests {
             assert_eq!(f(v, p), want, "{v} in {p}");
         }
         assert_eq!(f("-1", "yyyy"), "-1");
+    }
+
+    #[test]
+    fn long_numbers_are_shortened() {
+        let fit = |t: &str, n: usize| shorter_number(t, |s| s.chars().count() <= n);
+        assert_eq!(fit("79.3478123456", 8).as_deref(), Some("79.34781"));
+        assert_eq!(fit("-0.98765", 5).as_deref(), Some("-0.99"));
+        assert_eq!(fit("2.0004", 4).as_deref(), Some("2"));
+        assert_eq!(fit("-0.0004", 4).as_deref(), Some("0"));
+        assert_eq!(fit("0.0000123456", 8).as_deref(), Some("1.23E-05"));
+        assert_eq!(fit("123456789012", 8).as_deref(), Some("1.23E+11"));
+        assert_eq!(fit("12.3456 kPa", 8).as_deref(), Some("12.3 kPa"));
+        assert_eq!(fit("123456", 4), None);
+        assert!(is_date_format("yyyy-mm-dd") && !is_date_format("[Red]0.0 \"day\""));
     }
 }

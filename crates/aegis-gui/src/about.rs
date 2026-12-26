@@ -41,9 +41,16 @@ AVERAGEA 글자는 0, TRUE는 1로 센 평균
 AVERAGEIF 조건에 맞는 셀의 평균
 AVERAGEIFS 여러 조건에 모두 맞는 셀의 평균
 AVG 평균 (AVERAGE와 같음)
+BAHTTEXT 금액을 태국어 글자로
 BASE 숫자를 다른 진법의 글자로
+BESSELI 수정 베셀 함수 I
+BESSELJ 베셀 함수 J
+BESSELK 수정 베셀 함수 K
+BESSELY 베셀 함수 Y
 BETA.DIST 베타 분포
 BETA.INV 베타 누적 분포의 역함수
+BETADIST 베타 누적 분포 (이전 이름)
+BETAINV 베타 분포의 역함수 (이전 이름)
 BIN2DEC 2진수를 10진수로
 BIN2HEX 2진수를 16진수로
 BIN2OCT 2진수를 8진수로
@@ -80,11 +87,13 @@ COLUMN 열 번호
 COLUMNS 범위의 열 수
 COMBIN 조합의 수 (순서 없음)
 COMBINA 중복 조합의 수
+COMPLEX 실수부와 허수부로 복소수 만들기
 CONCAT 글자와 범위 이어 붙이기
 CONCATENATE 글자 이어 붙이기
 CONFIDENCE 모평균 신뢰 구간의 폭 (정규 분포, 이전 이름)
 CONFIDENCE.NORM 모평균 신뢰 구간의 폭 (정규 분포)
 CONFIDENCE.T 모평균 신뢰 구간의 폭 (t 분포)
+CONVERT 단위 바꾸기 (lbm, kg 같은 엑셀 단위 이름)
 CONVERT_FX 통화 바꾸기 (통합 문서에 넣은 환율)
 CONVERT_UNIT 단위 바꾸기 (예: km를 m로)
 CORREL 상관 계수
@@ -106,11 +115,13 @@ COUPPCD 결산일 직전의 이자 지급일
 COVAR 모집단 공분산 (이전 이름)
 COVARIANCE.P 모집단 공분산
 COVARIANCE.S 표본 공분산
+CRITBINOM 누적 이항 분포가 기준 이상이 되는 가장 작은 값 (이전 이름)
 CSC 코시컨트
 CSCH 쌍곡코시컨트
 CUMIPMT 기간 사이에 낸 이자의 합
 CUMPRINC 기간 사이에 갚은 원금의 합
 DATE 연·월·일로 날짜 만들기
+DATATABLE 입력 셀에 값을 하나씩 넣어 본 결과 표 (엑셀의 데이터 표)
 DATEDIF 두 날짜 사이의 연·월·일 수
 DATESTRING 날짜를 26년12월24일 같은 글자로
 DATEVALUE 글자로 된 날짜를 날짜로
@@ -147,6 +158,7 @@ DVAR 조건 범위에 맞는 레코드의 표본 분산
 DVARP 조건 범위에 맞는 레코드의 모집단 분산
 EDATE 몇 달 뒤나 앞의 날짜
 EFFECT 명목 이율을 실효 이율로
+ENCODEURL 글자를 웹 주소에 쓰는 꼴(%EA…)로
 EOMONTH 몇 달 뒤나 앞 달의 마지막 날
 ERF 오차 함수
 ERF.PRECISE 오차 함수 (0부터 x까지)
@@ -188,13 +200,15 @@ FVSCHEDULE 기간마다 다른 이율로 구하는 미래 가치
 GAMMA 감마 함수
 GAMMA.DIST 감마 분포
 GAMMA.INV 감마 누적 분포의 역함수
+GAMMADIST 감마 분포 (이전 이름)
+GAMMAINV 감마 분포의 역함수 (이전 이름)
 GAMMALN 감마 함수의 자연로그
 GAMMALN.PRECISE 감마 함수의 자연로그
 GAUSS 표준 정규 분포에서 평균부터 z까지의 확률
 GCD 최대공약수
-GETPIVOTDATA 피벗 테이블에 요약된 값 찾기
 GEOMEAN 기하 평균
 GESTEP 기준값 이상이면 1
+GETPIVOTDATA 피벗 테이블에 요약된 값 찾기
 GROWTH 지수 추세로 예측한 값
 HARMEAN 조화 평균
 HEX2BIN 16진수를 2진수로
@@ -205,10 +219,36 @@ HOUR 시각의 시
 HSTACK 배열을 옆으로 이어 붙이기
 HYPERLINK 누르면 열리는 링크
 HYPGEOM.DIST 초기하 분포
+HYPGEOMDIST 초기하 분포 (이전 이름)
 IF 조건에 따라 다른 값
 IFERROR 오류이면 대신할 값
 IFNA #N/A이면 대신할 값
 IFS 여러 조건 가운데 처음 참인 값
+IMABS 복소수의 절댓값
+IMAGINARY 복소수의 허수부
+IMARGUMENT 복소수의 편각 (라디안)
+IMCONJUGATE 켤레 복소수
+IMCOS 복소수의 코사인
+IMCOSH 복소수의 쌍곡코사인
+IMCOT 복소수의 코탄젠트
+IMCSC 복소수의 코시컨트
+IMCSCH 복소수의 쌍곡코시컨트
+IMDIV 복소수 나눗셈
+IMEXP 복소수의 지수 함수
+IMLN 복소수의 자연로그
+IMLOG10 복소수의 상용로그
+IMLOG2 복소수의 밑이 2인 로그
+IMPOWER 복소수의 거듭제곱
+IMPRODUCT 복소수의 곱
+IMREAL 복소수의 실수부
+IMSEC 복소수의 시컨트
+IMSECH 복소수의 쌍곡시컨트
+IMSIN 복소수의 사인
+IMSINH 복소수의 쌍곡사인
+IMSQRT 복소수의 제곱근
+IMSUB 복소수 뺄셈
+IMSUM 복소수의 합
+IMTAN 복소수의 탄젠트
 INDEX 행과 열 번호로 값 가져오기
 INDIRECT 글자로 쓴 주소의 셀
 INT 정수로 내림
@@ -244,8 +284,10 @@ LN 자연로그
 LOG 로그 (밑 지정)
 LOG10 상용로그
 LOGEST 지수 회귀의 계수와 통계
+LOGINV 로그 정규 분포의 역함수 (이전 이름)
 LOGNORM.DIST 로그 정규 분포
 LOGNORM.INV 로그 정규 분포의 역함수
+LOGNORMDIST 로그 정규 누적 분포 (이전 이름)
 LOOKUP 정렬된 범위에서 찾아 값 가져오기
 LOWER 소문자로
 MAKEARRAY LAMBDA로 배열 만들기
@@ -273,6 +315,7 @@ MULTINOMIAL 다항 계수
 N 값을 숫자로
 NA #N/A 오류 넣기
 NEGBINOM.DIST 음이항 분포
+NEGBINOMDIST 음이항 분포 (이전 이름)
 NETWORKDAYS 주말과 휴일을 뺀 근무일 수
 NETWORKDAYS.INTL 근무일 수 (쉬는 요일 지정)
 NOMINAL 실효 이율을 명목 이율로
@@ -294,6 +337,10 @@ OCT2BIN 8진수를 2진수로
 OCT2DEC 8진수를 10진수로
 OCT2HEX 8진수를 16진수로
 ODD 가장 가까운 홀수로 올림
+ODDFPRICE 첫 이자 기간이 다른 채권의 가격
+ODDFYIELD 첫 이자 기간이 다른 채권의 수익률
+ODDLPRICE 마지막 이자 기간이 다른 채권의 가격
+ODDLYIELD 마지막 이자 기간이 다른 채권의 수익률
 OFFSET 기준 셀에서 떨어진 범위
 OR 조건이 하나라도 참이면 TRUE
 PDURATION 목표 금액이 되기까지의 기간
@@ -313,10 +360,6 @@ POISSON 포아송 분포 (이전 이름)
 POISSON.DIST 포아송 분포
 POWER 거듭제곱
 PPMT 대출 상환금 가운데 원금
-ODDFPRICE 첫 이자 기간이 다른 채권의 가격
-ODDFYIELD 첫 이자 기간이 다른 채권의 수익률
-ODDLPRICE 마지막 이자 기간이 다른 채권의 가격
-ODDLYIELD 마지막 이자 기간이 다른 채권의 수익률
 PRICE 정기적으로 이자를 주는 채권의 가격 (액면 100당)
 PRICEDISC 할인 채권의 가격 (액면 100당)
 PRICEMAT 만기에 이자를 주는 채권의 가격 (액면 100당)
@@ -445,6 +488,7 @@ VLOOKUP 첫 열에서 찾아 오른쪽 열의 값 가져오기
 VSTACK 배열을 아래로 이어 붙이기
 WEEKDAY 요일 번호
 WEEKNUM 1년 중 몇째 주
+WEIBULL 와이블 분포 (이전 이름)
 WEIBULL.DIST 와이블 분포
 WORKDAY 근무일 뒤의 날짜
 WORKDAY.INTL 근무일 뒤의 날짜 (쉬는 요일 지정)

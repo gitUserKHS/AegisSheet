@@ -61,9 +61,16 @@ pub const NAMES: &[&str] = &[
     "AVERAGEIF",
     "AVERAGEIFS",
     "AVG",
+    "BAHTTEXT",
     "BASE",
+    "BESSELI",
+    "BESSELJ",
+    "BESSELK",
+    "BESSELY",
     "BETA.DIST",
     "BETA.INV",
+    "BETADIST",
+    "BETAINV",
     "BIN2DEC",
     "BIN2HEX",
     "BIN2OCT",
@@ -100,11 +107,13 @@ pub const NAMES: &[&str] = &[
     "COLUMNS",
     "COMBIN",
     "COMBINA",
+    "COMPLEX",
     "CONCAT",
     "CONCATENATE",
     "CONFIDENCE",
     "CONFIDENCE.NORM",
     "CONFIDENCE.T",
+    "CONVERT",
     "CONVERT_FX",
     "CONVERT_UNIT",
     "CORREL",
@@ -126,10 +135,12 @@ pub const NAMES: &[&str] = &[
     "COVAR",
     "COVARIANCE.P",
     "COVARIANCE.S",
+    "CRITBINOM",
     "CSC",
     "CSCH",
     "CUMIPMT",
     "CUMPRINC",
+    "DATATABLE",
     "DATE",
     "DATEDIF",
     "DATESTRING",
@@ -167,6 +178,7 @@ pub const NAMES: &[&str] = &[
     "DVARP",
     "EDATE",
     "EFFECT",
+    "ENCODEURL",
     "EOMONTH",
     "ERF",
     "ERF.PRECISE",
@@ -208,13 +220,15 @@ pub const NAMES: &[&str] = &[
     "GAMMA",
     "GAMMA.DIST",
     "GAMMA.INV",
+    "GAMMADIST",
+    "GAMMAINV",
     "GAMMALN",
     "GAMMALN.PRECISE",
     "GAUSS",
     "GCD",
-    "GETPIVOTDATA",
     "GEOMEAN",
     "GESTEP",
+    "GETPIVOTDATA",
     "GROWTH",
     "HARMEAN",
     "HEX2BIN",
@@ -225,10 +239,36 @@ pub const NAMES: &[&str] = &[
     "HSTACK",
     "HYPERLINK",
     "HYPGEOM.DIST",
+    "HYPGEOMDIST",
     "IF",
     "IFERROR",
     "IFNA",
     "IFS",
+    "IMABS",
+    "IMAGINARY",
+    "IMARGUMENT",
+    "IMCONJUGATE",
+    "IMCOS",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMDIV",
+    "IMEXP",
+    "IMLN",
+    "IMLOG10",
+    "IMLOG2",
+    "IMPOWER",
+    "IMPRODUCT",
+    "IMREAL",
+    "IMSEC",
+    "IMSECH",
+    "IMSIN",
+    "IMSINH",
+    "IMSQRT",
+    "IMSUB",
+    "IMSUM",
+    "IMTAN",
     "INDEX",
     "INDIRECT",
     "INT",
@@ -264,8 +304,10 @@ pub const NAMES: &[&str] = &[
     "LOG",
     "LOG10",
     "LOGEST",
+    "LOGINV",
     "LOGNORM.DIST",
     "LOGNORM.INV",
+    "LOGNORMDIST",
     "LOOKUP",
     "LOWER",
     "MAKEARRAY",
@@ -293,6 +335,7 @@ pub const NAMES: &[&str] = &[
     "N",
     "NA",
     "NEGBINOM.DIST",
+    "NEGBINOMDIST",
     "NETWORKDAYS",
     "NETWORKDAYS.INTL",
     "NOMINAL",
@@ -465,6 +508,7 @@ pub const NAMES: &[&str] = &[
     "VSTACK",
     "WEEKDAY",
     "WEEKNUM",
+    "WEIBULL",
     "WEIBULL.DIST",
     "WORKDAY",
     "WORKDAY.INTL",
@@ -513,6 +557,7 @@ pub fn is_core(name: &str) -> bool {
 /// left empty is `#N/A`.
 fn is_analysis(name: &str) -> bool {
     super::functions_finance::is_analysis(name)
+        || super::functions_eng::is_analysis(name)
         || matches!(
             name,
             "ISEVEN"
@@ -540,17 +585,11 @@ fn is_analysis(name: &str) -> bool {
                 | "SQRTPI"
                 | "SERIESSUM"
                 | "MULTINOMIAL"
-                | "COMPLEX"
                 | "CUMIPMT"
                 | "CUMPRINC"
                 | "FVSCHEDULE"
                 | "XNPV"
                 | "XIRR"
-                | "CONVERT"
-                | "BESSELI"
-                | "BESSELJ"
-                | "BESSELK"
-                | "BESSELY"
                 | "BIN2DEC"
                 | "BIN2HEX"
                 | "BIN2OCT"
@@ -670,6 +709,17 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }),
         "ROW" | "COLUMN" => w(f_row_col(ev, a, name == "ROW")),
         "ROWS" | "COLUMNS" => w((|| {
+            // whole columns and rows count all of them, not only the used ones
+            if let Some(Expr::Ref(r)) = a.first() {
+                if name == "ROWS" && r.whole_col {
+                    ev.rect(r)?;
+                    return Ok(Value::int(super::rewrite::LAST_ROW as i64 + 1));
+                }
+                if name == "COLUMNS" && r.start.col == 0 && r.end.is_some_and(|e| e.col == super::rewrite::LAST_COL) {
+                    ev.rect(r)?;
+                    return Ok(Value::int(i64::from(super::rewrite::LAST_COL) + 1));
+                }
+            }
             let size = match a.first().and_then(|e| ev.as_ref(e)) {
                 Some(r) => r.map(|r| (r.rows() as i64, i64::from(r.cols())))?,
                 None => match a.first().map(|e| ev.eval(e)) {
@@ -715,11 +765,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "VAR" | "VAR.S" => w(stat(ev, a, |x| var(x, true))),
         "VARP" | "VAR.P" => w(stat(ev, a, |x| var(x, false))),
         "DEVSQ" => w(stat(ev, a, |x| {
-            let m = mean(x)?;
+            let m = mean(x).map_err(|_| ErrorCode::Num)?;
             Ok(x.iter().map(|v| (v - m).powi(2)).sum())
         })),
         "AVEDEV" => w(stat(ev, a, |x| {
-            let m = mean(x)?;
+            let m = mean(x).map_err(|_| ErrorCode::Num)?;
             Ok(x.iter().map(|v| (v - m).abs()).sum::<f64>() / x.len() as f64)
         })),
         "GEOMEAN" => w(stat(ev, a, |x| {
@@ -895,7 +945,10 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "LOG" => ev.lift(a, &|v| {
             let x = positive(&v[0])?;
             let b = v.get(1).map_or(Ok(10.0), to_number)?;
-            if b <= 0.0 || b == 1.0 {
+            if b == 1.0 {
+                return Err(ErrorCode::DivZero);
+            }
+            if b <= 0.0 {
                 return Err(ErrorCode::Num);
             }
             num(x.ln() / b.ln())
@@ -1228,6 +1281,9 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }
         "UNICHAR" => ev.lift(a, &|v| {
             let n = to_number(&v[0])? as u32;
+            if (0xD800..0xE000).contains(&n) {
+                return Err(ErrorCode::NA);
+            }
             char::from_u32(n).filter(|_| n > 0).map(|c| Value::text(c.to_string())).ok_or(ErrorCode::Value)
         }),
         "UNICODE" => ev.lift(a, &|v| text1(&v[0])?.chars().next().map(|c| Value::int(c as i64)).ok_or(ErrorCode::Value)),
@@ -1272,10 +1328,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             }
             // Excel counts at most 32767 days on
             let (y, m, d) = (y as i64, m as i64, d.min(32_767.0) as i64);
-            let y = if (0..1900).contains(&y) { y + 1900 } else { y };
+            let y = if y < 1900 { y + 1900 } else { y };
             let first = IsoDate::from_ymd(y, m, 1).ok_or(ErrorCode::Num)?;
             if first.year < 1900 {
-                return IsoDate::from_ymd(y, m, d).map(Value::Date).ok_or(ErrorCode::Num);
+                // there is no day before 1900
+                return IsoDate::from_ymd(y, m, d).filter(|d| d.year >= 1900).map(Value::Date).ok_or(ErrorCode::Num);
             }
             IsoDate::from_serial(first.serial() + d - 1).map(Value::Date).ok_or(ErrorCode::Num)
         }),
@@ -1365,7 +1422,17 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 IsoDate::from_serial(first + i64::from(day) - 1).filter(|_| y >= 1900).map(Value::Date).ok_or(ErrorCode::Num)
             })
         }
-        "DAYS" => ev.lift(a, &|v| Ok(Value::int(to_date(&v[1])?.days_until(&to_date(&v[0])?)))),
+        "DAYS" => ev.lift(a, &|v| {
+            // serial numbers, which count a 29 February 1900
+            let day = |v: &Value| {
+                Ok(match v {
+                    Value::Int(..) | Value::Double(..) | Value::Decimal(..) => to_date(v).and_then(|_| to_number(v))?,
+                    v => to_date(v)?.to_excel_serial(),
+                }
+                .floor())
+            };
+            num(day(&v[0])? - day(&v[1])?)
+        }),
         "DATEDIF" => ev.lift(a, &|v| datedif(to_date(&v[0])?, to_date(&v[1])?, &text1(&v[2])?)),
         "NETWORKDAYS" => w(networkdays(ev, a)),
         "WORKDAY" => w(workday(ev, a)),
@@ -1400,6 +1467,9 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "NPV" => w((|| {
             let r = ev.number(a.first().ok_or(ErrorCode::Value)?)?;
             let vals = ev.numbers(&a[1..])?;
+            if r == -1.0 {
+                return Err(ErrorCode::DivZero);
+            }
             num(vals.iter().enumerate().map(|(i, v)| v / (1.0 + r).powi(i as i32 + 1)).sum())
         })()),
         "IRR" => w((|| {
@@ -1415,6 +1485,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             return super::functions_more::call(ev, name, a)
                 .or_else(|| super::functions_finance::call(ev, name, a))
                 .or_else(|| super::functions_db::call(ev, name, a))
+                .or_else(|| super::functions_eng::call(ev, name, a))
         }
     })
 }
@@ -2338,7 +2409,6 @@ fn sumproduct(ev: &mut Evaluator, a: &[Expr]) -> R {
             let v = &arr.data[i];
             let v = match v {
                 Value::Error(e) => return Err(*e),
-                Value::Bool(b) if a.len() == 1 => Value::int(i64::from(*b)),
                 v if v.is_numeric() => v.clone(),
                 Value::Date(d) => Value::num(d.to_excel_serial()),
                 _ => Value::int(0),
@@ -2489,7 +2559,7 @@ fn paired(ev: &mut Evaluator, a: &[Expr], name: &str) -> R {
     let (x, y) = if matches!(name, "SLOPE" | "INTERCEPT" | "RSQ") { (q, p) } else { (p, q) };
     let n = x.len() as f64;
     if n < 2.0 {
-        return Err(ErrorCode::DivZero);
+        return if name == "COVARIANCE.P" { Ok(Value::int(0)) } else { Err(ErrorCode::DivZero) };
     }
     let (mx, my) = (mean(&x)?, mean(&y)?);
     let sxy: f64 = x.iter().zip(&y).map(|(a, b)| (a - mx) * (b - my)).sum();
@@ -3011,6 +3081,68 @@ fn textjoin(ev: &mut Evaluator, a: &[Expr]) -> R {
     Ok(Value::text(parts.join(&delim)))
 }
 
+/// What Excel makes of text typed into a cell that is no number as it stands: the number behind
+/// `1,000`, `₩1,000`, `(1,000)`, `1e-5`, `1 1/2`, `12:30` or `2026-1-5`, and the number format that
+/// shows it as it was typed. `None` when it stays text, as codes (`007`), days without a year (`1-5`,
+/// `1/3`) and ratios (`1:2`) do.
+pub fn read_typed(text: &str) -> Option<(String, String)> {
+    let half = crate::date::half_width(text);
+    let t = half.trim();
+    if !t.contains(|c: char| c.is_ascii_digit()) || t.starts_with(['=', '\'', '@']) || !matches!(crate::value::parse_input(text), Value::Text(_)) {
+        return None;
+    }
+    let mut pieces = t.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    let first = pieces.next()?;
+    if first.len() == 4 && pieces.clone().count() >= 2 && t.starts_with(first) {
+        let korean = t.contains('년');
+        if let Some(Value::Date(d)) = text_date(t).filter(|_| korean || t[4..].starts_with(['-', '/'])) {
+            let clock = if d.has_time() { " h:mm" } else { "" };
+            return Some((d.to_string(), if korean { format!("yyyy\"년\" m\"월\" d\"일\"{clock}") } else { String::new() }));
+        }
+    }
+    if let Some((hour, rest)) = t.split_once(':') {
+        let minutes = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if minutes != 2 || hour.is_empty() || !hour.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let v = text_date(t)?;
+        let share = v.as_f64().filter(|_| !matches!(v, Value::Date(_)))?;
+        let half_day = t.ends_with(['m', 'M']);
+        let format = match (rest.contains(':'), rest.contains('.')) {
+            _ if share >= 1.0 => "[h]:mm:ss",
+            (true, true) => "mm:ss.0",
+            (true, false) if half_day => "h:mm:ss AM/PM",
+            (true, false) => "h:mm:ss",
+            _ if half_day => "h:mm AM/PM",
+            _ => "h:mm",
+        };
+        return Some((format!("{share}"), format.into()));
+    }
+    if (first.len() > 1 && first.starts_with('0')) || t.ends_with('원') {
+        return None;
+    }
+    let v = text_number(t)?;
+    let decimals = if t.contains('.') { ".00" } else { "" };
+    let format = if let Some(symbol) = t.chars().find(|c| "₩￦$€£¥".contains(*c)) {
+        format!("{}#,##0{decimals}", if symbol == '￦' { '₩' } else { symbol })
+    } else if t.contains('%') {
+        format!("0{decimals}%")
+    } else if t.contains(['e', 'E']) {
+        "0.00E+00".into()
+    } else if let Some((_, below)) = t.split_once('/') {
+        if below.trim().len() > 1 { "# ??/??" } else { "# ?/?" }.into()
+    } else if t.contains(',') {
+        format!("#,##0{decimals}")
+    } else {
+        String::new()
+    };
+    let raw = match v {
+        Value::Double(d, _) => format!("{d}"),
+        v => v.storage_string(),
+    };
+    crate::value::parse_input(&raw).is_numeric().then_some((raw, format))
+}
+
 /// A date, or a time of day as its share of a day, written as text.
 pub(super) fn text_date(s: &str) -> Option<Value> {
     let m = Moment::parse(s)?;
@@ -3106,15 +3238,16 @@ fn vhlookup(ev: &mut Evaluator, a: &[Expr], vertical: bool) -> R {
     let idx = ev.int_arg(&a[2])?;
     let approx = ev.classic_bool(a, 3, true)?;
     let n = if vertical { table.cols } else { table.rows } as i64;
+    let len = if vertical { table.rows } else { table.cols };
+    let items: Vec<&Value> = (0..len).map(|i| if vertical { table.at(i, 0) } else { table.at(0, i) }).collect();
+    let hit = if approx { lookup_approx(&key, &items) } else { lookup_exact(&key, &items, true) }.ok_or(ErrorCode::NA)?;
+    // a key that is not there comes before a wrong column
     if idx < 1 {
         return Err(ErrorCode::Value);
     }
     if idx > n {
         return Err(ErrorCode::Ref);
     }
-    let len = if vertical { table.rows } else { table.cols };
-    let items: Vec<&Value> = (0..len).map(|i| if vertical { table.at(i, 0) } else { table.at(0, i) }).collect();
-    let hit = if approx { lookup_approx(&key, &items) } else { lookup_exact(&key, &items, true) }.ok_or(ErrorCode::NA)?;
     let k = idx as usize - 1;
     Ok(if vertical { table.at(hit, k).clone() } else { table.at(k, hit).clone() })
 }
@@ -3707,6 +3840,7 @@ fn gcd_lcm(ev: &mut Evaluator, a: &[Expr], gcd: bool) -> R {
 // ---- dates -----------------------------------------------------------------------------------
 
 fn datedif(s: IsoDate, e: IsoDate, unit: &str) -> R {
+    let (s, e) = (s.date_only(), e.date_only());
     if e < s {
         return Err(ErrorCode::Num);
     }
@@ -3859,6 +3993,9 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
     let n = ev.number(&a[0])?;
     let p = ev.number(&a[1])?;
     let pvv = ev.number(&a[2])?;
+    if n <= 0.0 {
+        return Err(ErrorCode::Num);
+    }
     let fvv = ev.number_or(a, 3, 0.0)?;
     let ty = if ev.number_or(a, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
     let mut r = ev.classic_or(a, 5, 0.1)?;
@@ -3872,6 +4009,10 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
     };
     for _ in 0..200 {
         let y = f(r);
+        // nothing is left at -100 %, whatever was paid
+        if r < -0.999_999 {
+            break;
+        }
         if y.abs() < 1e-10 {
             return num(r);
         }
@@ -3889,7 +4030,21 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
         }
         r = nr;
     }
-    Err(ErrorCode::Num)
+    // a start too far off: the crossing nearest to the guess
+    let guess = ev.classic_or(a, 5, 0.1)?;
+    let steps: Vec<f64> = (1..=400).map(|i| -1.0 + 1.03f64.powi(i - 230)).collect();
+    let mut found: Option<f64> = None;
+    for w in steps.windows(2) {
+        let (y0, y1) = (f(w[0]), f(w[1]));
+        if y0.is_finite() && y1.is_finite() && (y0 > 0.0) != (y1 > 0.0) {
+            if let Ok(x) = super::math::brent(f, w[0], w[1], 1e-15) {
+                if found.is_none_or(|b| (x - guess).abs() < (b - guess).abs()) {
+                    found = Some(x);
+                }
+            }
+        }
+    }
+    found.map(Value::num).ok_or(ErrorCode::Num)
 }
 
 fn irr(vals: &[f64], guess: f64) -> R {

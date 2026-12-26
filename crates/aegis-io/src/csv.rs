@@ -5,6 +5,8 @@
 //! as `00123`. Fields that look like formulas (`=cmd|...`, `@x`, `+82-...`) are stored as text and
 //! never evaluated. Export neutralises such fields with a leading `'`.
 
+use aegis_core::formula::functions::read_typed;
+use aegis_core::present::CellStyle;
 use aegis_core::value::{excess_fraction, parse_typed, plain_number, StrongType};
 use aegis_core::{CellCoord, ColumnSchema, IsoDate, Value, Workbook, LOCKED_TEXT};
 use aegis_security::guard::is_formula_injection;
@@ -188,6 +190,44 @@ fn infer(rows: &[Vec<String>], c: usize) -> StrongType {
     }
 }
 
+/// A column of amounts as people write them (`"1,000"`, `₩2,500`, `(300)`) or of dates such as
+/// `2026/1/5`: its type, and the input and number format of every field. `None` when a single field
+/// is anything else.
+#[allow(clippy::type_complexity)]
+fn written(rows: &[Vec<String>], c: usize) -> Option<(StrongType, Vec<Option<(String, String)>>)> {
+    let (mut amounts, mut dates, mut plain) = (false, false, false);
+    let mut fields = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(v) = r.get(c).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+            fields.push(None);
+            continue;
+        };
+        let (input, format) = match read_typed(v) {
+            Some(f) => f,
+            None if IsoDate::parse(v).is_some() => (v.to_string(), String::new()),
+            // a plain number between them; 007 and 010-12 are codes
+            None if plain_number(v).is_some() && !v.contains(['e', 'E']) => (v.trim_start_matches('+').to_string(), String::new()),
+            None => return None,
+        };
+        if IsoDate::parse(&input).is_some() {
+            dates = true;
+        } else if format.contains("#,##0") || v.starts_with('(') {
+            amounts = true;
+        } else if !format.is_empty() {
+            return None;
+        } else {
+            plain = true;
+        }
+        fields.push(Some((input, format)));
+    }
+    match (amounts, dates) {
+        (true, false) => Some((StrongType::Any, fields)),
+        // the text of a date is all a date column needs
+        (false, true) if !plain => Some((StrongType::IsoDate, fields.into_iter().map(|f| f.map(|(input, _)| (input, String::new()))).collect())),
+        _ => None,
+    }
+}
+
 /// Imports CSV bytes into `sheet` (created, or replaced when it exists).
 pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, String> {
     let mut rep = ImportReport::default();
@@ -212,6 +252,8 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
     let (header, data): (Option<&Vec<String>>, &[Vec<String>]) =
         if opts.has_header && !rows.is_empty() { (Some(&rows[0]), &rows[1..]) } else { (None, &rows[..]) };
     let mut schemas = Vec::with_capacity(ncols);
+    // columns read the way typed text is, with the input and number format of every field
+    let mut read: BTreeMap<usize, Vec<Option<(String, String)>>> = BTreeMap::new();
     for c in 0..ncols {
         let mut cs = ColumnSchema::new(c as u32);
         cs.name = header.and_then(|h| h.get(c)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Col{}", c + 1));
@@ -227,12 +269,24 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
                 cs.unit = agreed.and_then(|k| k.unit.clone());
                 agreed.map_or(StrongType::Any, |k| k.ty)
             }
-            None if opts.infer_types => infer(data, c),
+            None if opts.infer_types => match infer(data, c) {
+                StrongType::String => {
+                    let (ty, formats) = written(data, c).unwrap_or((StrongType::String, Vec::new()));
+                    if ty != StrongType::String {
+                        let what = if ty == StrongType::IsoDate { "dates" } else { "numbers with separators or currency signs" };
+                        rep.warnings.push(format!("column '{}': {what} read as values", cs.name));
+                        read.insert(c, formats);
+                    }
+                    ty
+                }
+                ty => ty,
+            },
             None => StrongType::Any,
         };
         schemas.push(cs);
     }
-    rep.formula_like_fields = data.iter().flatten().filter(|f| is_formula_injection(f)).count() as u64;
+    let fields = data.iter().flat_map(|r| r.iter().enumerate());
+    rep.formula_like_fields = fields.filter(|(c, f)| is_formula_injection(f) && !read.contains_key(c)).count() as u64;
     if rep.formula_like_fields > 0 {
         rep.warnings.push(format!("{} formula-like field(s) kept as plain text (never evaluated)", rep.formula_like_fields));
     }
@@ -242,6 +296,14 @@ pub fn import(wb: &mut Workbook, sheet: &str, bytes: &[u8], opts: &ImportOptions
     for (r, row) in data.iter().enumerate() {
         for (c, raw) in row.iter().enumerate() {
             if raw.is_empty() {
+                continue;
+            }
+            if let Some((input, format)) = read.get(&c).and_then(|f| f[r].clone()) {
+                let at = CellCoord::new(r as u64, c as u32);
+                sh.put_value(at, input.clone(), aegis_core::value::parse_input(&input));
+                if !format.is_empty() {
+                    sh.look.styles.set(at, CellStyle { num_format: format, ..Default::default() });
+                }
                 continue;
             }
             let cs = &sh.columns[c];
@@ -321,6 +383,22 @@ mod tests {
         let out = export(&wb, "Data", true, true).unwrap();
         assert!(out.starts_with("code,qty,price,when,note\n00123,5,1.25,2026-01-02,"));
         assert!(out.contains("'=cmd|"), "{out}");
+    }
+
+    #[test]
+    fn amounts_and_dates_as_people_write_them() {
+        let csv = "입금,금액,거래일,시각,번호,혼합\n\"1,000\",₩2,2026/1/5,9:30,010-12,\"1,000\"\n\"(2,500)\",\"-₩1,500.50\",2026-01-06,10:00,007,미정\n300,,2026/01/07,,1-5,\n";
+        let mut wb = Workbook::new();
+        let rep = import(&mut wb, "Data", csv.as_bytes(), &ImportOptions::default()).unwrap();
+        assert_eq!((rep.warnings.len(), rep.formula_like_fields), (3, 0), "{:?}", rep.warnings);
+        let v = |a: &str| wb.value_a1("Data", a);
+        assert_eq!((v("A1"), v("A2"), v("A3")), (Value::int(1000), Value::int(-2500), Value::int(300)));
+        assert_eq!((v("B1").as_f64(), v("B2").as_f64(), v("B3")), (Some(2.0), Some(-1500.5), Value::Empty));
+        assert_eq!((v("C1").display(), v("C2").display()), ("2026-01-05".into(), "2026-01-06".into()));
+        assert!(matches!(v("C1"), Value::Date(_)));
+        assert_eq!((v("D1"), v("E1"), v("E3"), v("F1")), (Value::text("9:30"), Value::text("010-12"), Value::text("1-5"), Value::text("1,000")));
+        let shown = |r, c| wb.sheet("Data").unwrap().look.style(CellCoord::new(r, c)).map(|s| s.num_format.clone()).unwrap_or_default();
+        assert_eq!((shown(0, 0), shown(1, 1), shown(2, 0)), ("#,##0".into(), "₩#,##0.00".into(), String::new()));
     }
 
     #[test]

@@ -161,6 +161,25 @@ fn sql_tidy_brief_xray() {
 }
 
 #[test]
+fn circular_references_are_calculated_when_asked() {
+    let d = Dir::new("iterate");
+    // interest on the average balance
+    let f = book(&d, "loan", "[S]\nA1: 100\nA2: =A1*0.1+A3/2\nA3: =A2*0.5\n");
+    assert!(ok(&["open", &f]).contains("#CYCLE!"));
+    assert!(ok(&["iterate", &f]).contains("off (at most 100 times"));
+    assert!(ok(&["iterate", &f, "--count", "500", "--delta", "1e-12"]).contains("on (at most 500 times"));
+    let shown = ok(&["open", &f]);
+    assert!(shown.contains("13.33333333") && shown.contains("6.66666666"), "{shown}");
+    let x = d.path("loan.xlsx");
+    ok(&["convert", &f, &x]);
+    assert!(ok(&["iterate", &x]).contains("on (at most 500 times"));
+    assert_eq!(aegis(&["iterate", &f, "maybe"]).0, 2);
+    assert_eq!(aegis(&["iterate", &f, "--count", "0"]).0, 2);
+    ok(&["iterate", &f, "off"]);
+    assert!(ok(&["open", &f]).contains("#CYCLE!"));
+}
+
+#[test]
 fn wasm_modules() {
     let d = Dir::new("wasm");
     let f = book(&d, "w", BASE);

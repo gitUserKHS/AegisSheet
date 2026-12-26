@@ -1,8 +1,9 @@
 //! Access functions and operators SQLite does not have: dates, text, conversions, choices.
 
 use crate::access_format::{format_date_time, format_value, format_with, WEEKDAYS};
-use crate::engine::{number_of, text_of};
+use crate::engine::{number_of, tagged_decimal, text_of};
 use aegis_core::date::{days_in_month, IsoDate};
+use aegis_core::Decimal128;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as Sql;
 use rusqlite::Connection;
@@ -878,6 +879,23 @@ const FUNCTIONS: &[Function] = &[
         // halves as they are written, not as the nearest binary number
         let written = |x: f64| format!("{:.9}", x * 1e4).parse::<f64>().unwrap_or(x * 1e4);
         Ok(num(&a[0]).map_or(Sql::Null, |x| real(written(x).round_ties_even() / 1e4)))
+    }),
+    // halves go to the even digit
+    ("access_round", 1, 2, |a| {
+        let places = a.get(1).map_or(Some(0.0), num).map(|n| n.round_ties_even());
+        let (Some(x), Some(places)) = (num(&a[0]), places) else { return Ok(Sql::Null) };
+        if !(0.0..=22.0).contains(&places) {
+            return Err("Round needs 0 to 22 decimal places".into());
+        }
+        let exact = match &a[0] {
+            Sql::Blob(b) => tagged_decimal(b),
+            _ => Decimal128::parse(&format!("{x}")),
+        };
+        let Some(d) = exact.and_then(|d| d.round_even(places as i32)) else { return Ok(real(x)) };
+        Ok(match (&a[0], d.to_i64_exact()) {
+            (Sql::Integer(i), _) => Sql::Integer(*i),
+            _ => real(d.to_string().parse().unwrap_or_else(|_| d.to_f64())),
+        })
     }),
     ("csng", 1, 1, |a| Ok(num(&a[0]).map_or(Sql::Null, real))),
     ("cvar", 1, 1, |a| Ok(a[0].clone())),

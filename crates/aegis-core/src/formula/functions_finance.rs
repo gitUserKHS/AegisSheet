@@ -147,7 +147,7 @@ impl Coupon {
         let (settle, maturity) = (day(v, 0)?, day(v, 1)?);
         let freq = choice(at(v, f)?, &[1, 2, 4])?;
         let basis = basis(v, f + 1)?;
-        need(settle < maturity)?;
+        need(settle < maturity && settle.year >= 1900)?;
         let (step, end) = (12 / freq, last_day(&maturity));
         // straight to the right neighbourhood, then to the last coupon not after the settlement
         let apart = (i64::from(maturity.year) - i64::from(settle.year)) * 12 + i64::from(maturity.month) - i64::from(settle.month);
@@ -217,7 +217,9 @@ impl Coupon {
         if self.count <= 1.0 {
             let e = if matches!(self.basis, 1..=3) { actual(&self.before, &self.after) } else { self.days() };
             let paid = price / 100.0 + self.accrued() / e * c;
-            return Ok((redemption / 100.0 + c - paid) / paid * self.freq * e / self.to_next());
+            return Ok(
+                (redemption / 100.0 + c - paid) / paid * self.freq * e / if self.basis == 0 { accrued_360(&self.settle, &self.after) } else { self.to_next() }
+            );
         }
         solve_yield(|y| self.price(rate, y, redemption) - price, self.freq)
     }
@@ -375,8 +377,8 @@ fn accrint(v: &[Value]) -> Num {
     }
     let share = if !whole {
         // Excel counts from the last but one of the coupon dates between issue and first interest,
-        // reckoned from the issue
-        let (mut n, issued_last) = (0, last_day(&issue));
+        // reckoned from the issue; 30E/360 knows no last day of February
+        let (mut n, issued_last) = (0, last_day(&issue) && (b != 4 || issue.month != 2));
         while months(&issue, (n + 1) * step, issued_last) <= first {
             n += 1;
         }
@@ -384,8 +386,25 @@ fn accrint(v: &[Value]) -> Num {
     } else if settle <= first {
         parts + from(&start) / one
     } else {
-        parts += if start == base { 1.0 } else { spell(&start, &first) / length(&base, &first) };
         let mut k = 0;
+        parts += if issue > first {
+            // the coupon dates go on until one is after the issue
+            while coupon(k) < issue {
+                k += 1;
+            }
+            if coupon(k) >= settle {
+                return Ok(par * rate / f * from(&issue) / one);
+            }
+            if coupon(k) == issue {
+                0.0
+            } else {
+                spell(&issue, &coupon(k)) / length(&coupon(k - 1), &coupon(k))
+            }
+        } else if start == base {
+            1.0
+        } else {
+            spell(&start, &first) / length(&base, &first)
+        };
         // a period that ends on the settlement day is counted by its days, not as a whole
         while coupon(k + 1) < settle {
             parts += 1.0;

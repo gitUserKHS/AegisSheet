@@ -516,6 +516,7 @@ fn function_name(name: &str) -> Option<&'static str> {
         "len" => "access_len",
         "hex" => "access_hex",
         "replace" => "access_replace",
+        "round" => "access_round",
         "ucase" => "access_ucase",
         "lcase" => "access_lcase",
         "mid" => "substr",
@@ -721,6 +722,31 @@ pub fn translate_parameters(sql: &str) -> Result<String, String> {
     let mut tokens = tokenize(sql)?;
     parameters(&mut tokens)?;
     Ok(join(&tokens))
+}
+
+/// SQL with a call of `function` for each `:name`.
+pub fn parameters_as_calls(sql: &str, function: &str) -> Result<String, String> {
+    let mut tokens = tokenize(sql)?;
+    for i in (1..tokens.len()).rev() {
+        if tokens[i - 1].is(":") && tokens[i].kind == Kind::Word {
+            let call = Token::new(Kind::Punct, format!("{function}('{}')", tokens[i].text));
+            tokens.splice(i - 1..=i, [call]);
+        }
+    }
+    Ok(join(&tokens))
+}
+
+/// Adds the lower-case names compared with `=` to `out`; returns how many SELECTs there are.
+pub fn compared_columns(sql: &str, out: &mut std::collections::HashSet<String>) -> Result<usize, String> {
+    let tokens: Vec<Token> = tokenize(sql)?.into_iter().filter(|t| t.kind != Kind::Space).collect();
+    for i in (0..tokens.len()).filter(|&i| tokens[i].is("=")) {
+        let before = i.checked_sub(1).and_then(|k| tokens[k].name());
+        // `= t.name`, `= t!name` or `= name`
+        let qualified = tokens.get(i + 2).is_some_and(|t| t.is(".") || t.is("!"));
+        let after = tokens.get(if qualified { i + 3 } else { i + 1 }).and_then(Token::name);
+        out.extend(before.into_iter().chain(after).map(|n| n.to_lowercase()));
+    }
+    Ok(tokens.iter().filter(|t| t.is_word("select")).count())
 }
 
 // ---- Access operators -----------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 
 use crate::{load_any, render_grid, Fail, Opts};
 use aegis_core::history::{diff_snapshots_3way, DiffEntry, MergeChoice};
+use aegis_core::iterate::{Iteration, MAX_COUNT};
 use aegis_core::pivot::PivotPlan;
 use aegis_core::present::Area;
 use aegis_core::profile::{bloat_summary, profile_sheet, ProfileOptions};
@@ -288,6 +289,37 @@ pub fn pivot(o: &Opts) -> Result<String, Fail> {
         }
         None => Ok(format!("{}(shown only, nothing was saved; --output F writes a workbook with the pivot table)\n", render_grid(&wb.grid(&to), o.rows, true))),
     }
+}
+
+/// `aegis iterate <file> [on|off] [--count N] [--delta X] [--output F]`
+pub fn iterate(o: &Opts) -> Result<String, Fail> {
+    let path = arg(o, 1, "a file")?;
+    let mut ks = KeyStore::new();
+    let (mut wb, _) = load_any(Path::new(path), &mut ks)?;
+    let shown = |it: Iteration| {
+        format!("iterative calculation: {} (at most {} times, until a change below {})\n", if it.on { "on" } else { "off" }, it.count, it.delta)
+    };
+    let mut it = wb.iteration();
+    let word = o.positional.get(2).map(|w| w.to_ascii_lowercase());
+    it.on = match word.as_deref() {
+        Some("on") => true,
+        Some("off") => false,
+        Some(w) => return Err(format!("'{w}': write on or off").into()),
+        None if o.get("count").is_none() && o.get("delta").is_none() => return Ok(shown(it)),
+        None => true,
+    };
+    if let Some(n) = o.get("count") {
+        it.count =
+            n.parse().ok().filter(|n| (1..=MAX_COUNT).contains(n)).ok_or_else(|| format!("--count: '{n}' is not a whole number from 1 to {MAX_COUNT}"))?;
+    }
+    if let Some(d) = o.get("delta") {
+        it.delta = d.parse().ok().filter(|d: &f64| *d >= 0.0 && d.is_finite()).ok_or_else(|| format!("--delta: '{d}' is not a number of 0 or more"))?;
+    }
+    wb.set_iteration(it);
+    wb.restart_iterations();
+    wb.recalc();
+    let target = save_back(&wb, &ks, path, load_version(path), o)?;
+    Ok(format!("{}saved {target}\n", shown(it)))
 }
 
 pub fn tidy(o: &Opts) -> Result<String, Fail> {

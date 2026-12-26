@@ -35,6 +35,7 @@ pub const ID_NEW_SHEET: usize = 130;
 pub const ID_STEM: usize = 131;
 pub const ID_RECALC: usize = 132;
 pub const ID_UNLOCK: usize = 133;
+pub const ID_ITERATE: usize = 134;
 pub const ID_CHECK_UPDATE: usize = 140;
 pub const ID_ABOUT: usize = 141;
 pub const ID_AUTO_UPDATE: usize = 142;
@@ -605,6 +606,7 @@ pub fn menus(pkgs: &PackageSet, recent: &[String]) -> Vec<Menu> {
             cmd(ID_XRAY, "수식 X-Ray (현재 셀)"),
             cmd(ID_GRAPH, "수식 그래프"),
             cmd(ID_RECALC, "다시 계산(&R)\tF9"),
+            cmd(ID_ITERATE, "반복 계산 (순환 참조)..."),
         ],
     );
     add(

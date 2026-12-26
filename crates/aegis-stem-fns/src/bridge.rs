@@ -16,7 +16,7 @@ use aegis_core::formula::parser::Expr;
 use aegis_core::formula::registry::{clear_message, last_message, set_message};
 use aegis_core::value::{Array, ErrorCode, Value};
 use aegis_stem::expr::{parse_assignments, split_top_level, valid_name, EquationSystem, Function};
-use aegis_stem::linalg::{self, Matrix};
+use aegis_stem::linalg::{self, LinalgError, Matrix};
 use aegis_stem::montecarlo::{self, Dist};
 use aegis_stem::{calculus, fem, finance, lp, ode, optimize, pde, sensitivity, stats};
 use std::fmt::Display;
@@ -36,6 +36,12 @@ fn fail(code: ErrorCode, msg: impl Display) -> ErrorCode {
 
 fn num_err(msg: impl Display) -> ErrorCode {
     fail(ErrorCode::Num, msg)
+}
+
+/// `#VALUE!` for matrices of the wrong shape, as in Excel; `#NUM!` for one without an inverse.
+fn shape_err(e: LinalgError) -> ErrorCode {
+    let code = if matches!(e, LinalgError::Shape(_)) { ErrorCode::Value } else { ErrorCode::Num };
+    fail(code, e)
 }
 
 fn val_err(msg: impl Display) -> ErrorCode {
@@ -111,9 +117,9 @@ pub const CATALOG: &[(&str, &str)] = &[
 pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
     let r: R = match name {
         // ---- linear algebra ----
-        "MMULT" => (|| Ok(mat_value(&matrix(ev, arg(a, 0)?)?.mul(&matrix(ev, arg(a, 1)?)?).map_err(num_err)?)))(),
-        "MINVERSE" => (|| Ok(mat_value(&matrix(ev, arg(a, 0)?)?.inverse().map_err(num_err)?)))(),
-        "MDETERM" => (|| Ok(Value::num(matrix(ev, arg(a, 0)?)?.det().map_err(num_err)?)))(),
+        "MMULT" => (|| Ok(mat_value(&matrix(ev, arg(a, 0)?)?.mul(&matrix(ev, arg(a, 1)?)?).map_err(shape_err)?)))(),
+        "MINVERSE" => (|| Ok(mat_value(&matrix(ev, arg(a, 0)?)?.inverse().map_err(shape_err)?)))(),
+        "MDETERM" => (|| Ok(Value::num(matrix(ev, arg(a, 0)?)?.det().map_err(shape_err)?)))(),
         "MUNIT" => (|| {
             let n = ev.int_arg(arg(a, 0)?)?;
             if !(1..=2000).contains(&n) {

@@ -80,13 +80,16 @@ impl Planner<'_> {
         names.iter().filter_map(|c| table_col_index(self.wb, table, c)).collect()
     }
 
-    fn clear_row(&mut self, table: &TableDef, row: u64) -> Result<(), String> {
+    fn clear_rows(&mut self, table: &TableDef, rows: &[u64]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut cols: BTreeSet<u32> = table.columns.iter().filter_map(|c| table_col_index(self.wb, table, &c.name)).collect();
         cols.extend(0..table.columns.len() as u32);
         if self.wb.sheet(&table.sheet).is_some_and(|s| s.columns.iter().any(|c| c.encrypted)) {
             return Err(format!("cannot DELETE rows in table '{}' containing encrypted columns", table.sheet));
         }
-        for c in cols {
+        for (&row, &c) in rows.iter().flat_map(|r| cols.iter().map(move |c| (r, c))) {
             self.put(&table.sheet, CellCoord::new(row, c), "")?;
         }
         Ok(())
@@ -114,7 +117,6 @@ impl Planner<'_> {
                         }
                         if fk.on_delete == FkAction::Cascade {
                             self.removed.insert((child.sheet.clone(), r));
-                            self.clear_row(child, r)?;
                             next.push(r);
                         } else {
                             for &c in &child_cols {
@@ -125,6 +127,7 @@ impl Planner<'_> {
                             }
                         }
                     }
+                    self.clear_rows(child, &next)?;
                     if !next.is_empty() {
                         queue.push((child, next));
                     }
@@ -219,7 +222,7 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
     let sheet = wb.sheet(&table.sheet).ok_or_else(|| format!("no sheet '{}'", table.sheet))?;
     refuse_encrypted(wb, &sql)?;
 
-    let mut db = engine::load_for(wb, &schema, &sql, true)?;
+    let mut db = engine::load_for(wb, &schema, &sql, true, parameters)?;
     let secret = wb.secret_results();
     for def in &schema.tables {
         if let Some(s) = wb.sheet(&def.sheet) {
@@ -245,7 +248,6 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
             None => {
                 deleted.push(row);
                 plan.removed.insert((table.sheet.clone(), row));
-                plan.clear_row(table, row)?;
             }
             Some(new) if new != old => {
                 for ((column, was), now) in layout.columns.iter().zip(old).zip(new) {
@@ -258,6 +260,7 @@ pub fn plan_write(wb: &Workbook, sql_text: &str, parameters: &[(String, Value)])
             Some(_) => {}
         }
     }
+    plan.clear_rows(table, &deleted)?;
     // cells that drafts waiting for approval would fill in this table
     let waiting = || {
         let drafts = wb.history.staging_branches(true).into_iter();

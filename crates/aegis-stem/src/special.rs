@@ -342,12 +342,18 @@ pub fn t_inv(p: f64, nu: f64) -> f64 {
     if !(0.0..1.0).contains(&p) || p == 0.0 {
         return f64::NAN;
     }
-    let mut lo = -1e3;
-    let mut hi = 1e3;
-    let mut x = norm_inv(p);
+    // few degrees of freedom have far tails: 6366 for 0.0001 at one
+    let (mut lo, mut hi) = (-1.0, 1.0);
+    while t_cdf(lo, nu) > p && lo > -1e150 {
+        lo *= 4.0;
+    }
+    while t_cdf(hi, nu) < p && hi < 1e150 {
+        hi *= 4.0;
+    }
+    let mut x = norm_inv(p).clamp(lo, hi);
     for _ in 0..200 {
         let f = t_cdf(x, nu) - p;
-        if f.abs() < 1e-15 {
+        if f.abs() < 1e-15 * p.min(1.0 - p) || hi - lo <= 1e-15 * x.abs() {
             break;
         }
         if f > 0.0 {

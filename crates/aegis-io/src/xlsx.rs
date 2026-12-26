@@ -25,8 +25,10 @@ use crate::xlsx_table::{range_names, read_node, read_table, rename_own, OwnNames
 use crate::xml::{attr, escape, escape_attr, escape_text, from_file_text, to_file_text, Event, Reader};
 use crate::zip::{self, Entry};
 use aegis_core::formula::legacy::with_at;
+use aegis_core::formula::numfmt::is_date_format;
 use aegis_core::formula::parser::StructRef;
 use aegis_core::formula::rewrite::{has_relative, map_structs, sheet_prefix, struct_text, wrap_filled};
+use aegis_core::iterate::Iteration;
 use aegis_core::json::Json;
 use aegis_core::keep::{Kept, KeptItem, KeptKind, Node, Run};
 use aegis_core::page::{Page, SheetState, HEADER_TEXTS};
@@ -58,6 +60,8 @@ pub struct ImportReport {
     pub formulas: u64,
     /// formulas this engine cannot parse: their text is kept and Excel's cached value shown
     pub formulas_as_values: u64,
+    /// formulas with functions this program does not have: Excel's saved result stays
+    pub formulas_not_calculated: u64,
     pub warnings: Vec<String>,
 }
 
@@ -351,13 +355,67 @@ const FUTURE: &[&str] = &[
     "ERFC.PRECISE",
     "GAMMALN.PRECISE",
     "MUNIT",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMSEC",
+    "IMSECH",
+    "IMSINH",
+    "IMTAN",
+    "ENCODEURL",
 ];
 
 /// Functions of packages that Excel has as well.
 const ALSO_IN_EXCEL: &[&str] = &["MDETERM", "MINVERSE", "MMULT", "MUNIT"];
 
 /// Functions of the core engine that Excel does not have.
-const NOT_IN_EXCEL: &[&str] = &["CONVERT_FX", "CONVERT_UNIT", "STRIP_UNIT", "UNIT"];
+const NOT_IN_EXCEL: &[&str] = &["CONVERT_FX", "CONVERT_UNIT", "DATATABLE", "STRIP_UNIT", "UNIT"];
+
+/// Functions Excel has and this program does not. Their formulas go back as they came.
+const ONLY_IN_EXCEL: &[&str] = &[
+    "CALL",
+    "CUBEKPIMEMBER",
+    "CUBEMEMBER",
+    "CUBEMEMBERPROPERTY",
+    "CUBERANKEDMEMBER",
+    "CUBESET",
+    "CUBESETCOUNT",
+    "CUBEVALUE",
+    "EUROCONVERT",
+    "INFO",
+    "JIS",
+    "PHONETIC",
+    "REGISTER.ID",
+    "RTD",
+    "SQL.REQUEST",
+];
+
+/// The same for functions written with `_xlfn.`.
+const ONLY_IN_NEW_EXCEL: &[&str] = &[
+    "ARRAYTOTEXT",
+    "COPILOT",
+    "DETECTLANGUAGE",
+    "FIELDVALUE",
+    "FILTERXML",
+    "FORECAST.ETS",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
+    "FORECAST.ETS.STAT",
+    "GROUPBY",
+    "IMAGE",
+    "ISOMITTED",
+    "PERCENTOF",
+    "PIVOTBY",
+    "REGEXEXTRACT",
+    "REGEXREPLACE",
+    "REGEXTEST",
+    "STOCKHISTORY",
+    "TRANSLATE",
+    "TRIMRANGE",
+    "VALUETOTEXT",
+    "WEBSERVICE",
+];
 
 /// The names `LET` and `LAMBDA` calls of a formula introduce, each with the span it is known in.
 fn local_names(f: &str) -> Vec<(usize, usize, String)> {
@@ -489,7 +547,7 @@ pub fn formula_to_ooxml(f: &str) -> String {
                 }
                 if matches!(up.as_str(), "SORT" | "FILTER") {
                     out.push_str("_xlfn._xlws.");
-                } else if FUTURE.contains(&up.as_str()) {
+                } else if FUTURE.contains(&up.as_str()) || ONLY_IN_NEW_EXCEL.contains(&up.as_str()) {
                     out.push_str("_xlfn.");
                 }
             }
@@ -593,32 +651,9 @@ pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
 #[derive(Clone)]
 enum NumStyle {
     Plain,
-    Date,
+    /// with the format it is written in
+    Date(String),
     Unit(Unit),
-}
-
-fn is_date_format(code: &str) -> bool {
-    let b = code.as_bytes();
-    let (mut q, mut br) = (false, false);
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i].to_ascii_lowercase();
-        if q {
-            q = c != b'"';
-        } else if br {
-            br = c != b']';
-        } else if c == b'"' {
-            q = true;
-        } else if c == b'[' {
-            br = true;
-        } else if matches!(c, b'\\' | b'_' | b'*') {
-            i += 1;
-        } else if c == b'y' || c == b'd' {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Dates show as `yyyy-mm-dd [hh:mm[:ss]]` without a pattern; other date patterns are kept.
@@ -758,6 +793,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
     // (name, sheet it belongs to, formula, hidden)
     let mut names: Vec<(String, Option<usize>, String, bool)> = Vec::new();
     let mut date1904 = false;
+    let mut iteration = Iteration::default();
     let mut code_name = String::new();
     let mut header_idx: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut r = Reader::new(&wb_xml);
@@ -774,6 +810,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                         pages.push(Page { state: SheetState::parse(attr(&a, "state").unwrap_or("")), ..Default::default() });
                     }
                 }
+            }
+            Event::Start("calcPr", a, _) => {
+                iteration.on = matches!(attr(&a, "iterate"), Some("1" | "true"));
+                iteration.count = attr(&a, "iterateCount").and_then(|v| v.parse().ok()).unwrap_or(iteration.count);
+                iteration.delta = attr(&a, "iterateDelta").and_then(|v| v.parse().ok()).unwrap_or(iteration.delta);
             }
             Event::Start("workbookProtection", a, _) => lock = a.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
             Event::Start("definedName", a, false) => {
@@ -886,9 +927,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 Event::Start("xf", a, _) if in_xfs => {
                     let id: u32 = attr(&a, "numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0);
                     let st = match fmts.get(&id) {
-                        Some(code) if is_date_format(code) => NumStyle::Date,
+                        Some(code) if is_date_format(code) => NumStyle::Date(code.clone()),
                         Some(code) => unit_from_format(code).map_or(NumStyle::Plain, NumStyle::Unit),
-                        None if builtin_date(id) => NumStyle::Date,
+                        None if builtin_date(id) => NumStyle::Date("yyyy-mm-dd".into()),
                         None => NumStyle::Plain,
                     };
                     xf_styles.push(st);
@@ -1168,6 +1209,13 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                             }
                         }
                     }
+                    // a date shows itself; an empty cell and a formula need the format to show one later
+                    if let NumStyle::Date(code) = &style {
+                        if (f_text.is_some() || v_text.is_none()) && sh.look.style(at).is_none_or(|s| s.num_format.is_empty()) {
+                            let look = sh.look.style(at).cloned().unwrap_or_default();
+                            sh.look.styles.set(at, CellStyle { num_format: code.clone(), ..look });
+                        }
+                    }
                     let fa = |k: &str| f_attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
                     if let ("s", Some(runs)) = (ty.as_str(), v_text.as_deref().and_then(|v| v.trim().parse().ok()).and_then(|i| sst_runs.get(&i))) {
                         kept.rich.insert(at, runs.clone());
@@ -1181,7 +1229,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                         "e" => v_text.map(|v| ErrorCode::parse(v.trim()).map_or_else(|| Value::text(v.trim()), Value::err)),
                         "d" => v_text.and_then(|v| IsoDate::parse(v.trim()).map(Value::Date)),
                         _ => v_text.as_deref().and_then(number_value).map(|v| match &style {
-                            NumStyle::Date => v.as_f64().and_then(|s| IsoDate::from_excel_serial(if date1904 { s + 1462.0 } else { s })).map_or(v, Value::Date),
+                            NumStyle::Date(_) => {
+                                v.as_f64().and_then(|s| IsoDate::from_excel_serial(if date1904 { s + 1462.0 } else { s })).map_or(v, Value::Date)
+                            }
                             NumStyle::Unit(u) if u.is_percent() => percent_value(&v.storage_string()).unwrap_or(v),
                             NumStyle::Unit(u) => v.with_unit(Some(std::sync::Arc::new(u.clone()))),
                             NumStyle::Plain => v,
@@ -1189,7 +1239,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                     };
                     // formula
                     let mut formula: Option<String> = None;
-                    let as_array = fa("t") == Some("array");
+                    let as_array = matches!(fa("t"), Some("array" | "dataTable"));
                     if let Some(ft) = f_text {
                         let kind = fa("t").unwrap_or("normal");
                         if kind == "shared" {
@@ -1199,6 +1249,18 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                                     formula = Some(ft);
                                 } else if let Some((master, m_at)) = shared.get(si) {
                                     formula = Some(shift_formula(master, at.row as i64 - m_at.row as i64, at.col as i64 - m_at.col as i64));
+                                }
+                            }
+                        } else if kind == "dataTable" {
+                            let area = fa("ref").and_then(xlsx_style::area_ref).filter(|a| a.start() == at);
+                            match area.and_then(|a| Some((a, crate::xlsx_table::data_table_text(a, &f_attrs)?))) {
+                                Some((a, text)) => {
+                                    array_ranges.push((a.start(), a.end()));
+                                    formula = Some(text);
+                                }
+                                None => {
+                                    rep.formulas_as_values += 1;
+                                    rep.warnings.push(format!("{sname}!{}: the data table has lost its input cells and was read as values", at.to_a1()));
                                 }
                             }
                         } else if !ft.trim().is_empty() {
@@ -1378,6 +1440,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             }
         }
     }
+    wb.set_iteration(iteration);
     if !code_name.is_empty() {
         set_extra_str(&mut wb.extras, "code_name", &code_name);
     }
@@ -1422,6 +1485,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
             rep.warnings.push(format!("the file has no exchange rates: {lost} cell(s) with CONVERT_FX need them (Data > Exchange rates)"));
         }
     }
+    note_uncalculated(&wb, &mut rep);
     let known = |s: &str| name_map.get(s).or_else(|| name_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(s)).map(|(_, v)| v)).cloned();
     for (own, raw) in pending_charts {
         let (chart, notes) = raw.resolve(&wb, &own, &known);
@@ -1544,6 +1608,8 @@ fn text_xml(
         return cell_xml(at, &Value::Error(ErrorCode::Value), formula, look, styles, sst);
     }
     let f = formula.map(|(text, array_ref)| match array_ref {
+        // the whole element of a data table
+        Some(xml) if xml.starts_with('<') => xml,
         Some(rf) => format!(r#"<f t="array" ref="{rf}">{}</f>"#, escape(&formula_to_ooxml(text), false)),
         None => format!("<f>{}</f>", escape(&formula_to_ooxml(text), false)),
     });
@@ -1585,6 +1651,37 @@ fn text_xml(
             s => format!(r#"<c r="{r}"{s}/>"#),
         },
         Value::Array(_) => String::new(),
+    }
+}
+
+/// Says which formulas show what Excel saved, and which go round in a circle.
+fn note_uncalculated(wb: &Workbook, rep: &mut ImportReport) {
+    let mut names: std::collections::BTreeSet<String> = Default::default();
+    let mut circle: Option<String> = None;
+    let mut circles = 0u64;
+    for sh in wb.sheets() {
+        for (at, c) in sh.cells().filter(|(_, c)| c.formula.is_some()) {
+            if !c.missing_functions.is_empty() {
+                rep.formulas_not_calculated += 1;
+                names.extend(c.missing_functions.iter().map(|n| n.to_uppercase()));
+            }
+            if c.value.error() == Some(ErrorCode::Cycle) {
+                circles += 1;
+                circle.get_or_insert_with(|| format!("{}!{}", sh.name, at.to_a1()));
+            }
+        }
+    }
+    if !names.is_empty() {
+        let list: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
+        let more = if names.len() > list.len() { " ..." } else { "" };
+        rep.warnings.push(format!(
+            "{} formula(s) use functions AegisSheet does not have ({}{more}): they keep the result Excel saved and do not follow changes",
+            rep.formulas_not_calculated,
+            list.join(", ")
+        ));
+    }
+    if let Some(first) = circle {
+        rep.warnings.push(format!("{circles} formula(s) depend on their own result (first: {first}) and iterative calculation is off: they show #CYCLE!"));
     }
 }
 
@@ -1700,15 +1797,17 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
             let is_formula = cell.input.starts_with('=') && cell.input.len() > 1;
             // packages of the functions Excel does not know; `core` = this app's own functions
             let mut pkg_ids = if is_formula { wb.packages_for_cell(&sh.name, *at) } else { Vec::new() };
+            let mut own_table = None;
             if let (true, Some(expr)) = (is_formula, cell.formula.as_ref()) {
                 let mut own = false;
-                let also = |n: &str| ALSO_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x));
+                let also = |n: &str| ALSO_IN_EXCEL.iter().chain(ONLY_IN_EXCEL).chain(ONLY_IN_NEW_EXCEL).any(|x| n.eq_ignore_ascii_case(x));
                 let mut lacks = cell.missing_functions.iter().any(|n| !also(n));
                 expr.visit_calls(&mut |n| lacks |= !also(n) && wb.registry.package_of(n).is_some_and(|p| p != "core"));
                 if !lacks {
                     pkg_ids.clear();
                 }
-                expr.visit_calls(&mut |n| own |= NOT_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x)) || wb.wasm.udf(n).is_some());
+                own_table = crate::xlsx_table::data_table_xml(sh, *at, expr);
+                expr.visit_calls(&mut |n| own |= own_table.is_none() && NOT_IN_EXCEL.iter().any(|x| n.eq_ignore_ascii_case(x)) || wb.wasm.udf(n).is_some());
                 if own && pkg_ids.is_empty() {
                     pkg_ids.push("core".into());
                 }
@@ -1745,7 +1844,7 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
                 false => (String::new(), None),
             };
             // an array formula alone in its cell has no colon
-            let block = block.map(|a| a.label());
+            let block = own_table.or(block.map(|a| a.label()));
             let xml = match (&spill, is_formula && !flatten_pkg) {
                 (Some(arr), true) => {
                     for r in 0..arr.rows {
@@ -2129,7 +2228,19 @@ pub fn export(wb: &Workbook, opts: &ExportOptions) -> Result<(Vec<u8>, ExportRep
     }
     // Excel shows the saved value of a function it does not have until it calculates the cell, so a
     // file with such functions does not ask for that when it is opened (see `fileVersion` above)
-    wbx.push_str(if rep.foreign_formulas > 0 { r#"<calcPr calcId="191029"/>"# } else { r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"# });
+    let it = wb.iteration();
+    let mut calc = String::from(r#"<calcPr calcId="191029""#);
+    if it.on {
+        calc.push_str(r#" iterate="1""#);
+    }
+    if it.count != Iteration::default().count {
+        calc.push_str(&format!(r#" iterateCount="{}""#, it.count));
+    }
+    if it.delta != Iteration::default().delta {
+        calc.push_str(&format!(r#" iterateDelta="{:?}""#, it.delta));
+    }
+    calc.push_str(if rep.foreign_formulas > 0 { "/>" } else { r#" fullCalcOnLoad="1"/>"# });
+    wbx.push_str(&calc);
     if !pivots.caches.is_empty() {
         wbx.push_str(&format!("<pivotCaches>{}</pivotCaches>", pivots.caches));
     }
@@ -2261,6 +2372,51 @@ mod tests {
         }
         assert_eq!(formula_from_ooxml("대시보드!A1+_xlfn.XLOOKUP(1,A:A,B:B)"), "대시보드!A1+XLOOKUP(1,A:A,B:B)");
         assert_eq!(formula_from_ooxml("가_xlfn.ANCHORARRAY(A1)"), "가A1#");
+    }
+
+    #[test]
+    fn iterative_calculation_and_data_tables_round_trip() {
+        let (mut wb, rep) = from_excel(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook NS><sheets><sheet name="표" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="162913" iterate="1" iterateCount="500" iterateDelta="1E-8"/></workbook>"#,
+            ),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet NS><sheetData><row r="1"><c r="A1"><v>4</v></c><c r="B1"><f>(B1+A1/B1)/2</f><v>2</v></c><c r="C1"><v>3</v></c></row>
+                <row r="2"><c r="A2"><f>A1*C1</f><v>12</v></c><c r="B2"><v>1</v></c><c r="C2"><v>2</v></c></row>
+                <row r="3"><c r="A3"><v>10</v></c><c r="B3"><f t="dataTable" ref="B3:C4" dt2D="1" dtr="1" r1="A1" r2="C1"/><v>10</v></c><c r="C3"><v>20</v></c></row>
+                <row r="4"><c r="A4"><v>20</v></c><c r="B4"><v>20</v></c><c r="C4"><v>40</v></c></row>
+                <row r="6"><c r="F6"><f>A1+1</f><v>5</v></c></row>
+                <row r="7"><c r="E7"><v>7</v></c><c r="F7"><f t="dataTable" ref="F7:F8" dt2D="0" dtr="0" r1="A1"/><v>8</v></c></row>
+                <row r="8"><c r="E8"><v>8</v></c><c r="F8"><v>9</v></c></row>
+                <row r="9"><c r="A9"><f>_xlfn.FORECAST.ETS(1,A1:A2,B1:B2)</f><v>77</v></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        assert_eq!((rep.formulas_as_values, rep.formulas_not_calculated), (0, 1), "{:?}", rep.warnings);
+        assert!(rep.warnings.iter().any(|w| w.contains("FORECAST.ETS")));
+        assert_eq!(wb.iteration(), Iteration { on: true, count: 500, delta: 1e-8 });
+        assert_eq!(wb.input("표", CellCoord::from_a1("B3").unwrap()), Some("=DATATABLE(A2,B2:C2,A1,A3:A4,C1)"));
+        wb.set_a1("표", "A1", "9").unwrap();
+        wb.set_a1("표", "A4", "30").unwrap();
+        wb.recalc();
+        let at = |a: &str| wb.value_a1("표", a).as_f64().unwrap_or(f64::NAN);
+        assert!((at("B1") - 3.0).abs() < 1e-6);
+        assert_eq!((at("B3"), at("C4"), at("F7"), at("F8"), at("A9")), (10.0, 60.0, 8.0, 9.0, 77.0));
+        let (bytes, rep) = export(&wb, &ExportOptions::default()).unwrap();
+        assert_eq!(rep.foreign_formulas, 0);
+        let sheet = part_of(&bytes, "xl/worksheets/sheet1.xml");
+        for t in [
+            r#"<f t="dataTable" ref="B3:C4" dt2D="1" dtr="1" r1="A1" r2="C1"/><v>10</v>"#,
+            r#"<f t="dataTable" ref="F7:F8" dt2D="0" dtr="0" r1="A1"/><v>8</v>"#,
+            "<f>_xlfn.FORECAST.ETS(1,A1:A2,B1:B2)</f><v>77</v>",
+        ] {
+            assert!(sheet.contains(t), "{sheet}");
+        }
+        assert!(part_of(&bytes, "xl/workbook.xml").contains(r#"iterate="1" iterateCount="500" iterateDelta="1e-8" fullCalcOnLoad="1"/>"#));
+        let back = import(&bytes, &ImportOptions::default()).unwrap().0;
+        assert_eq!((back.iteration(), back.value_a1("표", "C4")), (wb.iteration(), wb.value_a1("표", "C4")));
     }
 
     /// A workbook as Excel writes it, from the parts that matter.
