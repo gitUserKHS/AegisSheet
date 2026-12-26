@@ -1255,7 +1255,7 @@ impl View {
     fn apply_typed(&mut self, mut edits: Vec<(CellCoord, String)>, label: &str) -> Result<usize, String> {
         let mut formats = Vec::new();
         for (at, text) in &mut edits {
-            let (typed, format) = self.sheet().as_typed(*at, text);
+            let (typed, format) = self.sheet().as_entered(*at, text);
             formats.extend(format.map(|f| (*at, f)));
             *text = typed.into_owned();
         }

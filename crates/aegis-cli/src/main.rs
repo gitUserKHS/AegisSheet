@@ -255,6 +255,75 @@ impl Opts {
 const SWITCHES: &[&str] =
     &["v2", "include-decrypted", "dry-run", "no-flatten", "fail-on-formula-loss", "allow-untrusted", "consent-all", "save", "force", "no-header", "tabular"];
 
+/// Options followed by a value, apart from `--csv`, `--rows` and `--param`.
+const VALUES: &[&str] = &[
+    "abi",
+    "across",
+    "actor",
+    "bind",
+    "book",
+    "by",
+    "cell",
+    "code",
+    "col",
+    "count",
+    "db-pass-env",
+    "delta",
+    "depth",
+    "description",
+    "filter",
+    "format",
+    "group",
+    "header-row",
+    "key",
+    "out-sheet",
+    "output",
+    "package-formulas",
+    "packages",
+    "pass-env",
+    "profile",
+    "reason",
+    "recipe",
+    "report",
+    "reviewer",
+    "select",
+    "sheet",
+    "size",
+    "slicer",
+    "source",
+    "sql",
+    "sql-sheet",
+    "store",
+    "strategy",
+    "table",
+    "to",
+    "total",
+    "value",
+    "values",
+];
+
+/// The message for an option no command has: a mistyped `--shet` must not go unnoticed.
+fn unknown_option(name: &str) -> String {
+    let distance = |known: &str| {
+        let (a, b): (Vec<char>, Vec<char>) = (name.chars().collect(), known.chars().collect());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.iter().enumerate() {
+            let mut corner = std::mem::replace(&mut row[0], i + 1);
+            for (j, y) in b.iter().enumerate() {
+                let above = row[j + 1];
+                row[j + 1] = (corner + usize::from(x != y)).min(above + 1).min(row[j] + 1);
+                corner = above;
+            }
+        }
+        row[b.len()]
+    };
+    let known = SWITCHES.iter().chain(VALUES).chain(&["csv", "rows", "param"]);
+    match known.map(|k| (distance(k), k)).min().filter(|(d, k)| *d <= 2 && *d < k.len()) {
+        Some((_, k)) => format!("unknown option --{name} (did you mean --{k}?)"),
+        None => format!("unknown option --{name} (`aegis help` lists the options)"),
+    }
+}
+
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { csv: None, csv_stdout: false, rows: 40, positional: Vec::new(), named: HashMap::new(), params: Vec::new() };
     let mut i = 0;
@@ -282,6 +351,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 let k = a[2..].to_string();
                 if SWITCHES.contains(&k.as_str()) {
                     o.named.insert(k, "1".into());
+                } else if !VALUES.contains(&k.as_str()) {
+                    return Err(unknown_option(&k));
                 } else {
                     let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
                     o.named.insert(k, v.clone());
@@ -949,6 +1020,18 @@ mod tests {
         let lines: Vec<&str> = shown.lines().skip_while(|l| !l.contains(" A ")).collect();
         assert!(lines[1].contains("품목") && lines[1].contains("수량") && !lines[1].starts_with('1'), "{shown}");
         assert!(lines[2].starts_with("1 ") && lines[2].contains("연필"), "{shown}");
+    }
+
+    #[test]
+    fn mistyped_options_are_refused() {
+        let opts = |a: &[&str]| parse_opts(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|_| ());
+        assert_eq!(opts(&["pii", "a.aegis", "--shet", "S"]).unwrap_err(), "unknown option --shet (did you mean --sheet?)");
+        assert!(opts(&["pii", "a.aegis", "--dryrun"]).unwrap_err().contains("--dry-run"));
+        assert!(opts(&["open", "a.xlsx", "--nonsense", "1"]).unwrap_err().contains("aegis help"));
+        // every option the help names is one
+        for word in USAGE.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|w| w.len() > 2 && w.starts_with("--")) {
+            assert_eq!(opts(&["x", word, "1"]), Ok(()), "{word}");
+        }
     }
 
     #[test]

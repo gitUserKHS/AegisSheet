@@ -392,30 +392,32 @@ impl Sheet {
         Value::Empty
     }
 
-    /// Text as a person or an agent types it into a cell: a plain number in a cell that shows a date
+    /// Text written into a cell by a person, an agent or a query: a plain number in a cell that shows a date
     /// is the serial number of a date, as in Excel. A small number over a date without a format is
     /// left alone: nothing on the sheet says that it would become a day in 1900.
-    ///
-    /// Text that Excel reads as a number (`1,000`, `12:30`, `2026-1-5`) is that number. The second
-    /// part is the number format it brings along when the cell has none.
-    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> (Cow<'t, str>, Option<String>) {
-        let ty = self.column(at.col).map_or(StrongType::Any, |c| if c.encrypted { StrongType::String } else { c.ty });
-        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
-        if ty == StrongType::Any && format != "@" {
-            if let Some((number, own)) = read_typed(text) {
-                return (Cow::Owned(number), Some(own).filter(|f| !f.is_empty() && matches!(format, "" | "General")));
-            }
-        }
-        (self.over_date(at, text, format, matches!(ty, StrongType::Any | StrongType::IsoDate)), None)
-    }
-
-    fn over_date<'t>(&self, at: CellCoord, text: &'t str, format: &str, any: bool) -> Cow<'t, str> {
+    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> Cow<'t, str> {
+        let any = self.column(at.col).is_none_or(|c| matches!(c.ty, StrongType::Any | StrongType::IsoDate) && !c.encrypted);
         let Some(serial) = plain_number(text).filter(|n| any && *n >= 0.0) else { return Cow::Borrowed(text) };
+        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
         let dated = is_date_format(format) || (format.is_empty() && serial >= 10_000.0 && matches!(self.value(at), Value::Date(_)));
         match IsoDate::from_excel_serial(serial).filter(|_| dated) {
             Some(d) => Cow::Owned(d.to_string()),
             None => Cow::Borrowed(text),
         }
+    }
+
+    /// `as_typed` for what a person types or pastes from another program. Text that Excel reads as a
+    /// number (`1,000`, `12:30`, `2026-1-5`) is that number; the second part is the number format it
+    /// brings along when the cell has none. Queries and saved drafts keep such text as it is.
+    pub fn as_entered<'t>(&self, at: CellCoord, text: &'t str) -> (Cow<'t, str>, Option<String>) {
+        let any = self.column(at.col).is_none_or(|c| c.ty == StrongType::Any && !c.encrypted);
+        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
+        if any && format != "@" {
+            if let Some((number, own)) = read_typed(text) {
+                return (Cow::Owned(number), Some(own).filter(|f| !f.is_empty() && matches!(format, "" | "General")));
+            }
+        }
+        (self.as_typed(at, text), None)
     }
 
     /// Every value of an area, those a formula spills there included; blank cells are left out.
@@ -1993,7 +1995,7 @@ mod tests {
         let sheet = wb.sheet_mut("S").unwrap();
         sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "m/d".into(), ..Default::default() });
         let sheet = wb.sheet("S").unwrap();
-        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).0.to_string();
+        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).to_string();
         assert_eq!(typed(0, "46112"), "2026-03-31");
         assert_eq!(typed(0, "5"), "5", "nothing says that it is a date");
         assert_eq!(typed(1, "5"), "1900-01-05");
@@ -2030,9 +2032,9 @@ mod tests {
             ("2026-1-5 12:00", "2026-01-05 12:00", ""),
             ("１２", "12", ""),
         ] {
-            let (value, own) = sheet.as_typed(CellCoord::new(0, 0), text);
+            let (value, own) = sheet.as_entered(CellCoord::new(0, 0), text);
             assert_eq!((&*value, own.as_deref().unwrap_or("")), (input, format), "{text}");
-            assert_eq!(sheet.as_typed(CellCoord::new(0, 1), text).0, text, "a cell formatted as text");
+            assert_eq!(sheet.as_entered(CellCoord::new(0, 1), text).0, text, "a cell formatted as text");
         }
         for text in [
             "007",
@@ -2058,7 +2060,7 @@ mod tests {
             "No. 1,000",
             "1,000 x",
         ] {
-            assert_eq!(sheet.as_typed(CellCoord::new(0, 0), text), (text.into(), None), "{text}");
+            assert_eq!(sheet.as_entered(CellCoord::new(0, 0), text), (text.into(), None), "{text}");
         }
     }
 }
