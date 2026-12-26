@@ -392,7 +392,10 @@ pub(super) fn scalar_fn(name: &str) -> Option<fn(&[Value]) -> Num> {
             if v[4].truthy()? && k >= n.min(m) {
                 return Ok(1.0);
             }
-            need(n > 0.0 && k <= n.min(m) && k >= n + m - pop)?;
+            need(n > 0.0)?;
+            if k > n.min(m) || k < n + m - pop {
+                return Ok(0.0);
+            }
             let pmf = |i: f64| (ln_comb(m, i) + ln_comb(pop - m, n - i) - ln_comb(pop, n)).exp();
             Ok(if v[4].truthy()? { ((n + m - pop).max(0.0) as i64..=k as i64).map(|i| pmf(i as f64)).sum::<f64>().min(1.0) } else { pmf(k) })
         },
@@ -663,7 +666,18 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             Value::Array(x) if x.data.len() == 1 => x.data[0].clone(),
             v => v,
         }),
-        "ADDRESS" => return Some(ev.lift(a, &address)),
+        "ADDRESS" => {
+            // a blank cell is FALSE there, an argument left out is not
+            let style = a.get(3).filter(|e| !matches!(e, Expr::Missing)).map(|e| ev.scalar(e));
+            let blank = style.is_some_and(|v| v.is_empty());
+            return Some(ev.lift(a, &|v| {
+                let mut v = v.to_vec();
+                if blank {
+                    v[3] = Value::Bool(false);
+                }
+                address(&v)
+            }));
+        }
         "XMATCH" => xmatch(ev, a),
         "DATATABLE" => crate::data_table::call(ev, a),
         "LOOKUP" => lookup(ev, a),
@@ -708,7 +722,7 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         },
         "HYPERLINK" => match ev.scalar(&a[0]) {
             Value::Error(e) => Err(e),
-            address => Ok(a.get(1).map_or(address, |e| ev.scalar(e))),
+            address => a.get(1).map_or_else(|| text(&address).map(Value::text), |e| Ok(ev.scalar(e))),
         },
         "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => lambda_helper(ev, name, a),
         "TEXTSPLIT" => text_split(ev, a),
@@ -787,7 +801,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             let n = x.len() as f64;
             let m = x.iter().sum::<f64>() / n;
             let s = match a.get(2) {
-                Some(e) => ev.number(e)?,
+                Some(e) => {
+                    let s = ev.number(e)?;
+                    need(s > 0.0)?;
+                    s
+                }
                 None => mean_var(&x)?.1.sqrt(),
             };
             nonzero(s)?;
@@ -969,10 +987,13 @@ fn lookup(ev: &mut Evaluator, a: &[Expr]) -> R {
     let by_row = look.cols > look.rows;
     let (items, answers): (Vec<Value>, Vec<Value>) = match a.get(2) {
         Some(e) => {
-            if !vector {
-                return Err(ErrorCode::NA);
-            }
-            (look.data.clone(), ev.array(e)?.data.clone())
+            // of a block its first row or column is searched
+            let items = match (vector, by_row) {
+                (true, _) => look.data.clone(),
+                (_, true) => look.row(0).to_vec(),
+                _ => (0..look.rows).map(|r| look.at(r, 0).clone()).collect(),
+            };
+            (items, ev.array(e)?.data.clone())
         }
         None if vector => (look.data.clone(), look.data.clone()),
         None if by_row => (look.row(0).to_vec(), look.row(look.rows - 1).to_vec()),
@@ -1374,6 +1395,9 @@ fn texts(name: &str, v: &[Value]) -> R {
             let dec = sep(1, '.')?;
             // `NUMBERVALUE("1.234,5",",")`: the other mark then separates the groups
             let group = sep(2, if dec == ',' { '.' } else { ',' })?;
+            if dec == group {
+                return Err(ErrorCode::Value);
+            }
             let whole = match &v[0] {
                 Value::Date(d) => return Ok(Value::num(d.to_excel_serial())),
                 x => text(x)?,
@@ -1524,6 +1548,9 @@ fn convert_base(name: &str, v: &[Value]) -> R {
     let modulus = (rt as i64).pow(10);
     need(n >= -modulus / 2 && n < modulus / 2)?;
     if n < 0 {
+        if let Some(w) = v.get(1) {
+            need((1.0..=10.0).contains(&to_number(w)?.trunc()))?;
+        }
         return Ok(Value::text(digits_in((n + modulus) as u64, rt)));
     }
     let s = digits_in(n as u64, rt);
@@ -1577,7 +1604,10 @@ fn percent_rank(ev: &mut Evaluator, a: &[Expr], exclusive: bool) -> R {
     let mut x = ev.numbers(&a[..1])?;
     let v = ev.number(&a[1])?;
     let sig = ev.int_or(a, 2, 3)?;
-    need(!x.is_empty() && sig >= 1)?;
+    if x.is_empty() {
+        return Err(ErrorCode::NA);
+    }
+    need(sig >= 1)?;
     x.sort_by(f64::total_cmp);
     let n = x.len() as f64;
     if v < x[0] || v > x[x.len() - 1] {
@@ -1603,7 +1633,9 @@ fn chi_test(ev: &mut Evaluator, a: &[Expr]) -> R {
         return Err(ErrorCode::NA);
     }
     let mut chi = 0.0;
-    for (x, y) in o.data.iter().zip(&e.data) {
+    let number = |v: &Value| matches!(v, Value::Int(..) | Value::Double(..) | Value::Decimal(..) | Value::Date(_) | Value::Error(_));
+    // pairs with a blank or a text are left out but still count as a degree of freedom
+    for (x, y) in o.data.iter().zip(&e.data).filter(|(x, y)| number(x) && number(y)) {
         let (x, y) = (to_number(x)?, nonzero(to_number(y)?)?);
         chi += (x - y).powi(2) / y;
     }
@@ -1712,7 +1744,7 @@ type Regression = (Vec<f64>, Vec<Vec<f64>>, bool);
 
 /// known_y and the columns of known_x; also whether the variables run across (y is a row).
 fn regression_input(ev: &mut Evaluator, a: &[Expr], log: bool) -> Result<Regression, ErrorCode> {
-    let numbers = |m: &Array| m.data.iter().map(|v| if v.is_empty() { Err(ErrorCode::Value) } else { to_number(v) }).collect::<Result<Vec<_>, _>>();
+    let numbers = |m: &Array| m.data.iter().map(filled_number).collect::<Result<Vec<_>, _>>();
     let ym = ev.array(&a[0])?;
     let mut y = numbers(&ym)?;
     if log {
@@ -1727,11 +1759,20 @@ fn regression_input(ev: &mut Evaluator, a: &[Expr], log: bool) -> Result<Regress
     Ok((y, x, across))
 }
 
+/// A regression takes no blanks.
+fn filled_number(v: &Value) -> Num {
+    if v.is_empty() {
+        Err(ErrorCode::Value)
+    } else {
+        to_number(v)
+    }
+}
+
 /// The explanatory variables of a matrix with `n` observations.
 fn columns(m: &Array, n: usize, across: bool, vector: bool) -> Result<Vec<Vec<f64>>, ErrorCode> {
-    let get = |r: usize, c: usize| if m.at(r, c).is_empty() { Err(ErrorCode::Value) } else { to_number(m.at(r, c)) };
+    let get = |r: usize, c: usize| filled_number(m.at(r, c));
     if m.data.len() == n {
-        return Ok(vec![m.data.iter().map(to_number).collect::<Result<_, _>>()?]);
+        return Ok(vec![m.data.iter().map(filled_number).collect::<Result<_, _>>()?]);
     }
     if !vector {
         return Err(ErrorCode::Ref);
@@ -1800,7 +1841,7 @@ fn trend(ev: &mut Evaluator, a: &[Expr], log: bool) -> R {
         Some(e) => {
             let m = ev.array(e)?;
             if x.len() == 1 {
-                (vec![m.data.iter().map(to_number).collect::<Result<_, _>>()?], m.rows, m.cols)
+                (vec![m.data.iter().map(filled_number).collect::<Result<_, _>>()?], m.rows, m.cols)
             } else {
                 let n = if across { m.cols } else { m.rows };
                 if (if across { m.rows } else { m.cols }) != x.len() {

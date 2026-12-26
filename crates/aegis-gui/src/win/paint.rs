@@ -7,6 +7,7 @@ use super::gfx::{Dash, Font, Gfx, Palette, TextSpec};
 use super::inspect::Hit;
 use super::{App, Lay, Mode, COL_HDR_H, SB};
 use crate::model::Align;
+use aegis_core::formula::numfmt::shorter_number;
 use aegis_core::icons::{Icon, Shape};
 use aegis_core::present::{
     Area, AutoFilter, CellStyle, Chart, ChartData, ChartKind, HAlign, Mark, Stack, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP,
@@ -340,8 +341,12 @@ impl App {
                 let value = v.sheet().value(at);
                 if (value.is_numeric() || matches!(value, aegis_core::Value::Date(_))) && !st.wrap {
                     if too_wide(g, &text, spec.size, right - left, |g| measure(g, &text)) {
-                        let n = ((right - left) / (spec.size * 0.6)).floor().max(1.0) as usize;
-                        text = "#".repeat(n.min(200));
+                        let general = st.num_format.is_empty() && !matches!(value, aegis_core::Value::Date(_));
+                        let shorter = general.then(|| shorter_number(&text, |t| !too_wide(g, t, spec.size, right - left, |g| measure(g, t)))).flatten();
+                        text = shorter.unwrap_or_else(|| {
+                            let n = ((right - left) / (spec.size * 0.6)).floor().max(1.0) as usize;
+                            "#".repeat(n.min(200))
+                        });
                     }
                 } else if align == Align::Left
                     && !st.wrap

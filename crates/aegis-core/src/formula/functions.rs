@@ -754,11 +754,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "VAR" | "VAR.S" => w(stat(ev, a, |x| var(x, true))),
         "VARP" | "VAR.P" => w(stat(ev, a, |x| var(x, false))),
         "DEVSQ" => w(stat(ev, a, |x| {
-            let m = mean(x)?;
+            let m = mean(x).map_err(|_| ErrorCode::Num)?;
             Ok(x.iter().map(|v| (v - m).powi(2)).sum())
         })),
         "AVEDEV" => w(stat(ev, a, |x| {
-            let m = mean(x)?;
+            let m = mean(x).map_err(|_| ErrorCode::Num)?;
             Ok(x.iter().map(|v| (v - m).abs()).sum::<f64>() / x.len() as f64)
         })),
         "GEOMEAN" => w(stat(ev, a, |x| {
@@ -1267,6 +1267,9 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }
         "UNICHAR" => ev.lift(a, &|v| {
             let n = to_number(&v[0])? as u32;
+            if (0xD800..0xE000).contains(&n) {
+                return Err(ErrorCode::NA);
+            }
             char::from_u32(n).filter(|_| n > 0).map(|c| Value::text(c.to_string())).ok_or(ErrorCode::Value)
         }),
         "UNICODE" => ev.lift(a, &|v| text1(&v[0])?.chars().next().map(|c| Value::int(c as i64)).ok_or(ErrorCode::Value)),
@@ -1311,10 +1314,11 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
             }
             // Excel counts at most 32767 days on
             let (y, m, d) = (y as i64, m as i64, d.min(32_767.0) as i64);
-            let y = if (0..1900).contains(&y) { y + 1900 } else { y };
+            let y = if y < 1900 { y + 1900 } else { y };
             let first = IsoDate::from_ymd(y, m, 1).ok_or(ErrorCode::Num)?;
             if first.year < 1900 {
-                return IsoDate::from_ymd(y, m, d).map(Value::Date).ok_or(ErrorCode::Num);
+                // there is no day before 1900
+                return IsoDate::from_ymd(y, m, d).filter(|d| d.year >= 1900).map(Value::Date).ok_or(ErrorCode::Num);
             }
             IsoDate::from_serial(first.serial() + d - 1).map(Value::Date).ok_or(ErrorCode::Num)
         }),
@@ -1404,7 +1408,17 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
                 IsoDate::from_serial(first + i64::from(day) - 1).filter(|_| y >= 1900).map(Value::Date).ok_or(ErrorCode::Num)
             })
         }
-        "DAYS" => ev.lift(a, &|v| Ok(Value::int(to_date(&v[1])?.days_until(&to_date(&v[0])?)))),
+        "DAYS" => ev.lift(a, &|v| {
+            // serial numbers, which count a 29 February 1900
+            let day = |v: &Value| {
+                Ok(match v {
+                    Value::Int(..) | Value::Double(..) | Value::Decimal(..) => to_date(v).and_then(|_| to_number(v))?,
+                    v => to_date(v)?.to_excel_serial(),
+                }
+                .floor())
+            };
+            num(day(&v[0])? - day(&v[1])?)
+        }),
         "DATEDIF" => ev.lift(a, &|v| datedif(to_date(&v[0])?, to_date(&v[1])?, &text1(&v[2])?)),
         "NETWORKDAYS" => w(networkdays(ev, a)),
         "WORKDAY" => w(workday(ev, a)),
@@ -1439,6 +1453,9 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "NPV" => w((|| {
             let r = ev.number(a.first().ok_or(ErrorCode::Value)?)?;
             let vals = ev.numbers(&a[1..])?;
+            if r == -1.0 {
+                return Err(ErrorCode::DivZero);
+            }
             num(vals.iter().enumerate().map(|(i, v)| v / (1.0 + r).powi(i as i32 + 1)).sum())
         })()),
         "IRR" => w((|| {
@@ -3146,15 +3163,16 @@ fn vhlookup(ev: &mut Evaluator, a: &[Expr], vertical: bool) -> R {
     let idx = ev.int_arg(&a[2])?;
     let approx = ev.classic_bool(a, 3, true)?;
     let n = if vertical { table.cols } else { table.rows } as i64;
+    let len = if vertical { table.rows } else { table.cols };
+    let items: Vec<&Value> = (0..len).map(|i| if vertical { table.at(i, 0) } else { table.at(0, i) }).collect();
+    let hit = if approx { lookup_approx(&key, &items) } else { lookup_exact(&key, &items, true) }.ok_or(ErrorCode::NA)?;
+    // a key that is not there comes before a wrong column
     if idx < 1 {
         return Err(ErrorCode::Value);
     }
     if idx > n {
         return Err(ErrorCode::Ref);
     }
-    let len = if vertical { table.rows } else { table.cols };
-    let items: Vec<&Value> = (0..len).map(|i| if vertical { table.at(i, 0) } else { table.at(0, i) }).collect();
-    let hit = if approx { lookup_approx(&key, &items) } else { lookup_exact(&key, &items, true) }.ok_or(ErrorCode::NA)?;
     let k = idx as usize - 1;
     Ok(if vertical { table.at(hit, k).clone() } else { table.at(k, hit).clone() })
 }
@@ -3747,6 +3765,7 @@ fn gcd_lcm(ev: &mut Evaluator, a: &[Expr], gcd: bool) -> R {
 // ---- dates -----------------------------------------------------------------------------------
 
 fn datedif(s: IsoDate, e: IsoDate, unit: &str) -> R {
+    let (s, e) = (s.date_only(), e.date_only());
     if e < s {
         return Err(ErrorCode::Num);
     }
@@ -3899,6 +3918,9 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
     let n = ev.number(&a[0])?;
     let p = ev.number(&a[1])?;
     let pvv = ev.number(&a[2])?;
+    if n <= 0.0 {
+        return Err(ErrorCode::Num);
+    }
     let fvv = ev.number_or(a, 3, 0.0)?;
     let ty = if ev.number_or(a, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
     let mut r = ev.classic_or(a, 5, 0.1)?;
@@ -3912,6 +3934,10 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
     };
     for _ in 0..200 {
         let y = f(r);
+        // nothing is left at -100 %, whatever was paid
+        if r < -0.999_999 {
+            break;
+        }
         if y.abs() < 1e-10 {
             return num(r);
         }
@@ -3929,7 +3955,21 @@ fn rate(ev: &mut Evaluator, a: &[Expr]) -> R {
         }
         r = nr;
     }
-    Err(ErrorCode::Num)
+    // a start too far off: the crossing nearest to the guess
+    let guess = ev.classic_or(a, 5, 0.1)?;
+    let steps: Vec<f64> = (1..=400).map(|i| -1.0 + 1.03f64.powi(i - 230)).collect();
+    let mut found: Option<f64> = None;
+    for w in steps.windows(2) {
+        let (y0, y1) = (f(w[0]), f(w[1]));
+        if y0.is_finite() && y1.is_finite() && (y0 > 0.0) != (y1 > 0.0) {
+            if let Ok(x) = super::math::brent(f, w[0], w[1], 1e-15) {
+                if found.is_none_or(|b| (x - guess).abs() < (b - guess).abs()) {
+                    found = Some(x);
+                }
+            }
+        }
+    }
+    found.map(Value::num).ok_or(ErrorCode::Num)
 }
 
 fn irr(vals: &[f64], guess: f64) -> R {

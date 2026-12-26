@@ -93,7 +93,7 @@ CONCATENATE 글자 이어 붙이기
 CONFIDENCE 모평균 신뢰 구간의 폭 (정규 분포, 이전 이름)
 CONFIDENCE.NORM 모평균 신뢰 구간의 폭 (정규 분포)
 CONFIDENCE.T 모평균 신뢰 구간의 폭 (t 분포)
-CONVERT 단위 바꾸기 ("lbm", "kg" 같은 엑셀 단위 이름)
+CONVERT 단위 바꾸기 (lbm, kg 같은 엑셀 단위 이름)
 CONVERT_FX 통화 바꾸기 (통합 문서에 넣은 환율)
 CONVERT_UNIT 단위 바꾸기 (예: km를 m로)
 CORREL 상관 계수

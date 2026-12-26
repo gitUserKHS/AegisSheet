@@ -24,10 +24,11 @@ use crate::xlsx_style::{self, Defaults, StyleSheet};
 use crate::xlsx_table::{range_names, read_node, read_table, rename_own, OwnNames, Tables};
 use crate::xml::{attr, escape, escape_attr, escape_text, from_file_text, to_file_text, Event, Reader};
 use crate::zip::{self, Entry};
-use aegis_core::iterate::Iteration;
 use aegis_core::formula::legacy::with_at;
+use aegis_core::formula::numfmt::is_date_format;
 use aegis_core::formula::parser::StructRef;
 use aegis_core::formula::rewrite::{has_relative, map_structs, sheet_prefix, struct_text, wrap_filled};
+use aegis_core::iterate::Iteration;
 use aegis_core::json::Json;
 use aegis_core::keep::{Kept, KeptItem, KeptKind, Node, Run};
 use aegis_core::page::{Page, SheetState, HEADER_TEXTS};
@@ -650,32 +651,9 @@ pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
 #[derive(Clone)]
 enum NumStyle {
     Plain,
-    Date,
+    /// with the format it is written in
+    Date(String),
     Unit(Unit),
-}
-
-fn is_date_format(code: &str) -> bool {
-    let b = code.as_bytes();
-    let (mut q, mut br) = (false, false);
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i].to_ascii_lowercase();
-        if q {
-            q = c != b'"';
-        } else if br {
-            br = c != b']';
-        } else if c == b'"' {
-            q = true;
-        } else if c == b'[' {
-            br = true;
-        } else if matches!(c, b'\\' | b'_' | b'*') {
-            i += 1;
-        } else if c == b'y' || c == b'd' {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Dates show as `yyyy-mm-dd [hh:mm[:ss]]` without a pattern; other date patterns are kept.
@@ -949,9 +927,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                 Event::Start("xf", a, _) if in_xfs => {
                     let id: u32 = attr(&a, "numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0);
                     let st = match fmts.get(&id) {
-                        Some(code) if is_date_format(code) => NumStyle::Date,
+                        Some(code) if is_date_format(code) => NumStyle::Date(code.clone()),
                         Some(code) => unit_from_format(code).map_or(NumStyle::Plain, NumStyle::Unit),
-                        None if builtin_date(id) => NumStyle::Date,
+                        None if builtin_date(id) => NumStyle::Date("yyyy-mm-dd".into()),
                         None => NumStyle::Plain,
                     };
                     xf_styles.push(st);
@@ -1231,6 +1209,13 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                             }
                         }
                     }
+                    // a date shows itself; an empty cell and a formula need the format to show one later
+                    if let NumStyle::Date(code) = &style {
+                        if (f_text.is_some() || v_text.is_none()) && sh.look.style(at).is_none_or(|s| s.num_format.is_empty()) {
+                            let look = sh.look.style(at).cloned().unwrap_or_default();
+                            sh.look.styles.set(at, CellStyle { num_format: code.clone(), ..look });
+                        }
+                    }
                     let fa = |k: &str| f_attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
                     if let ("s", Some(runs)) = (ty.as_str(), v_text.as_deref().and_then(|v| v.trim().parse().ok()).and_then(|i| sst_runs.get(&i))) {
                         kept.rich.insert(at, runs.clone());
@@ -1244,7 +1229,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<(Workbook, ImportRep
                         "e" => v_text.map(|v| ErrorCode::parse(v.trim()).map_or_else(|| Value::text(v.trim()), Value::err)),
                         "d" => v_text.and_then(|v| IsoDate::parse(v.trim()).map(Value::Date)),
                         _ => v_text.as_deref().and_then(number_value).map(|v| match &style {
-                            NumStyle::Date => v.as_f64().and_then(|s| IsoDate::from_excel_serial(if date1904 { s + 1462.0 } else { s })).map_or(v, Value::Date),
+                            NumStyle::Date(_) => {
+                                v.as_f64().and_then(|s| IsoDate::from_excel_serial(if date1904 { s + 1462.0 } else { s })).map_or(v, Value::Date)
+                            }
                             NumStyle::Unit(u) if u.is_percent() => percent_value(&v.storage_string()).unwrap_or(v),
                             NumStyle::Unit(u) => v.with_unit(Some(std::sync::Arc::new(u.clone()))),
                             NumStyle::Plain => v,
@@ -2390,7 +2377,10 @@ mod tests {
     #[test]
     fn iterative_calculation_and_data_tables_round_trip() {
         let (mut wb, rep) = from_excel(&[
-            ("xl/workbook.xml", r#"<workbook NS><sheets><sheet name="표" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="162913" iterate="1" iterateCount="500" iterateDelta="1E-8"/></workbook>"#),
+            (
+                "xl/workbook.xml",
+                r#"<workbook NS><sheets><sheet name="표" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="162913" iterate="1" iterateCount="500" iterateDelta="1E-8"/></workbook>"#,
+            ),
             ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
             (
                 "xl/worksheets/sheet1.xml",

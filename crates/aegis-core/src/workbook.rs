@@ -6,7 +6,9 @@
 //! evaluates each formula once. Cells left in a cycle show `#CYCLE!`. Spill ranges are only
 //! known after evaluation, so the pass repeats until the spill layout is stable.
 
+use crate::date::IsoDate;
 use crate::formula::eval::{Evaluator, Host, R};
+use crate::formula::numfmt::is_date_format;
 use crate::formula::parser::{parse_formula, parse_name_formula, Expr, RefExpr, StructRef, INTERSECT, INVOKE, RANGE, UNION};
 use crate::formula::registry::{FunctionProvider, FunctionRegistry};
 use crate::iterate::Group;
@@ -14,7 +16,8 @@ use crate::json::Json;
 use crate::packages::{ExtensionMap, PackageRequirement};
 use crate::present::{self, Chart, ChartData, Look};
 use crate::unit::Unit;
-use crate::value::{col_name, parse_typed, Array, CellCoord, ErrorCode, StrongType, Value};
+use crate::value::{col_name, parse_typed, plain_number, Array, CellCoord, ErrorCode, StrongType, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -386,6 +389,20 @@ impl Sheet {
             }
         }
         Value::Empty
+    }
+
+    /// Text as a person or an agent types it into a cell: a plain number in a cell that shows a date
+    /// is the serial number of a date, as in Excel. A small number over a date without a format is
+    /// left alone: nothing on the sheet says that it would become a day in 1900.
+    pub fn as_typed<'t>(&self, at: CellCoord, text: &'t str) -> Cow<'t, str> {
+        let any = self.column(at.col).is_none_or(|c| matches!(c.ty, StrongType::Any | StrongType::IsoDate) && !c.encrypted);
+        let Some(serial) = plain_number(text).filter(|n| any && *n >= 0.0) else { return Cow::Borrowed(text) };
+        let format = self.look.style(at).map_or("", |s| s.num_format.as_str());
+        let dated = is_date_format(format) || (format.is_empty() && serial >= 10_000.0 && matches!(self.value(at), Value::Date(_)));
+        match IsoDate::from_excel_serial(serial).filter(|_| dated) {
+            Some(d) => Cow::Owned(d.to_string()),
+            None => Cow::Borrowed(text),
+        }
     }
 
     /// Every value of an area, those a formula spills there included; blank cells are left out.
@@ -1953,5 +1970,22 @@ mod tests {
         assert_eq!(v(&wb, "C10"), "서울-부산");
         let pmt: f64 = v(&wb, "C11").parse().unwrap();
         assert!((pmt + 1610.46).abs() < 0.01, "{pmt}");
+    }
+
+    #[test]
+    fn numbers_typed_over_dates() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        wb.set_a1("S", "A1", "2026-03-01").unwrap();
+        let sheet = wb.sheet_mut("S").unwrap();
+        sheet.look.styles.set(CellCoord::new(0, 1), present::CellStyle { num_format: "m/d".into(), ..Default::default() });
+        let sheet = wb.sheet("S").unwrap();
+        let typed = |col: u32, text: &str| sheet.as_typed(CellCoord::new(0, col), text).to_string();
+        assert_eq!(typed(0, "46112"), "2026-03-31");
+        assert_eq!(typed(0, "5"), "5", "nothing says that it is a date");
+        assert_eq!(typed(1, "5"), "1900-01-05");
+        assert_eq!(typed(1, "46112.5"), "2026-03-31 12:00");
+        assert_eq!((typed(2, "46112"), typed(1, "'46112"), typed(1, "=1+1")), ("46112".into(), "'46112".into(), "=1+1".into()));
+        assert_eq!(wb.validate_patch("S", CellCoord::new(0, 0), "46112").unwrap().raw_input, "2026-03-31");
     }
 }

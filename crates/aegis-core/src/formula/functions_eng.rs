@@ -287,13 +287,7 @@ const UNITS: &[&[Unit]] = &[
     // information, the only one with binary prefixes
     &[("bit", 1.0, 1), ("byte", 8.0, 1)],
     // speed
-    &[
-        ("m/s m/sec", 1.0, 1),
-        ("m/h m/hr", 1.0 / 3600.0, 1),
-        ("mph", MILE / 3600.0, 1),
-        ("kn", SEA_MILE / 3600.0, 0),
-        ("admkn", 0.514_773_333_333_333_31, 0),
-    ],
+    &[("m/s m/sec", 1.0, 1), ("m/h m/hr", 1.0 / 3600.0, 1), ("mph", MILE / 3600.0, 1), ("kn", SEA_MILE / 3600.0, 0), ("admkn", 0.514_773_333_333_333_31, 0)],
     // temperature, with the zero points in `kelvin`
     &[("K kel", 1.0, 1), ("C cel", 1.0, 0), ("F fah", 5.0 / 9.0, 0), ("Rank", 5.0 / 9.0, 0), ("Reau", 1.25, 0)],
 ];
@@ -488,7 +482,9 @@ impl Complex {
 fn plain(s: &str) -> Option<f64> {
     let s = s.trim();
     let digits = s.strip_prefix(['+', '-']).map_or(s, str::trim_start);
-    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') || !digits.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'e' | b'E' | b'+' | b'-')) {
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        || !digits.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'e' | b'E' | b'+' | b'-'))
+    {
         return None;
     }
     let clean = if digits.contains(',') {

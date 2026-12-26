@@ -516,6 +516,7 @@ fn function_name(name: &str) -> Option<&'static str> {
         "len" => "access_len",
         "hex" => "access_hex",
         "replace" => "access_replace",
+        "round" => "access_round",
         "ucase" => "access_ucase",
         "lcase" => "access_lcase",
         "mid" => "substr",

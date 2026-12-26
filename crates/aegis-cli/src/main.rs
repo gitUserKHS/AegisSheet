@@ -83,6 +83,9 @@ VERSIONS AND ANALYSIS:
                                              outliers, duplicates, correlations
   aegis xray <file> --sheet S --cell A1 [--depth N]
                                              formula lineage, cycles and an evaluation trace
+  aegis iterate <file> [on|off] [--count N] [--delta X] [--output F]
+                                             calculate circular references again and again until they
+                                             settle (100 times, a change below 0.001), as Excel does
   aegis wasm <file.aegis> [list | add <name> <f.wasm> | udf <NAME> <module> <func> [--abi f64|decimal]
              | remove <name>]                sandboxed WebAssembly functions (=WASM.NAME(...))
   aegis pkg [list | install <bundle.zip> [--allow-untrusted] [--consent-all] | uninstall <id>
@@ -214,6 +217,7 @@ fn dispatch(args: &[String]) -> Result<String, Fail> {
         Some("pivot") => more::pivot(&o),
         Some("brief") => more::brief(&o),
         Some("xray") => more::xray(&o),
+        Some("iterate") => more::iterate(&o),
         Some("wasm") => more::wasm(&o),
         Some("validate-schema") => tools::validate_schema(&o),
         Some("optimize") => tools::optimize(&o),

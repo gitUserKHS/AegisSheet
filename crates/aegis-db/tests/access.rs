@@ -60,6 +60,9 @@ fn access_concat_obeys_precedence_and_null_rules() {
     assert_eq!(query(&wb, "SELECT UCase('école'), LCase('ÄBC'), IsNull(UCase(NULL))"), [["ÉCOLE", "äbc", "-1"]]);
     assert_eq!(query(&wb, "SELECT TOP 1 UCase('a' & (1+2)) & '-' & (3*2) WHERE 'a' & 2 = 'a2'"), [["A3-6"]]);
     assert_eq!(query(&wb, "SELECT CASE WHEN 'a' & 2 = 'a2' THEN 'Y' & 1 ELSE 'Z' END & '!'"), [["Y1!"]]);
+    // halves go to the even digit, as Access rounds
+    let rounded = query(&wb, "SELECT Round(2.5), Round(3.5), Round(37/8,2), Round(2.675,2), Round(-4.625,2), Round(Sum(Amount),0), Round(NULL,1) FROM Orders");
+    assert_eq!(rounded, [["2", "4", "4.62", "2.68", "-4.62", "485000", ""]]);
     let r = run_query(&wb, "SELECT 'sum=' & :x + 2", &[("x".into(), Value::int(3))]).unwrap();
     assert_eq!(grid(&r), [["sum=5"]]);
 }

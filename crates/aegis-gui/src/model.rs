@@ -12,6 +12,7 @@ use aegis_core::changes::ChangeSet;
 use aegis_core::contract::{Contract, ContractReport};
 use aegis_core::formula::rewrite::translate;
 use aegis_core::history::{AuditMeta, CellChange, RawCellState, ENCRYPTED_TEXT};
+use aegis_core::iterate::Iteration;
 use aegis_core::lineage::FormulaGraph;
 use aegis_core::optimize::{self, OptimizeOptions, OptimizeReport};
 use aegis_core::outline::SmartOutline;
@@ -1166,6 +1167,21 @@ impl View {
         Ok(())
     }
 
+    /// Turns the calculation of circular references on with `count, change`, or off with nothing.
+    pub fn set_iteration(&mut self, text: &str) -> Result<String, String> {
+        let old = self.wb.iteration();
+        let it = Iteration::parse(text, old)?;
+        self.wb.set_iteration(it);
+        self.wb.restart_iterations();
+        self.wb.recalc();
+        self.touch();
+        Ok(if it.on {
+            format!("순환 참조를 최대 {}번, 변화가 {} 미만일 때까지 계산합니다", it.count, it.delta)
+        } else {
+            "반복 계산을 껐습니다. 순환 참조는 #CYCLE!로 보입니다".into()
+        })
+    }
+
     /// A structural edit (rows, columns, sheets) as one undoable step.
     pub fn change_layout(&mut self, label: &str, f: impl FnOnce(&mut Workbook) -> Result<(), String>) -> Result<(), String> {
         let before = self.wb.capture_layout();
@@ -1231,6 +1247,7 @@ impl View {
 
     pub fn set_input(&mut self, at: CellCoord, text: &str) -> Result<usize, String> {
         let text = if text.trim_start().starts_with('=') { text.trim() } else { text };
+        let text = self.sheet().as_typed(at, text);
         self.apply(vec![(at, text.to_string())], &format!("Edit {}", at.to_a1()))
     }
 

@@ -29,6 +29,29 @@ impl Default for Iteration {
     }
 }
 
+impl Iteration {
+    /// `100, 0.001`: the count and the change; one alone keeps the other of `old`. Nothing turns it off.
+    pub fn parse(text: &str, old: Iteration) -> Result<Iteration, String> {
+        let mut it = Iteration { on: true, ..old };
+        let mut parts = text.split([',', ';']).map(str::trim);
+        let count = parts.next().unwrap_or("");
+        let delta = parts.next().unwrap_or("");
+        if parts.next().is_some() {
+            return Err(format!("'{text}': 최대 횟수와 변화 한도 두 값만 적어 주세요"));
+        }
+        if count.is_empty() && delta.is_empty() {
+            return Ok(Iteration { on: false, ..old });
+        }
+        if !count.is_empty() {
+            it.count = count.parse().ok().filter(|n| (1..=MAX_COUNT).contains(n)).ok_or_else(|| format!("'{count}': 횟수는 1~{MAX_COUNT}의 정수입니다"))?;
+        }
+        if !delta.is_empty() {
+            it.delta = delta.parse().ok().filter(|d: &f64| *d >= 0.0 && d.is_finite()).ok_or_else(|| format!("'{delta}': 변화 한도는 0 이상의 숫자입니다"))?;
+        }
+        Ok(it)
+    }
+}
+
 /// Formulas that wait on a circle: one of them, or all that depend on each other.
 pub(crate) struct Group {
     pub nodes: Vec<Node>,

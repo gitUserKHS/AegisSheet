@@ -548,7 +548,15 @@ impl Engine {
             conn.set_limit(limit, value).map_err(err)?;
         }
         register_functions(&conn).map_err(err)?;
-        Ok(Engine { conn, tables: Vec::new(), names: compat::Names::default(), common: false, given: Default::default(), secrets: Secrets::default(), cells: 0 })
+        Ok(Engine {
+            conn,
+            tables: Vec::new(),
+            names: compat::Names::default(),
+            common: false,
+            given: Default::default(),
+            secrets: Secrets::default(),
+            cells: 0,
+        })
     }
 
     /// For common SQL, as `aegis_core::sql` runs it over the sheets.
