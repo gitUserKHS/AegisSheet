@@ -2061,7 +2061,29 @@ impl View {
             return false;
         }
         let filter = s.look.filter.as_ref();
-        filter.is_some_and(|f| !f.names_as_titles && f.header_row == r.r0 && f.c0 <= r.c1 && r.c0 <= f.c1) || s.looks_like_titles(r.r0, r.c0, r.c1)
+        filter.is_some_and(|f| !f.names_as_titles && f.header_row == r.r0 && f.c0 <= r.c1 && r.c0 <= f.c1)
+            || s.looks_like_titles(r.r0, r.c0, r.c1)
+            || self.stands_out(r)
+    }
+
+    /// True for a first row of texts over a column that mostly holds something else, or in bold or
+    /// filled cells over plain ones: the titles of a table whose first line happens to be all text.
+    fn stands_out(&self, r: &Rect) -> bool {
+        const LOOK_AT: u64 = 50;
+        let kind = |row: u64, c: u32| match self.sheet().value(CellCoord::new(row, c)) {
+            Value::Empty => 0,
+            Value::Text(_) => 1,
+            _ => 2,
+        };
+        if r.r1 <= r.r0 || (r.c0..=r.c1).any(|c| kind(r.r0, c) != 1) {
+            return false;
+        }
+        let marked = |row: u64| (r.c0..=r.c1).all(|c| self.look().style(CellCoord::new(row, c)).is_some_and(|s| s.bold || s.fill_color.is_some()));
+        (marked(r.r0) && !marked(r.r0 + 1))
+            || (r.c0..=r.c1).any(|c| {
+                let below: Vec<i32> = (r.r0 + 1..=r.r1.min(r.r0 + LOOK_AT)).map(|row| kind(row, c)).filter(|k| *k > 0).collect();
+                below.iter().filter(|k| **k == 2).count() * 2 > below.len()
+            })
     }
 
     /// Recomputes the rows the AutoFilter hides.
@@ -2987,6 +3009,28 @@ mod tests {
         v.undo().unwrap();
         v.undo().unwrap();
         assert_eq!((shown(&v), v.look().notes.contains_key(&at("A8"))), (rows[1..].join(" ").replace("=1/0", "#DIV/0!"), true));
+    }
+
+    /// The first line of data has no amount yet, or the table is all text under bold titles.
+    #[test]
+    fn titles_over_a_line_of_texts_stay_on_top() {
+        let mut wb = Workbook::empty();
+        wb.add_sheet("S").unwrap();
+        let mut v = View::new(wb);
+        let at = |a: &str| CellCoord::from_a1(a).unwrap();
+        let column = |v: &View| (1..5).map(|r| v.shown(CellCoord::new(r, 1)).0).collect::<Vec<_>>().join(" ");
+        v.set_cursor(at("B2"), false);
+        v.paste("이름\t점수\n하나\t\n둘\t90\n가\t80\n").unwrap();
+        v.set_cursor(at("B3"), false);
+        v.sort(true).unwrap();
+        assert_eq!(column(&v), "이름 가 둘 하나");
+        v.set_cursor(at("B2"), false);
+        v.paste("이름\t부서\n하나\t총무\n둘\t영업\n가\t개발\n").unwrap();
+        v.select(at("B2"), at("C2"));
+        v.toggle("굵게", |s| s.bold, |s, b| s.bold = b).unwrap();
+        v.set_cursor(at("B3"), false);
+        v.sort(false).unwrap();
+        assert_eq!(column(&v), "이름 하나 둘 가");
     }
 
     #[test]

@@ -1323,7 +1323,9 @@ impl Look {
             "icon_rules" => {
                 for o in arr {
                     if let (Some(area), Some(icons)) = (area_of(o), IconRule::from_json(o)) {
-                        self.cond_rules.push(CondRule::icons(area, icons));
+                        // its place among the other rules, which files before 2.5.4 do not tell
+                        let place = o.get("place").and_then(Json::as_i64).map_or(usize::MAX, |i| i.max(0) as usize);
+                        self.cond_rules.insert(place.min(self.cond_rules.len()), CondRule::icons(area, icons));
                     }
                 }
             }
@@ -1444,14 +1446,15 @@ impl Look {
             })
             .collect();
         out.push(("cond_rules", Json::Arr(rules)));
-        let icons = |r: &CondRule| {
+        let icons = |(place, r): (usize, &CondRule)| {
             let mut o = r.icons.as_ref()?.to_json();
+            o.set("place", Json::Int(place as i64));
             o.set("from", a1(r.area.start()));
             o.set("to", a1(r.area.end()));
             Some(o)
         };
         if self.cond_rules.iter().any(|r| r.icons.is_some()) {
-            out.push(("icon_rules", Json::Arr(self.cond_rules.iter().filter_map(icons).collect())));
+            out.push(("icon_rules", Json::Arr(self.cond_rules.iter().enumerate().filter_map(icons).collect())));
         }
         out.push(("row_heights", Json::Arr(self.row_heights.iter().map(|(r, h)| Json::Arr(vec![Json::Int(*r as i64), Json::Int(*h as i64)])).collect())));
         if !self.hidden_rows.is_empty() {
@@ -1662,6 +1665,19 @@ mod tests {
         let mut ext = HashMap::new();
         let shown = look.cond_style(at("A3"), &Value::num(12.0), &|c| vals.get(c.row as usize).cloned().unwrap_or(Value::Empty), &|_, _, _| false, &mut ext);
         assert_eq!(shown.style.unwrap().fill_color, Some(0x0000FF));
+    }
+
+    /// A rule that stops the ones before it hides the icons of some cells, also after saving.
+    #[test]
+    fn icon_rules_keep_their_place() {
+        use crate::icons::{icon_set, IconRule};
+        let area = Area::new(CellCoord::new(0, 0), CellCoord::new(4, 0));
+        let arrows = || CondRule::icons(area, IconRule::new(icon_set("3Arrows").unwrap()));
+        let text = |criterion: &str| CondRule::highlight(area, criterion, CellStyle { bold: true, ..Default::default() });
+        let stop = CondRule { stop: true, ..text(">3") };
+        let look = Look { cond_rules: vec![text("1"), arrows(), stop, arrows(), text("2")], ..Default::default() };
+        let mut extras: Vec<(String, String)> = look.to_json_keys().into_iter().map(|(k, v)| (k.to_string(), v.dump())).collect();
+        assert_eq!(Look::take_from(&mut extras).cond_rules, look.cond_rules);
     }
 
     #[test]
