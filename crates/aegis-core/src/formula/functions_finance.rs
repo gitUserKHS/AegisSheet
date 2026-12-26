@@ -147,7 +147,7 @@ impl Coupon {
         let (settle, maturity) = (day(v, 0)?, day(v, 1)?);
         let freq = choice(at(v, f)?, &[1, 2, 4])?;
         let basis = basis(v, f + 1)?;
-        need(settle < maturity)?;
+        need(settle < maturity && settle.year >= 1900)?;
         let (step, end) = (12 / freq, last_day(&maturity));
         // straight to the right neighbourhood, then to the last coupon not after the settlement
         let apart = (i64::from(maturity.year) - i64::from(settle.year)) * 12 + i64::from(maturity.month) - i64::from(settle.month);
@@ -378,7 +378,7 @@ fn accrint(v: &[Value]) -> Num {
     let share = if !whole {
         // Excel counts from the last but one of the coupon dates between issue and first interest,
         // reckoned from the issue
-        let (mut n, issued_last) = (0, last_day(&issue));
+        let (mut n, issued_last) = (0, last_day(&issue) && issue.month != 2);
         while months(&issue, (n + 1) * step, issued_last) <= first {
             n += 1;
         }

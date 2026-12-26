@@ -30,12 +30,19 @@ pub fn sheet_prefix(name: &str) -> String {
     let plain = !name.is_empty()
         && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || (c as u32) >= 0x80)
         && !name.starts_with(|c: char| c.is_ascii_digit())
-        && super::parser::parse_cell_part(name).is_none();
+        && super::parser::parse_cell_part(name).is_none()
+        && !row_column_style(name);
     if plain {
         format!("{name}!")
     } else {
         format!("'{}'!", name.replace('\'', "''"))
     }
+}
+
+/// `R1C1`, `RC` and names that start like one: Excel reads them as references without quotes.
+fn row_column_style(name: &str) -> bool {
+    let rest = name.trim_start_matches(['R', 'r', 'C', 'c']);
+    rest.len() < name.len() && (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn part_text(p: &RefPart, whole_col: bool) -> String {
@@ -180,6 +187,10 @@ pub fn shift_formula(src: &str, host: &str, target: &str, axis: Axis, at: u64, c
             Axis::Cols => {
                 let end = r.end.unwrap_or(r.start);
                 let (lo, hi) = (r.start.col.min(end.col) as u64, r.start.col.max(end.col) as u64);
+                // `3:5` stays the whole rows
+                if (lo, hi) == (0, u64::from(LAST_COL)) {
+                    return Edit::Keep;
+                }
                 match shift_span(lo, hi, at, count, LAST_COL as u64) {
                     Some((a, b)) if r.end.is_some() => {
                         n.start.col = a as u32;

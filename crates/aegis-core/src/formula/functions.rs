@@ -709,6 +709,17 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         }),
         "ROW" | "COLUMN" => w(f_row_col(ev, a, name == "ROW")),
         "ROWS" | "COLUMNS" => w((|| {
+            // whole columns and rows count all of them, not only the used ones
+            if let Some(Expr::Ref(r)) = a.first() {
+                if name == "ROWS" && r.whole_col {
+                    ev.rect(r)?;
+                    return Ok(Value::int(super::rewrite::LAST_ROW as i64 + 1));
+                }
+                if name == "COLUMNS" && r.start.col == 0 && r.end.is_some_and(|e| e.col == super::rewrite::LAST_COL) {
+                    ev.rect(r)?;
+                    return Ok(Value::int(i64::from(super::rewrite::LAST_COL) + 1));
+                }
+            }
             let size = match a.first().and_then(|e| ev.as_ref(e)) {
                 Some(r) => r.map(|r| (r.rows() as i64, i64::from(r.cols())))?,
                 None => match a.first().map(|e| ev.eval(e)) {
@@ -934,7 +945,10 @@ pub fn call(ev: &mut Evaluator, name: &str, a: &[Expr]) -> Option<Value> {
         "LOG" => ev.lift(a, &|v| {
             let x = positive(&v[0])?;
             let b = v.get(1).map_or(Ok(10.0), to_number)?;
-            if b <= 0.0 || b == 1.0 {
+            if b == 1.0 {
+                return Err(ErrorCode::DivZero);
+            }
+            if b <= 0.0 {
                 return Err(ErrorCode::Num);
             }
             num(x.ln() / b.ln())
@@ -2395,7 +2409,6 @@ fn sumproduct(ev: &mut Evaluator, a: &[Expr]) -> R {
             let v = &arr.data[i];
             let v = match v {
                 Value::Error(e) => return Err(*e),
-                Value::Bool(b) if a.len() == 1 => Value::int(i64::from(*b)),
                 v if v.is_numeric() => v.clone(),
                 Value::Date(d) => Value::num(d.to_excel_serial()),
                 _ => Value::int(0),
@@ -2546,7 +2559,7 @@ fn paired(ev: &mut Evaluator, a: &[Expr], name: &str) -> R {
     let (x, y) = if matches!(name, "SLOPE" | "INTERCEPT" | "RSQ") { (q, p) } else { (p, q) };
     let n = x.len() as f64;
     if n < 2.0 {
-        return Err(ErrorCode::DivZero);
+        return if name == "COVARIANCE.P" { Ok(Value::int(0)) } else { Err(ErrorCode::DivZero) };
     }
     let (mx, my) = (mean(&x)?, mean(&y)?);
     let sxy: f64 = x.iter().zip(&y).map(|(a, b)| (a - mx) * (b - my)).sum();
